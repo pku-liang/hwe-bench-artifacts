@@ -1,7 +1,6 @@
 # HWE-bench Artifacts
 
-This repository stores evaluation artifacts for the HWE-bench curated
-non-OpenTitan subset.
+This repository stores evaluation artifacts for the HWE-bench.
 
 The current layout is:
 
