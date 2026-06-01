@@ -1,0 +1,367 @@
+diff --git a/src/main/scala/xiangshan/cache/LoadPipe.scala b/src/main/scala/xiangshan/cache/LoadPipe.scala
+index 78e2f6eb..a4ba8de4 100644
+--- a/src/main/scala/xiangshan/cache/LoadPipe.scala
++++ b/src/main/scala/xiangshan/cache/LoadPipe.scala
+@@ -24,15 +24,16 @@ class LoadPipe extends DCacheModule
+     val miss_req    = DecoupledIO(new MissReq)
+   })
+ 
++  val s1_ready = Wire(Bool())
++  val s2_ready = Wire(Bool())
++
+   // LSU requests
+   // it you got nacked, you can directly passdown
+-  val not_nacked_ready = io.meta_read.ready && io.data_read.ready
++  val not_nacked_ready = io.meta_read.ready && s1_ready
+   val nacked_ready     = true.B
+ 
+-  // ready can wait for valid
+-  io.lsu.req.ready := io.lsu.req.valid && ((!io.nack && not_nacked_ready) || (io.nack && nacked_ready))
+-  io.meta_read.valid := io.lsu.req.valid && !io.nack
+-  io.data_read.valid := io.lsu.req.valid && !io.nack
++  io.lsu.req.ready := (!io.nack && not_nacked_ready) || (io.nack && nacked_ready)
++  io.meta_read.valid := io.lsu.req.fire() && !io.nack
+ 
+   val meta_read = io.meta_read.bits
+   val data_read = io.data_read.bits
+@@ -41,17 +42,13 @@ class LoadPipe extends DCacheModule
+   meta_read.idx    := get_idx(io.lsu.req.bits.addr)
+   meta_read.way_en := ~0.U(nWays.W)
+   meta_read.tag    := DontCare
+-  // Data read for new requests
+-  data_read.addr   := io.lsu.req.bits.addr
+-  data_read.way_en := ~0.U(nWays.W)
+-  // only needs to read the specific row
+-  data_read.rmask  := UIntToOH(get_row(io.lsu.req.bits.addr))
+ 
+   // Pipeline
+   // --------------------------------------------------------------------------------
+   // stage 0
+   val s0_valid = io.lsu.req.fire()
+   val s0_req = io.lsu.req.bits
++  val s0_fire = s0_valid && s1_ready
+ 
+   assert(!(s0_valid && s0_req.cmd =/= MemoryOpConstants.M_XRD), "LoadPipe only accepts load req")
+ 
+@@ -60,11 +57,19 @@ class LoadPipe extends DCacheModule
+ 
+   // --------------------------------------------------------------------------------
+   // stage 1
+-  val s1_req = RegNext(s0_req)
+-  val s1_valid = RegNext(s0_valid, init = false.B)
++  val s1_valid = RegInit(false.B)
++  val s1_req = RegEnable(s0_req, s0_fire)
+   // in stage 1, load unit gets the physical address
+   val s1_addr = io.lsu.s1_paddr
+-  val s1_nack = RegNext(io.nack)
++  val s1_nack = RegEnable(io.nack, s0_fire)
++  val s1_fire = s1_valid && s2_ready
++  s1_ready := !s1_valid || s1_fire
++
++  when (s0_fire) {
++    s1_valid := true.B
++  } .elsewhen (s1_fire) {
++    s1_valid := false.B
++  }
+ 
+   dump_pipeline_reqs("LoadPipe s1", s1_valid, s1_req)
+ 
+@@ -84,72 +89,74 @@ class LoadPipe extends DCacheModule
+   val s1_hit_meta  = Mux(s1_tag_match, Mux1H(s1_tag_match_way, wayMap((w: Int) => meta_resp(w))), s1_fake_meta)
+   val s1_hit_coh = s1_hit_meta.coh
+ 
++  // Only hits need a data-array read. If this read cannot be accepted, s2 will
++  // replay the request instead of treating it as a cache hit with stale data.
++  val s1_need_data = s1_fire && s1_tag_match && !s1_nack && !io.lsu.s1_kill
++  data_read.addr   := s1_addr
++  data_read.way_en := s1_tag_match_way
++  data_read.rmask  := UIntToOH(get_row(s1_addr))
++  io.data_read.valid := s1_need_data
+ 
+-  // select the row we are interested in
+-  val s1_data = Wire(Vec(nWays, UInt(encRowBits.W)))
+-  val data_resp = io.data_resp
+-  for (w <- 0 until nWays) { s1_data(w) := data_resp(w)(get_row(s1_addr)) }
+-
+-  // select the word
+-  // the index of word in a row, in case rowBits != wordBits
+-  val s1_word_idx   = if (rowWords == 1) 0.U else s1_addr(log2Up(rowWords*wordBytes)-1, log2Up(wordBytes))
+-
+-  // load data gen
+-  val s1_data_words = Wire(Vec(nWays, Vec(rowWords, UInt(encWordBits.W))))
+-  for (w <- 0 until nWays) {
+-    for (r <- 0 until rowWords) {
+-      s1_data_words(w)(r) := s1_data(w)(encWordBits * (r + 1) - 1, encWordBits * r)
+-    }
+-  }
+-
+-  val s1_words = (0 until nWays) map (i => s1_data_words(i)(s1_word_idx))
+-
+-  val s1_decoded = (0 until nWays) map (i => cacheParams.dataCode.decode(s1_words(i)))
+-  val s1_word_decoded = VecInit((0 until nWays) map (i => s1_decoded(i).corrected))
+-  (0 until nWays) map (i => assert (!(s1_valid && s1_tag_match && (i.U === OHToUInt(s1_tag_match_way)) && s1_decoded(i).uncorrectable)))
+-
+-  io.lsu.s1_data := s1_word_decoded
++  io.lsu.s1_data := 0.U.asTypeOf(io.lsu.s1_data)
+ 
+   // --------------------------------------------------------------------------------
+   // stage 2
+-  val s2_req   = RegNext(s1_req)
+-  val s2_valid = RegNext(s1_valid && !io.lsu.s1_kill, init = false.B)
+-  val s2_addr = RegNext(s1_addr)
++  val s2_valid = RegInit(false.B)
++  val s2_req   = RegEnable(s1_req, s1_fire)
++  val s2_addr  = RegEnable(s1_addr, s1_fire)
++  s2_ready := true.B
++
++  when (s1_fire) {
++    s2_valid := !io.lsu.s1_kill
++  } .elsewhen (io.lsu.resp.fire()) {
++    s2_valid := false.B
++  }
+ 
+   dump_pipeline_reqs("LoadPipe s2", s2_valid, s2_req)
+ 
+   // hit, miss, nack, permission checking
+-  val s2_tag_match_way = RegNext(s1_tag_match_way)
+-  val s2_tag_match     = RegNext(s1_tag_match)
++  val s2_tag_match_way = RegEnable(s1_tag_match_way, s1_fire)
++  val s2_tag_match     = RegEnable(s1_tag_match, s1_fire)
+ 
+-  val s2_hit_meta      = RegNext(s1_hit_meta)
+-  val s2_hit_coh     = RegNext(s1_hit_coh)
++  val s2_hit_meta      = RegEnable(s1_hit_meta, s1_fire)
++  val s2_hit_coh       = RegEnable(s1_hit_coh, s1_fire)
+   val s2_has_permission = s2_hit_coh.onAccess(s2_req.cmd)._1
+   val s2_new_hit_coh    = s2_hit_coh.onAccess(s2_req.cmd)._3
+ 
+   val s2_hit = s2_tag_match && s2_has_permission && s2_hit_coh === s2_new_hit_coh
+ 
+-  // generate data
+-  val s2_data = RegNext(s1_word_decoded)
+-  // select the way out
+-  val s2_data_muxed = Mux1H(s2_tag_match_way, s2_data)
++  val data_resp = io.data_resp
++  val s2_data_rows = Wire(Vec(nWays, UInt(encRowBits.W)))
++  for (w <- 0 until nWays) { s2_data_rows(w) := data_resp(w)(get_row(s2_addr)) }
++  val s2_data_muxed = Mux(s2_tag_match, Mux1H(s2_tag_match_way, s2_data_rows), 0.U)
++
++  val s2_word_idx = if (rowWords == 1) 0.U else s2_addr(log2Up(rowWords*wordBytes)-1, log2Up(wordBytes))
++  val s2_data_words = Wire(Vec(rowWords, UInt(encWordBits.W)))
++  for (w <- 0 until rowWords) {
++    s2_data_words(w) := s2_data_muxed(encWordBits * (w + 1) - 1, encWordBits * w)
++  }
++  val s2_word = s2_data_words(s2_word_idx)
++  val s2_decoded = cacheParams.dataCode.decode(s2_word)
++  val s2_word_decoded = s2_decoded.corrected
+ 
+   // when req got nacked, upper levels should replay this request
+   // nacked or not
+-  val s2_nack_hit    = RegNext(s1_nack)
++  val s2_nack_hit = RegEnable(s1_nack, s1_fire)
+   // can no allocate mshr for load miss
+   val s2_nack_no_mshr = io.miss_req.valid && !io.miss_req.ready
+-  // Bank conflict on data arrays
+-  // For now, we use DuplicatedDataArray, so no bank conflicts
+-  val s2_nack_data   = false.B
++  val s2_data_req_failed = RegEnable(s1_need_data && !io.data_read.ready, s1_fire)
++  val s2_nack_data = s2_hit && s2_data_req_failed
+ 
+   val s2_nack = s2_nack_hit || s2_nack_no_mshr || s2_nack_data
+ 
++  assert(!(s2_valid && s2_hit && !s2_nack_data && s2_decoded.uncorrectable))
++
+   // only dump these signals when they are actually valid
+   dump_pipeline_valids("LoadPipe s2", "s2_hit", s2_valid && s2_hit)
+   dump_pipeline_valids("LoadPipe s2", "s2_nack", s2_valid && s2_nack)
+   dump_pipeline_valids("LoadPipe s2", "s2_nack_hit", s2_valid && s2_nack_hit)
+   dump_pipeline_valids("LoadPipe s2", "s2_nack_no_mshr", s2_valid && s2_nack_no_mshr)
++  dump_pipeline_valids("LoadPipe s2", "s2_nack_data", s2_valid && s2_nack_data)
+ 
+   // send load miss to miss queue
+   io.miss_req.valid       := s2_valid && !s2_nack_hit && !s2_nack_data && !s2_hit
+@@ -163,7 +170,8 @@ class LoadPipe extends DCacheModule
+   val resp = Wire(ValidIO(new DCacheWordResp))
+   resp.valid     := s2_valid
+   resp.bits      := DontCare
+-  resp.bits.data := s2_data_muxed
++  resp.bits.data := Mux(s2_nack_data, 0.U, s2_word_decoded)
++  resp.bits.id   := s2_req.id
+   // on miss or nack, upper level should replay request
+   // but if we successfully sent the request to miss queue
+   // upper level does not need to replay request
+@@ -181,6 +189,8 @@ class LoadPipe extends DCacheModule
+ 
+   io.lsu.s2_hit_way := s2_tag_match_way
+ 
++  assert(RegNext(s1_ready && s2_ready), "load pipeline should never be blocked")
++
+   // -------
+   // Debug logging functions
+   def dump_pipeline_reqs(pipeline_stage_name: String, valid: Bool,
+diff --git a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+index 50039940..5c51a431 100644
+--- a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
++++ b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+@@ -286,10 +286,6 @@ class LoadUnit extends XSModule with HasLoadHelper {
+   val sqIdxMaskReg = RegNext(UIntToMask(load_s0.io.in.bits.uop.sqIdx.value, StoreQueueSize))
+   io.lsq.forward.sqIdxMask := sqIdxMaskReg
+ 
+-  // use s2_hit_way to select data received in s1
+-  load_s2.io.dcacheResp.bits.data := Mux1H(io.dcache.s2_hit_way, RegNext(io.dcache.s1_data))
+-  assert(load_s2.io.dcacheResp.bits.data === io.dcache.resp.bits.data)
+-
+   XSDebug(load_s0.io.out.valid,
+     p"S0: pc ${Hexadecimal(load_s0.io.out.bits.uop.cf.pc)}, lId ${Hexadecimal(load_s0.io.out.bits.uop.lqIdx.asUInt)}, " +
+     p"vaddr ${Hexadecimal(load_s0.io.out.bits.vaddr)}, mask ${Hexadecimal(load_s0.io.out.bits.mask)}\n")
+diff --git a/src/test/scala/cache/LoadPipeTest.scala b/src/test/scala/cache/LoadPipeTest.scala
+new file mode 100644
+index 00000000..a7b9e928
+--- /dev/null
++++ b/src/test/scala/cache/LoadPipeTest.scala
+@@ -0,0 +1,145 @@
++package cache
++
++import chipsalliance.rocketchip.config.Parameters
++import chisel3._
++import chisel3.util._
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import org.scalatest.matchers.must.Matchers
++import xiangshan.cache._
++
++class LoadPipeTest extends AnyFlatSpec with ChiselScalatestTester with Matchers {
++  top.Parameters.set(top.Parameters.simParameters)
++
++  behavior of "LoadPipe"
++
++  private class LoadPipeHarness(implicit p: Parameters) extends Module with HasDCacheParameters {
++    val io = IO(new Bundle {
++      val req = Flipped(DecoupledIO(new DCacheWordReq))
++      val s1_kill = Input(Bool())
++      val s1_paddr = Input(UInt(PAddrBits.W))
++      val resp = ValidIO(new DCacheWordResp)
++      val nack = Input(Bool())
++      val data_read = DecoupledIO(new L1DataReadReq)
++      val data_resp = Input(Vec(nWays, Vec(blockRows, Bits(encRowBits.W))))
++      val meta_read = DecoupledIO(new L1MetaReadReq)
++      val meta_resp = Input(Vec(nWays, new L1Metadata))
++      val miss_req = DecoupledIO(new MissReq)
++    })
++
++    val dut = Module(new LoadPipe)
++
++    dut.io.lsu.req <> io.req
++    dut.io.lsu.s1_kill := io.s1_kill
++    dut.io.lsu.s1_paddr := io.s1_paddr
++    io.resp.valid := dut.io.lsu.resp.valid
++    io.resp.bits := dut.io.lsu.resp.bits
++    dut.io.lsu.resp.ready := true.B
++
++    dut.io.nack := io.nack
++    io.data_read <> dut.io.data_read
++    dut.io.data_resp := io.data_resp
++    io.meta_read <> dut.io.meta_read
++    dut.io.meta_resp := io.meta_resp
++    io.miss_req <> dut.io.miss_req
++  }
++
++  private def clearMetaResp(c: LoadPipeHarness): Unit = {
++    for (w <- 0 until c.io.meta_resp.length) {
++      c.io.meta_resp(w).tag.poke(0.U)
++      c.io.meta_resp(w).coh.state.poke(0.U)
++    }
++  }
++
++  private def clearDataResp(c: LoadPipeHarness): Unit = {
++    for (w <- 0 until c.io.data_resp.length) {
++      for (r <- 0 until c.io.data_resp(w).length) {
++        c.io.data_resp(w)(r).poke(0.U)
++      }
++    }
++  }
++
++  private def pokeMetaHit(c: LoadPipeHarness, addr: BigInt, hitWay: Int = 0): Unit = {
++    clearMetaResp(c)
++    c.io.meta_resp(hitWay).tag.poke((addr >> 12).U)
++    c.io.meta_resp(hitWay).coh.state.poke(1.U)
++  }
++
++  private def initInputs(c: LoadPipeHarness): Unit = {
++    c.io.req.valid.poke(false.B)
++    c.io.req.bits.cmd.poke(MemoryOpConstants.M_XRD)
++    c.io.req.bits.addr.poke(0.U)
++    c.io.req.bits.data.poke(0.U)
++    c.io.req.bits.mask.poke("hff".U)
++    c.io.req.bits.id.poke(0.U)
++    c.io.s1_kill.poke(false.B)
++    c.io.s1_paddr.poke(0.U)
++    c.io.nack.poke(false.B)
++    c.io.meta_read.ready.poke(true.B)
++    c.io.data_read.ready.poke(true.B)
++    c.io.miss_req.ready.poke(true.B)
++    clearMetaResp(c)
++    clearDataResp(c)
++  }
++
++  it should "return hit data when the data-array read is accepted" in {
++    implicit val p: Parameters = Parameters.empty
++    val addr = BigInt("80001000", 16)
++    val data = BigInt("0123456789abcdef", 16)
++
++    test(new LoadPipeHarness) { c =>
++      initInputs(c)
++
++      c.io.req.valid.poke(true.B)
++      c.io.req.bits.addr.poke(addr.U)
++      c.io.req.ready.expect(true.B)
++      c.clock.step()
++
++      c.io.req.valid.poke(false.B)
++      c.io.s1_paddr.poke(addr.U)
++      pokeMetaHit(c, addr)
++      c.io.data_read.valid.expect(true.B)
++      c.io.data_read.ready.poke(true.B)
++      c.clock.step()
++
++      clearMetaResp(c)
++      clearDataResp(c)
++      c.io.data_resp(0)(0).poke(data.U)
++      c.io.resp.valid.expect(true.B)
++      c.io.resp.bits.miss.expect(false.B)
++      c.io.resp.bits.replay.expect(false.B)
++      c.io.resp.bits.data.expect(data.U)
++      c.io.miss_req.valid.expect(false.B)
++    }
++  }
++
++  it should "replay a metadata hit when the data-array read cannot be accepted" in {
++    implicit val p: Parameters = Parameters.empty
++    val addr = BigInt("80001000", 16)
++
++    test(new LoadPipeHarness) { c =>
++      initInputs(c)
++
++      c.io.req.valid.poke(true.B)
++      c.io.req.bits.addr.poke(addr.U)
++      c.io.req.ready.expect(true.B)
++      c.clock.step()
++
++      c.io.req.valid.poke(false.B)
++      c.io.s1_paddr.poke(addr.U)
++      pokeMetaHit(c, addr)
++      c.io.data_read.valid.expect(true.B)
++      c.io.data_read.ready.poke(false.B)
++      c.clock.step()
++
++      clearMetaResp(c)
++      clearDataResp(c)
++      c.io.data_read.ready.poke(true.B)
++      c.io.resp.valid.expect(true.B)
++      c.io.resp.bits.miss.expect(true.B)
++      c.io.resp.bits.replay.expect(true.B)
++      c.io.resp.bits.data.expect(0.U)
++      c.io.miss_req.valid.expect(false.B)
++    }
++  }
++}

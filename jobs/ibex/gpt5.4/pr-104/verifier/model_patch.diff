@@ -1,0 +1,331 @@
+diff --git a/doc/cs_registers.rst b/doc/cs_registers.rst
+index c4edb28..63eac66 100644
+--- a/doc/cs_registers.rst
++++ b/doc/cs_registers.rst
+@@ -22,10 +22,14 @@ Ibex implements all the Control and Status Registers (CSRs) listed in the follow
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x33F  | ``mhpmevent31``    | WARL   | Machine performance-monitoring event selector |
+ +---------+--------------------+--------+-----------------------------------------------+
++|  0x340  | ``mscratch``       | RW     | Machine Scratch Register                      |
+++---------+--------------------+--------+-----------------------------------------------+
+ |  0x341  | ``mepc``           | RW     | Machine Exception Program Counter             |
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x342  | ``mcause``         | RW     | Machine Trap Cause                            |
+ +---------+--------------------+--------+-----------------------------------------------+
++|  0x343  | ``mtval``          | RW     | Machine Trap Value                            |
+++---------+--------------------+--------+-----------------------------------------------+
+ |  0x7B0  | ``dcsr``           | RW     | Debug Control and Status Register             |
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x7B1  | ``dpc``            | RW     | Debug PC                                      |
+@@ -86,8 +90,21 @@ Machine Trap-Vector Base Address (mtvec)
+ 
+ CSR Address: ``0x305``
+ 
+-When an exception is encountered, the core jumps to the corresponding handler using the content of ``mtvec`` as base address.
+-It is a read-only register which contains the boot address.
++Reset Value: Defined by ``boot_addr_i`` with the least-significant byte cleared.
++
++``mtvec`` exposes the configured machine trap-vector base address to software.
++Writes preserve the 256-byte alignment required by the current trap-vector scheme.
++
++
++Machine Scratch Register (mscratch)
++-----------------------------------
++
++CSR Address: ``0x340``
++
++Reset Value: ``0x0000_0000``
++
++``mscratch`` is a general-purpose machine-mode scratch register that trap handlers can use to save
++temporary state.
+ 
+ 
+ Machine Exception PC (mepc)
+@@ -118,6 +135,18 @@ Reset Value: ``0x0000_0000``
+ +-------+-----+------------------------------------------------------------------+
+ 
+ 
++Machine Trap Value (mtval)
++--------------------------
++
++CSR Address: ``0x343``
++
++Reset Value: ``0x0000_0000``
++
++When an exception is recorded, ``mtval`` provides the trap-specific value associated with that
++exception. Illegal instruction traps save the instruction word and load/store access faults save
++the faulting data address. Other trap causes leave ``mtval`` as zero.
++
++
+ .. _csr-mhartid:
+ 
+ Hardware Thread ID (mhartid)
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 0b4c2e4..af05b53 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -130,6 +130,7 @@ module ibex_core #(
+ 
+   logic        data_misaligned;
+   logic [31:0] misaligned_addr;
++  logic [31:0] lsu_addr_last;
+ 
+   // Jump and branch target and decision (EX->IF)
+   logic [31:0] jump_target_ex;
+@@ -166,6 +167,7 @@ module ibex_core #(
+   csr_op_e     csr_op;
+   csr_num_e    csr_addr;
+   logic [31:0] csr_rdata;
++  logic [31:0] csr_mtval;
+   logic [31:0] csr_wdata;
+   logic        illegal_csr_insn_id; // CSR access to non-existent register,
+                                     // with wrong priviledge level, or missing write permissions
+@@ -529,6 +531,7 @@ module ibex_core #(
+ 
+       .data_misaligned_o     ( data_misaligned    ),
+       .misaligned_addr_o     ( misaligned_addr    ),
++      .addr_last_o           ( lsu_addr_last      ),
+ 
+       // exception signals
+       .load_err_o            ( lsu_load_err       ),
+@@ -553,6 +556,21 @@ module ibex_core #(
+   assign perf_load  = data_req_o & data_gnt_i & (~data_we_o);
+   assign perf_store = data_req_o & data_gnt_i & data_we_o;
+ 
++  always_comb begin
++    unique case (csr_cause)
++      EXC_CAUSE_ILLEGAL_INSN: begin
++        csr_mtval = instr_rdata_id;
++      end
++      EXC_CAUSE_LOAD_ACCESS_FAULT,
++      EXC_CAUSE_STORE_ACCESS_FAULT: begin
++        csr_mtval = lsu_addr_last;
++      end
++      default: begin
++        csr_mtval = '0;
++      end
++    endcase
++  end
++
+   // An instruction has been executed and retired if the ID stage gets a new instruction and
+   // the previously seen instruction was valid.
+   assign insn_ret   = if_valid & ~illegal_insn_id;
+@@ -598,6 +616,7 @@ module ibex_core #(
+       .csr_restore_dret_i      ( csr_restore_dret_id ),
+       .csr_cause_i             ( csr_cause           ),
+       .csr_save_cause_i        ( csr_save_cause      ),
++      .csr_mtval_i             ( csr_mtval           ),
+       .illegal_csr_insn_o      ( illegal_csr_insn_id ),
+ 
+       // performance counter related signals
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 2f7f516..c584a65 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -69,6 +69,7 @@ module ibex_cs_registers #(
+ 
+     input  ibex_defines::exc_cause_e  csr_cause_i,
+     input  logic                      csr_save_cause_i,
++    input  logic [31:0]               csr_mtval_i,
+ 
+     output logic                      illegal_csr_insn_o, // access to non-existent CSR,
+                                                           // with wrong priviledge level, or
+@@ -169,11 +170,14 @@ module ibex_cs_registers #(
+ 
+   // Interrupt control signals
+   logic [31:0] mepc_q, mepc_n;
++  logic [31:0] mscratch_q, mscratch_n;
+   Dcsr_t       dcsr_q, dcsr_n;
+   logic [31:0] depc_q, depc_n;
+   logic [31:0] dscratch0_q, dscratch0_n;
+   logic [31:0] dscratch1_q, dscratch1_n;
+   logic [ 5:0] mcause_q, mcause_n;
++  logic [31:0] mtval_q, mtval_n;
++  logic [31:0] mtvec_q, mtvec_n;
+   Status_t     mstatus_q, mstatus_n;
+   logic [31:0] exception_pc;
+ 
+@@ -181,6 +185,7 @@ module ibex_cs_registers #(
+   logic        illegal_csr;
+   logic        illegal_csr_priv;
+   logic        illegal_csr_write;
++  logic [ 7:0] unused_boot_addr;
+ 
+   /////////////
+   // CSR reg //
+@@ -189,6 +194,7 @@ module ibex_cs_registers #(
+   logic [$bits(csr_num_e)-1:0] csr_addr;
+   assign csr_addr           = {csr_addr_i};
+   assign mhpmcounter_idx    = csr_addr[4:0];
++  assign unused_boot_addr   = boot_addr_i[7:0];
+ 
+   assign illegal_csr_priv   = 1'b0; // we only support M-mode
+   assign illegal_csr_write  = (csr_addr[11:10] == 2'b11) && csr_wreq;
+@@ -214,7 +220,10 @@ module ibex_cs_registers #(
+       end
+ 
+       // mtvec: machine trap-handler base address
+-      CSR_MTVEC: csr_rdata_int = boot_addr_i;
++      CSR_MTVEC: csr_rdata_int = mtvec_q;
++
++      // mscratch: machine scratch register
++      CSR_MSCRATCH: csr_rdata_int = mscratch_q;
+ 
+       // mepc: exception program counter
+       CSR_MEPC: csr_rdata_int = mepc_q;
+@@ -222,6 +231,9 @@ module ibex_cs_registers #(
+       // mcause: exception cause
+       CSR_MCAUSE: csr_rdata_int = {mcause_q[5], 26'b0, mcause_q[4:0]};
+ 
++      // mtval: machine trap-specific value
++      CSR_MTVAL: csr_rdata_int = mtval_q;
++
+       // mhartid: unique hardware thread id
+       CSR_MHARTID: csr_rdata_int = {21'b0, cluster_id_i[5:0], 1'b0, core_id_i[3:0]};
+ 
+@@ -277,12 +289,15 @@ module ibex_cs_registers #(
+   // write logic
+   always_comb begin
+     mepc_n       = mepc_q;
++    mscratch_n   = mscratch_q;
+     depc_n       = depc_q;
+     dcsr_n       = dcsr_q;
+     dscratch0_n  = dscratch0_q;
+     dscratch1_n  = dscratch1_q;
+     mstatus_n    = mstatus_q;
+     mcause_n     = mcause_q;
++    mtval_n      = mtval_q;
++    mtvec_n      = mtvec_q;
+     exception_pc = pc_id_i;
+ 
+     mcountinhibit_we = 1'b0;
+@@ -301,10 +316,16 @@ module ibex_cs_registers #(
+         end
+       end
+ 
++      // mtvec: machine trap-handler base address
++      CSR_MTVEC: if (csr_we_int) mtvec_n = {csr_wdata_int[31:8], 8'h00};
++      // mscratch: machine scratch register
++      CSR_MSCRATCH: if (csr_we_int) mscratch_n = csr_wdata_int;
+       // mepc: exception program counter
+       CSR_MEPC: if (csr_we_int) mepc_n = csr_wdata_int;
+       // mcause
+       CSR_MCAUSE: if (csr_we_int) mcause_n = {csr_wdata_int[31], csr_wdata_int[4:0]};
++      // mtval: trap-specific value
++      CSR_MTVAL: if (csr_we_int) mtval_n = csr_wdata_int;
+ 
+       CSR_DCSR: begin
+         if (csr_we_int) begin
+@@ -412,6 +433,7 @@ module ibex_cs_registers #(
+           mstatus_n.mpp  = PRIV_LVL_M;
+           mepc_n         = exception_pc;
+           mcause_n       = csr_cause_i;
++          mtval_n        = csr_mtval_i;
+         end
+       end //csr_save_cause_i
+ 
+@@ -470,7 +492,10 @@ module ibex_cs_registers #(
+           mpp:  PRIV_LVL_M
+       };
+       mepc_q     <= '0;
++      mscratch_q <= '0;
+       mcause_q   <= '0;
++      mtval_q    <= '0;
++      mtvec_q    <= {boot_addr_i[31:8], 8'h00};
+ 
+       depc_q     <= '0;
+       dcsr_q     <= '{
+@@ -489,7 +514,10 @@ module ibex_cs_registers #(
+           mpp:  PRIV_LVL_M
+       };
+       mepc_q      <= mepc_n;
++      mscratch_q  <= mscratch_n;
+       mcause_q    <= mcause_n;
++      mtval_q     <= mtval_n;
++      mtvec_q     <= mtvec_n;
+ 
+       depc_q      <= depc_n;
+       dcsr_q      <= dcsr_n;
+diff --git a/rtl/ibex_defines.sv b/rtl/ibex_defines.sv
+index ec4943c..c7c5315 100644
+--- a/rtl/ibex_defines.sv
++++ b/rtl/ibex_defines.sv
+@@ -228,8 +228,10 @@ typedef enum logic[11:0] {
+   CSR_MTVEC     = 12'h305,
+ 
+   // Machine trap handling
++  CSR_MSCRATCH  = 12'h340,
+   CSR_MEPC      = 12'h341,
+   CSR_MCAUSE    = 12'h342,
++  CSR_MTVAL     = 12'h343,
+ 
+   // Debug/trace
+   CSR_DCSR      = 12'h7b0,
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index 35b6ae6..42ed269 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -56,6 +56,7 @@ module ibex_load_store_unit (
+ 
+     output logic         data_misaligned_o,    // misaligned access detected       -> to controller
+     output logic [31:0]  misaligned_addr_o,
++    output logic [31:0]  addr_last_o,          // most recently granted data access
+ 
+     // exception signals
+     output logic         load_err_o,
+@@ -70,6 +71,7 @@ module ibex_load_store_unit (
+ 
+   logic [31:0]  data_addr;
+   logic [31:0]  data_addr_w_aligned;
++  logic [31:0]  addr_last_q;
+ 
+   // registers for data_rdata alignment and sign extension
+   logic [1:0]   data_type_q;
+@@ -171,12 +173,14 @@ module ibex_load_store_unit (
+       rdata_offset_q  <= 2'h0;
+       data_sign_ext_q <= 1'b0;
+       data_we_q       <= 1'b0;
++      addr_last_q     <= '0;
+     end else if (data_gnt_i) begin
+       // request was granted, we wait for rvalid and can continue to WB
+       data_type_q     <= data_type_ex_i;
+       rdata_offset_q  <= data_addr[1:0];
+       data_sign_ext_q <= data_sign_ext_ex_i;
+       data_we_q       <= data_we_ex_i;
++      addr_last_q     <= data_addr;
+     end
+   end
+ 
+@@ -337,6 +341,7 @@ module ibex_load_store_unit (
+   // the outsanding rvalid belongs.
+   assign load_err_o    = data_err_i & data_rvalid_i & ~data_we_q;
+   assign store_err_o   = data_err_i & data_rvalid_i &  data_we_q;
++  assign addr_last_o   = addr_last_q;
+ 
+   // FSM
+   always_comb begin
+diff --git a/vendor/google_riscv-dv/src/riscv_core_setting.sv b/vendor/google_riscv-dv/src/riscv_core_setting.sv
+index 0175d2f..0c5b060 100644
+--- a/vendor/google_riscv-dv/src/riscv_core_setting.sv
++++ b/vendor/google_riscv-dv/src/riscv_core_setting.sv
+@@ -89,6 +89,7 @@ privileged_reg_t implemented_csr[$] = {
+     MSTATUS,    // Machine status
+     MISA,       // ISA and extensions
+     MTVEC,      // Machine trap-handler base address
++    MSCRATCH,   // Scratch register for machine trap handlers
+     MEPC,       // Machine exception program counter
+     MCAUSE,     // Machine trap cause
+     MTVAL       // Machine bad address or instruction
+diff --git a/vendor/patches/google_riscv-dv/0000-ibex-customization.patch b/vendor/patches/google_riscv-dv/0000-ibex-customization.patch
+index 736f8d6..ae7ca78 100644
+--- a/vendor/patches/google_riscv-dv/0000-ibex-customization.patch
++++ b/vendor/patches/google_riscv-dv/0000-ibex-customization.patch
+@@ -206,7 +206,7 @@ index 75c5821..0175d2f 100644
+ -    MIE,        // Machine interrupt-enable register
+      MTVEC,      // Machine trap-handler base address
+ -    MCOUNTEREN, // Machine counter enable
+--    MSCRATCH,   // Scratch register for machine trap handlers
+++    MSCRATCH,   // Scratch register for machine trap handlers
+      MEPC,       // Machine exception program counter
+      MCAUSE,     // Machine trap cause
+ -    MTVAL,      // Machine bad address or instruction

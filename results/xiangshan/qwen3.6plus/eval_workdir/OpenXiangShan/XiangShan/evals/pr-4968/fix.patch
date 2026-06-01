@@ -1,0 +1,185 @@
+diff --git a/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala b/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
+index 73acbbf04..e83602044 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
+@@ -39,6 +39,8 @@ abstract class BasePredictorIO(implicit p: Parameters) extends BpuBundle {
+   val startVAddr: PrunedAddr = Input(PrunedAddr(VAddrBits))
+   // train
+   val train: Valid[BpuTrain] = Input(Valid(new BpuTrain))
++  // predictor is ready for prediction (SRAM reset complete)
++  val ready: Bool = Output(Bool())
+ }
+ 
+ // The abstract class is used to abstract the setIdx and tag from write requests for updating write buffer entries
+diff --git a/src/main/scala/xiangshan/frontend/bpu/Bpu.scala b/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
+index 82a6f166a..4fd17ccb5 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
+@@ -162,7 +162,8 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
+   s2_ready := s2_fire || !s2_valid
+   s3_ready := s3_fire || !s3_valid
+ 
+-  private val predictorsReady = true.B // FIXME
++  // Wait for all SRAM-backed predictors to complete their reset sequence
++  private val predictorsReady = predictors.map(_.io.ready).reduce(_ && _)
+ 
+   s0_fire := s1_ready && predictorsReady && resetDone
+   s1_fire := s1_valid && s2_ready && io.toFtq.prediction.ready
+diff --git a/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala b/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala
+index 121bf97ee..f9b9f4590 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala
+@@ -55,6 +55,9 @@ class FallThroughPredictor(implicit p: Parameters) extends BasePredictor
+   io.prediction.target      := s1_fallThroughAddr
+   io.prediction.attribute   := BranchAttribute.None
+ 
++  // FallThroughPredictor has no SRAM, always ready
++  io.ready := true.B
++
+   XSPerfAccumulate("crossPage", s1_fire && s1_crossPage)
+   XSPerfAccumulate("crossPageFixed", s1_fire && s1_crossPage && s1_nextBlockAlignedAddr =/= s1_nextPageAlignedAddr)
+ }
+diff --git a/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala b/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
+index fc0650d8f..95f948aaf 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
+@@ -63,7 +63,14 @@ class AheadBtb(implicit p: Parameters) extends BasePredictor with Helpers with B
+   private val redirectValid   = io.redirectValid
+   private val overrideValid   = io.overrideValid
+ 
+-  s0_fire := predictReqValid && banks.map(_.io.readReq.ready).reduce(_ && _)
++  /* *** power-on reset: wait for all SRAM banks to complete reset *** */
++  private val powerOnResetState = RegInit(true.B)
++  when(banks.map(_.io.readReq.ready).reduce(_ && _)) {
++    // When all the SRAM banks first reach ready state, we consider power-on reset is done
++    powerOnResetState := false.B
++  }
++
++  s0_fire := predictReqValid && banks.map(_.io.readReq.ready).reduce(_ && _) && !powerOnResetState
+   s1_fire := s1_valid && s2_ready && predictReqValid
+   s2_fire := s2_valid
+ 
+@@ -421,4 +428,7 @@ class AheadBtb(implicit p: Parameters) extends BasePredictor with Helpers with B
+   XSPerfAccumulate("train_cond_taken_right", perf_condTakenRight)
+   XSPerfAccumulate("train_direct_right", perf_directRight)
+   XSPerfAccumulate("train_indirect_right", perf_indirectRight)
++
++  /* *** ready signal: indicate SRAM reset is complete *** */
++  io.ready := !powerOnResetState
+ }
+diff --git a/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala b/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala
+index 0fe7ad685..cffd0aa02 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala
+@@ -414,6 +414,7 @@ class Ittage(implicit p: Parameters) extends XSModule with HasIttageParameters w
+ 
+   // all should be ready for req
+   io.s1_ready := tables.map(_.io.req.ready).reduce(_ && _)
++  io.ready    := io.s1_ready
+ 
+   // Debug and perf info
+   XSPerfAccumulate("ittage_reset_u", updateResetUsefulCnt)
+diff --git a/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala b/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
+index ab3b011b5..8e0837b19 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
+@@ -76,10 +76,17 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+       }
+   }
+ 
++  /* *** power-on reset: wait for all SRAM banks to complete reset *** */
++  private val powerOnResetState = RegInit(true.B)
++  when(sramBanks.flatten.map(_.io.r.req.ready).reduce(_ && _)) {
++    // When all the SRAM banks first reach ready state, we consider power-on reset is done
++    powerOnResetState := false.B
++  }
++
+   /* predict stage 0
+    * setup SRAM
+    */
+-  private val s0_fire             = io.stageCtrl.s0_fire && io.enable
++  private val s0_fire             = io.stageCtrl.s0_fire && io.enable && !powerOnResetState
+   private val s0_startVAddr       = io.startVAddr
+   private val s0_thisSetIdx       = getSetIndex(s0_startVAddr)
+   private val s0_nextSetIdx       = s0_thisSetIdx + 1.U
+@@ -253,4 +260,7 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+   XSPerfAccumulate("mbtb_update_hit", t1_updateHit)
+   XSPerfHistogram("mbtb_multihit_count", PopCount(debug_s2_multihits), s2_fire, 0, NumWay * NumAlignBanks)
+ 
++  /* *** ready signal: indicate SRAM reset is complete *** */
++  io.ready := !powerOnResetState
++
+ }
+diff --git a/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala b/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala
+index 3f124e064..21dfaad43 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala
+@@ -102,6 +102,9 @@ class Ras(implicit p: Parameters) extends BasePredictor with HasRasParameters wi
+   stack.commit.metaTosw  := commitInfo.meta.tosw
+   stack.commit.metaSsp   := commitInfo.meta.ssp
+ 
++  // Ras has no SRAM, always ready
++  io.ready := true.B
++
+   XSPerfAccumulate("ras_redirect_recover", redirect.valid)
+ 
+   private val specDebug = stack.debug
+diff --git a/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala b/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala
+index de2554770..72aa36ae1 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala
+@@ -26,4 +26,7 @@ import xiangshan.frontend.bpu.BasePredictor
+  */
+ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with Helpers {
+   val io: ScIO = IO(new ScIO)
++
++  // Sc has no SRAM, always ready
++  io.ready := true.B
+ }
+diff --git a/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala b/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
+index f9d135909..264432eb7 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
+@@ -71,10 +71,19 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+     }
+   }
+ 
++  /* *** power-on reset: wait for all SRAM banks to complete reset *** */
++  // Do not use baseTableSramBanks flattened io.r.req.ready directly for s0_fire gating,
++  // because during SRAM reset, ready may toggle. We latch the "all ready" state once it becomes true.
++  private val powerOnResetState = RegInit(true.B)
++  when(baseTableSramBanks.flatten.map(_.io.r.req.ready).reduce(_ && _)) {
++    // When all the SRAM banks first reach ready state, we consider power-on reset is done
++    powerOnResetState := false.B
++  }
++
+   /* predict stage 0
+    * setup SRAM
+    */
+-  private val s0_fire           = io.stageCtrl.s0_fire && io.enable
++  private val s0_fire           = io.stageCtrl.s0_fire && io.enable && !powerOnResetState
+   private val s0_startVAddr     = io.startVAddr
+   private val s0_baseSetIdx     = getBaseSetIndex(s0_startVAddr)
+   private val s0_nextBaseSetIdx = s0_baseSetIdx + 1.U
+@@ -209,4 +218,7 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   /* *** perf counters */
+   XSPerfAccumulate("tage_mispredict", t1_debug_mispredict && t1_trainValid)
+ 
++  /* *** ready signal: indicate SRAM reset is complete *** */
++  io.ready := !powerOnResetState
++
+ }
+diff --git a/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala b/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala
+index b4ea9b291..c813c1cdb 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala
+@@ -247,6 +247,9 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
+   replacer.io.trainTouch.valid := t1_valid
+   replacer.io.trainTouch.bits  := t1_updateIdx
+ 
++  // MicroBtb has no SRAM, always ready
++  io.ready := true.B
++
+   /* *** perf *** */
+   XSPerfAccumulate("trainHitEntries", t0_valid && t0_realHit)
+   XSPerfAccumulate("trainHitT1Update", t0_valid && t0_hitT1Update)

@@ -1,0 +1,96 @@
+diff --git a/src/main/scala/xiangshan/cache/mmu/L2TLB.scala b/src/main/scala/xiangshan/cache/mmu/L2TLB.scala
+index 3e1811e08..7fc06c254 100644
+--- a/src/main/scala/xiangshan/cache/mmu/L2TLB.scala
++++ b/src/main/scala/xiangshan/cache/mmu/L2TLB.scala
+@@ -664,9 +664,9 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
+         } .otherwise {
+           outArb(i).in(0).bits.s1 := merge_ptwResp_to_sector_ptwResp(mergeArb(i).out.bits.s1)
+           outArb(i).in(0).bits.s2 := mergeArb(i).out.bits.s2
+-          outArb(i).in(0).bits.s2.entry.level.map(_ := 0.U(2.W))
++
+           outArb(i).in(0).bits.s2.entry.ppn := get_4kppn(mergeArb(i).out.bits.s2.entry.ppn, mergeArb(i).out.bits.s2.entry.tag, mergeArb(i).out.bits.s2.entry.level.get, mergeArb(i).out.bits.s2.entry.n.get.asBool)
+-          outArb(i).in(0).bits.s2.entry.n.map(_ := false.B)
++
+         }
+       }
+     } else {
+@@ -804,9 +804,9 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
+     ptw_sector_resp.entry.vmid.map(_ := pte.entry(OHToUInt(pte.pteidx)).vmid.getOrElse(0.U))
+     ptw_sector_resp.entry.ppn := get_4kppn_up(pte.entry(OHToUInt(pte.pteidx)).ppn, pte.entry(OHToUInt(pte.pteidx)).tag, pte.entry(OHToUInt(pte.pteidx)).level.getOrElse(0.U(log2Up(Level + 1).W)), pte.entry(OHToUInt(pte.pteidx)).n.getOrElse(0.U).asBool)
+     ptw_sector_resp.entry.pbmt := pte.entry(OHToUInt(pte.pteidx)).pbmt
+-    ptw_sector_resp.entry.n.map(_ := false.B)
++    ptw_sector_resp.entry.n.map(_ := pte.entry(OHToUInt(pte.pteidx)).n.getOrElse(0.U))
+     ptw_sector_resp.entry.perm.map(_ := pte.entry(OHToUInt(pte.pteidx)).perm.getOrElse(0.U.asTypeOf(new PtePermBundle)))
+-    ptw_sector_resp.entry.level.map(_ := (0.U(log2Up(Level + 1).W)))
++    ptw_sector_resp.entry.level.map(_ := pte.entry(OHToUInt(pte.pteidx)).level.getOrElse(0.U(log2Up(Level + 1).W)))
+     ptw_sector_resp.entry.prefetch := pte.entry(OHToUInt(pte.pteidx)).prefetch
+     ptw_sector_resp.entry.v := pte.entry(OHToUInt(pte.pteidx)).v
+     ptw_sector_resp.af := pte.entry(OHToUInt(pte.pteidx)).af
+@@ -824,12 +824,7 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
+       ptw_sector_resp.valididx(i) := (ppn_equal && pbmt_equal && perm_equal && v_equal && af_equal && pf_equal && cf_equal) && !pte.not_merge
+       ptw_sector_resp.ppn_low(i) := pte.entry(i).ppn_low
+     }
+-    when (!pte.not_super) {
+-      for (i <- 0 until tlbcontiguous) {
+-        ptw_sector_resp.valididx(i) := false.B
+-        ptw_sector_resp.ppn_low(i) := OHToUInt(pte.pteidx)
+-      }
+-    }
++
+     ptw_sector_resp.valididx(OHToUInt(pte.pteidx)) := true.B
+     ptw_sector_resp
+   }
+diff --git a/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala b/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
+index 0564ae95a..e0ee98d52 100644
+--- a/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
++++ b/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
+@@ -100,6 +100,7 @@ class TLBFA(
+   val v = RegInit(VecInit(Seq.fill(nWays)(false.B)))
+   val entries = Reg(Vec(nWays, new TlbSectorEntry(normalPage, superPage)))
+   val g = entries.map(_.perm.g)
++  val bitmap_enable = if (HasBitmapCheck) io.csr.mbmc.BME === 1.U && io.csr.mbmc.CMODE === 0.U else false.B
+ 
+   for (i <- 0 until ports) {
+     val req = io.r.req(i)
+@@ -184,11 +185,39 @@ class TLBFA(
+     }
+   }
+ 
++  // Helper function for sfence hit that ignores valididx when bitmap_enable is true
++  def sfenceEntryHit(entry: TlbSectorEntry, vpn: UInt, asid: UInt, ignoreAsid: Boolean, vmid: UInt, hasS2xlate: Bool, onlyS2: Bool = false.B, onlyS1: Bool = false.B): Bool = {
++    val asid_hit = Mux(hasS2xlate && onlyS2, true.B, if (ignoreAsid) true.B else (entry.asid === asid || entry.perm.g))
++    val vmid_hit = Mux(hasS2xlate, entry.vmid === vmid, true.B)
++    val isPageSuper = !(entry.level.getOrElse(0.U) === 0.U)
++    val addr_low_hit = Mux(bitmap_enable, true.B, entry.valididx(vpn(2, 0)))
++    val pteidx_hit = Mux(hasS2xlate && !isPageSuper && !onlyS1 && entry.n.getOrElse(0.U) === 0.U, entry.pteidx(vpn(2, 0)), true.B)
++
++    val tmp_level = entry.level.get
++    val tag_matchs = Wire(Vec(Level + 1, Bool()))
++    tag_matchs(0) := Mux(entry.n.getOrElse(0.U) === 0.U, entry.tag(vpnnLen - sectortlbwidth - 1, 0) === vpn(vpnnLen - 1, sectortlbwidth), entry.tag(vpnnLen - sectortlbwidth - 1, pteNapotBits - sectortlbwidth) === vpn(vpnnLen - 1, pteNapotBits))
++    for (i <- 1 until Level) {
++      tag_matchs(i) := entry.tag(vpnnLen * (i + 1) - sectortlbwidth - 1, vpnnLen * i - sectortlbwidth) === vpn(vpnnLen * (i + 1) - 1, vpnnLen * i)
++    }
++    tag_matchs(Level) := entry.tag(sectorvpnLen - 1, vpnnLen * Level - sectortlbwidth) === vpn(vpnLen - 1, vpnnLen * Level)
++    val level_matchs = Wire(Vec(Level + 1, Bool()))
++    for (i <- 0 until Level) {
++      level_matchs(i) := tag_matchs(i) || tmp_level >= (i + 1).U
++    }
++    level_matchs(Level) := tag_matchs(Level)
++
++    asid_hit && level_matchs.asUInt.andR && addr_low_hit && vmid_hit && pteidx_hit
++  }
++
+   val sfence = io.sfence
+   val sfence_valid = sfence.valid && !sfence.bits.hg && !sfence.bits.hv
+   val sfence_vpn = sfence.bits.addr(VAddrBits - 1, offLen)
+-  val sfenceHit = entries.map(_.hit(sfence_vpn, sfence.bits.id, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt))
+-  val sfenceHit_noasid = entries.map(_.hit(sfence_vpn, sfence.bits.id, ignoreAsid = true, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt))
++  val sfenceHit = entries.zipWithIndex.map { case (e, i) =>
++    sfenceEntryHit(e, sfence_vpn, sfence.bits.id, ignoreAsid = false, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt)
++  }
++  val sfenceHit_noasid = entries.zipWithIndex.map { case (e, i) =>
++    sfenceEntryHit(e, sfence_vpn, sfence.bits.id, ignoreAsid = true, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt)
++  }
+   // Sfence will flush all sectors of an entry when hit
+   when (sfence_valid) {
+     when (sfence.bits.rs1 || io.csr.priv.virt) { // virtual address *.rs1 <- (rs1===0.U)

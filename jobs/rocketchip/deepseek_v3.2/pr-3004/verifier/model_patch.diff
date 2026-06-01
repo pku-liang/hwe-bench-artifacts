@@ -1,0 +1,64 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..60a14223
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,28 @@
++# Rocket Chip Agent Memory
++
++## Bug Fix: Speculative ITLB Misses Keep Launching PTW Requests During Replay
++
++### Problem
++When the RISC-V hypervisor extension is translating guest instruction fetches, speculative instruction-side TLB (ITLB) misses can keep launching new page-table walker (PTW) requests even after those fetches have started replaying and the core is no longer making forward progress.
++
++### Root Cause
++The TLB state machine would transition back to `s_ready` when the `io.kill` signal was asserted (which happens when `s2_valid` is false due to replay). This allowed a new TLB request to be accepted immediately (since `io.req.ready` was true), leading to repeated detection of the same miss and repeated PTW requests.
++
++### Solution
++1. Modified `io.req.ready` to also require `!io.kill`. This prevents the TLB from accepting new requests while a kill is active.
++2. Removed the transition from `s_request` to `s_ready` on `io.kill`. Instead, the TLB stays in `s_request` with the PTW request marked invalid (`io.ptw.req.bits.valid := !io.kill`). This preserves the miss state and avoids restarting the walk from scratch.
++3. Added a guard on the transition to `s_wait`/`s_wait_invalidate` so that it only occurs when `io.ptw.req.ready && !io.kill`. This prevents moving to a waiting state while the request is invalid.
++
++### Changes Made
++- **`src/main/scala/rocket/TLB.scala`**:
++  - Line 421: `io.req.ready := state === s_ready && !io.kill`
++  - Line 475: `when (io.ptw.req.ready && !io.kill) { state := Mux(sfence, s_wait_invalidate, s_wait) }`
++  - Removed line: `when (io.kill) { state := s_ready }`
++
++### Testing Considerations
++- The fix should be validated with hypervisor-enabled guest execution scenarios where speculative instruction fetches cause ITLB misses and the frontend enters replay.
++- Ensure that forward progress eventually resumes when the replay condition clears.
++
++### Related Patterns
++- When using kill signals to suppress speculative operations, ensure that the state machine does not reset to a ready state that would allow immediate re‑issue of the same operation.
++- Keep the miss state alive (stay in `s_request`) while the kill is asserted, and only advance when the kill is deasserted and the PTW is ready.
+\ No newline at end of file
+diff --git a/src/main/scala/rocket/TLB.scala b/src/main/scala/rocket/TLB.scala
+index d9da07cf..866f8d51 100644
+--- a/src/main/scala/rocket/TLB.scala
++++ b/src/main/scala/rocket/TLB.scala
+@@ -418,7 +418,8 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
+   // a miss on duplicate entries.
+   val multipleHits = PopCountAtLeast(real_hits, 2)
+ 
+-  io.req.ready := state === s_ready
++  // Don't accept new requests while kill is asserted (e.g., during replay)
++  io.req.ready := state === s_ready && !io.kill
+   io.resp.pf.ld := (bad_va && cmd_read) || (pf_ld_array & hits).orR
+   io.resp.pf.st := (bad_va && cmd_write_perms) || (pf_st_array & hits).orR
+   io.resp.pf.inst := bad_va || (pf_inst_array & hits).orR
+@@ -470,10 +471,12 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
+       r_superpage_hit.valid := superpage_hits.orR
+       r_superpage_hit.bits := OHToUInt(superpage_hits)
+     }
++    // While in s_request, kill suppresses the PTW request (io.ptw.req.bits.valid := !io.kill)
++    // and prevents transitioning to s_wait. The state remains s_request until kill deasserts.
+     when (state === s_request) {
+       when (sfence) { state := s_ready }
+-      when (io.ptw.req.ready) { state := Mux(sfence, s_wait_invalidate, s_wait) }
+-      when (io.kill) { state := s_ready }
++      when (io.ptw.req.ready && !io.kill) { state := Mux(sfence, s_wait_invalidate, s_wait) }
++
+     }
+     when (state === s_wait && sfence) {
+       state := s_wait_invalidate

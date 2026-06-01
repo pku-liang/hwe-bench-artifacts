@@ -1,0 +1,128 @@
+diff --git a/src/main/scala/xiangshan/backend/MemBlock.scala b/src/main/scala/xiangshan/backend/MemBlock.scala
+index cff30d1f..c3efb056 100644
+--- a/src/main/scala/xiangshan/backend/MemBlock.scala
++++ b/src/main/scala/xiangshan/backend/MemBlock.scala
+@@ -273,6 +273,7 @@ class MemBlockImp(outer: MemBlock) extends LazyModuleImp(outer)
+     lsq.io.loadIn(i) <> loadUnits(i).io.lsq.loadIn
+     lsq.io.ldout(i) <> loadUnits(i).io.lsq.ldout
+     lsq.io.loadDataForwarded(i) <> loadUnits(i).io.lsq.loadDataForwarded
++    loadUnits(i).io.lsq.refillReplayHit <> lsq.io.refillReplayHit(i)
+     lsq.io.trigger(i) <> loadUnits(i).io.lsq.trigger
+ 
+     // update mem dependency predictor
+diff --git a/src/main/scala/xiangshan/mem/lsqueue/LSQWrapper.scala b/src/main/scala/xiangshan/mem/lsqueue/LSQWrapper.scala
+index e1590557..bcf49d16 100644
+--- a/src/main/scala/xiangshan/mem/lsqueue/LSQWrapper.scala
++++ b/src/main/scala/xiangshan/mem/lsqueue/LSQWrapper.scala
+@@ -63,6 +63,7 @@ class LsqWrappper(implicit p: Parameters) extends XSModule with HasDCacheParamet
+     val storeDataIn = Vec(StorePipelineWidth, Flipped(Valid(new ExuOutput))) // store data, send to sq from rs
+     val loadDataForwarded = Vec(LoadPipelineWidth, Input(Bool()))
+     val dcacheRequireReplay = Vec(LoadPipelineWidth, Input(Bool()))
++    val refillReplayHit = Vec(LoadPipelineWidth, Output(Bool()))
+     val sbuffer = Vec(StorePipelineWidth, Decoupled(new DCacheWordReqWithVaddr))
+     val ldout = Vec(2, DecoupledIO(new ExuOutput)) // writeback int load
+     val mmioStout = DecoupledIO(new ExuOutput) // writeback uncached store
+@@ -117,6 +118,7 @@ class LsqWrappper(implicit p: Parameters) extends XSModule with HasDCacheParamet
+   loadQueue.io.storeIn <> io.storeIn
+   loadQueue.io.loadDataForwarded <> io.loadDataForwarded
+   loadQueue.io.dcacheRequireReplay <> io.dcacheRequireReplay
++  loadQueue.io.refillReplayHit <> io.refillReplayHit
+   loadQueue.io.ldout <> io.ldout
+   loadQueue.io.rob <> io.rob
+   loadQueue.io.rollback <> io.rollback
+diff --git a/src/main/scala/xiangshan/mem/lsqueue/LoadQueue.scala b/src/main/scala/xiangshan/mem/lsqueue/LoadQueue.scala
+index 79ddc8e4..8753dc7e 100644
+--- a/src/main/scala/xiangshan/mem/lsqueue/LoadQueue.scala
++++ b/src/main/scala/xiangshan/mem/lsqueue/LoadQueue.scala
+@@ -89,6 +89,7 @@ class LoadQueue(implicit p: Parameters) extends XSModule
+     val storeIn = Vec(StorePipelineWidth, Flipped(Valid(new LsPipelineBundle)))
+     val loadDataForwarded = Vec(LoadPipelineWidth, Input(Bool()))
+     val dcacheRequireReplay = Vec(LoadPipelineWidth, Input(Bool()))
++    val refillReplayHit = Vec(LoadPipelineWidth, Output(Bool()))
+     val ldout = Vec(2, DecoupledIO(new ExuOutput)) // writeback int load
+     val load_s1 = Vec(LoadPipelineWidth, Flipped(new PipeLoadForwardQueryIO)) // TODO: to be renamed
+     val loadViolationQuery = Vec(LoadPipelineWidth, Flipped(new LoadViolationQueryIO))
+@@ -268,17 +269,34 @@ class LoadQueue(implicit p: Parameters) extends XSModule
+   dataModule.io.refill.paddr := io.dcache.bits.addr
+   dataModule.io.refill.data := io.dcache.bits.data
+ 
+-  val dcacheRequireReplay = WireInit(VecInit((0 until LoadPipelineWidth).map(i =>{
+-    RegNext(io.loadIn(i).fire()) && RegNext(io.dcacheRequireReplay(i))
+-  })))
+-  dontTouch(dcacheRequireReplay)
++  val delayedLoadFire = VecInit((0 until LoadPipelineWidth).map(i => RegNext(io.loadIn(i).fire(), init = false.B)))
++  val delayedLoadWbIndex = VecInit((0 until LoadPipelineWidth).map(i =>
++    RegEnable(io.loadIn(i).bits.uop.lqIdx.value, 0.U(log2Up(LoadQueueSize).W), io.loadIn(i).fire())
++  ))
++  val delayedDcacheRequireReplay = WireInit(VecInit((0 until LoadPipelineWidth).map(i =>
++    delayedLoadFire(i) && RegNext(io.dcacheRequireReplay(i), init = false.B)
++  )))
++  val replayClearMask = WireInit(VecInit(Seq.fill(LoadQueueSize)(false.B)))
++  if (!EnableFastForward) {
++    for (i <- 0 until LoadPipelineWidth) {
++      io.refillReplayHit(i) := delayedDcacheRequireReplay(i) &&
++        io.dcache.valid &&
++        dataModule.io.refill.matchMask(delayedLoadWbIndex(i))
++      when (delayedDcacheRequireReplay(i) && !io.refillReplayHit(i)) {
++        replayClearMask(delayedLoadWbIndex(i)) := true.B
++      }
++    }
++  } else {
++    io.refillReplayHit := VecInit(Seq.fill(LoadPipelineWidth)(false.B))
++  }
++  dontTouch(delayedDcacheRequireReplay)
+ 
+   (0 until LoadQueueSize).map(i => {
+     dataModule.io.refill.refillMask(i) := allocated(i) && miss(i)
+     when(dataModule.io.refill.valid && dataModule.io.refill.refillMask(i) && dataModule.io.refill.matchMask(i)) {
+       datavalid(i) := true.B
+       miss(i) := false.B
+-      when(!dcacheRequireReplay.asUInt.orR){
++      when(!replayClearMask(i)){
+         refilling(i) := true.B
+       }
+       when(io.dcache.bits.error) {
+@@ -288,17 +306,18 @@ class LoadQueue(implicit p: Parameters) extends XSModule
+   })
+ 
+   for (i <- 0 until LoadPipelineWidth) {
+-    val loadWbIndex = io.loadIn(i).bits.uop.lqIdx.value
+     if(!EnableFastForward){
+       // dcacheRequireReplay will be used to update lq flag 1 cycle after for better timing
+       //
+       // io.dcacheRequireReplay comes from dcache miss req reject, which is quite slow to generate 
+-      when(dcacheRequireReplay(i)) {
++      // If the matching refill beat shows up in the same delayed window, keep the
++      // load waiting on the refill path and suppress the replay.
++      when(replayClearMask(delayedLoadWbIndex(i))) {
+         // do not writeback if that inst will be resend from rs
+         // rob writeback will not be triggered by a refill before inst replay
+-        miss(RegNext(loadWbIndex)) := false.B // disable refill listening
+-        datavalid(RegNext(loadWbIndex)) := false.B // disable refill listening
+-        assert(!datavalid(RegNext(loadWbIndex)))
++        miss(delayedLoadWbIndex(i)) := false.B // disable refill listening
++        datavalid(delayedLoadWbIndex(i)) := false.B // disable refill listening
++        assert(!datavalid(delayedLoadWbIndex(i)))
+       }
+     }
+   }
+diff --git a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+index b2e57395..cb2558f3 100644
+--- a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
++++ b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+@@ -31,6 +31,7 @@ class LoadToLsqIO(implicit p: Parameters) extends XSBundle {
+   val ldout = Flipped(DecoupledIO(new ExuOutput))
+   val loadDataForwarded = Output(Bool())
+   val dcacheRequireReplay = Output(Bool())
++  val refillReplayHit = Input(Bool())
+   val forward = new PipeLoadForwardQueryIO
+   val loadViolationQuery = new LoadViolationQueryIO
+   val trigger = Flipped(new LqTriggerIO)
+@@ -564,6 +565,7 @@ class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with
+ 
+   // feedback tlb miss / dcache miss queue full
+   io.feedbackSlow.bits := RegNext(load_s2.io.rsFeedback.bits)
++  io.feedbackSlow.bits.hit := RegNext(load_s2.io.rsFeedback.bits.hit) || io.lsq.refillReplayHit
+   io.feedbackSlow.valid := RegNext(load_s2.io.rsFeedback.valid && !load_s2.io.out.bits.uop.robIdx.needFlush(io.redirect))
+ 
+   // feedback bank conflict to rs

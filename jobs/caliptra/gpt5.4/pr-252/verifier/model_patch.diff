@@ -1,0 +1,96 @@
+diff --git a/src/integration/test_suites/libs/soc_ifc/soc_ifc.h b/src/integration/test_suites/libs/soc_ifc/soc_ifc.h
+index 99fd2a2..a59003a 100644
+--- a/src/integration/test_suites/libs/soc_ifc/soc_ifc.h
++++ b/src/integration/test_suites/libs/soc_ifc/soc_ifc.h
+@@ -94,6 +94,9 @@ enum sha_accel_mode_e {
+ inline uint32_t soc_ifc_mbox_read_dataout_single() {
+     return lsu_read_32(CLP_MBOX_CSR_MBOX_DATAOUT);
+ }
++inline uint32_t soc_ifc_mbox_status_rdptr() {
++    return (lsu_read_32(CLP_MBOX_CSR_MBOX_STATUS) & MBOX_CSR_MBOX_STATUS_MBOX_RDPTR_MASK) >> MBOX_CSR_MBOX_STATUS_MBOX_RDPTR_LOW;
++}
+ inline uint32_t soc_ifc_mbox_dir_read_single(uint32_t rdptr) {
+     return lsu_read_32(0x30000000 + rdptr);
+ }
+diff --git a/src/integration/test_suites/smoke_test_mbox/smoke_test_mbox.c b/src/integration/test_suites/smoke_test_mbox/smoke_test_mbox.c
+index 1ad3128..7046a0b 100644
+--- a/src/integration/test_suites/smoke_test_mbox/smoke_test_mbox.c
++++ b/src/integration/test_suites/smoke_test_mbox/smoke_test_mbox.c
+@@ -161,4 +161,18 @@ void main () {
+             while(1);
+         };
+     }
++
++    // Clear execute and make sure the read pointer is preserved in IDLE.
++    VPRINTF(LOW, "FW: Clear execute and check mailbox read pointer\n");
++    soc_ifc_clear_execute_reg();
++    do {
++        state = (lsu_read_32(CLP_MBOX_CSR_MBOX_STATUS) & MBOX_CSR_MBOX_STATUS_MBOX_FSM_PS_MASK) >> MBOX_CSR_MBOX_STATUS_MBOX_FSM_PS_LOW;
++    } while (state != MBOX_IDLE);
++
++    read_data = soc_ifc_mbox_status_rdptr();
++    if (read_data != (MBOX_DLEN_VAL/4)) {
++        VPRINTF(ERROR, "ERROR: mailbox read pointer mismatch actual (0x%x) expected (0x%x)\n", read_data, (MBOX_DLEN_VAL/4));
++        SEND_STDOUT_CTRL( 0x1);
++        while(1);
++    }
+ }
+diff --git a/src/soc_ifc/rtl/mbox.sv b/src/soc_ifc/rtl/mbox.sv
+index 2413f69..bd94e41 100644
+--- a/src/soc_ifc/rtl/mbox.sv
++++ b/src/soc_ifc/rtl/mbox.sv
+@@ -130,6 +130,9 @@ logic [$clog2(DEPTH):0] dlen_in_dws, dlen_in_dws_nxt;
+ logic rdptr_inc_valid;
+ logic mbox_rd_valid, mbox_rd_valid_f;
+ logic wrptr_inc_valid;
++logic rst_mbox_status_rdptr;
++logic inc_mbox_status_rdptr;
++logic [14:0] mbox_status_rdptr_nxt;
+ 
+ mbox_protocol_error_t mbox_protocol_error_nxt;
+ 
+@@ -234,6 +237,19 @@ always_comb rdptr_inc_valid = ({1'b0,mbox_rdptr} < dlen_in_dws) & (mbox_rdptr <
+ always_comb mbox_rd_valid = (rst_mbox_rdptr & (dlen_in_dws_nxt != 0)) | (~rst_mbox_rdptr & ~mbox_rd_full & ({1'b0,mbox_rdptr} < dlen_in_dws));
+ // Restrict the write pointer from rolling over
+ always_comb wrptr_inc_valid = mbox_wrptr < (MBOX_SIZE_IN_DW-1);
++// Track the software-visible read pointer as the number of dwords consumed.
++// This decouples the status field from the internal prefetch pointer, which
++// resets to prime entry 0 for new receive phases.
++always_comb rst_mbox_status_rdptr = arc_MBOX_IDLE_MBOX_RDY_FOR_CMD |
++                                    arc_MBOX_RDY_FOR_DATA_MBOX_EXECUTE_UC |
++                                    arc_MBOX_RDY_FOR_DATA_MBOX_EXECUTE_SOC |
++                                    arc_MBOX_EXECUTE_UC_MBOX_EXECUTE_SOC |
++                                    arc_MBOX_EXECUTE_SOC_MBOX_EXECUTE_UC |
++                                    arc_FORCE_MBOX_UNLOCK;
++always_comb inc_mbox_status_rdptr = inc_rdptr & ({1'b0, hwif_out.mbox_status.mbox_rdptr.value} < dlen_in_dws);
++always_comb mbox_status_rdptr_nxt = rst_mbox_status_rdptr ? '0 :
++                                    inc_mbox_status_rdptr ? hwif_out.mbox_status.mbox_rdptr.value + 'd1 :
++                                                            hwif_out.mbox_status.mbox_rdptr.value;
+ 
+ 
+ always_comb begin : mbox_fsm_combo
+@@ -327,7 +343,6 @@ always_comb begin : mbox_fsm_combo
+             if (arc_MBOX_EXECUTE_UC_MBOX_IDLE) begin
+                 mbox_fsm_ns = MBOX_IDLE;
+                 rst_mbox_wrptr = 1;
+-                rst_mbox_rdptr = 1;
+             end
+             else if (arc_MBOX_EXECUTE_UC_MBOX_EXECUTE_SOC) begin
+                 mbox_fsm_ns = MBOX_EXECUTE_SOC;
+@@ -357,7 +372,6 @@ always_comb begin : mbox_fsm_combo
+             if (arc_MBOX_EXECUTE_SOC_MBOX_IDLE) begin
+                 mbox_fsm_ns = MBOX_IDLE;
+                 rst_mbox_wrptr = 1;
+-                rst_mbox_rdptr = 1;
+             end
+             else if (arc_MBOX_EXECUTE_SOC_MBOX_EXECUTE_UC) begin
+                 mbox_fsm_ns = MBOX_EXECUTE_UC;
+@@ -557,7 +571,7 @@ always_comb hwif_in.mbox_execute.execute.hwclr = arc_FORCE_MBOX_UNLOCK;
+ always_comb hwif_in.mbox_status.ecc_single_error.hwset = sram_single_ecc_error;
+ always_comb hwif_in.mbox_status.ecc_double_error.hwset = sram_double_ecc_error;
+ always_comb hwif_in.mbox_status.soc_has_lock.next = soc_has_lock;
+-always_comb hwif_in.mbox_status.mbox_rdptr.next = mbox_rdptr;
++always_comb hwif_in.mbox_status.mbox_rdptr.next = mbox_status_rdptr_nxt;
+ 
+ always_comb dmi_reg.MBOX_DLEN = hwif_out.mbox_dlen.length.value;
+ always_comb dmi_reg.MBOX_DOUT = hwif_out.mbox_dataout.dataout.value;

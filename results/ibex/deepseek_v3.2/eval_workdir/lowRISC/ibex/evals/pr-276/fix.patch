@@ -1,0 +1,187 @@
+diff --git a/.gitignore b/.gitignore
+index 8b9e9c8..db82cd3 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,3 +1,4 @@
+ *.swp
+ include/riscv_config.sv.bak
+ build
++AGENTS.md
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index 8abcd95..a353263 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -61,6 +61,7 @@ module ibex_load_store_unit (
+   logic [1:0]   data_type_q, data_type_d;
+   logic         data_sign_ext_q, data_sign_ext_d;
+   logic         data_we_q, data_we_d;
++  logic         second_granted_q, second_granted_d;
+ 
+   logic [1:0]   wdata_offset;   // mux control for data to be written to memory
+ 
+@@ -80,7 +81,7 @@ module ibex_load_store_unit (
+   logic         data_or_pmp_err;
+ 
+   typedef enum logic [2:0]  {
+-    IDLE, WAIT_GNT_MIS, WAIT_RVALID_MIS, WAIT_GNT, WAIT_RVALID
++    IDLE, WAIT_GNT_MIS, WAIT_SECOND_REQ, WAIT_GNT, WAIT_RVALID, WAIT_RVALID_ABANDON
+   } ls_fsm_e;
+ 
+   ls_fsm_e ls_fsm_cs, ls_fsm_ns;
+@@ -320,6 +321,7 @@ module ibex_load_store_unit (
+     data_valid_o        = 1'b0;
+     addr_incr_req_o     = 1'b0;
+     handle_misaligned_d = handle_misaligned_q;
++    second_granted_d    = second_granted_q;
+     data_or_pmp_err     = 1'b0;
+ 
+     unique case (ls_fsm_cs)
+@@ -329,7 +331,7 @@ module ibex_load_store_unit (
+           data_req_o = 1'b1;
+           if (data_gnt_i) begin
+             handle_misaligned_d = split_misaligned_access;
+-            ls_fsm_ns           = split_misaligned_access ? WAIT_RVALID_MIS : WAIT_RVALID;
++            ls_fsm_ns           = split_misaligned_access ? WAIT_SECOND_REQ : WAIT_RVALID;
+           end else begin
+             ls_fsm_ns           = split_misaligned_access ? WAIT_GNT_MIS    : WAIT_GNT;
+           end
+@@ -340,37 +342,65 @@ module ibex_load_store_unit (
+         data_req_o = 1'b1;
+         if (data_gnt_i || pmp_err_q) begin
+           handle_misaligned_d = 1'b1;
+-          ls_fsm_ns           = WAIT_RVALID_MIS;
++          ls_fsm_ns           = WAIT_SECOND_REQ;
+         end
+       end
+ 
+-      WAIT_RVALID_MIS: begin
++      WAIT_SECOND_REQ: begin
+         // tell ID/EX stage to update the address
+         addr_incr_req_o = 1'b1;
++        // assert second request if not yet granted
++        data_req_o = ~second_granted_q;
++        
++        // track second grant
++        if (data_gnt_i) begin
++          second_granted_d = 1'b1;
++        end
++        
+         // first part rvalid is received, or gets a pmp error
+         // pmp_err_i will hold stable until the address is updated, and
+-        // therefore pmp_err_q is valid in both WAIT_GNT_MIS and WAIT_RVALID_MIS states
+-        if (data_rvalid_i || pmp_err_q) begin
+-          if (pmp_err_q || data_err_i) begin
+-            // first part created an error, abort transaction
++        // therefore pmp_err_q is valid in both WAIT_GNT_MIS and WAIT_SECOND_REQ states
++        if (pmp_err_q) begin
++          // PMP error for first request
++          if (second_granted_q) begin
++            // second request already granted, wait for its response (ignore)
++            ls_fsm_ns = WAIT_RVALID_ABANDON;
++          end else begin
++            // second request not yet granted, abort transaction
+             data_valid_o        = 1'b1;
+             data_or_pmp_err     = 1'b1;
+             handle_misaligned_d = 1'b0;
++            second_granted_d    = 1'b0;
+             ls_fsm_ns           = IDLE;
++          end
++        end else if (data_rvalid_i) begin
++          // first response received
++          if (data_err_i) begin
++            // error on first response
++            if (second_granted_q) begin
++              // second request already granted, wait for its response (ignore)
++              ls_fsm_ns = WAIT_RVALID_ABANDON;
++            end else begin
++              // second request not yet granted, abort transaction
++              data_valid_o        = 1'b1;
++              data_or_pmp_err     = 1'b1;
++              handle_misaligned_d = 1'b0;
++              second_granted_d    = 1'b0;
++              ls_fsm_ns           = IDLE;
++            end
+           end else begin
+-            // push out second request
+-            data_req_o = 1'b1;
+-            if (data_gnt_i) begin
+-              // second grant is received
++            // first response successful
++            if (second_granted_q) begin
++              // second request already granted, wait for its response
+               ls_fsm_ns = WAIT_RVALID;
+             end else begin
+-              // second grant is NOT received, but first rvalid
++              // second request not yet granted, wait for grant
+               ls_fsm_ns = WAIT_GNT;
+             end
+           end
+         end else begin
+-          // first part rvalid is NOT received
+-          ls_fsm_ns = WAIT_RVALID_MIS;
++          // first response not yet received
++          ls_fsm_ns = WAIT_SECOND_REQ;
+         end
+       end
+ 
+@@ -378,6 +408,10 @@ module ibex_load_store_unit (
+         // tell ID/EX stage to update the address
+         addr_incr_req_o = handle_misaligned_q;
+         data_req_o      = 1'b1;
++        // track second grant
++        if (data_gnt_i) begin
++          second_granted_d = 1'b1;
++        end
+         if (data_gnt_i || pmp_err_q) begin
+           ls_fsm_ns = WAIT_RVALID;
+         end
+@@ -391,12 +425,26 @@ module ibex_load_store_unit (
+           data_valid_o        = 1'b1;
+           data_or_pmp_err     = data_err_i | pmp_err_q;
+           handle_misaligned_d = 1'b0;
++          second_granted_d    = 1'b0;
+           ls_fsm_ns           = IDLE;
+         end else begin
+           ls_fsm_ns           = WAIT_RVALID;
+         end
+       end
+ 
++      WAIT_RVALID_ABANDON: begin
++        data_req_o = 1'b0;
++        // wait for second response (ignore data)
++        if (data_rvalid_i) begin
++          // second response received, go to idle
++          second_granted_d    = 1'b0;
++          handle_misaligned_d = 1'b0;
++          ls_fsm_ns           = IDLE;
++        end else begin
++          ls_fsm_ns           = WAIT_RVALID_ABANDON;
++        end
++      end
++
+       default: begin
+         ls_fsm_ns = ls_fsm_e'(1'bX);
+       end
+@@ -420,11 +468,13 @@ module ibex_load_store_unit (
+       addr_last_q         <= '0;
+       handle_misaligned_q <= '0;
+       pmp_err_q           <= '0;
++      second_granted_q    <= '0;
+     end else begin
+       ls_fsm_cs           <= ls_fsm_ns;
+       addr_last_q         <= addr_last_d;
+       handle_misaligned_q <= handle_misaligned_d;
+       pmp_err_q           <= data_pmp_err_i;
++      second_granted_q    <= second_granted_d;
+     end
+   end
+ 
+@@ -451,7 +501,7 @@ module ibex_load_store_unit (
+   assign load_err_o    = data_or_pmp_err & ~data_we_q;
+   assign store_err_o   = data_or_pmp_err &  data_we_q;
+ 
+-  assign busy_o = (ls_fsm_cs == WAIT_RVALID) | (data_req_o == 1'b1);
++  assign busy_o = (ls_fsm_cs == WAIT_RVALID) | (ls_fsm_cs == WAIT_RVALID_ABANDON) | (data_req_o == 1'b1);
+ 
+   ////////////////
+   // Assertions //

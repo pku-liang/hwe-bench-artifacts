@@ -1,0 +1,135 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..8e68a9415
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,33 @@
++# XiangShan Memory Dependence Predictor (MDP) Bug Fixes
++
++## Bug: Incorrect ROB index in LFST/StoreSet logic when multiple instructions dispatched together
++
++### Root Causes
++1. **Undefined variable `j`** in store dispatch allocation (`robIdxVec(waddr)(wptr) := io.dispatch.req(j).bits.robIdx`) - variable `j` was out of scope.
++2. **Wrong ROB index assignment for loads matching older store in same dispatch bundle** - used load's own ROB index instead of matching store's ROB index.
++3. **Multiple stores with same SSID in same dispatch bundle** caused conflicting updates to `allocPtr` and could allocate same entry.
++
++### Fixes Applied
++1. **Fixed undefined `j`** - replaced with correct store index `i`.
++2. **Replaced allocation logic** to handle multiple stores per SSID per cycle:
++   - Compute prefix counts of stores with same SSID earlier in the bundle.
++   - Allocate distinct LFST entries for each store using `allocPtr + prefixCount`.
++   - Update `allocPtr` by total stores per SSID.
++3. **Fixed ROB index selection for loads**:
++   - Default ROB index from LFST (most recent store).
++   - When a matching store exists in same dispatch bundle, use its ROB index (first matching store via PriorityEncoder).
++
++### Key Changes in `StoreSet.scala`
++- Added `storeValid`, `storeSSID`, `storeRobIdx` wires.
++- Added `sameSsidStoresBefore` and `totalStoresPerSSID` computation using `PopCount`.
++- Modified store allocation loop with proper indexing and wrap handling (`sum(log2Up(LFSTWidth)-1,0)`).
++- Modified read logic to use `PriorityEncoder` for `hitInDispatchBundleVec`.
++
++### Verification
++- Compilation passes with warnings only.
++- Expected behavior: loads now correctly wait for older store's ROB index, never their own or unrelated store's index.
++
++### Learning
++- When multiple instructions can be dispatched together, ensure per-SSID data structures handle concurrent updates.
++- Always verify loop variable scopes in Chisel generators.
++- Use priority encoders to pick the first matching entry in a bundle.
+\ No newline at end of file
+diff --git a/src/main/scala/xiangshan/mem/mdp/StoreSet.scala b/src/main/scala/xiangshan/mem/mdp/StoreSet.scala
+index 43fddb4e2..7b4a0f1ad 100644
+--- a/src/main/scala/xiangshan/mem/mdp/StoreSet.scala
++++ b/src/main/scala/xiangshan/mem/mdp/StoreSet.scala
+@@ -373,13 +373,19 @@ class LFST(implicit p: Parameters) extends XSModule {
+         io.dispatch.req(i).valid &&
+         (!io.dispatch.req(i).bits.isstore || io.csrCtrl.storeset_wait_store)
+       ) && !io.csrCtrl.lvpred_disable || io.csrCtrl.no_spec_load
+-    io.dispatch.resp(i).bits.robIdx := robIdxVec(io.dispatch.req(i).bits.ssid)(allocPtr(io.dispatch.req(i).bits.ssid)-1.U)
++    
++    // Default ROB index from LFST (most recent store)
++    val ssid = io.dispatch.req(i).bits.ssid
++    val lfstRobIdx = robIdxVec(ssid)(allocPtr(ssid)-1.U)
++    io.dispatch.resp(i).bits.robIdx := lfstRobIdx
++    
++    // If there is a matching store in the same dispatch bundle, use its ROB index
+     if(i > 0){
+-      (0 until i).map(j =>
+-        when(hitInDispatchBundleVec(j)){
+-          io.dispatch.resp(i).bits.robIdx := io.dispatch.req(i).bits.robIdx
+-        }
+-      )
++      // Priority encode to pick the first matching store
++      val hitIdx = PriorityEncoder(hitInDispatchBundleVec)
++      when(hitInDispatchBundle){
++        io.dispatch.resp(i).bits.robIdx := io.dispatch.req(hitIdx).bits.robIdx
++      }
+     }
+   }
+ 
+@@ -394,15 +400,57 @@ class LFST(implicit p: Parameters) extends XSModule {
+   })
+ 
+   // when store is dispatched, mark it as valid
+-  (0 until RenameWidth).map(i => {
+-    when(io.dispatch.req(i).valid && io.dispatch.req(i).bits.isstore){
+-      val waddr = io.dispatch.req(i).bits.ssid
+-      val wptr = allocPtr(waddr)
+-      allocPtr(waddr) := allocPtr(waddr) + 1.U
++  val storeValid = Wire(Vec(RenameWidth, Bool()))
++  val storeSSID = Wire(Vec(RenameWidth, UInt(SSIDWidth.W)))
++  val storeRobIdx = Wire(Vec(RenameWidth, new RobPtr))
++  for (i <- 0 until RenameWidth) {
++    storeValid(i) := io.dispatch.req(i).valid && io.dispatch.req(i).bits.isstore
++    storeSSID(i) := io.dispatch.req(i).bits.ssid
++    storeRobIdx(i) := io.dispatch.req(i).bits.robIdx
++  }
++
++  // Compute prefix counts: for each store, how many earlier stores with same SSID
++  val sameSsidStoresBefore = Wire(Vec(RenameWidth, UInt(log2Up(RenameWidth).W)))
++  for (i <- 0 until RenameWidth) {
++    if (i == 0) {
++      sameSsidStoresBefore(i) := 0.U
++    } else {
++      val matches = Wire(Vec(i, Bool()))
++      for (j <- 0 until i) {
++        matches(j) := storeValid(j) && storeSSID(j) === storeSSID(i)
++      }
++      sameSsidStoresBefore(i) := PopCount(matches)
++    }
++  }
++
++  // Compute total stores per SSID
++  val totalStoresPerSSID = Wire(Vec(LFSTSize, UInt(log2Up(RenameWidth+1).W)))
++  for (ssid <- 0 until LFSTSize) {
++    val mask = Wire(Vec(RenameWidth, Bool()))
++    for (i <- 0 until RenameWidth) {
++      mask(i) := storeValid(i) && storeSSID(i) === ssid.U
++    }
++    totalStoresPerSSID(ssid) := PopCount(mask)
++  }
++
++  // Allocate entries for each store
++  val newAllocPtr = WireInit(allocPtr)
++  for (i <- 0 until RenameWidth) {
++    when(storeValid(i)) {
++      val waddr = storeSSID(i)
++      val sum = newAllocPtr(waddr) + sameSsidStoresBefore(i)
++      val wptr = sum(log2Up(LFSTWidth)-1, 0)
+       validVec(waddr)(wptr) := true.B
+-      robIdxVec(waddr)(wptr) := io.dispatch.req(j).bits.robIdx
++      robIdxVec(waddr)(wptr) := storeRobIdx(i)
+     }
+-  })
++  }
++  // Update allocPtr for each SSID
++  for (ssid <- 0 until LFSTSize) {
++    when(totalStoresPerSSID(ssid) > 0.U) {
++      newAllocPtr(ssid) := newAllocPtr(ssid) + totalStoresPerSSID(ssid)
++    }
++  }
++  allocPtr := newAllocPtr
+ 
+   // when redirect, cancel store influenced
+   (0 until LFSTSize).map(i => {

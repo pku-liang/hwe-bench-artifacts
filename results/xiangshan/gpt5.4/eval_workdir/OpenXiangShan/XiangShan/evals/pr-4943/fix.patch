@@ -1,0 +1,149 @@
+diff --git a/src/main/scala/xiangshan/frontend/icache/ICache.scala b/src/main/scala/xiangshan/frontend/icache/ICache.scala
+index 1c3fd3763..542f76ac2 100644
+--- a/src/main/scala/xiangshan/frontend/icache/ICache.scala
++++ b/src/main/scala/xiangshan/frontend/icache/ICache.scala
+@@ -23,6 +23,7 @@
+ 
+ package xiangshan.frontend.icache
+ 
++import coupledL2.MemBackTypeMMField
+ import chisel3.util._
+ import freechips.rocketchip.diplomacy.IdRange
+ import freechips.rocketchip.diplomacy.LazyModule
+@@ -30,7 +31,6 @@ import freechips.rocketchip.tilelink.TLClientNode
+ import freechips.rocketchip.tilelink.TLMasterParameters
+ import freechips.rocketchip.tilelink.TLMasterPortParameters
+ import huancun.AliasField
+-import huancun.PrefetchField
+ import org.chipsalliance.cde.config.Parameters
+ import utility.ReqSourceField
+ 
+@@ -43,11 +43,9 @@ class ICache()(implicit p: Parameters) extends LazyModule with HasICacheParamete
+       sourceId = IdRange(0, NumFetchMshr + NumPrefetchMshr + 1)
+     )),
+     requestFields = Seq(
+-      PrefetchField(), // FIXME: do we really need this? we didn't set it properly in Mshr
+-      ReqSourceField()
+-    ) ++ Option.when(SetBytes > PageSize)(
+-      AliasField(log2Ceil(SetBytes / PageSize)) // FIXME: do we really need this? we didn't set it properly in Mshr
+-    ),
++      ReqSourceField(),
++      MemBackTypeMMField()
++    ) ++ AliasBitsOpt.map(AliasField),
+     echoFields = Nil
+   )
+ 
+diff --git a/src/main/scala/xiangshan/frontend/icache/ICacheMshr.scala b/src/main/scala/xiangshan/frontend/icache/ICacheMshr.scala
+index 5c08b6c64..ac618df5f 100644
+--- a/src/main/scala/xiangshan/frontend/icache/ICacheMshr.scala
++++ b/src/main/scala/xiangshan/frontend/icache/ICacheMshr.scala
+@@ -15,9 +15,11 @@
+ 
+ package xiangshan.frontend.icache
+ 
++import coupledL2.MemBackTypeMM
+ import chisel3._
+ import chisel3.util._
+ import freechips.rocketchip.tilelink.TLEdgeOut
++import huancun.AliasKey
+ import org.chipsalliance.cde.config.Parameters
+ import utility.BoolStopWatch
+ import utility.MemReqSource
+@@ -103,6 +105,8 @@ class ICacheMshr(edge: TLEdgeOut, isFetch: Boolean, ID: Int)(implicit p: Paramet
+   )._2
+   io.acquire.bits.acquire := getBlock
+   io.acquire.bits.acquire.user.lift(ReqSourceKey).foreach(_ := MemReqSource.CPUInst.id.U)
++  io.acquire.bits.acquire.user.lift(MemBackTypeMM).foreach(_ := true.B)
++  AliasBitsOpt.foreach(bits => io.acquire.bits.acquire.user.lift(AliasKey).foreach(_ := vSetIdx(idxBits - 1, idxBits - bits)))
+   io.acquire.bits.vSetIdx := vSetIdx
+ 
+   // get victim way when acquire fire
+diff --git a/src/main/scala/xiangshan/frontend/icache/Parameters.scala b/src/main/scala/xiangshan/frontend/icache/Parameters.scala
+index d99cec76e..55d21bec6 100644
+--- a/src/main/scala/xiangshan/frontend/icache/Parameters.scala
++++ b/src/main/scala/xiangshan/frontend/icache/Parameters.scala
+@@ -72,6 +72,7 @@ trait HasICacheParameters extends HasFrontendParameters with HasL1CacheParameter
+   // and nSets, nWays, rowBits, blockBytes, etc. are inherited from HasL1CacheParameters
+   def PageSize: Int = icacheParameters.pageSize
+   def SetBytes: Int = nSets * blockBytes
++  def AliasBitsOpt: Option[Int] = Option.when(SetBytes > PageSize)(log2Ceil(SetBytes / PageSize))
+ 
+   def PortNumber: Int = icacheParameters.PortNumber
+ 
+diff --git a/src/main/scala/xiangshan/frontend/ifu/Ifu.scala b/src/main/scala/xiangshan/frontend/ifu/Ifu.scala
+index b989be00d..00e80d7dd 100644
+--- a/src/main/scala/xiangshan/frontend/ifu/Ifu.scala
++++ b/src/main/scala/xiangshan/frontend/ifu/Ifu.scala
+@@ -990,8 +990,10 @@ class Ifu(implicit p: Parameters) extends IfuModule
+   toUncache.valid := ((mmioState === MmioFsmState.SendReq) || (mmioState === MmioFsmState.ResendReq)) &&
+     s4_reqIsMmio && s4_valid
+ 
+-  toUncache.bits.addr := Mux(mmioState === MmioFsmState.ResendReq, mmioResendAddr, s4_icacheInfo(0).pAddr(0))
+-  fromUncache.ready   := true.B
++  toUncache.bits.addr          := Mux(mmioState === MmioFsmState.ResendReq, mmioResendAddr, s4_icacheInfo(0).pAddr(0))
++  toUncache.bits.memBackTypeMM := !s4_icacheInfo(0).pmpMmio
++  toUncache.bits.pageTypeNC    := s4_icacheInfo(0).itlbPbmt === Pbmt.nc
++  fromUncache.ready            := true.B
+ 
+   // send itlb request in MmioFsmState.SendTlb state
+   io.itlb.req.valid                   := (mmioState === MmioFsmState.SendTlb) && s4_reqIsMmio
+diff --git a/src/main/scala/xiangshan/frontend/instruncache/Bundles.scala b/src/main/scala/xiangshan/frontend/instruncache/Bundles.scala
+index 303916132..b083cd28d 100644
+--- a/src/main/scala/xiangshan/frontend/instruncache/Bundles.scala
++++ b/src/main/scala/xiangshan/frontend/instruncache/Bundles.scala
+@@ -20,7 +20,9 @@ import org.chipsalliance.cde.config.Parameters
+ import xiangshan.frontend.PrunedAddr
+ 
+ class InstrUncacheReq(implicit p: Parameters) extends InstrUncacheBundle {
+-  val addr: PrunedAddr = PrunedAddr(PAddrBits)
++  val addr:          PrunedAddr = PrunedAddr(PAddrBits)
++  val memBackTypeMM: Bool       = Bool()
++  val pageTypeNC:    Bool       = Bool()
+ }
+ 
+ class InstrUncacheResp(implicit p: Parameters) extends InstrUncacheBundle {
+diff --git a/src/main/scala/xiangshan/frontend/instruncache/InstrUncache.scala b/src/main/scala/xiangshan/frontend/instruncache/InstrUncache.scala
+index 08daff822..52beccfa2 100644
+--- a/src/main/scala/xiangshan/frontend/instruncache/InstrUncache.scala
++++ b/src/main/scala/xiangshan/frontend/instruncache/InstrUncache.scala
+@@ -15,6 +15,8 @@
+ 
+ package xiangshan.frontend.instruncache
+ 
++import coupledL2.MemBackTypeMMField
++import coupledL2.MemPageTypeNCField
+ import freechips.rocketchip.diplomacy.IdRange
+ import freechips.rocketchip.diplomacy.LazyModule
+ import freechips.rocketchip.tilelink.TLClientNode
+@@ -29,7 +31,8 @@ class InstrUncache(implicit p: Parameters) extends LazyModule with HasInstrUncac
+     clients = Seq(TLMasterParameters.v1(
+       "InstrUncache",
+       sourceId = IdRange(0, nMmioEntry)
+-    ))
++    )),
++    requestFields = Seq(MemBackTypeMMField(), MemPageTypeNCField())
+   )
+   val clientNode: TLClientNode = TLClientNode(Seq(clientParameters))
+ 
+diff --git a/src/main/scala/xiangshan/frontend/instruncache/InstrUncacheEntry.scala b/src/main/scala/xiangshan/frontend/instruncache/InstrUncacheEntry.scala
+index c3724130b..6953791be 100644
+--- a/src/main/scala/xiangshan/frontend/instruncache/InstrUncacheEntry.scala
++++ b/src/main/scala/xiangshan/frontend/instruncache/InstrUncacheEntry.scala
+@@ -15,6 +15,8 @@
+ 
+ package xiangshan.frontend.instruncache
+ 
++import coupledL2.MemBackTypeMM
++import coupledL2.MemPageTypeNC
+ import chisel3._
+ import chisel3.util._
+ import freechips.rocketchip.tilelink.TLBundleA
+@@ -71,6 +73,8 @@ class InstrUncacheEntry(edge: TLEdgeOut)(implicit p: Parameters) extends InstrUn
+     toAddress = Cat(alignedAddr, 0.U(log2Ceil(MmioBusBytes).W)),
+     lgSize = log2Ceil(MmioBusBytes).U
+   )._2
++  io.mmioAcquire.bits.user.lift(MemBackTypeMM).foreach(_ := reqReg.memBackTypeMM)
++  io.mmioAcquire.bits.user.lift(MemPageTypeNC).foreach(_ := reqReg.pageTypeNC)
+ 
+   // receive tilelink response
+   io.mmioGrant.ready := state === State.RefillResp

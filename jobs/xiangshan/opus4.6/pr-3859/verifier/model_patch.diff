@@ -1,0 +1,112 @@
+diff --git a/src/main/scala/xiangshan/Bundle.scala b/src/main/scala/xiangshan/Bundle.scala
+index d88924125..3f2e641c9 100644
+--- a/src/main/scala/xiangshan/Bundle.scala
++++ b/src/main/scala/xiangshan/Bundle.scala
+@@ -614,6 +614,8 @@ class CustomCSRCtrlIO(implicit p: Parameters) extends XSBundle {
+   val mem_trigger = new MemTdataDistributeIO()
+   // Virtualization Mode
+   val virtMode = Output(Bool())
++  // Floating point
++  val fsIsOff = Output(Bool())
+ }
+ 
+ class DistributedCSRIO(implicit p: Parameters) extends XSBundle {
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
+index a48191c43..0e199e985 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
+@@ -1180,6 +1180,8 @@ class NewCSR(implicit val p: Parameters) extends Module
+   io.status.custom.fusion_enable           := srnctl.regOut.FUSION_ENABLE.asBool
+   io.status.custom.wfi_enable              := srnctl.regOut.WFI_ENABLE.asBool && (!io.status.singleStepFlag) && !debugMode
+ 
++  io.status.custom.fsIsOff                 := mstatus.regOut.FS === ContextStatus.Off || (isModeVS || isModeVU) && vsstatus.regOut.FS === ContextStatus.Off
++
+   io.status.instrAddrTransType.bare := privState.isModeM ||
+     (!privState.isVirtual && satp.regOut.MODE === SatpMode.Bare) ||
+     (privState.isVirtual && vsatp.regOut.MODE === SatpMode.Bare && hgatp.regOut.MODE === HgatpMode.Bare)
+diff --git a/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala b/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
+index 8ecac7460..60230b468 100644
+--- a/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
++++ b/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
+@@ -353,6 +353,8 @@ class CSR(cfg: FuConfig)(implicit p: Parameters) extends FuncUnit(cfg)
+       custom.mem_trigger      := csrMod.io.status.memTrigger
+       // virtual mode
+       custom.virtMode := csrMod.io.status.privState.V.asBool
++      // floating point
++      custom.fsIsOff := csrMod.io.status.custom.fsIsOff
+   }
+ 
+   csrOut.instrAddrTransType := csrMod.io.status.instrAddrTransType
+diff --git a/src/main/scala/xiangshan/frontend/Frontend.scala b/src/main/scala/xiangshan/frontend/Frontend.scala
+index c91839cf9..d2ece8aaf 100644
+--- a/src/main/scala/xiangshan/frontend/Frontend.scala
++++ b/src/main/scala/xiangshan/frontend/Frontend.scala
+@@ -104,6 +104,8 @@ class FrontendInlinedImp(outer: FrontendInlined) extends LazyModuleImp(outer)
+ 
+   // trigger
+   ifu.io.frontendTrigger := csrCtrl.frontend_trigger
++  // floating point status
++  ifu.io.fsIsOff := csrCtrl.fsIsOff
+ 
+   // bpu ctrl
+   bpu.io.ctrl         := csrCtrl.bp_ctrl
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index b50a70c8a..9c7d6848a 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -76,6 +76,7 @@ class NewIFUIO(implicit p: Parameters) extends XSBundle {
+   val toBackend       = new IfuToBackendIO
+   val uncacheInter    = new UncacheInterface
+   val frontendTrigger = Flipped(new FrontendTdataDistributeIO)
++  val fsIsOff         = Input(Bool())
+   val rob_commits     = Flipped(Vec(CommitWidth, Valid(new RobCommitInfo)))
+   val iTLBInter       = new TlbRequestIO
+   val pmp             = new ICachePMPBundle
+@@ -525,12 +526,23 @@ class NewIFU(implicit p: Parameters) extends XSModule
+   expanders.zipWithIndex.foreach { case (expander, i) =>
+     expander.io.in := f3_instr(i)
+   }
++
++  // Detect compressed floating-point instructions that must be illegal when mstatus.FS=Off.
++  // For RV64 with C extension: c.fld (Q0/funct3=001), c.fsd (Q0/funct3=101),
++  //   c.fldsp (Q2/funct3=001), c.fsdsp (Q2/funct3=101).
++  // Pattern: isRVC && funct3[1:0]=01 (i.e., !inst(14) && inst(13)) && quadrant[0]=0 (i.e., !inst(0)).
++  val f3_rvc_fsIsOff_ill = VecInit(f3_instr.zipWithIndex.map { case (inst, i) =>
++    io.fsIsOff && isRVC(inst) && !inst(14) && inst(13) && !inst(0)
++  })
++
+   // Use expanded instruction only when input is legal.
+-  // Otherwise use origin illegal RVC instruction.
+-  val f3_expd_instr = VecInit(expanders.map { expander: RVCExpander =>
+-    Mux(expander.io.ill, expander.io.in, expander.io.out.bits)
++  // Otherwise use origin illegal RVC instruction to preserve compressed bits for mtval.
++  val f3_expd_instr = VecInit(expanders.zipWithIndex.map { case (expander, i) =>
++    Mux(expander.io.ill || f3_rvc_fsIsOff_ill(i), expander.io.in, expander.io.out.bits)
++  })
++  val f3_ill = VecInit(expanders.zipWithIndex.map { case (expander, i) =>
++    expander.io.ill || f3_rvc_fsIsOff_ill(i)
+   })
+-  val f3_ill = VecInit(expanders.map(_.io.ill))
+ 
+   val f3_pd_wire                 = RegEnable(f2_pd, f2_fire)
+   val f3_pd                      = WireInit(f3_pd_wire)
+@@ -930,7 +942,9 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     val jalOffset                        = jal_offset(inst, currentIsRVC)
+     val brOffset                         = br_offset(inst, currentIsRVC)
+ 
+-    io.toIbuffer.bits.instrs(0) := Mux(mmioRVCExpander.io.ill, mmioRVCExpander.io.in, mmioRVCExpander.io.out.bits)
++    val mmio_rvc_fsIsOff_ill = io.fsIsOff && currentIsRVC && !inst(14) && inst(13) && !inst(0)
++    val mmio_ill = mmioRVCExpander.io.ill || mmio_rvc_fsIsOff_ill
++    io.toIbuffer.bits.instrs(0) := Mux(mmio_ill, mmioRVCExpander.io.in, mmioRVCExpander.io.out.bits)
+ 
+     io.toIbuffer.bits.pd(0).valid  := true.B
+     io.toIbuffer.bits.pd(0).isRVC  := currentIsRVC
+@@ -940,7 +954,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+ 
+     io.toIbuffer.bits.exceptionType(0)   := mmio_resend_exception
+     io.toIbuffer.bits.crossPageIPFFix(0) := mmio_resend_exception =/= ExceptionType.none
+-    io.toIbuffer.bits.illegalInstr(0)    := mmioRVCExpander.io.ill
++    io.toIbuffer.bits.illegalInstr(0)    := mmio_ill
+ 
+     io.toIbuffer.bits.enqEnable := f3_mmio_range.asUInt
+ 

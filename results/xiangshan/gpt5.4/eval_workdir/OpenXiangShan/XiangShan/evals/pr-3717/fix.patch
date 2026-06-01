@@ -1,0 +1,219 @@
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/CSRPermitModule.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/CSRPermitModule.scala
+index fd38cf9fa..ae7825306 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/CSRPermitModule.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/CSRPermitModule.scala
+@@ -96,6 +96,9 @@ class CSRPermitModule extends Module {
+   private val csrIsFp = Seq(CSRs.fflags, CSRs.frm, CSRs.fcsr).map(_.U === addr).reduce(_ || _)
+   private val csrIsVec = Seq(CSRs.vstart, CSRs.vxsat, CSRs.vxrm, CSRs.vcsr, CSRs.vtype).map(_.U === addr).reduce(_ || _)
+   private val csrIsWritableVec = Seq(CSRs.vstart, CSRs.vxsat, CSRs.vxrm, CSRs.vcsr).map(_.U === addr).reduce(_ || _)
++  private val csrIsStimecmp = addr === CSRs.stimecmp.U
++  private val csrIsVstimecmp = addr === CSRs.vstimecmp.U
++  private val csrIsTimerCmp = csrIsStimecmp || csrIsVstimecmp
+   private val counterAddr = addr(4, 0) // 32 counters
+ 
+   private val accessTable = TruthTable(Seq(
+@@ -231,10 +234,12 @@ class CSRPermitModule extends Module {
+    * Sm/Ssstateen end
+    */
+ 
+-  private val rwStimecmp_EX_II = csrAccess && ((privState.isModeHS && !mcounterenTM || !privState.isModeM && !menvcfgSTCE) && addr === CSRs.vstimecmp.U ||
+-    ((privState.isModeHS || privState.isModeVS) && !mcounterenTM || !privState.isModeM && !menvcfgSTCE) && addr === CSRs.stimecmp.U)
+-  private val rwStimecmp_EX_VI = (csrAccess && privState.isModeVS && (mcounterenTM && !hcounterenTM || menvcfgSTCE && !henvcfgSTCE) ||
+-    wen && privState.isModeVS && hvictlVTI) && addr === CSRs.stimecmp.U
++  private val timerCmpBlockedByM = !privState.isModeM && (!mcounterenTM || !menvcfgSTCE)
++  private val rwStimecmp_EX_II = csrAccess && csrIsTimerCmp && timerCmpBlockedByM
++  private val rwStimecmp_EX_VI = !rwStimecmp_EX_II && csrIsStimecmp && (
++    csrAccess && privState.isModeVS && (mcounterenTM && !hcounterenTM || menvcfgSTCE && !henvcfgSTCE) ||
++      wen && privState.isModeVS && hvictlVTI
++  )
+ 
+   private val fsEffectiveOff = sFSIsOff && !privState.isVirtual || sOrVsFSIsOff && privState.isVirtual
+   private val vsEffectiveOff = sVSIsOff && !privState.isVirtual || sOrVsVSIsOff && privState.isVirtual
+@@ -264,12 +269,15 @@ class CSRPermitModule extends Module {
+    * AIA end
+    */
+ 
++  private val privilege_EX_II = csrAccess && !privilegeLegal && (!privState.isVirtual || privState.isVirtual && csrIsM)
++  private val privilege_EX_VI = csrAccess && !privilegeLegal && privState.isVirtual && !csrIsM && !(csrIsTimerCmp && timerCmpBlockedByM)
++
+   // Todo: check correct
+-  io.out.EX_II :=  csrAccess && !privilegeLegal && (!privState.isVirtual || privState.isVirtual && csrIsM) ||
++  io.out.EX_II :=  privilege_EX_II ||
+     rwIllegal || mnret_EX_II || mret_EX_II || sret_EX_II || rwSatp_EX_II || accessHPM_EX_II ||
+     rwStimecmp_EX_II || rwCustom_EX_II || fpVec_EX_II || dret_EX_II || xstateControlAccess_EX_II || rwStopei_EX_II ||
+     rwMireg_EX_II || rwSireg_EX_II || rwVSireg_EX_II
+-  io.out.EX_VI := (csrAccess && !privilegeLegal && privState.isVirtual && !csrIsM ||
++  io.out.EX_VI := (privilege_EX_VI ||
+     mnret_EX_VI || mret_EX_VI || sret_EX_VI || rwSatp_EX_VI || accessHPM_EX_VI || rwStimecmp_EX_VI || rwSireg_EX_VI || rwSip_Sie_EX_VI) && !rwIllegal || xstateControlAccess_EX_VI
+ 
+   io.out.hasLegalWen   := wen   && !(io.out.EX_II || io.out.EX_VI)
+diff --git a/src/test/scala/xiangshan/backend/fu/NewCSR/CSRPermitModuleTest.scala b/src/test/scala/xiangshan/backend/fu/NewCSR/CSRPermitModuleTest.scala
+new file mode 100644
+index 000000000..89a4fa3c8
+--- /dev/null
++++ b/src/test/scala/xiangshan/backend/fu/NewCSR/CSRPermitModuleTest.scala
+@@ -0,0 +1,164 @@
++package xiangshan.backend.fu.NewCSR
++
++import chisel3._
++import chiseltest._
++import freechips.rocketchip.rocket.CSRs
++import org.scalatest.flatspec.AnyFlatSpec
++
++private class CSRPermitModuleHarness extends Module {
++  private val TMBit = BigInt(1) << 1
++  private val STCEBit = BigInt(1) << 63
++
++  val io = IO(new Bundle {
++    val ren = Input(Bool())
++    val wen = Input(Bool())
++    val addr = Input(UInt(12.W))
++    val prvm = Input(UInt(2.W))
++    val virtualMode = Input(Bool())
++    val mcounteren = Input(UInt(32.W))
++    val menvcfg = Input(UInt(64.W))
++    val exII = Output(Bool())
++    val exVI = Output(Bool())
++  })
++
++  private val permit = Module(new CSRPermitModule)
++
++  permit.io.in.csrAccess.ren := io.ren
++  permit.io.in.csrAccess.wen := io.wen
++  permit.io.in.csrAccess.addr := io.addr
++
++  permit.io.in.privState.PRVM := io.prvm
++  permit.io.in.privState.V := io.virtualMode
++  permit.io.in.debugMode := false.B
++
++  permit.io.in.mnret := false.B
++  permit.io.in.mret := false.B
++  permit.io.in.sret := false.B
++  permit.io.in.dret := false.B
++  permit.io.in.csrIsCustom := false.B
++
++  permit.io.in.status.tsr := false.B
++  permit.io.in.status.vtsr := false.B
++  permit.io.in.status.tvm := false.B
++  permit.io.in.status.vtvm := false.B
++  permit.io.in.status.mcounteren := io.mcounteren
++  permit.io.in.status.hcounteren := TMBit.U(32.W)
++  permit.io.in.status.scounteren := TMBit.U(32.W)
++  permit.io.in.status.menvcfg := io.menvcfg
++  permit.io.in.status.henvcfg := STCEBit.U(64.W)
++  permit.io.in.status.mstatusFSOff := false.B
++  permit.io.in.status.vsstatusFSOff := false.B
++  permit.io.in.status.mstatusVSOff := false.B
++  permit.io.in.status.vsstatusVSOff := false.B
++
++  permit.io.in.status.mstateen0.SE0 := 1.U
++  permit.io.in.status.mstateen0.ENVCFG := 1.U
++  permit.io.in.status.mstateen0.CSRIND := 1.U
++  permit.io.in.status.mstateen0.AIA := 1.U
++  permit.io.in.status.mstateen0.IMSIC := 1.U
++  permit.io.in.status.mstateen0.CONTEXT := 0.U
++  permit.io.in.status.mstateen0.C := 1.U
++  permit.io.in.status.mstateen0.FCSR := 0.U
++  permit.io.in.status.mstateen0.JVT := 0.U
++  permit.io.in.status.mstateen0.P1P13 := 0.U
++
++  permit.io.in.status.hstateen0.SE0 := 1.U
++  permit.io.in.status.hstateen0.ENVCFG := 1.U
++  permit.io.in.status.hstateen0.CSRIND := 1.U
++  permit.io.in.status.hstateen0.AIA := 1.U
++  permit.io.in.status.hstateen0.IMSIC := 1.U
++  permit.io.in.status.hstateen0.CONTEXT := 0.U
++  permit.io.in.status.hstateen0.C := 1.U
++  permit.io.in.status.hstateen0.FCSR := 0.U
++  permit.io.in.status.hstateen0.JVT := 0.U
++
++  permit.io.in.status.sstateen0.C := 1.U
++  permit.io.in.status.sstateen0.FCSR := 0.U
++  permit.io.in.status.sstateen0.JVT := 0.U
++
++  permit.io.in.aia.miselectIsIllegal := false.B
++  permit.io.in.aia.siselectIsIllegal := false.B
++  permit.io.in.aia.vsiselectIsIllegal := false.B
++  permit.io.in.aia.siselect := 0.U
++  permit.io.in.aia.vsiselect := 0.U
++  permit.io.in.aia.mvienSEIE := false.B
++  permit.io.in.aia.hvictlVTI := false.B
++
++  io.exII := permit.io.out.EX_II
++  io.exVI := permit.io.out.EX_VI
++}
++
++class CSRPermitModuleTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "CSRPermitModule"
++
++  private val SMode = 1
++  private val MMode = 3
++
++  private val TMBit = BigInt(1) << 1
++  private val STCEBit = BigInt(1) << 63
++
++  private def pokeDefaults(dut: CSRPermitModuleHarness): Unit = {
++    dut.io.ren.poke(false.B)
++    dut.io.wen.poke(false.B)
++    dut.io.addr.poke(0.U)
++    dut.io.prvm.poke(MMode.U)
++    dut.io.virtualMode.poke(false.B)
++    dut.io.mcounteren.poke(TMBit.U(32.W))
++    dut.io.menvcfg.poke(STCEBit.U(64.W))
++  }
++
++  private def pokeRead(
++    dut: CSRPermitModuleHarness,
++    addr: Int,
++    prvm: Int,
++    virtualMode: Boolean,
++    mcounteren: BigInt = TMBit,
++    menvcfg: BigInt = STCEBit,
++  ): Unit = {
++    dut.io.ren.poke(true.B)
++    dut.io.wen.poke(false.B)
++    dut.io.addr.poke(addr.U)
++    dut.io.prvm.poke(prvm.U)
++    dut.io.virtualMode.poke(virtualMode.B)
++    dut.io.mcounteren.poke(mcounteren.U(32.W))
++    dut.io.menvcfg.poke(menvcfg.U(64.W))
++  }
++
++  it should "raise EX_II for lower-privilege timer compare accesses blocked by mcounteren.TM" in {
++    test(new CSRPermitModuleHarness) { dut =>
++      pokeDefaults(dut)
++
++      pokeRead(dut, CSRs.vstimecmp, SMode, virtualMode = false, mcounteren = 0)
++      dut.io.exII.expect(true.B)
++      dut.io.exVI.expect(false.B)
++
++      pokeRead(dut, CSRs.stimecmp, SMode, virtualMode = true, mcounteren = 0)
++      dut.io.exII.expect(true.B)
++      dut.io.exVI.expect(false.B)
++
++      pokeRead(dut, CSRs.vstimecmp, SMode, virtualMode = true, mcounteren = 0)
++      dut.io.exII.expect(true.B)
++      dut.io.exVI.expect(false.B)
++    }
++  }
++
++  it should "raise EX_II for lower-privilege timer compare accesses blocked by menvcfg.STCE" in {
++    test(new CSRPermitModuleHarness) { dut =>
++      pokeDefaults(dut)
++
++      pokeRead(dut, CSRs.vstimecmp, SMode, virtualMode = false, menvcfg = 0)
++      dut.io.exII.expect(true.B)
++      dut.io.exVI.expect(false.B)
++    }
++  }
++
++  it should "keep machine-mode vstimecmp access legal when the machine timer gate is closed" in {
++    test(new CSRPermitModuleHarness) { dut =>
++      pokeDefaults(dut)
++
++      pokeRead(dut, CSRs.vstimecmp, MMode, virtualMode = false, mcounteren = 0)
++      dut.io.exII.expect(false.B)
++      dut.io.exVI.expect(false.B)
++    }
++  }
++}

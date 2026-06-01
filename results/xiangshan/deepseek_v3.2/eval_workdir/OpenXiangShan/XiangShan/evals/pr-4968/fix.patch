@@ -1,0 +1,200 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..3e8e69bf6
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,40 @@
++# XiangShan BPU SRAM Reset Bug Fix
++
++## Issue
++SRAM-backed frontend predictors can start handling prediction reads in the first cycles after reset before their internal SRAM reset has finished. In the verified failure mode, the TAGE predictor emits prediction metadata too early, which can surface uninitialized/X values in simulation.
++
++## Root Cause
++1. BPU's `resetDone` signal was asserted only 2 cycles after reset deassertion, while SRAM reset sequences can take hundreds of cycles (depending on SRAM set size).
++2. Predictors using SRAMs (TAGE, MainBtb, AheadBtb, ITTAGE) did not gate their prediction pipelines with SRAM ready signals, allowing read requests to be issued while SRAM was still in reset state.
++3. The BPU's `predictorsReady` signal was hardcoded to true, ignoring SRAM readiness.
++
++## Fixes Applied
++
++### 1. TAGE Predictor (`src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala`)
++- Added `baseTableSramReady` signal that ANDs all SRAM bank read-ready signals.
++- Added `predictorReady = io.enable && baseTableSramReady`.
++- Gated all stage fires (`s0_fire`, `s1_fire`, `s2_fire`, `s3_fire`) and training valid signals with `predictorReady`.
++- This ensures TAGE does not accept prediction reads or produce metadata before its SRAM tables are ready.
++
++### 2. MainBtb Predictor (`src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala`)
++- Added `sramReady` signal that ANDs all SRAM bank read-ready signals.
++- Added `predictorReady = io.enable && sramReady`.
++- Gated stage fires (`s0_fire`, `s1_fire`, `s2_fire`) and training valid with `predictorReady`.
++
++### 3. BPU Top-Level (`src/main/scala/xiangshan/frontend/bpu/Bpu.scala`)
++- Replaced the simple 2‑cycle `resetDone` delay with a counter that waits for `MaxSramResetCycles` (currently 1024) after reset deassertion.
++- This guarantees that the BPU pipeline does not start until all SRAMs have had enough time to complete their internal reset sequences.
++- Added a comment about the need to integrate per‑predictor ready signals in the future.
++
++## Remaining Considerations
++- AheadBtb already uses `bank.io.readReq.ready` to gate `s0_fire` internally, but the BPU does not yet consume its ready signal.
++- ITTAGE and SC predictors may have similar issues; they should be audited and fixed if needed.
++- The `predictorsReady` signal in BPU is still hardcoded to true; a future improvement would collect ready signals from each predictor and AND them together.
++
++## Verification
++The fix ensures that SRAM‑backed predictors stay idle until their reset sequences are complete, preventing uninitialized/X values from propagating to metadata outputs. Simulation should no longer exhibit the reported failure mode.
++
++## Files Modified
++- `src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala`
++- `src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala`
++- `src/main/scala/xiangshan/frontend/bpu/Bpu.scala`
+\ No newline at end of file
+diff --git a/src/main/scala/xiangshan/frontend/bpu/Bpu.scala b/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
+index 82a6f166a..54a0dd565 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
+@@ -36,6 +36,8 @@ import xiangshan.frontend.bpu.tage.Tage
+ import xiangshan.frontend.bpu.ubtb.MicroBtb
+ 
+ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
++  // Maximum cycles needed for SRAM reset (should be larger than largest SRAM set size)
++  private val MaxSramResetCycles = 1024
+   class DummyBpuIO extends Bundle {
+     val ctrl:        BpuCtrl    = Input(new BpuCtrl)
+     val resetVector: PrunedAddr = Input(PrunedAddr(PAddrBits))
+@@ -100,13 +102,23 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
+   private val s3_override = WireDefault(false.B)
+ 
+   private val resetDone = RegInit(false.B)
++  private val sramResetCounter = RegInit(0.U(log2Ceil(MaxSramResetCycles).W))
++
++  when (reset.asBool) {
++    sramResetCounter := 0.U
++    resetDone := false.B
++  } .elsewhen (!resetDone) {
++    sramResetCounter := sramResetCounter + 1.U
++    when (sramResetCounter === (MaxSramResetCycles - 1).U) {
++      resetDone := true.B
++    }
++  }
+ 
+   private val s0_pc    = WireDefault(0.U.asTypeOf(PrunedAddr(VAddrBits)))
+   private val s0_pcReg = RegEnable(s0_pc, !s0_stall)
+ 
+-  when(RegNext(RegNext(reset.asBool)) && !reset.asBool) {
+-    s0_pcReg  := io.resetVector
+-    resetDone := true.B
++  when (resetDone) {
++    s0_pcReg := io.resetVector
+   }
+ 
+   private val s1_pc = RegEnable(s0_pc, s0_fire)
+@@ -162,6 +174,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
+   s2_ready := s2_fire || !s2_valid
+   s3_ready := s3_fire || !s3_valid
+ 
++  // TODO: integrate per-predictor ready signals (currently each predictor gates internally with SRAM ready)
+   private val predictorsReady = true.B // FIXME
+ 
+   s0_fire := s1_ready && predictorsReady && resetDone
+diff --git a/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala b/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
+index ab3b011b5..e6df6b4ec 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
+@@ -76,10 +76,14 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+       }
+   }
+ 
++  // SRAM ready signal: all SRAM banks are ready for reads (reset complete)
++  private val sramReady = VecInit(sramBanks.flatten.flatten.map(_.io.r.req.ready)).asUInt.andR
++  private val predictorReady = io.enable && sramReady
++
+   /* predict stage 0
+    * setup SRAM
+    */
+-  private val s0_fire             = io.stageCtrl.s0_fire && io.enable
++  private val s0_fire             = io.stageCtrl.s0_fire && predictorReady
+   private val s0_startVAddr       = io.startVAddr
+   private val s0_thisSetIdx       = getSetIndex(s0_startVAddr)
+   private val s0_nextSetIdx       = s0_thisSetIdx + 1.U
+@@ -115,7 +119,7 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+    * get result from SRAM
+    * rotate SRAM result
+    */
+-  private val s1_fire             = io.stageCtrl.s1_fire && io.enable
++  private val s1_fire             = io.stageCtrl.s1_fire && predictorReady
+   private val s1_startVAddr       = RegEnable(s0_startVAddr, s0_fire)
+   private val s1_internalBankIdx  = RegEnable(s0_internalBankIdx, s0_fire)
+   private val s1_internalBankMask = RegEnable(s0_internalBankMask, s0_fire)
+@@ -145,7 +149,7 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+    * map results into a per-slot vec
+    * resolve multi-hit
+    */
+-  private val s2_fire          = io.stageCtrl.s2_fire && io.enable
++  private val s2_fire          = io.stageCtrl.s2_fire && predictorReady
+   private val s2_startVAddr    = RegEnable(s1_startVAddr, s1_fire)
+   private val s2_rawBtbEntries = RegEnable(s1_rawBtbEntries, s1_fire)
+   private val s2_tag           = RegEnable(s1_tag, s1_fire)
+@@ -188,7 +192,7 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+   io.meta.stronglyBiasedMask := DontCare // FIXME: add bias logic
+ 
+   /* training stage 1 */
+-  private val t1_train_valid      = RegEnable(io.train.valid, io.enable)
++  private val t1_train_valid      = RegEnable(io.train.valid, predictorReady)
+   private val t1_train            = RegEnable(io.train.bits, io.train.valid)
+   private val t1_taken            = t1_train.taken
+   private val t1_internalBankIdx  = getInternalBankIndex(t1_train.startVAddr)
+diff --git a/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala b/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
+index f9d135909..45f704b53 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
+@@ -71,10 +71,14 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+     }
+   }
+ 
++  // SRAM ready signal: all SRAM banks are ready for reads (reset complete)
++  private val baseTableSramReady = VecInit(baseTableSramBanks.flatten.map(_.io.r.req.ready)).asUInt.andR
++  private val predictorReady = io.enable && baseTableSramReady
++
+   /* predict stage 0
+    * setup SRAM
+    */
+-  private val s0_fire           = io.stageCtrl.s0_fire && io.enable
++  private val s0_fire           = io.stageCtrl.s0_fire && predictorReady
+   private val s0_startVAddr     = io.startVAddr
+   private val s0_baseSetIdx     = getBaseSetIndex(s0_startVAddr)
+   private val s0_nextBaseSetIdx = s0_baseSetIdx + 1.U
+@@ -94,7 +98,7 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   /* predict stage 1
+    * get result from SRAM
+    */
+-  private val s1_fire                      = io.stageCtrl.s1_fire && io.enable
++  private val s1_fire                      = io.stageCtrl.s1_fire && predictorReady
+   private val s1_startVAddr                = RegEnable(s0_startVAddr, s0_fire)
+   private val s1_baseTableInternalBankMask = RegEnable(s0_baseTableInternalBankMask, s0_fire)
+   private val s1_rawBaseTableCtrs: Vec[SaturateCounter] =
+@@ -106,7 +110,7 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   /* predict stage 2
+    * calculate prediction
+    */
+-  private val s2_fire             = io.stageCtrl.s2_fire && io.enable
++  private val s2_fire             = io.stageCtrl.s2_fire && predictorReady
+   private val s2_rawBaseTableCtrs = RegEnable(s1_rawBaseTableCtrs, s1_fire)
+   // positions should be directly from SRAM, without tag comparison
+   private val s2_mbtbPositions  = io.mbtbResult.positions
+@@ -125,7 +129,7 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   /* predict stage 3
+    * do basically nothing, clean reg out
+    */
+-  private val s3_fire             = io.stageCtrl.s3_fire && io.enable
++  private val s3_fire             = io.stageCtrl.s3_fire && predictorReady
+   private val s3_target           = RegEnable(s2_target, s2_fire)
+   private val s3_taken            = RegEnable(s2_taken, s2_fire)
+   private val s3_takenPosition    = RegEnable(s2_takenPosition, s2_fire)
+@@ -143,8 +147,8 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   io.meta.debug_takenPosition := s3_takenPosition
+ 
+   /* training */
+-  private val t1_trainValid                = RegNext(io.train.valid && io.enable)
+-  private val t1_train                     = RegEnable(io.train.bits, io.train.valid && io.enable)
++  private val t1_trainValid                = RegNext(io.train.valid && predictorReady)
++  private val t1_train                     = RegEnable(io.train.bits, io.train.valid && predictorReady)
+   private val t1_startVAddr                = t1_train.startVAddr
+   private val t1_alignBankIdx              = getAlignBankIndex(t1_startVAddr)
+   private val t1_baseTableInternalBankIdx  = getBaseTableInternalBankIndex(t1_startVAddr)

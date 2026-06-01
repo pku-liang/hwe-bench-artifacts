@@ -1,0 +1,111 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..ce0b0278
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,31 @@
++# Ibex Debug Cause Fix
++
++## Issue
++Reading the `cause` field of the RISC-V Debug Control and Status Register (`DCSR.cause`) could report the wrong reason for entering debug mode. Ibex recorded a single-step cause (`DBG_CAUSE_STEP`) even though debug mode was entered because of an external debug request (`debug_req_i`), which should be reported as `DBG_CAUSE_HALTREQ`. This bug was triggered when the core decides to enter debug mode because `debug_req_i` is asserted, but `debug_req_i` is de-asserted before the later cycle that saves the cause into `DCSR.cause`. The issue was observed after a debug return instruction (`dret`) followed by immediate re-entry into debug mode.
++
++## Root Cause
++The controller assigned `debug_cause_o` combinatorially based on the current values of `debug_req_i` and `trigger_match_i` in the `DBG_TAKEN_IF` state. If `debug_req_i` was deasserted before the FSM reached that state (e.g., due to pipeline delays or after a `dret`), the cause would default to `DBG_CAUSE_STEP`.
++
++## Fix
++Added latches for `debug_req_i` and `trigger_match_i` to ensure the cause reflects the signal that triggered debug entry, even if the external signals deassert before the cause is saved.
++
++### Changes in `ibex_controller.sv`:
++1. Added `debug_req_d`, `debug_req_q`, `trigger_match_d`, `trigger_match_q` registers.
++2. Latch assignments:
++   ```systemverilog
++   assign debug_req_d = debug_req_i ? 1'b1 : (debug_mode_q ? 1'b0 : debug_req_q);
++   assign trigger_match_d = trigger_match_i ? 1'b1 : (debug_mode_q ? 1'b0 : trigger_match_q);
++   ```
++3. Updated `enter_debug_mode_prio_d` to use `debug_req_q` instead of `debug_req_i`.
++4. Updated `enter_debug_mode` to use `trigger_match_q` instead of `trigger_match_i`.
++5. Updated the cause assignment in the `DBG_TAKEN_IF` state to use the latched signals.
++6. Updated the `SLEEP` state wake condition to use `debug_req_q`.
++7. Added the new registers to the update block.
++
++### Impact
++- The cause recorded in `DCSR.cause` now correctly reflects the original debug entry reason (`DBG_CAUSE_HALTREQ`, `DBG_CAUSE_TRIGGER`, or `DBG_CAUSE_STEP`).
++- The fix does not affect normal operation; latched signals are cleared when entering debug mode (`debug_mode_q` high) and re-latch new requests after exiting debug mode.
++- The fix is minimal and maintains existing priority ordering (trigger > haltreq > step).
++
++## Testing Considerations
++The fix should be validated in simulation with scenarios where `debug_req_i` is deasserted before the cause is saved, especially after a `dret` instruction. Existing tests covering debug mode entry should continue to pass.
+\ No newline at end of file
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index 3673967a..8135041e 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -138,6 +138,8 @@ module ibex_controller #(
+   logic special_req_flush_only;
+   logic do_single_step_d;
+   logic do_single_step_q;
++  logic debug_req_d, debug_req_q;
++  logic trigger_match_d, trigger_match_q;
+   logic enter_debug_mode_prio_d;
+   logic enter_debug_mode_prio_q;
+   logic enter_debug_mode;
+@@ -374,6 +376,9 @@ module ibex_controller #(
+   // when there is no valid instruction so `do_single_step_d` remains asserted until debug mode is
+   // entered.
+   assign do_single_step_d = instr_valid_i ? ~debug_mode_q & debug_single_step_i : do_single_step_q;
++  // Latch debug request and trigger match to ensure cause is recorded correctly even if signals deassert.
++  assign debug_req_d = debug_req_i ? 1'b1 : (debug_mode_q ? 1'b0 : debug_req_q);
++  assign trigger_match_d = trigger_match_i ? 1'b1 : (debug_mode_q ? 1'b0 : trigger_match_q);
+   // Enter debug mode due to:
+   // * external `debug_req_i`
+   // * core in single step mode (dcsr.step == 1).
+@@ -384,8 +389,8 @@ module ibex_controller #(
+   // interrupt. `trigger_match_i` is not a priority entry into debug mode as it must be ignored
+   // where control flow changes such that the instruction causing the trigger is no longer being
+   // executed.
+-  assign enter_debug_mode_prio_d = (debug_req_i | do_single_step_d) & ~debug_mode_q;
+-  assign enter_debug_mode = enter_debug_mode_prio_d | (trigger_match_i & ~debug_mode_q);
++  assign enter_debug_mode_prio_d = (debug_req_q | do_single_step_d) & ~debug_mode_q;
++  assign enter_debug_mode = enter_debug_mode_prio_d | (trigger_match_q & ~debug_mode_q);
+ 
+   // Set when an ebreak should enter debug mode rather than jump to exception
+   // handler
+@@ -496,7 +501,7 @@ module ibex_controller #(
+ 
+         // normal execution flow
+         // in debug mode or single step mode we leave immediately (wfi=nop)
+-        if (irq_nm || irq_pending_i || debug_req_i || debug_mode_q || debug_single_step_i) begin
++        if (irq_nm || irq_pending_i || debug_req_q || debug_mode_q || debug_single_step_i) begin
+           ctrl_fsm_ns = FIRST_FETCH;
+         end else begin
+           // Make sure clock remains disabled.
+@@ -657,9 +662,9 @@ module ibex_controller #(
+         debug_csr_save_o = 1'b1;
+ 
+         csr_save_cause_o = 1'b1;
+-        if (trigger_match_i) begin
++        if (trigger_match_q) begin
+           debug_cause_o = DBG_CAUSE_TRIGGER;     // (priority 4)
+-        end else if (debug_req_i) begin
++        end else if (debug_req_q) begin
+           debug_cause_o = DBG_CAUSE_HALTREQ;     // (priority 1)
+         end else begin
+           debug_cause_o = DBG_CAUSE_STEP;        // (priority 0, lowest)
+@@ -851,6 +856,8 @@ module ibex_controller #(
+       ctrl_fsm_cs             <= RESET;
+       nmi_mode_q              <= 1'b0;
+       do_single_step_q        <= 1'b0;
++      debug_req_q             <= 1'b0;
++      trigger_match_q         <= 1'b0;
+       debug_mode_q            <= 1'b0;
+       enter_debug_mode_prio_q <= 1'b0;
+       load_err_q              <= 1'b0;
+@@ -861,6 +868,8 @@ module ibex_controller #(
+       ctrl_fsm_cs             <= ctrl_fsm_ns;
+       nmi_mode_q              <= nmi_mode_d;
+       do_single_step_q        <= do_single_step_d;
++      debug_req_q             <= debug_req_d;
++      trigger_match_q         <= trigger_match_d;
+       debug_mode_q            <= debug_mode_d;
+       enter_debug_mode_prio_q <= enter_debug_mode_prio_d;
+       load_err_q              <= load_err_d;

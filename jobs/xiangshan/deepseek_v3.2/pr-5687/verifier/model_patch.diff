@@ -1,0 +1,74 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..06b949c50
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,33 @@
++# XiangShan IFU Bug Fix Insights
++
++## Bug: Uncached/MMIO fetch path wrong for cross-cacheline, cross-page requests
++
++### Symptoms
++When an uncached fetch starts in the last halfword of a cache line and the instruction crosses into a next page that raises an instruction exception, the IFU incorrectly cancels the initial uncached 4-byte fetch because the later cache line/page has an exception. The expected behavior is to issue the first uncached fetch (reading the first 4 bytes) and report the second-page instruction fault for the crossing instruction, without attempting a resend for the second half.
++
++### Root Cause
++1. `f3_req_is_mmio` used `ExceptionType.hasException(f3_exception)` which returns true if *any* of the two cache lines has an exception. This prevented the MMIO state machine from starting when the second cache line had a page fault, even though the first cache line was accessible.
++
++2. In the MMIO waitResp state, the `needResend` logic did not consider that the second cache line might already have an exception (from iTLB/PMP). It would proceed to resend path even when the second page was faulting, causing unnecessary TLB/PMP checks and potentially incorrect behavior.
++
++### Fix
++1. Modified `f3_req_is_mmio` to only check the exception of the first cache line: `!ExceptionType.hasException(f3_exception(0))`.
++
++2. In `m_waitResp`, added detection of second cache line exception (`ExceptionType.hasException(f3_exception(1))`). If present and the fetch crosses cache line (`crossCacheLine`), skip the resend path, go directly to `m_waitCommit`, and set `mmio_exception` to the second cache line's exception.
++
++3. Changed `mmio_has_resend` to reflect crossing cache line (`crossCacheLine`) rather than just `needResend`. This ensures cross-page exception reporting works correctly when resend is skipped due to second line exception.
++
++### Code Changes
++- `src/main/scala/xiangshan/frontend/IFU.scala`:
++  - Line 666: `f3_exception` → `f3_exception(0)`
++  - Lines 754-761: Added `crossCacheLine`, `secondLineHasException`, updated state transition and exception assignment.
++
++### Testing Considerations
++- The fix should be tested with a test case that triggers an uncached fetch starting at offset 62 (last halfword) of a cache line, where the first page is accessible (no exception) but the second page raises an instruction page fault.
++- The test should verify that the first 4‑byte uncached fetch is issued, the instruction is marked with a page fault, and no resend request is sent.
++
++### Related Issues
++- The condition `isLastInLine` (offset == 62) is used for cross‑page exception mapping, while `f3_paddrs(0)(2,1) === 3.U` (offset 62 or 63) triggers resend. This discrepancy may cause edge‑case mismatches but is outside the scope of this fix.
++
++### Commit
++a91dc9c7b - Fix uncached/MMIO fetch path for cross-cacheline cross-page requests
+\ No newline at end of file
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index 0f1ea78fd..163d834a3 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -662,8 +662,9 @@ class NewIFU(implicit p: Parameters) extends XSModule
+   /* FIXME: we do not distinguish pbmt is NC or IO now
+    *        but we actually can do speculative execution if pbmt is NC, maybe fix this later for performance
+    */
++  // For cross-cacheline uncached fetch, only exception on first cache line prevents MMIO fetch.
+   val f3_req_is_mmio =
+-    f3_valid && (f3_pmp_mmio || Pbmt.isUncache(f3_itlb_pbmt)) && !ExceptionType.hasException(f3_exception)
++    f3_valid && (f3_pmp_mmio || Pbmt.isUncache(f3_itlb_pbmt)) && !ExceptionType.hasException(f3_exception(0))
+   val mmio_commit = VecInit(io.rob_commits.map { commit =>
+     commit.valid && commit.bits.ftqIdx === f3_ftq_req.ftqIdx && commit.bits.ftqOffset === 0.U
+   }).asUInt.orR
+@@ -750,11 +751,14 @@ class NewIFU(implicit p: Parameters) extends XSModule
+       when(fromUncache.fire) {
+         val isRVC      = fromUncache.bits.data(1, 0) =/= 3.U
+         val exception  = ExceptionType.fromTilelink(fromUncache.bits.corrupt)
+-        val needResend = !isRVC && f3_paddrs(0)(2, 1) === 3.U && !ExceptionType.hasException(exception)
+-        mmio_state      := Mux(needResend, m_sendTLB, m_waitCommit)
+-        mmio_exception  := exception
++        // If second cache line already has an exception (page fault), skip resend and report that exception.
++        val crossCacheLine = !isRVC && f3_paddrs(0)(2, 1) === 3.U
++        val secondLineHasException = ExceptionType.hasException(f3_exception(1))
++        val needResend = crossCacheLine && !ExceptionType.hasException(exception)
++        mmio_state      := Mux(crossCacheLine && secondLineHasException, m_waitCommit, Mux(needResend, m_sendTLB, m_waitCommit))
++        mmio_exception  := Mux(crossCacheLine && secondLineHasException, f3_exception(1), exception)
+         mmio_is_RVC     := isRVC
+-        mmio_has_resend := needResend
++        mmio_has_resend := crossCacheLine
+         f3_mmio_data(0) := fromUncache.bits.data(15, 0)
+         f3_mmio_data(1) := fromUncache.bits.data(31, 16)
+       }

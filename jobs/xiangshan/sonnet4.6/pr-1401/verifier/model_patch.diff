@@ -1,0 +1,97 @@
+diff --git a/src/main/scala/xiangshan/backend/MemBlock.scala b/src/main/scala/xiangshan/backend/MemBlock.scala
+index cff30d1f..47411331 100644
+--- a/src/main/scala/xiangshan/backend/MemBlock.scala
++++ b/src/main/scala/xiangshan/backend/MemBlock.scala
+@@ -278,6 +278,7 @@ class MemBlockImp(outer: MemBlock) extends LazyModuleImp(outer)
+     // update mem dependency predictor
+     io.memPredUpdate(i) := DontCare
+     lsq.io.dcacheRequireReplay(i)    <> loadUnits(i).io.lsq.dcacheRequireReplay
++    loadUnits(i).io.refill           := dcache.io.lsu.lsq
+ 
+     // Trigger Regs
+     // addr: 0-2 for store, 3-5 for load
+diff --git a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+index b2e57395..d8de1479 100644
+--- a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
++++ b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+@@ -268,7 +268,7 @@ class LoadUnit_S1(implicit p: Parameters) extends XSModule {
+ 
+ // Load Pipeline Stage 2
+ // DCache resp
+-class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
++class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper with HasDCacheParameters {
+   val io = IO(new Bundle() {
+     val in = Flipped(Decoupled(new LsPipelineBundle))
+     val out = Decoupled(new LsPipelineBundle)
+@@ -287,6 +287,7 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+     val csrCtrl = Flipped(new CustomCSRCtrlIO)
+     val sentFastUop = Input(Bool())
+     val static_pm = Input(Valid(Bool())) // valid for static, bits for mmio
++    val refill = Flipped(ValidIO(new Refill))
+   })
+ 
+   val pmp = WireInit(io.pmpResp)
+@@ -333,6 +334,11 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+   val s2_cache_miss = io.dcacheResp.bits.miss
+   val s2_cache_replay = io.dcacheResp.bits.replay
+   val s2_cache_error = io.dcacheResp.bits.error
++  // When the miss queue rejects this load (s2_cache_replay), check whether a refill for the
++  // same cache line is arriving concurrently.  If so, the LQ will capture the refill data and
++  // complete the load without an RS replay.
++  val s2_mshr_reject_refill_match = s2_cache_replay && io.refill.valid && !io.refill.bits.error &&
++    (get_block(io.refill.bits.addr) === get_block(s2_paddr))
+   val s2_forward_fail = io.lsq.matchInvalid || io.sbuffer.matchInvalid
+   val s2_ldld_violation = io.loadViolationQueryResp.valid &&
+     io.loadViolationQueryResp.bits.have_violation &&
+@@ -432,13 +438,13 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+   if (EnableFastForward) {
+     s2_need_replay_from_rs :=
+       s2_tlb_miss || // replay if dtlb miss
+-      s2_cache_replay && !s2_is_prefetch && !s2_forward_fail && !s2_ldld_violation && !s2_mmio && !s2_exception && !fullForward || // replay if dcache miss queue full / busy
+-      s2_data_invalid && !s2_is_prefetch && !s2_forward_fail && !s2_ldld_violation // replay if store to load forward data is not ready 
++      s2_cache_replay && !s2_mshr_reject_refill_match && !s2_is_prefetch && !s2_forward_fail && !s2_ldld_violation && !s2_mmio && !s2_exception && !fullForward || // replay if dcache miss queue full / busy
++      s2_data_invalid && !s2_is_prefetch && !s2_forward_fail && !s2_ldld_violation // replay if store to load forward data is not ready
+   } else {
+-    // Note that if all parts of data are available in sq / sbuffer, replay required by dcache will not be scheduled   
+-    s2_need_replay_from_rs := 
++    // Note that if all parts of data are available in sq / sbuffer, replay required by dcache will not be scheduled
++    s2_need_replay_from_rs :=
+       s2_tlb_miss || // replay if dtlb miss
+-      s2_cache_replay && !s2_is_prefetch && !s2_forward_fail && !s2_ldld_violation && !s2_mmio && !s2_exception && !io.dataForwarded || // replay if dcache miss queue full / busy
++      s2_cache_replay && !s2_mshr_reject_refill_match && !s2_is_prefetch && !s2_forward_fail && !s2_ldld_violation && !s2_mmio && !s2_exception && !io.dataForwarded || // replay if dcache miss queue full / busy
+       s2_data_invalid && !s2_is_prefetch && !s2_forward_fail && !s2_ldld_violation // replay if store to load forward data is not ready
+   }
+   assert(!RegNext(io.in.valid && s2_need_replay_from_rs && s2_need_replay_from_fetch))
+@@ -455,11 +461,13 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+   io.rsFeedback.bits.dataInvalidSqIdx.flag := DontCare
+ 
+   // s2_cache_replay is quite slow to generate, send it separately to LQ
++  // When a refill for the same cache line arrives concurrently, keep dcacheRequireReplay=false
++  // so the LQ entry stays in miss state and can capture the incoming refill data directly.
+   if (EnableFastForward) {
+-    io.dcacheRequireReplay := s2_cache_replay && !fullForward
++    io.dcacheRequireReplay := s2_cache_replay && !s2_mshr_reject_refill_match && !fullForward
+   } else {
+-    io.dcacheRequireReplay := s2_cache_replay && 
+-      !io.rsFeedback.bits.hit && 
++    io.dcacheRequireReplay := s2_cache_replay && !s2_mshr_reject_refill_match &&
++      !io.rsFeedback.bits.hit &&
+       !io.dataForwarded &&
+       !s2_is_prefetch &&
+       io.out.bits.miss
+@@ -513,6 +521,7 @@ class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with
+     val loadFastMatch = Input(UInt(exuParameters.LduCnt.W))
+ 
+     val csrCtrl = Flipped(new CustomCSRCtrlIO)
++    val refill = Flipped(ValidIO(new Refill))
+   })
+ 
+   val load_s0 = Module(new LoadUnit_S0)
+@@ -560,6 +569,7 @@ class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with
+   load_s2.io.loadViolationQueryResp <> io.lsq.loadViolationQuery.resp
+   load_s2.io.csrCtrl <> io.csrCtrl
+   load_s2.io.sentFastUop := RegEnable(io.fastUop.valid, load_s1.io.out.fire()) // RegNext is also ok
++  load_s2.io.refill := io.refill
+   io.lsq.dcacheRequireReplay := load_s2.io.dcacheRequireReplay
+ 
+   // feedback tlb miss / dcache miss queue full

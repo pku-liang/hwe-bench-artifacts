@@ -1,0 +1,209 @@
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/InterruptFilter.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/InterruptFilter.scala
+index 1d5ab11ca..5a5e6b04a 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/InterruptFilter.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/InterruptFilter.scala
+@@ -56,16 +56,10 @@ class InterruptFilter extends Module {
+   val mIpriosIsZero : Bool = miprios  === 0.U
+   val hsIpriosIsZero: Bool = hsiprios === 0.U
+ 
+-  val mtopigather = mip & mie
+-  val hstopigather = hsip & hsie
++  val mtopigather = mip & mie & (~mideleg).asUInt
++  val hstopigather = hsip & hsie & (~hideleg).asUInt
+   val vstopigather = vsip & vsie
+-  val mipriosSort: Vec[UInt] = VecInit(Seq.fill(InterruptNO.interruptDefaultPrio.size)(0.U(9.W)))
+-  val hsipriosSort: Vec[UInt] = VecInit(Seq.fill(InterruptNO.interruptDefaultPrio.size)(0.U(9.W)))
+   val hvipriosSort: Vec[UInt] = VecInit(Seq.fill(3)(0.U(9.W)))
+-  InterruptNO.interruptDefaultPrio.zipWithIndex.foreach { case (value, index) =>
+-    mipriosSort(index) := Mux(mtopigather(value), Cat(1.U, miprios(7 + 8 * value, 8 * value)), 0.U)
+-    hsipriosSort(index) := Mux(hstopigather(value), Cat(1.U, hsiprios(7 + 8 * value, 8 * value)), 0.U)
+-  }
+   hvipriosSort(0) := Mux(vstopigather(1).asBool, Cat(1.U, hviprios(15, 8)), 0.U)
+   hvipriosSort(1) := Mux(vstopigather(5).asBool, Cat(1.U, hviprios(31, 24)), 0.U)
+   hvipriosSort(2) := Mux(vstopigather(13).asBool, Cat(1.U, hviprios(47, 40)), 0.U)
+@@ -109,6 +103,38 @@ class InterruptFilter extends Module {
+     }
+   }
+ 
++  def minSelectByValue(index: Seq[UInt], value: Seq[UInt]): (UInt, UInt) = {
++    require(index.nonEmpty && index.size == value.size)
++    value.size match {
++      case 1 =>
++        (index.head, value.head)
++      case 2 =>
++        val takeLeft = (value.head < value(1)) || ((value.head === value(1)) && (index.head < index(1)))
++        (Mux(takeLeft, index.head, index(1)), Mux(takeLeft, value.head, value(1)))
++      case _ =>
++        val split = (value.size + 1) / 2
++        val (leftIndex, leftValue) = minSelectByValue(index.take(split), value.take(split))
++        val (rightIndex, rightValue) = minSelectByValue(index.drop(split), value.drop(split))
++        minSelectByValue(Seq(leftIndex, rightIndex), Seq(leftValue, rightValue))
++    }
++  }
++
++  def aiaEffectivePrio(valid: Bool, prio: UInt): UInt = {
++    Mux(valid, Mux(prio === 0.U, 256.U(9.W), Cat(0.U(1.W), prio)), 511.U(9.W))
++  }
++
++  def highAiaIprio(gather: UInt, iprios: UInt): (UInt, UInt) = {
++    val index = InterruptNO.interruptDefaultPrio.indices.map(_.U(log2Up(InterruptNO.interruptDefaultPrio.size).W))
++    val rawPrio = InterruptNO.interruptDefaultPrio.map { value =>
++      Mux(gather(value).asBool, iprios(7 + 8 * value, 8 * value), 0.U(8.W))
++    }
++    val effectivePrio = InterruptNO.interruptDefaultPrio.map { value =>
++      aiaEffectivePrio(gather(value).asBool, iprios(7 + 8 * value, 8 * value))
++    }
++    val (winnerIdx, _) = minSelectByValue(index, effectivePrio)
++    (winnerIdx, Mux1H(UIntToOH(winnerIdx, InterruptNO.interruptDefaultPrio.size), rawPrio))
++  }
++
+   def highIprio(iprios: Vec[UInt], vsMode: Boolean = false): (UInt, UInt) = {
+     if (vsMode) {
+       val index = WireInit(VecInit(Seq.fill(3)(0.U(6.W))))
+@@ -127,8 +153,8 @@ class InterruptFilter extends Module {
+     }
+   }
+ 
+-  private val (mIidIdx,  mPrioNum)  = highIprio(mipriosSort)
+-  private val (hsIidIdx, hsPrioNum) = highIprio(hsipriosSort)
++  private val (mIidIdx,  mPrioNum)  = highAiaIprio(mtopigather, miprios)
++  private val (hsIidIdx, hsPrioNum) = highAiaIprio(hstopigather, hsiprios)
+ 
+   private val mIidNum  = findNum(mIidIdx)
+   private val hsIidNum = findNum(hsIidIdx)
+diff --git a/src/test/scala/xiangshan/backend/fu/NewCSR/InterruptFilterTest.scala b/src/test/scala/xiangshan/backend/fu/NewCSR/InterruptFilterTest.scala
+new file mode 100644
+index 000000000..b37c594cf
+--- /dev/null
++++ b/src/test/scala/xiangshan/backend/fu/NewCSR/InterruptFilterTest.scala
+@@ -0,0 +1,130 @@
++package xiangshan.backend.fu.NewCSR
++
++import chisel3._
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import org.scalatest.matchers.should.Matchers
++import xiangshan.backend.fu.NewCSR.CSRBundles.PrivState
++
++private class InterruptFilterMachineTopiHarness extends Module {
++  val io = IO(new Bundle {
++    val mip = Input(UInt(64.W))
++    val mie = Input(UInt(64.W))
++    val mideleg = Input(UInt(64.W))
++    val miprios = Input(UInt((64 * 8).W))
++    val mtopiIid = Output(UInt(12.W))
++    val mtopiIprio = Output(UInt(8.W))
++  })
++
++  private val dut = Module(new InterruptFilter)
++
++  dut.io.in.privState := PrivState.ModeM
++  dut.io.in.mstatusMIE := true.B
++  dut.io.in.sstatusSIE := false.B
++  dut.io.in.vsstatusSIE := false.B
++  dut.io.in.mip := io.mip
++  dut.io.in.mie := io.mie
++  dut.io.in.mideleg := io.mideleg
++  dut.io.in.sip := 0.U
++  dut.io.in.sie := 0.U
++  dut.io.in.hip := 0.U
++  dut.io.in.hie := 0.U
++  dut.io.in.hideleg := 0.U
++  dut.io.in.vsip := 0.U
++  dut.io.in.vsie := 0.U
++  dut.io.in.hvictl := 0.U
++  dut.io.in.hstatus := DontCare
++  dut.io.in.hstatus.VGEIN := 0.U
++  dut.io.in.mtopei := 0.U
++  dut.io.in.stopei := 0.U
++  dut.io.in.vstopei := 0.U
++  dut.io.in.hviprio1 := 0.U
++  dut.io.in.hviprio2 := 0.U
++  dut.io.in.debugIntr := false.B
++  dut.io.in.debugMode := false.B
++  dut.io.in.dcsr := 0.U
++  dut.io.in.miprios := io.miprios
++  dut.io.in.hsiprios := 0.U
++  dut.io.in.nmi := false.B
++  dut.io.in.nmiVec := 0.U
++  dut.io.in.mnstatusNMIE := true.B
++
++  io.mtopiIid := dut.io.out.mtopi.IID.asUInt
++  io.mtopiIprio := dut.io.out.mtopi.IPRIO.asUInt
++}
++
++class InterruptFilterTest extends AnyFlatSpec with ChiselScalatestTester with Matchers {
++  behavior of "InterruptFilter machine mtopi"
++
++  private val MiprioWidth = 64 * 8
++
++  private def bit(irq: Int): BigInt = BigInt(1) << irq
++
++  private def prio(irq: Int, priority: Int): BigInt = BigInt(priority) << (irq * 8)
++
++  private def drive(
++    dut: InterruptFilterMachineTopiHarness,
++    pending: BigInt,
++    priorities: BigInt,
++    mideleg: BigInt = 0
++  ): Unit = {
++    dut.io.mip.poke(pending.U(64.W))
++    dut.io.mie.poke(pending.U(64.W))
++    dut.io.mideleg.poke(mideleg.U(64.W))
++    dut.io.miprios.poke(priorities.U(MiprioWidth.W))
++    dut.clock.step()
++  }
++
++  it should "prefer a non-zero MEI priority over zero-priority MSI" in {
++    test(new InterruptFilterMachineTopiHarness) { dut =>
++      drive(
++        dut,
++        pending = bit(InterruptNO.MSI) | bit(InterruptNO.MEI),
++        priorities = prio(InterruptNO.MEI, 3)
++      )
++
++      dut.io.mtopiIid.expect(InterruptNO.MEI.U)
++      dut.io.mtopiIprio.expect(3.U)
++    }
++  }
++
++  it should "prefer a non-zero MSI priority over zero-priority MEI" in {
++    test(new InterruptFilterMachineTopiHarness) { dut =>
++      drive(
++        dut,
++        pending = bit(InterruptNO.MSI) | bit(InterruptNO.MEI),
++        priorities = prio(InterruptNO.MSI, 4)
++      )
++
++      dut.io.mtopiIid.expect(InterruptNO.MSI.U)
++      dut.io.mtopiIprio.expect(4.U)
++    }
++  }
++
++  it should "keep the default order when all machine priorities are zero" in {
++    test(new InterruptFilterMachineTopiHarness) { dut =>
++      drive(
++        dut,
++        pending = bit(InterruptNO.MSI) | bit(InterruptNO.MEI),
++        priorities = 0
++      )
++
++      dut.io.mtopiIid.expect(InterruptNO.MEI.U)
++      dut.io.mtopiIprio.expect(1.U)
++    }
++  }
++
++  it should "ignore delegated machine interrupts when selecting mtopi" in {
++    test(new InterruptFilterMachineTopiHarness) { dut =>
++      drive(
++        dut,
++        pending = bit(InterruptNO.MSI) | bit(InterruptNO.MEI),
++        priorities = prio(InterruptNO.MEI, 1) | prio(InterruptNO.MSI, 7),
++        mideleg = bit(InterruptNO.MEI)
++      )
++
++      dut.io.mtopiIid.expect(InterruptNO.MSI.U)
++      dut.io.mtopiIprio.expect(7.U)
++    }
++  }
++}

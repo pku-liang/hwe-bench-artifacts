@@ -1,0 +1,78 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..25adedbe
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,34 @@
++# Repository-specific Knowledge and Context
++
++This file serves as persistent memory for the rocket-chip repository.
++
++## HastiXbar Bug Fix (2026-04-08)
++
++### Issue
++In `HastiXbar`, when two or more masters contend for a single slave and that slave asserts `hready`, the ungranted master(s) could also see `hready` asserted and incorrectly advance as if their request had been accepted. The expected behavior is that only the currently granted master should observe the slave's `hready` signal; other contending masters must remain stalled until they are granted access.
++
++### Root Cause
++The original implementation used `Mux1H(unionGrantMS(m), slaves.map(_.hready ^ autoready)) ^ autoready` to compute `hready` for each master. When a master had no grant (i.e., `unionGrantMS(m)` contained no hot bits), `Mux1H` could produce undefined behavior—potentially propagating the slave's `hready` to the ungranted master. Similarly, `hrdata` and `hresp` were multiplexed without checking whether the master had any grant, leading to undefined values.
++
++### Fix
++Modified the master‑output logic in `src/main/scala/junctions/hasti.scala`:
++
++1. **Compute `anyGrant`** per master as `unionGrantMS(m).reduce(_ || _)`.
++2. **Compute `slaveHready`** safely using an AND‑reduction over `sel && ready` instead of `Mux1H`. This yields `false` when no slave is selected.
++3. **Compute `hready`** as `Mux(anyGrant, slaveHready, autoready)`. This ensures that only masters with a grant see the slave's `hready`; others receive `autoready` (which is `true` for idle masters or addresses that map nowhere).
++4. **Compute `hrdata` and `hresp`** using an OR‑reduction over `Mux(sel, data, default)`; this defaults to zero/OKAY when no slave is selected, eliminating undefined multiplexer outputs.
++
++The changes are localized to the `for` loop that generates master outputs and do not affect arbitration, slave muxes, or any other crossbar functionality.
++
++### Key Learnings
++- When using `Mux1H` in Chisel, ensure the selector vector is guaranteed to have exactly one hot bit; otherwise, guard its usage with a reduction check.
++- For crossbar‑style interconnects, each master's control‑path signals (`hready`, `hresp`, `hrdata`) must be gated by whether that master actually has a current connection (address‑phase or data‑phase grant).
++- The `autoready` mechanism (ready for idle or unmapped addresses) should only apply when the master has no grant; if a master is idle but still holds a grant (e.g., during a burst), the slave's `hready` must still be visible.
++
++### Testing Considerations
++- The existing `HastiTest` unit test should still pass (validates basic functionality).
++- New verification should include a scenario with two masters contending for a single slave, checking that only the granted master advances on `hready`.
++- The fix does not introduce new latency or combinational loops; the added logic is purely combinational and minimal.
++
++### Related Files
++- `src/main/scala/junctions/hasti.scala` – HastiXbar class (lines 280‑302 after the fix).
+\ No newline at end of file
+diff --git a/src/main/scala/junctions/hasti.scala b/src/main/scala/junctions/hasti.scala
+index 15eda989..ad77543e 100644
+--- a/src/main/scala/junctions/hasti.scala
++++ b/src/main/scala/junctions/hasti.scala
+@@ -282,18 +282,25 @@ class HastiXbar(nMasters: Int, addressMap: Seq[UInt=>Bool])(implicit p: Paramete
+     // However, if no slave is connected, for progress report ready anyway, if:
+     //   bad address (swallow request) OR idle (permit stupid masters to move FSM)
+     val autoready = nowhereM(m) || masters(m).isIdle()
+-    val hready = Mux1H(unionGrantMS(m), slaves.map(_.hready ^ autoready)) ^ autoready
++    val anyGrant = unionGrantMS(m).reduce(_ || _)
++
++    // Compute slave hready using AND reduction (safe when no grant)
++    val slaveHready = Vec(unionGrantMS(m).zip(slaves.map(_.hready)).map { case (sel, ready) => sel && ready }).reduce(_ || _)
++    val hready = Mux(anyGrant, slaveHready, autoready)
+     masters(m).hready := hready
++
++    // Compute slave hrdata and hresp using OR reduction (only one sel true)
++    val defaultHrdata = Bits(0, width = hastiDataBits)
++    val defaultHresp = HRESP_OKAY
++    val slaveHrdata = Vec(unionGrantMS(m).zip(slaves.map(_.hrdata)).map { case (sel, data) => Mux(sel, data, defaultHrdata) }).reduce(_ | _)
++    val slaveHresp = Vec(unionGrantMS(m).zip(slaves.map(_.hresp)).map { case (sel, resp) => Mux(sel, resp, defaultHresp) }).reduce(_ | _)
++    masters(m).hrdata := slaveHrdata
++    masters(m).hresp  := slaveHresp
++
+     // If we diverted a master, we need to absorb his address phase to replay later
+     diversions(m).io.divert := (bubbleM(m) || blockedM(m)) && NSeq(m) && hready
+   }
+   
+-  // Master muxes (address and data phase are the same)
+-  (masters zip unionGrantMS) foreach { case (m, g) => {
+-    m.hrdata := Mux1H(g, slaves.map(_.hrdata))
+-    m.hresp  := Mux1H(g, slaves.map(_.hresp))
+-  } }
+-  
+   // Slave address phase muxes
+   (slaves zip addressPhaseGrantSM) foreach { case (s, g) => {
+     s.htrans    := Mux1H(g, masters.map(_.htrans))

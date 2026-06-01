@@ -1,0 +1,177 @@
+diff --git a/src/main/scala/xiangshan/Bundle.scala b/src/main/scala/xiangshan/Bundle.scala
+index d88924125..84e21f8cf 100644
+--- a/src/main/scala/xiangshan/Bundle.scala
++++ b/src/main/scala/xiangshan/Bundle.scala
+@@ -605,6 +605,7 @@ class CustomCSRCtrlIO(implicit p: Parameters) extends XSBundle {
+   // Rename
+   val fusion_enable = Output(Bool())
+   val wfi_enable = Output(Bool())
++  val fsIsOff = Output(Bool())
+ 
+   // distribute csr write signal
+   val distribute_csr = new DistributedCSRIO()
+@@ -780,4 +781,3 @@ class L2ToL1Hint(implicit p: Parameters) extends XSBundle with HasDCacheParamete
+   val sourceId = UInt(log2Up(cfg.nMissEntries).W)    // tilelink sourceID -> mshr id
+   val isKeyword = Bool()                             // miss entry keyword -> L1 load queue replay
+ }
+-
+diff --git a/src/main/scala/xiangshan/backend/fu/CSR.scala b/src/main/scala/xiangshan/backend/fu/CSR.scala
+index c828166f9..da55eefe3 100644
+--- a/src/main/scala/xiangshan/backend/fu/CSR.scala
++++ b/src/main/scala/xiangshan/backend/fu/CSR.scala
+@@ -1135,6 +1135,7 @@ class CSR(cfg: FuConfig)(implicit p: Parameters) extends FuncUnit(cfg)
+   tlbBundle.priv.virt  := Mux(mstatusStruct.mprv.asBool, mstatusStruct.mpv & (mstatusStruct.mpp =/= ModeM), virtMode)
+   tlbBundle.priv.imode := privilegeMode
+   tlbBundle.priv.dmode := Mux((debugMode && dcsr.asTypeOf(new DcsrStruct).mprven || !debugMode) && mstatusStruct.mprv.asBool, mstatusStruct.mpp, privilegeMode)
++  csrio.customCtrl.fsIsOff := mstatusStruct.fs === ContextStatus.off || (virtMode && vsstatusStruct.fs === ContextStatus.off)
+ 
+   // Branch control
+   val retTarget = WireInit(0.U)
+diff --git a/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala b/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
+index 8ecac7460..85b3f5707 100644
+--- a/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
++++ b/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
+@@ -341,6 +341,7 @@ class CSR(cfg: FuConfig)(implicit p: Parameters) extends FuncUnit(cfg)
+       // Rename
+       custom.fusion_enable            := csrMod.io.status.custom.fusion_enable
+       custom.wfi_enable               := csrMod.io.status.custom.wfi_enable
++      custom.fsIsOff                  := csrMod.io.toDecode.illegalInst.fsIsOff
+       // distribute csr write signal
+       // write to frontend and memory
+       custom.distribute_csr.w.valid := csrMod.io.distributedWenLegal
+@@ -509,4 +510,4 @@ class CSRToDecode(implicit p: Parameters) extends XSBundle {
+      */
+     val cboI2F = Bool()
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/scala/xiangshan/frontend/Frontend.scala b/src/main/scala/xiangshan/frontend/Frontend.scala
+index c91839cf9..b3f08a964 100644
+--- a/src/main/scala/xiangshan/frontend/Frontend.scala
++++ b/src/main/scala/xiangshan/frontend/Frontend.scala
+@@ -104,6 +104,7 @@ class FrontendInlinedImp(outer: FrontendInlined) extends LazyModuleImp(outer)
+ 
+   // trigger
+   ifu.io.frontendTrigger := csrCtrl.frontend_trigger
++  ifu.io.fsIsOff         := csrCtrl.fsIsOff
+ 
+   // bpu ctrl
+   bpu.io.ctrl         := csrCtrl.bp_ctrl
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index b50a70c8a..e060b8f90 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -76,6 +76,7 @@ class NewIFUIO(implicit p: Parameters) extends XSBundle {
+   val toBackend       = new IfuToBackendIO
+   val uncacheInter    = new UncacheInterface
+   val frontendTrigger = Flipped(new FrontendTdataDistributeIO)
++  val fsIsOff         = Input(Bool())
+   val rob_commits     = Flipped(Vec(CommitWidth, Valid(new RobCommitInfo)))
+   val iTLBInter       = new TlbRequestIO
+   val pmp             = new ICachePMPBundle
+@@ -521,9 +522,11 @@ class NewIFU(implicit p: Parameters) extends XSModule
+   val f3_backendException = RegEnable(f2_backendException, f2_fire)
+ 
+   val f3_instr = RegEnable(f2_instr, f2_fire)
++  val f3_fsIsOff = RegEnable(io.fsIsOff, false.B, f2_fire)
+ 
+   expanders.zipWithIndex.foreach { case (expander, i) =>
+     expander.io.in := f3_instr(i)
++    expander.io.fsIsOff := f3_fsIsOff
+   }
+   // Use expanded instruction only when input is legal.
+   // Otherwise use origin illegal RVC instruction.
+@@ -920,6 +923,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+ 
+   val mmioRVCExpander = Module(new RVCExpander)
+   mmioRVCExpander.io.in := Mux(f3_req_is_mmio, Cat(f3_mmio_data(1), f3_mmio_data(0)), 0.U)
++  mmioRVCExpander.io.fsIsOff := f3_fsIsOff
+ 
+   /** external predecode for MMIO instruction */
+   when(f3_req_is_mmio) {
+diff --git a/src/main/scala/xiangshan/frontend/PreDecode.scala b/src/main/scala/xiangshan/frontend/PreDecode.scala
+index c645db22a..8150cd9b6 100644
+--- a/src/main/scala/xiangshan/frontend/PreDecode.scala
++++ b/src/main/scala/xiangshan/frontend/PreDecode.scala
+@@ -281,16 +281,21 @@ class F3Predecoder(implicit p: Parameters) extends XSModule with HasPdConst {
+ 
+ class RVCExpander(implicit p: Parameters) extends XSModule {
+   val io = IO(new Bundle {
+-    val in  = Input(UInt(32.W))
+-    val out = Output(new ExpandedInstruction)
+-    val ill = Output(Bool())
++    val in      = Input(UInt(32.W))
++    val fsIsOff = Input(Bool())
++    val out     = Output(new ExpandedInstruction)
++    val ill     = Output(Bool())
+   })
+ 
+   val decoder = new RVCDecoder(io.in, XLEN, fLen, useAddiForMv = true)
++  val decoded = decoder.decode
++  val isCompressedFP =
++    io.in(1, 0) =/= 3.U &&
++      (decoded.bits(6, 0) === "b0000111".U || decoded.bits(6, 0) === "b0100111".U)
+ 
+   if (HasCExtension) {
+-    io.out := decoder.decode
+-    io.ill := decoder.ill
++    io.out := decoded
++    io.ill := decoder.ill || (io.fsIsOff && isCompressedFP)
+   } else {
+     io.out := decoder.passthrough
+     io.ill := false.B
+diff --git a/src/test/scala/xiangshan/frontend/RVCExpanderTest.scala b/src/test/scala/xiangshan/frontend/RVCExpanderTest.scala
+new file mode 100644
+index 000000000..62051db99
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/RVCExpanderTest.scala
+@@ -0,0 +1,48 @@
++package xiangshan.frontend
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import xiangshan.XSTester
++
++class RVCExpanderHarness(implicit p: Parameters) extends Module {
++  val io = IO(new Bundle {
++    val in       = Input(UInt(32.W))
++    val fsIsOff  = Input(Bool())
++    val ill      = Output(Bool())
++    val expanded = Output(UInt(32.W))
++    val selected = Output(UInt(32.W))
++  })
++
++  private val expander = Module(new RVCExpander)
++  expander.io.in := io.in
++  expander.io.fsIsOff := io.fsIsOff
++
++  io.ill := expander.io.ill
++  io.expanded := expander.io.out.bits
++  io.selected := Mux(expander.io.ill, expander.io.in, expander.io.out.bits)
++}
++
++class RVCExpanderTest extends XSTester {
++  behavior of "RVCExpander"
++
++  it should "mark c.fldsp illegal when fs is off and keep the compressed bits selected" in {
++    test(new RVCExpanderHarness()(config)).withAnnotations(testAnnos) { dut =>
++      val cFldsp = "h00003512".U(32.W)
++      val fld    = "h12013507".U(32.W)
++
++      dut.io.in.poke(cFldsp)
++      dut.io.fsIsOff.poke(false.B)
++      dut.clock.step()
++      dut.io.ill.expect(false.B)
++      dut.io.expanded.expect(fld)
++      dut.io.selected.expect(fld)
++
++      dut.io.fsIsOff.poke(true.B)
++      dut.clock.step()
++      dut.io.ill.expect(true.B)
++      dut.io.expanded.expect(fld)
++      dut.io.selected.expect(cFldsp)
++    }
++  }
++}

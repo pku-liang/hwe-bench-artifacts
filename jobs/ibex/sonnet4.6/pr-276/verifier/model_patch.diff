@@ -1,0 +1,135 @@
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index 8abcd95..4443c5d 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -77,10 +77,11 @@ module ibex_load_store_unit (
+   logic         handle_misaligned_q, handle_misaligned_d; // high after receiving grant for first
+                                                           // part of a misaligned access
+   logic         pmp_err_q;
++  logic         lsu_err_q, lsu_err_d;
+   logic         data_or_pmp_err;
+ 
+   typedef enum logic [2:0]  {
+-    IDLE, WAIT_GNT_MIS, WAIT_RVALID_MIS, WAIT_GNT, WAIT_RVALID
++    IDLE, WAIT_GNT_MIS, WAIT_RVALID_MIS, WAIT_RVALID_MIS_2, WAIT_GNT, WAIT_RVALID
+   } ls_fsm_e;
+ 
+   ls_fsm_e ls_fsm_cs, ls_fsm_ns;
+@@ -321,6 +322,7 @@ module ibex_load_store_unit (
+     addr_incr_req_o     = 1'b0;
+     handle_misaligned_d = handle_misaligned_q;
+     data_or_pmp_err     = 1'b0;
++    lsu_err_d           = lsu_err_q;
+ 
+     unique case (ls_fsm_cs)
+ 
+@@ -345,32 +347,48 @@ module ibex_load_store_unit (
+       end
+ 
+       WAIT_RVALID_MIS: begin
+-        // tell ID/EX stage to update the address
++        // Tell ID/EX stage to update the address for the second sub-access.
+         addr_incr_req_o = 1'b1;
+-        // first part rvalid is received, or gets a pmp error
+-        // pmp_err_i will hold stable until the address is updated, and
+-        // therefore pmp_err_q is valid in both WAIT_GNT_MIS and WAIT_RVALID_MIS states
+-        if (data_rvalid_i || pmp_err_q) begin
+-          if (pmp_err_q || data_err_i) begin
+-            // first part created an error, abort transaction
+-            data_valid_o        = 1'b1;
+-            data_or_pmp_err     = 1'b1;
+-            handle_misaligned_d = 1'b0;
+-            ls_fsm_ns           = IDLE;
+-          end else begin
+-            // push out second request
+-            data_req_o = 1'b1;
+-            if (data_gnt_i) begin
+-              // second grant is received
+-              ls_fsm_ns = WAIT_RVALID;
+-            end else begin
+-              // second grant is NOT received, but first rvalid
+-              ls_fsm_ns = WAIT_GNT;
+-            end
+-          end
++        // pmp_err_q here reflects the first sub-access PMP check (registered from
++        // the previous cycle before addr_incr_req_o took effect).  If it is set
++        // the first access is invalid; abort without issuing the second request.
++        if (pmp_err_q) begin
++          data_valid_o        = 1'b1;
++          data_or_pmp_err     = 1'b1;
++          handle_misaligned_d = 1'b0;
++          lsu_err_d           = 1'b0;
++          ls_fsm_ns           = IDLE;
+         end else begin
+-          // first part rvalid is NOT received
+-          ls_fsm_ns = WAIT_RVALID_MIS;
++          // Issue the second request immediately – do NOT wait for the first
++          // response.  This eliminates the combinatorial path
++          //   data_rvalid_i / data_err_i  -->  data_req_o
++          // and allows the second request to be outstanding while the first
++          // response is still in flight.
++          data_req_o = 1'b1;
++          if (data_rvalid_i && data_gnt_i) begin
++            // First response and second grant arrive in the same cycle.
++            lsu_err_d = data_err_i;
++            ls_fsm_ns = WAIT_RVALID;
++          end else if (data_rvalid_i) begin
++            // First response received before the second grant.
++            lsu_err_d = data_err_i;
++            ls_fsm_ns = WAIT_GNT;
++          end else if (data_gnt_i) begin
++            // Second grant received before the first response.
++            ls_fsm_ns = WAIT_RVALID_MIS_2;
++          end
++          // else: neither yet – remain in WAIT_RVALID_MIS
++        end
++      end
++
++      WAIT_RVALID_MIS_2: begin
++        // The second sub-access has already been granted.  Wait for the first
++        // response to arrive, latch any bus error, then wait for the second
++        // response in WAIT_RVALID.
++        addr_incr_req_o = 1'b1;
++        if (data_rvalid_i) begin
++          lsu_err_d = data_err_i;
++          ls_fsm_ns = WAIT_RVALID;
+         end
+       end
+ 
+@@ -389,8 +407,12 @@ module ibex_load_store_unit (
+         // therefore pmp_err_q is valid in both WAIT_GNT and WAIT_RVALID states
+         if (data_rvalid_i || pmp_err_q) begin
+           data_valid_o        = 1'b1;
+-          data_or_pmp_err     = data_err_i | pmp_err_q;
++          // lsu_err_q carries a latched bus error from the first sub-access of
++          // a misaligned transaction; OR it in so the access is flagged as
++          // faulting even if the second response itself is clean.
++          data_or_pmp_err     = data_err_i | pmp_err_q | lsu_err_q;
+           handle_misaligned_d = 1'b0;
++          lsu_err_d           = 1'b0;
+           ls_fsm_ns           = IDLE;
+         end else begin
+           ls_fsm_ns           = WAIT_RVALID;
+@@ -420,11 +442,13 @@ module ibex_load_store_unit (
+       addr_last_q         <= '0;
+       handle_misaligned_q <= '0;
+       pmp_err_q           <= '0;
++      lsu_err_q           <= '0;
+     end else begin
+       ls_fsm_cs           <= ls_fsm_ns;
+       addr_last_q         <= addr_last_d;
+       handle_misaligned_q <= handle_misaligned_d;
+       pmp_err_q           <= data_pmp_err_i;
++      lsu_err_q           <= lsu_err_d;
+     end
+   end
+ 
+@@ -451,7 +475,7 @@ module ibex_load_store_unit (
+   assign load_err_o    = data_or_pmp_err & ~data_we_q;
+   assign store_err_o   = data_or_pmp_err &  data_we_q;
+ 
+-  assign busy_o = (ls_fsm_cs == WAIT_RVALID) | (data_req_o == 1'b1);
++  assign busy_o = (ls_fsm_cs == WAIT_RVALID) | (ls_fsm_cs == WAIT_RVALID_MIS_2) | (data_req_o == 1'b1);
+ 
+   ////////////////
+   // Assertions //

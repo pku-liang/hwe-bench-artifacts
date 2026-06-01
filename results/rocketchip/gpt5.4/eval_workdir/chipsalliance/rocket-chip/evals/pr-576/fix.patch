@@ -1,0 +1,139 @@
+diff --git a/src/main/scala/junctions/hasti.scala b/src/main/scala/junctions/hasti.scala
+index 15eda989..8c44338a 100644
+--- a/src/main/scala/junctions/hasti.scala
++++ b/src/main/scala/junctions/hasti.scala
+@@ -168,9 +168,9 @@ class MasterDiversion(implicit p: Parameters) extends HastiModule()(p) {
+  * a master issues back-to-back accesses to distinct slaves, we inject a pipeline bubble
+  * between the two requests to limit the master to just a single slave at a time.
+  *
+- * Conversely, a slave CAN have two masters attached to it. This is unproblematic, because
+- * the only signal which governs data flow is hready. Thus, both masters can be stalled
+- * safely by the single slave.
++ * On a slave hand-off between two masters, we instead insert a bubble so that only the
++ * currently attached master observes the slave's hready signal. This prevents a contending
++ * master from advancing before its request is actually granted to the slave.
+  */
+ class HastiXbar(nMasters: Int, addressMap: Seq[UInt=>Bool])(implicit p: Parameters) extends HastiModule()(p) {
+   val io = new Bundle {
+@@ -201,8 +201,7 @@ class HastiXbar(nMasters: Int, addressMap: Seq[UInt=>Bool])(implicit p: Paramete
+   val dataPhaseGrantSM    = Reg (init = Vec.fill(nSlaves)(Vec.fill(nMasters)(Bool(false))))
+   // This matrix is the union of the address and data phases.
+   // It is transposed with respect to the two previous matrices.
+-  // It is guaranteed to contain at most one 'true' per master row.
+-  // However, two 'true's per slave column are permitted.
++  // It is guaranteed to contain at most one 'true' per master row and slave column.
+   val unionGrantMS = Vec.tabulate(nMasters) { m => Vec.tabulate(nSlaves) { s => 
+                        addressPhaseGrantSM(s)(m) || dataPhaseGrantSM(s)(m) } }
+   
+@@ -213,6 +212,7 @@ class HastiXbar(nMasters: Int, addressMap: Seq[UInt=>Bool])(implicit p: Paramete
+   }
+   addressPhaseGrantSM foreach { s => justOnce(s) }
+   unionGrantMS        foreach { s => justOnce(s) }
++  (0 until nSlaves)   foreach { s => justOnce(Vec.tabulate(nMasters) { m => unionGrantMS(m)(s) }) }
+   
+   // Data phase follows address phase whenever the slave is ready
+   (slaves zip (dataPhaseGrantSM zip addressPhaseGrantSM)) foreach { case (s, (d, a)) =>
+@@ -272,10 +272,20 @@ class HastiXbar(nMasters: Int, addressMap: Seq[UInt=>Bool])(implicit p: Paramete
+   
+   // Select at most one master request per slave (lowest index = highest priority)
+   val selectedRequestSM = Vec(requestSM map { m => Vec(PriorityEncoderOH(m)) })
++
++  // Insert a bubble when a ready slave would otherwise switch directly between masters.
++  // This ensures only one master at a time observes the slave's hready response.
++  val handoffBubbleS = Vec((dataPhaseGrantSM zip selectedRequestSM) map { case (d, r) =>
++    val dValid = d.reduce(_ || _)
++    val rValid = r.reduce(_ || _)
++    val sameMaster = (d zip r).map { case (dg, rg) => dg && rg }.reduce(_ || _)
++    dValid && rValid && !sameMaster
++  })
+   
+   // Calculate new crossbar interconnect state
+-  addressPhaseGrantSM := Vec((holdS zip (priorAddressPhaseGrantSM zip selectedRequestSM))
+-                             map { case (h, (p, r)) => Mux(h, p, r) })
++  addressPhaseGrantSM := Vec((holdS zip (priorAddressPhaseGrantSM zip (handoffBubbleS zip selectedRequestSM)))
++                             map { case (h, (p, (b, r))) =>
++                               Mux(h, p, Mux(b, Vec.fill(nMasters)(Bool(false)), r)) })
+ 
+   for (m <- 0 until nMasters) {
+     // If the master is connected to a slave, the slave determines hready.
+@@ -312,7 +322,7 @@ class HastiXbar(nMasters: Int, addressMap: Seq[UInt=>Bool])(implicit p: Paramete
+   } }
+   
+   // When no master-slave connections are active, a master can take-over the bus
+-  val canLock = !addressPhaseGrantSM.map({ v => v.reduce(_ || _) }).reduce(_ || _)
++  val canLock = !unionGrantMS.map({ v => v.reduce(_ || _) }).reduce(_ || _)
+   
+   // Lowest index highest priority for lock arbitration
+   val reqLock = masters.map(_.hmastlock)
+@@ -560,3 +570,59 @@ class HastiTest(implicit p: Parameters) extends UnitTest {
+   io.finished := driver.io.finished
+   driver.io.start := io.start
+ }
++
++class HastiXbarTest(implicit p: Parameters) extends UnitTest {
++  val hastiP = p.alterPartial {
++    case HastiId => "HastiXbarTest"
++    case HastiKey("HastiXbarTest") => HastiParameters(32, 32)
++  }
++  val xbar = Module(new HastiXbar(2, Seq({ (_: UInt) => Bool(true) }))(hastiP))
++
++  def driveMaster(m: HastiMasterIO, request: Bool, addr: UInt) {
++    m.htrans    := Mux(request, HTRANS_NONSEQ, HTRANS_IDLE)
++    m.hmastlock := Bool(false)
++    m.haddr     := addr
++    m.hwrite    := Bool(false)
++    m.hburst    := HBURST_SINGLE
++    m.hsize     := UInt(0)
++    m.hprot     := UInt(0)
++    m.hwdata    := Bits(0)
++  }
++
++  xbar.io.slaves(0).hready := Bool(true)
++  xbar.io.slaves(0).hresp  := HRESP_OKAY
++  xbar.io.slaves(0).hrdata := Bits(0)
++
++  val s_idle :: s_first :: s_handoff :: s_second :: s_done :: Nil = Enum(Bits(), 5)
++  val state = Reg(init = s_idle)
++
++  val m0Req = state === s_first
++  val m1Req = state === s_first || state === s_handoff || state === s_second
++
++  driveMaster(xbar.io.masters(0), m0Req, UInt(0))
++  driveMaster(xbar.io.masters(1), m1Req, UInt(4))
++
++  io.finished := state === s_done
++
++  switch (state) {
++    is (s_idle) {
++      when (io.start) { state := s_first }
++    }
++    is (s_first) {
++      assert(xbar.io.masters(0).hready, "The granted master should see hready")
++      assert(!xbar.io.masters(1).hready, "A contending master must stall")
++      state := s_handoff
++    }
++    is (s_handoff) {
++      assert(xbar.io.masters(0).hready, "The completing master should observe hready")
++      assert(!xbar.io.masters(1).hready, "A new master must not observe hready during handoff")
++      assert(!xbar.io.slaves(0).hsel, "The slave should see a bubble on master handoff")
++      state := s_second
++    }
++    is (s_second) {
++      assert(xbar.io.masters(1).hready, "The next master should observe hready after the bubble")
++      assert(xbar.io.slaves(0).hsel, "The slave should be granted after the bubble")
++      state := s_done
++    }
++  }
++}
+diff --git a/src/main/scala/unittest/Configs.scala b/src/main/scala/unittest/Configs.scala
+index 95a22002..0005c882 100644
+--- a/src/main/scala/unittest/Configs.scala
++++ b/src/main/scala/unittest/Configs.scala
+@@ -11,6 +11,7 @@ class WithUncoreUnitTests extends Config((site, here, up) => {
+   case UnitTests => (q: Parameters) => {
+     implicit val p = q
+     Seq(
++      Module(new junctions.HastiXbarTest),
+       Module(new uncore.tilelink2.TLFuzzRAMTest),
+       Module(new uncore.ahb.AHBBridgeTest),
+       Module(new uncore.apb.APBBridgeTest),

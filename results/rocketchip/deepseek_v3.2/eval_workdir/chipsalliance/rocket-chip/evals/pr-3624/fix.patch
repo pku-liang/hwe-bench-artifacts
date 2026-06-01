@@ -1,0 +1,129 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..47a8732b4
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,41 @@
++# Repository-specific Knowledge and Context
++
++## Hypervisor Trap-Instruction CSRs (mtinst, htinst)
++
++### Issue Observed
++In a Rocket core built with the hypervisor extension, the machine-level hypervisor trap-instruction CSR `mtinst` behaves as if it is hardwired to zero. If software writes a legal WARL value to `mtinst` and then reads it back, the read still returns zero. Same for `htinst`.
++
++### Root Cause
++The CSRs `mtinst` (0x34a) and `htinst` (0x64a) were mapped to constant zero in `read_mapping` (`CSRs.mtinst -> 0.U`, `CSRs.htinst -> 0.U`). No registers existed to hold written values, and no write handling was implemented.
++
++### Fix Applied
++1. Added two registers: `reg_mtinst` and `reg_htinst` (both `UInt(xLen.W)`).
++2. Updated `read_mapping` to map `mtinst` and `htinst` to these registers.
++3. Added write handling in the hypervisor CSR write block (`when (decoded_addr(CSRs.mtinst))` and `when (decoded_addr(CSRs.htinst))`).
++4. Added hardware write on trap:
++   - For traps taken to M‑mode (`otherwise` branch), `reg_mtinst` is written.
++   - For traps taken to HS‑mode (`delegate` branch), `reg_htinst` is written.
++   - The written value is:
++     - Zero for non‑load/store faults (including instruction‑fetch faults).
++     - The faulting instruction word (zero‑extended to XLEN) for load/store faults (misaligned load/store, access faults, page faults, guest page faults).
++   - The trap‑instruction logic uses `io.inst(0)` (the retiring instruction) and checks the exception cause.
++
++### Code Changes
++- `src/main/scala/rocket/CSR.scala`:
++  - Register definitions after `reg_mtval2` and `reg_htval`.
++  - `read_mapping` updated.
++  - Write handling added after `mtval2` and `htval` writes.
++  - Exception block extended with `trap_instruction` calculation and assignments.
++
++### Testing Considerations
++- Software can now write and read back arbitrary values to `mtinst`/`htinst`.
++- On a load/store fault, the CSR will contain the faulting instruction; otherwise zero.
++- The fix is conditional on `usingHypervisor`; no extra hardware is added when the extension is disabled.
++
++### Related CSRs
++- `mtval2` and `htval` already had proper register mapping; their behavior unchanged.
++- The same pattern can be applied to other hypervisor trap‑state CSRs if needed.
++
++### Future Improvements
++- Consider adding WARL masks to restrict writable bits (currently any XLEN‑bit value can be written).
++- Verify that `io.inst(0)` is always the faulting instruction for all load/store fault causes (including guest page faults).
+\ No newline at end of file
+diff --git a/src/main/scala/rocket/CSR.scala b/src/main/scala/rocket/CSR.scala
+index 953852518..61d19e1ab 100644
+--- a/src/main/scala/rocket/CSR.scala
++++ b/src/main/scala/rocket/CSR.scala
+@@ -504,6 +504,7 @@ class CSRFile(
+   val reg_mcause = RegInit(0.U(xLen.W))
+   val reg_mtval = Reg(UInt(vaddrBitsExtended.W))
+   val reg_mtval2 = Reg(UInt(((maxSVAddrBits + 1) min xLen).W))
++  val reg_mtinst = Reg(UInt(xLen.W))
+   val reg_mscratch = Reg(Bits(xLen.W))
+   val mtvecWidth = paddrBits min xLen
+   val reg_mtvec = mtvecInit match {
+@@ -550,6 +551,7 @@ class CSRFile(
+   val reg_hstatus = RegInit(0.U.asTypeOf(new HStatus))
+   val reg_hgatp = Reg(new PTBR)
+   val reg_htval = Reg(reg_mtval2.cloneType)
++  val reg_htinst = Reg(UInt(xLen.W))
+   val read_hvip = reg_mip.asUInt & hs_delegable_interrupts
+   val read_hie = reg_mie & hs_delegable_interrupts
+ 
+@@ -798,7 +800,7 @@ class CSRFile(
+   val reg_rocc = roccCSRs.zip(io.roccCSRs).map(t => generateCustomCSR(t._1, t._2))
+ 
+   if (usingHypervisor) {
+-    read_mapping += CSRs.mtinst -> 0.U
++    read_mapping += CSRs.mtinst -> reg_mtinst
+     read_mapping += CSRs.mtval2 -> reg_mtval2
+ 
+     val read_hstatus = io.hstatus.asUInt.extract(xLen-1,0)
+@@ -814,7 +816,7 @@ class CSRFile(
+     read_mapping += CSRs.hgeie -> 0.U
+     read_mapping += CSRs.hgeip -> 0.U
+     read_mapping += CSRs.htval -> reg_htval
+-    read_mapping += CSRs.htinst -> 0.U
++    read_mapping += CSRs.htinst -> reg_htinst
+     read_mapping += CSRs.henvcfg -> reg_henvcfg.asUInt
+     if (xLen == 32)
+       read_mapping += CSRs.henvcfgh -> (reg_henvcfg.asUInt >> 32)
+@@ -1023,6 +1025,16 @@ class CSRFile(
+   val tval = Mux(insn_break, epc, io.tval)
+ 
+   when (exception) {
++    val cause_code = cause(xLen-2, 0)
++    val load_store_cause = cause_code === Causes.misaligned_load.U ||
++      cause_code === Causes.load_access.U ||
++      cause_code === Causes.misaligned_store.U ||
++      cause_code === Causes.store_access.U ||
++      cause_code === Causes.load_page_fault.U ||
++      cause_code === Causes.store_page_fault.U ||
++      cause_code === Causes.load_guest_page_fault.U ||
++      cause_code === Causes.store_guest_page_fault.U
++    val trap_instruction = Mux(load_store_cause, io.inst(0).zextTo(xLen), 0.U)
+     when (trapToDebug) {
+       when (!reg_debug) {
+         reg_mstatus.v := false.B
+@@ -1061,6 +1073,7 @@ class CSRFile(
+       reg_scause := cause
+       reg_stval := tval
+       reg_htval := io.htval
++      reg_htinst := trap_instruction
+       reg_mstatus.spie := reg_mstatus.sie
+       reg_mstatus.spp := reg_mstatus.prv
+       reg_mstatus.sie := false.B
+@@ -1073,6 +1086,7 @@ class CSRFile(
+       reg_mcause := cause
+       reg_mtval := tval
+       reg_mtval2 := io.htval
++      reg_mtinst := trap_instruction
+       reg_mstatus.mpie := reg_mstatus.mie
+       reg_mstatus.mpp := trimPrivilege(reg_mstatus.prv)
+       reg_mstatus.mie := false.B
+@@ -1396,7 +1410,9 @@ class CSRFile(
+       }
+       when (decoded_addr(CSRs.hcounteren)) { reg_hcounteren := wdata }
+       when (decoded_addr(CSRs.htval))      { reg_htval := wdata }
++      when (decoded_addr(CSRs.htinst))     { reg_htinst := wdata }
+       when (decoded_addr(CSRs.mtval2))     { reg_mtval2 := wdata }
++      when (decoded_addr(CSRs.mtinst))     { reg_mtinst := wdata }
+ 
+       when (decoded_addr(CSRs.vsstatus)) {
+         val new_vsstatus = wdata.asTypeOf(new MStatus())

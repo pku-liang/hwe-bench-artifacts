@@ -1,0 +1,200 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..f32c25c6
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,37 @@
++# Repository-specific Knowledge and Context
++
++## Bug Fix: Load-data integrity failures should trigger NMI, not synchronous exception
++
++### Problem
++When memory-data integrity checking is enabled through MemECC, Ibex currently handles a load response with bad integrity/ECC bits through the normal synchronous exception path (load access fault). According to the specification, load-data integrity failures must be treated as internal interrupts that enter the Non-Maskable Interrupt (NMI) vector rather than the standard exception vector.
++
++### Root Cause
++In `ibex_load_store_unit.sv`, the signal `data_intg_err` (integrity error) was included in `data_err`, which contributed to `load_err_o` and `store_err_o`. These error outputs are connected to the controller's synchronous exception handling, causing a load access fault exception.
++
++### Solution
++1. Separated integrity errors from bus errors in the LSU:
++   - Added new signals `lsu_bus_err_q/d` to track only bus and PMP errors.
++   - Added `data_bus_or_pmp_err` that excludes integrity errors.
++   - Modified `load_err_o` and `store_err_o` to use `data_bus_or_pmp_err`, so integrity errors no longer trigger synchronous exceptions.
++   - Added new output `load_intg_nmi_o` that asserts when a load integrity error occurs (`data_intg_err & data_rvalid_i & ~data_we_q`).
++2. Propagated internal NMI to the controller:
++   - Added internal NMI signal `lsu_load_intg_nmi` in `ibex_core.sv`.
++   - Created combined NMI signal `irq_nm_i_internal = irq_nm_i | lsu_load_intg_nmi`.
++   - Connected `irq_nm_i_internal` to the ID stage controller's `irq_nm_i` input.
++   - Updated `captured_nmi`, `rvfi_ext_stage_nmi`, and `new_nmi` assignments to include internal NMI.
++3. Integrity errors still cause the LSU FSM to treat them as errors (preventing valid data forwarding) but now trigger an NMI interrupt.
++
++### Files Modified
++- `rtl/ibex_load_store_unit.sv`
++- `rtl/ibex_core.sv`
++
++### Testing Considerations
++- Existing tests for load/store errors (bus errors, PMP errors) should continue to pass.
++- New tests need to verify that load integrity errors trigger an NMI with cause `EXC_CAUSE_IRQ_NM` and vector to NMI handler.
++- Ensure MemECC parameter works correctly (both enabled and disabled).
++- Ensure nested NMIs are not supported (NMI mode blocks further NMIs).
++- Ensure debug mode blocks NMI as expected.
++
++### Notes
++- Instruction fetch integrity errors currently only generate alerts (`instr_intg_err_o`). They could also be changed to trigger NMI in a future update.
++- Store integrity errors are not checked (integrity bits are generated on writes, not verified).
+\ No newline at end of file
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 35528b3b..023a09a2 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -202,6 +202,7 @@ module ibex_core import ibex_pkg::*; #(
+   logic        lsu_load_err;
+   logic        lsu_store_err;
+   logic        lsu_load_intg_err;
++  logic        lsu_load_intg_nmi;
+ 
+   // LSU signals
+   logic        lsu_addr_incr_req;
+@@ -490,6 +491,10 @@ module ibex_core import ibex_pkg::*; #(
+   // ID stage //
+   //////////////
+ 
++  // Internal NMI from integrity errors
++  logic irq_nm_i_internal;
++  assign irq_nm_i_internal = irq_nm_i | lsu_load_intg_nmi;
++
+   ibex_id_stage #(
+     .RV32E          (RV32E),
+     .RV32M          (RV32M),
+@@ -595,7 +600,7 @@ module ibex_core import ibex_pkg::*; #(
+     .csr_mstatus_mie_i(csr_mstatus_mie),
+     .irq_pending_i    (irq_pending_o),
+     .irqs_i           (irqs),
+-    .irq_nm_i         (irq_nm_i),
++    .irq_nm_i         (irq_nm_i_internal),
+     .nmi_mode_o       (nmi_mode),
+ 
+     // Debug Signal
+@@ -744,6 +749,7 @@ module ibex_core import ibex_pkg::*; #(
+     .load_err_o     (lsu_load_err),
+     .store_err_o    (lsu_store_err),
+     .load_intg_err_o(lsu_load_intg_err),
++    .load_intg_nmi_o(lsu_load_intg_nmi),
+ 
+     .busy_o(lsu_busy),
+ 
+@@ -1299,7 +1305,7 @@ module ibex_core import ibex_pkg::*; #(
+   // altering the names or meanings of these signals or this comment please adjust the documentation
+   // appropriately.
+   assign new_debug_req = (debug_req_i & ~debug_mode);
+-  assign new_nmi = irq_nm_i & ~nmi_mode & ~debug_mode;
++  assign new_nmi = irq_nm_i_internal & ~nmi_mode & ~debug_mode;
+   assign new_irq = irq_pending_o & csr_mstatus_mie & ~nmi_mode & ~debug_mode;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -1313,7 +1319,7 @@ module ibex_core import ibex_pkg::*; #(
+       // haven't yet captured
+       if (~instr_valid_id & (new_debug_req | new_irq | new_nmi) & ~captured_valid) begin
+         captured_valid     <= 1'b1;
+-        captured_nmi       <= irq_nm_i;
++        captured_nmi       <= irq_nm_i_internal;
+         captured_mip       <= cs_registers_i.mip;
+         captured_debug_req <= debug_req_i;
+       end
+@@ -1339,7 +1345,7 @@ module ibex_core import ibex_pkg::*; #(
+     end else if (if_stage_i.instr_valid_id_d & if_stage_i.instr_new_id_d) begin
+       rvfi_ext_stage_mip[0]       <= instr_valid_id | ~captured_valid ? cs_registers_i.mip :
+                                                                         captured_mip;
+-      rvfi_ext_stage_nmi[0]       <= instr_valid_id | ~captured_valid ? irq_nm_i :
++      rvfi_ext_stage_nmi[0]       <= instr_valid_id | ~captured_valid ? irq_nm_i_internal :
+                                                                         captured_nmi;
+       rvfi_ext_stage_debug_req[0] <= instr_valid_id | ~captured_valid ? debug_req_i        :
+                                                                         captured_debug_req;
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index 72b563d5..91ffa44e 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -62,6 +62,7 @@ module ibex_load_store_unit #(
+   output logic         load_err_o,
+   output logic         store_err_o,
+   output logic         load_intg_err_o,
++  output logic         load_intg_nmi_o,
+ 
+   output logic         busy_o,
+ 
+@@ -98,7 +99,9 @@ module ibex_load_store_unit #(
+                                                           // part of a misaligned access
+   logic         pmp_err_q, pmp_err_d;
+   logic         lsu_err_q, lsu_err_d;
++  logic         lsu_bus_err_q, lsu_bus_err_d;
+   logic         data_err, data_intg_err, data_or_pmp_err;
++  logic         data_bus_or_pmp_err;
+ 
+   typedef enum logic [2:0]  {
+     IDLE, WAIT_GNT_MIS, WAIT_RVALID_MIS, WAIT_GNT,
+@@ -373,6 +376,7 @@ module ibex_load_store_unit #(
+     handle_misaligned_d = handle_misaligned_q;
+     pmp_err_d           = pmp_err_q;
+     lsu_err_d           = lsu_err_q;
++    lsu_bus_err_d       = lsu_bus_err_q;
+ 
+     addr_update         = 1'b0;
+     ctrl_update         = 1'b0;
+@@ -389,6 +393,7 @@ module ibex_load_store_unit #(
+           data_req_o   = 1'b1;
+           pmp_err_d    = data_pmp_err_i;
+           lsu_err_d    = 1'b0;
++          lsu_bus_err_d = 1'b0;
+           perf_load_o  = ~lsu_we_i;
+           perf_store_o = lsu_we_i;
+ 
+@@ -429,6 +434,7 @@ module ibex_load_store_unit #(
+           pmp_err_d = data_pmp_err_i;
+           // Record the error status of the first part
+           lsu_err_d = data_err | pmp_err_q;
++          lsu_bus_err_d = data_bus_err_i | pmp_err_q;
+           // Capture the first rdata for loads
+           rdata_update = ~data_we_q;
+           // If already granted, wait for second rvalid
+@@ -470,6 +476,7 @@ module ibex_load_store_unit #(
+           pmp_err_d = data_pmp_err_i;
+           // The first part cannot see a PMP error in this state
+           lsu_err_d = data_err;
++          lsu_bus_err_d = data_bus_err_i;
+           // Now we can update the address for the second part if no error
+           addr_update = ~data_err;
+           // Capture the first rdata for loads
+@@ -494,11 +501,13 @@ module ibex_load_store_unit #(
+       handle_misaligned_q <= '0;
+       pmp_err_q           <= '0;
+       lsu_err_q           <= '0;
++      lsu_bus_err_q       <= '0;
+     end else begin
+       ls_fsm_cs           <= ls_fsm_ns;
+       handle_misaligned_q <= handle_misaligned_d;
+       pmp_err_q           <= pmp_err_d;
+       lsu_err_q           <= lsu_err_d;
++      lsu_bus_err_q       <= lsu_bus_err_d;
+     end
+   end
+ 
+@@ -506,6 +515,7 @@ module ibex_load_store_unit #(
+   // Outputs //
+   /////////////
+ 
++  assign data_bus_or_pmp_err = lsu_bus_err_q | data_bus_err_i | pmp_err_q;
+   assign data_or_pmp_err    = lsu_err_q | data_err | pmp_err_q;
+   assign lsu_resp_valid_o   = (data_rvalid_i | pmp_err_q) & (ls_fsm_cs == IDLE);
+   assign lsu_rdata_valid_o  = (ls_fsm_cs == IDLE) & data_rvalid_i & ~data_or_pmp_err & ~data_we_q;
+@@ -539,9 +549,10 @@ module ibex_load_store_unit #(
+   assign addr_last_o   = addr_last_q;
+ 
+   // Signal a load or store error depending on the transaction type outstanding
+-  assign load_err_o      = data_or_pmp_err & ~data_we_q & lsu_resp_valid_o;
+-  assign store_err_o     = data_or_pmp_err &  data_we_q & lsu_resp_valid_o;
++  assign load_err_o      = data_bus_or_pmp_err & ~data_we_q & lsu_resp_valid_o;
++  assign store_err_o     = data_bus_or_pmp_err &  data_we_q & lsu_resp_valid_o;
+   assign load_intg_err_o = data_intg_err & data_rvalid_i;
++  assign load_intg_nmi_o = data_intg_err & data_rvalid_i & ~data_we_q;
+ 
+   assign busy_o = (ls_fsm_cs != IDLE);
+ 

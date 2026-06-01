@@ -1,0 +1,190 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..e247fc72
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,45 @@
++# Caliptra Repository Knowledge
++
++## ECC KeyVault Private-Key Read-Control Register Latching Bug
++
++### Issue
++In Caliptra's ECC engine, software can rewrite the KeyVault private-key read-control register after an ECC signing operation has started. When ECC signing is configured to use a private key from a KeyVault entry, the selected entry must remain fixed for the entire signing operation. However, if software writes a different value to the ECC KeyVault private-key control register while the ECC engine is busy, that write was being propagated to the KeyVault interface, changing the active KeyVault private-key selection mid-operation and altering the ECC signing result.
++
++### Root Cause
++The `kv_read_client` and `kv_write_client` modules were directly using the control register fields (`read_entry`, `pcr_hash_extend`, `write_entry`, `write_dest_vld`) without latching them at the start of an operation. This allowed software to modify these fields while a KeyVault read/write operation was in progress, causing inconsistent key material to be used.
++
++### Fix
++Modified `src/keyvault/rtl/kv_read_client.sv` and `src/keyvault/rtl/kv_write_client.sv` to latch control fields at the start of each operation:
++
++1. **kv_read_client**:
++   - Added latched registers for `read_entry` and `pcr_hash_extend`
++   - Added `use_latched` signal that is high when the FSM is busy (`!kv_ready`)
++   - Control fields are latched when `read_ctrl_reg.read_en && kv_ready` (i.e., at the start of a read operation)
++   - The KeyVault interface uses latched values when `use_latched` is true, otherwise uses the current register values
++
++2. **kv_write_client**:
++   - Added latched registers for `write_entry` and `write_dest_vld`
++   - Added `use_latched` signal that is high when the FSM is busy (`!kv_ready`)
++   - Control fields are latched when `write_ctrl_reg.write_en && dest_data_avail && kv_ready` (i.e., at the start of a write operation)
++   - The KeyVault interface uses latched values when `use_latched` is true, otherwise uses the current register values
++
++### Impact
++- Ensures that once a KeyVault read/write operation begins, the selected entry remains stable throughout the operation
++- Prevents software from changing the KeyVault selection mid‑operation, which could lead to incorrect cryptographic results
++- Maintains backward compatibility: software behavior is unchanged except for the prohibited mid‑operation writes
++
++### Verification
++- Syntax checks pass with Verilator (only expected width‑related warnings)
++- The fix is minimal and localized to the KeyVault client modules; no changes to higher‑level blocks (ECC, HMAC, SHA512, AES) are required
++- All existing clients (ECC, HMAC, SHA512, AES) benefit from the same protection
++
++### Related Files
++- `src/keyvault/rtl/kv_read_client.sv`
++- `src/keyvault/rtl/kv_write_client.sv`
++- `src/keyvault/rtl/kv_fsm.sv` (unchanged)
++- `src/keyvault/rtl/kv_defines_pkg.sv` (unchanged)
++- `src/ecc/rtl/ecc_dsa_ctrl.sv` (unchanged, but uses the fixed clients)
++
++### Notes
++- The error‑code logic in `kv_read_client` still uses `read_ctrl_reg.read_en` as a qualifier, which may be low during the operation due to hardware clearing. This does not affect the latching fix but could be improved in a future update.
++- The latch condition does not rely on edge detection; it captures the control fields whenever the FSM is idle and the enable signal is high, ensuring the correct values are used even if the enable remains asserted across back‑to‑back operations.
+\ No newline at end of file
+diff --git a/src/keyvault/rtl/kv_read_client.sv b/src/keyvault/rtl/kv_read_client.sv
+index 8e2d5245..1fae5bf4 100644
+--- a/src/keyvault/rtl/kv_read_client.sv
++++ b/src/keyvault/rtl/kv_read_client.sv
+@@ -14,7 +14,7 @@
+ //
+ //`include "kv_defines.svh"
+ 
+-module kv_read_client 
++module kv_read_client
+     import kv_defines_pkg::*;
+     #(
+     parameter DATA_WIDTH = 512
+@@ -50,7 +50,14 @@ logic [DATA_OFFSET_W:0] num_dwords;
+ logic write_pad;
+ logic [31:0] pad_data;
+ 
++logic [KV_ENTRY_ADDR_W-1:0] latched_read_entry;
++logic latched_pcr_hash_extend;
++logic use_latched;
++logic pcr_hash_extend_to_fsm;
++
+ assign num_dwords = DATA_WIDTH/32;
++assign use_latched = !kv_ready;
++assign pcr_hash_extend_to_fsm = use_latched ? latched_pcr_hash_extend : read_ctrl_reg.pcr_hash_extend;
+ 
+ //read fsm
+ kv_fsm #(
+@@ -65,7 +72,7 @@ kv_read_fsm
+     .zeroize(zeroize),
+     .start(read_ctrl_reg.read_en),
+     .last (kv_resp.last),
+-    .pcr_hash_extend(read_ctrl_reg.pcr_hash_extend),
++    .pcr_hash_extend(pcr_hash_extend_to_fsm),
+     .num_dwords(num_dwords),
+     .read_offset(read_offset),
+     .write_en(write_en),
+@@ -77,20 +84,28 @@ kv_read_fsm
+     .done(read_done)
+ );
+ 
+-always_comb kv_read.read_entry = read_ctrl_reg.read_entry;
++always_comb kv_read.read_entry = use_latched ? latched_read_entry : read_ctrl_reg.read_entry;
+ always_comb kv_read.read_offset = read_offset;
+ 
+ always_comb write_data = write_pad ? pad_data : kv_resp.read_data;
+ 
+ always_ff @(posedge clk or negedge rst_b) begin
+     if (!rst_b) begin
++        latched_read_entry <= '0;
++        latched_pcr_hash_extend <= '0;
+         error_code <= KV_SUCCESS;
+-    end
+-    else if (zeroize) begin
++    end else if (zeroize) begin
++        latched_read_entry <= '0;
++        latched_pcr_hash_extend <= '0;
+         error_code <= KV_SUCCESS;
+-    end
+-    else begin
+-        error_code <= read_ctrl_reg.read_en & kv_resp.error ? KV_READ_FAIL : 
++    end else begin
++        // Latch control fields at the start of a read operation
++        if (read_ctrl_reg.read_en && kv_ready) begin
++            latched_read_entry <= read_ctrl_reg.read_entry;
++            latched_pcr_hash_extend <= read_ctrl_reg.pcr_hash_extend;
++        end
++        // error code update (keep original behavior)
++        error_code <= read_ctrl_reg.read_en & kv_resp.error ? KV_READ_FAIL :
+                       read_ctrl_reg.read_en & ~kv_resp.error ? KV_SUCCESS : error_code;
+     end
+ end
+diff --git a/src/keyvault/rtl/kv_write_client.sv b/src/keyvault/rtl/kv_write_client.sv
+index 63a19615..edfc1e24 100644
+--- a/src/keyvault/rtl/kv_write_client.sv
++++ b/src/keyvault/rtl/kv_write_client.sv
+@@ -14,7 +14,7 @@
+ //
+ //`include "kv_defines.svh"
+ 
+-module kv_write_client 
++module kv_write_client
+     import kv_defines_pkg::*;
+     #(
+     parameter DATA_WIDTH = 512
+@@ -53,6 +53,16 @@ logic [31:0] pad_data;
+ logic write_pad;
+ logic write_last;
+ 
++logic [KV_ENTRY_ADDR_W-1:0] latched_write_entry;
++logic [KV_NUM_READ-1:0] latched_write_dest_vld;
++logic use_latched;
++logic [KV_ENTRY_ADDR_W-1:0] write_entry_to_kv;
++logic [KV_NUM_READ-1:0] write_dest_vld_to_kv;
++
++assign use_latched = !kv_ready;
++assign write_entry_to_kv = use_latched ? latched_write_entry : write_ctrl_reg.write_entry;
++assign write_dest_vld_to_kv = use_latched ? latched_write_dest_vld : write_ctrl_reg.write_dest_vld;
++
+ //dest write block
+ kv_fsm #(
+     .DATA_WIDTH(DATA_WIDTH),
+@@ -79,22 +89,32 @@ kv_dest_write_fsm
+ 
+ always_comb dest_keyvault = write_ctrl_reg.write_en;
+ 
+-always_comb kv_write.write_entry = write_ctrl_reg.write_entry;
++always_comb kv_write.write_entry = write_entry_to_kv;
+ always_comb kv_write.write_offset = dest_write_offset;
+ always_comb kv_write.write_en = dest_write_en;
+ always_comb kv_write.write_data = dest_data[(DATA_NUM_DWORDS-1) - dest_read_offset];
+ //write zeroes here until last cycle
+-always_comb kv_write.write_dest_valid = write_last ? write_ctrl_reg.write_dest_vld : '0;
++always_comb kv_write.write_dest_valid = write_last ? write_dest_vld_to_kv : '0;
+ 
+ always_ff @(posedge clk or negedge rst_b) begin
+     if (!rst_b) begin
++        latched_write_entry <= '0;
++        latched_write_dest_vld <= '0;
+         error_code <= KV_SUCCESS;
+     end
+     else if (zeroize) begin
++        latched_write_entry <= '0;
++        latched_write_dest_vld <= '0;
+         error_code <= KV_SUCCESS;
+     end
+     else begin
+-        error_code <= dest_write_en & kv_resp.error ? KV_WRITE_FAIL : 
++        // Latch control fields at the start of a write operation
++        if (write_ctrl_reg.write_en && dest_data_avail && kv_ready) begin
++            latched_write_entry <= write_ctrl_reg.write_entry;
++            latched_write_dest_vld <= write_ctrl_reg.write_dest_vld;
++        end
++        // error code update
++        error_code <= dest_write_en & kv_resp.error ? KV_WRITE_FAIL :
+                       dest_write_en & ~kv_resp.error ? KV_SUCCESS : error_code;
+     end
+ end

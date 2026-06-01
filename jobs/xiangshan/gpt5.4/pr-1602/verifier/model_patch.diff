@@ -1,0 +1,126 @@
+diff --git a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+index 56f2b85c..245fc063 100644
+--- a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
++++ b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+@@ -287,6 +287,7 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+     val csrCtrl = Flipped(new CustomCSRCtrlIO)
+     val sentFastUop = Input(Bool())
+     val static_pm = Input(Valid(Bool())) // valid for static, bits for mmio
++    val dcacheRespWbLate = Output(Bool())
+   })
+ 
+   val pmp = WireInit(io.pmpResp)
+@@ -413,6 +414,8 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+   io.out.bits.mmio := s2_mmio
+   io.out.bits.uop.ctrl.flushPipe := s2_mmio && io.sentFastUop
+   io.out.bits.uop.cf.exceptionVec := s2_exception_with_error_vec
++  // DCache hits now need one extra cycle before writeback so completion waits for the final error stage.
++  io.dcacheRespWbLate := io.out.valid && dcacheShouldResp && !io.out.bits.miss && !io.out.bits.mmio
+ 
+   // For timing reasons, sometimes we can not let
+   // io.out.bits.miss := s2_cache_miss && !s2_exception && !fullForward
+@@ -614,43 +617,78 @@ class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with
+   // write to rob and writeback bus
+   val s2_wb_valid = load_s2.io.out.valid && !load_s2.io.out.bits.miss && !load_s2.io.out.bits.mmio
+ 
+-  // Int load, if hit, will be writebacked at s2
+-  val hitLoadOut = Wire(Valid(new ExuOutput))
+-  hitLoadOut.valid := s2_wb_valid
+-  hitLoadOut.bits.uop := load_s2.io.out.bits.uop
+-  hitLoadOut.bits.data := load_s2.io.out.bits.data
+-  hitLoadOut.bits.redirectValid := false.B
+-  hitLoadOut.bits.redirect := DontCare
+-  hitLoadOut.bits.debug.isMMIO := load_s2.io.out.bits.mmio
+-  hitLoadOut.bits.debug.isPerfCnt := false.B
+-  hitLoadOut.bits.debug.paddr := load_s2.io.out.bits.paddr
+-  hitLoadOut.bits.debug.vaddr := load_s2.io.out.bits.vaddr
+-  hitLoadOut.bits.fflags := DontCare
++  val hitLoadAddrTriggerHitVec = Wire(Vec(3, Bool()))
++  (0 until 3).foreach { i =>
++    hitLoadAddrTriggerHitVec(i) := TriggerCmp(
++      load_s2.io.out.bits.vaddr,
++      io.trigger(i).tdata2,
++      io.trigger(i).matchType,
++      io.trigger(i).tEnable
++    )
++  }
++
++  class DirectLoadWbBundle extends Bundle {
++    val out = new ExuOutput
++    val addrHit = Vec(3, Bool())
++  }
++
++  val s2DirectLoadWb = Wire(new DirectLoadWbBundle)
++  s2DirectLoadWb.out.uop := load_s2.io.out.bits.uop
++  s2DirectLoadWb.out.data := load_s2.io.out.bits.data
++  s2DirectLoadWb.out.redirectValid := false.B
++  s2DirectLoadWb.out.redirect := DontCare
++  s2DirectLoadWb.out.debug.isMMIO := load_s2.io.out.bits.mmio
++  s2DirectLoadWb.out.debug.isPerfCnt := false.B
++  s2DirectLoadWb.out.debug.paddr := load_s2.io.out.bits.paddr
++  s2DirectLoadWb.out.debug.vaddr := load_s2.io.out.bits.vaddr
++  s2DirectLoadWb.out.fflags := DontCare
++  s2DirectLoadWb.addrHit := hitLoadAddrTriggerHitVec
++
++  // Keep DCache-sourced direct writebacks one cycle later than load_s2 so ROB/CDB completion
++  // cannot outrun the repipelined DCache ECC/error result.
++  val delayedDirectLoadWbValid = RegInit(false.B)
++  val delayedDirectLoadWb = Reg(new DirectLoadWbBundle)
++  val delayedDirectLoadWbEnq = s2_wb_valid && load_s2.io.dcacheRespWbLate
++  val delayedDirectLoadWbDeq = delayedDirectLoadWbValid && io.ldout.ready
++  assert(
++    !(delayedDirectLoadWbEnq && delayedDirectLoadWbValid && !delayedDirectLoadWbDeq),
++    "LoadUnit delayed direct wb overflow"
++  )
++  when (delayedDirectLoadWbDeq) {
++    delayedDirectLoadWbValid := false.B
++  }
++  when (delayedDirectLoadWbEnq) {
++    delayedDirectLoadWbValid := true.B
++    delayedDirectLoadWb := s2DirectLoadWb
++  }
++
++  val directLoadWbQueue = Module(new Queue(new DirectLoadWbBundle, 2, pipe = true, flow = true))
++  directLoadWbQueue.io.enq.valid := s2_wb_valid && !load_s2.io.dcacheRespWbLate
++  directLoadWbQueue.io.enq.bits := s2DirectLoadWb
++  assert(directLoadWbQueue.io.enq.ready || !directLoadWbQueue.io.enq.valid, "LoadUnit direct wb queue overflow")
+ 
+   load_s2.io.out.ready := true.B
+ 
+-  io.ldout.bits := Mux(hitLoadOut.valid, hitLoadOut.bits, io.lsq.ldout.bits)
+-  io.ldout.valid := hitLoadOut.valid || io.lsq.ldout.valid
++  val directLoadWbValid = delayedDirectLoadWbValid || directLoadWbQueue.io.deq.valid
++  val directLoadWbSel = Mux(delayedDirectLoadWbValid, delayedDirectLoadWb, directLoadWbQueue.io.deq.bits)
++  directLoadWbQueue.io.deq.ready := !delayedDirectLoadWbValid && io.ldout.ready
+ 
+-  io.lsq.ldout.ready := !hitLoadOut.valid
++  io.ldout.bits := Mux(directLoadWbValid, directLoadWbSel.out, io.lsq.ldout.bits)
++  io.ldout.valid := directLoadWbValid || io.lsq.ldout.valid
++
++  io.lsq.ldout.ready := !directLoadWbValid && io.ldout.ready
+ 
+   when(io.feedbackSlow.valid && !io.feedbackSlow.bits.hit){
+-    assert(RegNext(!hitLoadOut.valid))
++    assert(RegNext(!directLoadWbValid))
+     assert(RegNext(!io.lsq.loadIn.valid) || RegNext(load_s2.io.dcacheRequireReplay))
+   }
+ 
+   val lastValidData = RegEnable(io.ldout.bits.data, io.ldout.fire())
+-  val hitLoadAddrTriggerHitVec = Wire(Vec(3, Bool()))
+   val lqLoadAddrTriggerHitVec = io.lsq.trigger.lqLoadAddrTriggerHitVec
+-  (0 until 3).map{i => {
+-    val tdata2 = io.trigger(i).tdata2
+-    val matchType = io.trigger(i).matchType
+-    val tEnable = io.trigger(i).tEnable
+-
+-    hitLoadAddrTriggerHitVec(i) := TriggerCmp(load_s2.io.out.bits.vaddr, tdata2, matchType, tEnable)
+-    io.trigger(i).addrHit := Mux(hitLoadOut.valid, hitLoadAddrTriggerHitVec(i), lqLoadAddrTriggerHitVec(i))
+-    io.trigger(i).lastDataHit := TriggerCmp(lastValidData, tdata2, matchType, tEnable)
+-  }}
++  (0 until 3).foreach { i =>
++    io.trigger(i).addrHit := Mux(directLoadWbValid, directLoadWbSel.addrHit(i), lqLoadAddrTriggerHitVec(i))
++    io.trigger(i).lastDataHit := TriggerCmp(lastValidData, io.trigger(i).tdata2, io.trigger(i).matchType, io.trigger(i).tEnable)
++  }
+   io.lsq.trigger.hitLoadAddrTriggerHitVec := hitLoadAddrTriggerHitVec
+ 
+   val perfEvents = Seq(

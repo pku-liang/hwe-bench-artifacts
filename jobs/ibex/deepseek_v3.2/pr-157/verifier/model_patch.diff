@@ -1,0 +1,144 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..80001ea
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,32 @@
++# Ibex Debug Request Handling Bug Fix
++
++## Bug Description
++When Ibex handles an external debug halt request (`debug_req_i`), it should enter debug mode by jumping to the configured debug halt address (`DmHaltAddr`) and saving the interrupted program counter in the debug PC CSR (`dpc`). In the controller's debug-entry path, if `debug_req_i` is asserted for only one cycle and then deasserted while debug entry is still in progress, the core can still enter debug mode and fetch from `DmHaltAddr`, but `dpc` can remain at 0 instead of capturing the interrupted PC. The bug affects transient `debug_req_i` deassertion during debug entry.
++
++## Root Cause
++The controller uses the current value of `debug_req_i` (via `enter_debug_mode = debug_req_i & ~debug_mode_q`) to decide whether to update `dpc` and set the debug cause in the `DBG_TAKEN_ID` state. If `debug_req_i` deasserts after the decision to enter debug mode but before the `DBG_TAKEN_ID` state is reached, `enter_debug_mode` becomes false, causing the `dpc` save to be skipped. However, the state machine still transitions into debug mode because the transition was triggered by the earlier assertion.
++
++## Fix
++Introduce a captured debug request flag (`debug_req_captured_q`) that latches when a debug request is accepted and the FSM commits to entering debug mode (i.e., when `enter_debug_mode` is true and the FSM is in `FIRST_FETCH` or `DECODE` with no stall or special request). This flag is used in place of `enter_debug_mode` (and `debug_req_i`) in the `DBG_TAKEN_ID` and `DBG_TAKEN_IF` states to control `dpc` updates and debug cause generation. The flag is cleared when debug mode is entered (`debug_mode_d = 1'b1`).
++
++### Changes Made to `ibex_controller.sv`
++1. Added `debug_req_captured_q` and `debug_req_captured_d` registers.
++2. Default assignment `debug_req_captured_d = debug_req_captured_q`.
++3. Set `debug_req_captured_d = 1'b1` when entering debug mode from `FIRST_FETCH` or `DECODE` (provided no stall/special request).
++4. In `DBG_TAKEN_IF` state:
++   - Use `debug_req_captured_q` instead of `debug_req_i` for cause selection.
++   - Clear `debug_req_captured_d` when setting `debug_mode_d`.
++5. In `DBG_TAKEN_ID` state:
++   - Replace `enter_debug_mode` condition with `debug_req_captured_q`.
++   - Use `debug_req_captured_q` for cause selection.
++   - Clear `debug_req_captured_d` when setting `debug_mode_d`.
++6. Updated the register update block to include `debug_req_captured_q`.
++
++## Verification Considerations
++- The fix ensures that a transient debug request that triggers debug entry will always save the interrupted PC and report the correct cause (`DBG_CAUSE_HALTREQ`).
++- The fix does not affect debug entry due to single‑step, EBREAK, or EBREAK with forced entry.
++- The captured flag is only set when the FSM actually commits to entering debug mode; spurious debug requests that are blocked by stalls or special requests do not set the flag.
++
++## Future Work
++- Consider adding assertions to verify that `dpc` is updated on every debug entry caused by an external halt request.
++- Review other debug‑related signals for similar transient issues.
+\ No newline at end of file
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index 573189c..7f61241 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -120,6 +120,7 @@ module ibex_controller (
+   ctrl_fsm_e ctrl_fsm_cs, ctrl_fsm_ns;
+ 
+   logic debug_mode_q, debug_mode_d;
++  logic debug_req_captured_q, debug_req_captured_d;
+   logic load_err_q, load_err_d;
+   logic store_err_q, store_err_d;
+ 
+@@ -209,6 +210,7 @@ module ibex_controller (
+     debug_csr_save_o      = 1'b0;
+     debug_cause_o         = DBG_CAUSE_EBREAK;
+     debug_mode_d          = debug_mode_q;
++    debug_req_captured_d  = debug_req_captured_q;
+ 
+     perf_tbranch_o        = 1'b0;
+     perf_jump_o           = 1'b0;
+@@ -277,6 +279,7 @@ module ibex_controller (
+           ctrl_fsm_ns = DBG_TAKEN_IF;
+           halt_if     = 1'b1;
+           halt_id     = 1'b1;
++          debug_req_captured_d = 1'b1;
+         end
+       end
+ 
+@@ -328,6 +331,7 @@ module ibex_controller (
+             ctrl_fsm_ns = DBG_TAKEN_ID;
+             halt_if     = 1'b1;
+             halt_id     = 1'b1;
++            debug_req_captured_d = 1'b1;
+ 
+           end else if (handle_irq) begin
+             // handle interrupt (not in debug mode)
+@@ -368,7 +372,7 @@ module ibex_controller (
+         csr_save_cause_o = 1'b1;
+         if (debug_single_step_i) begin
+           debug_cause_o = DBG_CAUSE_STEP;
+-        end else if (debug_req_i) begin
++        end else if (debug_req_captured_q) begin
+           debug_cause_o = DBG_CAUSE_HALTREQ;
+         end else if (ebrk_insn_i) begin
+           debug_cause_o = DBG_CAUSE_EBREAK;
+@@ -376,6 +380,7 @@ module ibex_controller (
+ 
+         // enter debug mode
+         debug_mode_d = 1'b1;
++        debug_req_captured_d = 1'b0;
+ 
+         ctrl_fsm_ns  = DECODE;
+       end
+@@ -395,7 +400,7 @@ module ibex_controller (
+ 
+         // update dcsr and dpc
+         if ((ebrk_insn_i && debug_ebreakm_i && !debug_mode_q) || // ebreak with forced entry
+-            (enter_debug_mode)) begin // halt request
++            (debug_req_captured_q)) begin // halt request
+ 
+           // dpc (set to the address of the EBREAK, i.e. set to PC in ID stage)
+           csr_save_cause_o = 1'b1;
+@@ -403,7 +408,7 @@ module ibex_controller (
+ 
+           // dcsr
+           debug_csr_save_o = 1'b1;
+-          if (debug_req_i) begin
++          if (debug_req_captured_q) begin
+             debug_cause_o = DBG_CAUSE_HALTREQ;
+           end else if (ebrk_insn_i) begin
+             debug_cause_o = DBG_CAUSE_EBREAK;
+@@ -412,6 +417,7 @@ module ibex_controller (
+ 
+         // enter debug mode
+         debug_mode_d = 1'b1;
++        debug_req_captured_d = 1'b0;
+ 
+         ctrl_fsm_ns  = DECODE;
+       end
+@@ -537,15 +543,17 @@ module ibex_controller (
+   // update registers
+   always_ff @(posedge clk_i or negedge rst_ni) begin : update_regs
+     if (!rst_ni) begin
+-      ctrl_fsm_cs  <= RESET;
+-      debug_mode_q <= 1'b0;
+-      load_err_q   <= 1'b0;
+-      store_err_q  <= 1'b0;
++      ctrl_fsm_cs       <= RESET;
++      debug_mode_q      <= 1'b0;
++      debug_req_captured_q <= 1'b0;
++      load_err_q        <= 1'b0;
++      store_err_q       <= 1'b0;
+     end else begin
+-      ctrl_fsm_cs  <= ctrl_fsm_ns;
+-      debug_mode_q <= debug_mode_d;
+-      load_err_q   <= load_err_d;
+-      store_err_q  <= store_err_d;
++      ctrl_fsm_cs       <= ctrl_fsm_ns;
++      debug_mode_q      <= debug_mode_d;
++      debug_req_captured_q <= debug_req_captured_d;
++      load_err_q        <= load_err_d;
++      store_err_q       <= store_err_d;
+     end
+   end
+ 

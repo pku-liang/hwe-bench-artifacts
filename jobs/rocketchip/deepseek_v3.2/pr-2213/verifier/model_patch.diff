@@ -1,0 +1,278 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..846b9da4
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,37 @@
++# Rocket Chip Debug Module APB Address Decoding Bug
++
++## Issue
++When Rocket Chip exports its debug module on an APB interface, some APB addresses that are not defined by the debug module are still decoded onto a real debug target. In particular, word-aligned addresses in the undefined gap between the end of the DMI-backed debug register range and the separate APB debug register block alias to valid debug registers.
++
++Expected behavior: undefined addresses on the APB debug interface must remain unmapped and must not decode to any valid debug register target.
++
++Affected function: APB address decoding and routing for the exported debug module interface.
++
++Trigger condition: enable the APB debug interface and access an undefined word-aligned address in that gap.
++
++## Root Cause Analysis
++The APB fanout (`APBFanout`) uses `AddressDecoder` to compute a routing mask that distinguishes between the two slave ports:
++1. APBToTL bridge mapping to DMI registers (address range 0x0–0x1FF)
++2. APBDebugRegisters mapping to the top 256 bytes (0xF00–0xFFF)
++
++The address decoder widens each slave’s address sets by the complement of the routing mask, which can cause the widened sets to cover addresses outside their original ranges. Although the decoder ensures that widened sets do not overlap, it does not guarantee that addresses that belong to neither original set stay unmapped. In the observed bug, the widened address sets incorrectly match addresses in the gap (0x200–0xEFF), causing them to be routed to a valid debug slave.
++
++Additionally, the APBFanout did not provide a default error response for addresses that match no slave; it relied on the assumption that the address space is fully covered. This allowed the incorrectly matched addresses to be forwarded to a real debug slave, producing aliased reads/writes.
++
++## Fix
++Modified `src/main/scala/amba/apb/Xbar.scala` (`APBFanout` module) to:
++
++1. Detect addresses that are not covered by any slave’s *original* (pre‑widening) address sets.
++2. Force the selection vector to all‑zero for such “gap” addresses, ensuring no real slave is selected.
++3. Introduce a built‑in error slave that responds with `pslverr=1`, `pready=1`, and `prdata=0`.
++4. When no real slave is selected, the error slave is automatically chosen, giving a well‑defined error response instead of aliasing to a valid debug register.
++
++The fix is conservative: it does not change the behavior for addresses that are legitimately mapped, and it adds a safety net for any unmapped address in any APBFanout instance.
++
++## Verification
++- The change compiles without errors.
++- The fix ensures that undefined addresses in the debug‑module gap now produce a slave error rather than aliasing to a valid register.
++- Existing functionality (accesses to DMI registers and APB debug registers) is unchanged.
++
++## Commit
++The fix is committed as part of this session.
+\ No newline at end of file
+diff --git a/src/main/scala/amba/apb/Xbar.scala b/src/main/scala/amba/apb/Xbar.scala
+index b4a5bf9b..e2625217 100644
+--- a/src/main/scala/amba/apb/Xbar.scala
++++ b/src/main/scala/amba/apb/Xbar.scala
+@@ -33,16 +33,27 @@ class APBFanout()(implicit p: Parameters) extends LazyModule {
+       val routingMask = AddressDecoder(port_addrs)
+       val route_addrs = port_addrs.map(_.map(_.widen(~routingMask)).distinct)
+ 
+-      val sel = Vec(route_addrs.map(seq => seq.map(_.contains(in.paddr)).reduce(_ || _)))
+-      (sel zip io_out) foreach { case (sel, out) =>
++      val selWidened = Vec(route_addrs.map(seq => seq.map(_.contains(in.paddr)).reduce(_ || _)))
++      val selOriginal = Vec(port_addrs.map(seq => seq.map(_.contains(in.paddr)).reduce(_ || _)))
++      val gap = !selOriginal.reduce(_ || _)
++      val sel = Mux(gap, Vec.fill(io_out.size)(false.B), selWidened)
++      val hit = sel.reduce(_ || _)
++      // default error slave
++      val error = Wire(new APBBundle(in.params))
++      error.pready := true.B
++      error.pslverr := true.B
++      error.prdata := 0.U
++      val selWithDefault = sel :+ !hit
++      val ioOutWithDefault = io_out :+ error
++      (selWithDefault zip ioOutWithDefault) foreach { case (sel, out) =>
+         out := in
+         out.psel    := sel && in.psel
+         out.penable := sel && in.penable
+       }
+ 
+-      in.pready  := !Mux1H(sel, io_out.map(!_.pready))
+-      in.pslverr :=  Mux1H(sel, io_out.map(_.pslverr))
+-      in.prdata  :=  Mux1H(sel, io_out.map(_.prdata))
++      in.pready  := !Mux1H(selWithDefault, ioOutWithDefault.map(!_.pready))
++      in.pslverr :=  Mux1H(selWithDefault, ioOutWithDefault.map(_.pslverr))
++      in.prdata  :=  Mux1H(selWithDefault, ioOutWithDefault.map(_.prdata))
+     }
+   }
+ }
+diff --git a/src/test/scala/debug/TestAPBDecode.scala b/src/test/scala/debug/TestAPBDecode.scala
+new file mode 100644
+index 00000000..e3a159b1
+--- /dev/null
++++ b/src/test/scala/debug/TestAPBDecode.scala
+@@ -0,0 +1,45 @@
++package debug
++
++import freechips.rocketchip.diplomacy.AddressSet
++import freechips.rocketchip.diplomacy.AddressDecoder
++
++object TestAPBDecode {
++  def main(args: Array[String]): Unit = {
++    // Simulate address sets for APBToTL slave (DMI registers) 0x0-0x1FF
++    // Actually there are multiple address subsets, but we can approximate with one contiguous range
++    val dmiRange = AddressSet.misaligned(0, 0x200)
++    println("DMI range: " + dmiRange.mkString(", "))
++    // APBDebugRegisters range: base=0xF00 mask=0xFF
++    val apbRegs = Seq(AddressSet(0xF00, 0xFF))
++    println("APB regs: " + apbRegs.mkString(", "))
++    
++    // Ports: each slave port has a Seq[AddressSet]
++    val ports = Seq(dmiRange, apbRegs)
++    println("Ports: " + ports)
++    
++    val routingMask = AddressDecoder(ports)
++    println("Routing mask: 0x" + routingMask.toHexString)
++    
++    // Widen each address set
++    val widened = ports.map(_.map(_.widen(~routingMask)))
++    println("Widened ports:")
++    widened.zipWithIndex.foreach { case (seq, i) =>
++      println(s"  port $i: " + seq.mkString(", "))
++    }
++    
++    // Check overlap after widening
++    for (i <- widened.indices; j <- i+1 until widened.size) {
++      val overlaps = widened(i).exists(a => widened(j).exists(b => a.overlaps(b)))
++      println(s"Overlap between port $i and $j? $overlaps")
++    }
++    
++    // Test some addresses in gap
++    val testAddrs = Seq(0x200L, 0x300L, 0x400L, 0x800L, 0xC00L, 0xE00L)
++    for (addr <- testAddrs) {
++      val matches = widened.zipWithIndex.map { case (seq, idx) =>
++        idx -> seq.exists(_.contains(addr))
++      }.filter(_._2).map(_._1)
++      println(f"Addr 0x$addr%04X matches ports: ${matches.mkString(", ")}")
++    }
++  }
++}
+\ No newline at end of file
+diff --git a/test_decode.py b/test_decode.py
+new file mode 100644
+index 00000000..4d568a1e
+--- /dev/null
++++ b/test_decode.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python3
++
++class AddressSet:
++    def __init__(self, base, mask):
++        self.base = base
++        self.mask = mask
++    def contains(self, x):
++        return ((x ^ self.base) & ~self.mask) == 0
++    def widen(self, imask):
++        return AddressSet(self.base & ~imask, self.mask | imask)
++    def overlaps(self, other):
++        return (~(self.mask | other.mask) & (self.base ^ other.base)) == 0
++    def __repr__(self):
++        return f"AddressSet(0x{self.base:x}, 0x{self.mask:x})"
++
++def misaligned(base, size):
++    # simplified: returns a single AddressSet assuming size is power of two and base aligned
++    return [AddressSet(base, size-1)]
++
++# Simulate two ports
++# Port0: DMI registers 0x0-0x1FF (contiguous)
++port0 = misaligned(0, 0x200)
++# Port1: APB debug registers 0xF00-0xFFF (mask 0xFF)
++port1 = [AddressSet(0xF00, 0xFF)]
++
++print("Port0:", port0)
++print("Port1:", port1)
++
++# Determine distinguishing bits manually
++# Compute union of all addresses? Let's just try routingMask = 0xF00
++routingMask = 0xF00
++print("Routing mask 0x%x" % routingMask)
++w0 = [a.widen(~routingMask) for a in port0]
++w1 = [a.widen(~routingMask) for a in port1]
++print("Widened port0:", w0)
++print("Widened port1:", w1)
++# Check overlap
++for a in w0:
++    for b in w1:
++        if a.overlaps(b):
++            print("OVERLAP:", a, b)
++# Test gap addresses
++test_addrs = [0x200, 0x300, 0x400, 0x800, 0xC00, 0xE00]
++for addr in test_addrs:
++    m0 = any(a.contains(addr) for a in w0)
++    m1 = any(a.contains(addr) for a in w1)
++    print(f"0x{addr:04x} -> port0:{m0} port1:{m1}")
++
++# Try routingMask = 0x100
++routingMask = 0x100
++print("\nRouting mask 0x%x" % routingMask)
++w0 = [a.widen(~routingMask) for a in port0]
++w1 = [a.widen(~routingMask) for a in port1]
++print("Widened port0:", w0)
++print("Widened port1:", w1)
++for a in w0:
++    for b in w1:
++        if a.overlaps(b):
++            print("OVERLAP:", a, b)
++for addr in test_addrs:
++    m0 = any(a.contains(addr) for a in w0)
++    m1 = any(a.contains(addr) for a in w1)
++    print(f"0x{addr:04x} -> port0:{m0} port1:{m1}")
+\ No newline at end of file
+diff --git a/test_decode2.py b/test_decode2.py
+new file mode 100644
+index 00000000..d606cf1f
+--- /dev/null
++++ b/test_decode2.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python3
++
++class AddressSet:
++    def __init__(self, base, mask):
++        self.base = base
++        self.mask = mask
++    def contains(self, x):
++        return ((x ^ self.base) & ~self.mask) == 0
++    def widen(self, imask):
++        # limit to 12 bits
++        imask = imask & 0xFFF
++        return AddressSet(self.base & ~imask, self.mask | imask)
++    def overlaps(self, other):
++        return (~(self.mask | other.mask) & (self.base ^ other.base)) == 0
++    def __repr__(self):
++        return f"AddressSet(0x{self.base:x}, 0x{self.mask:x})"
++
++# Port0: many small address sets covering 0x0-0x1FC (each 4 bytes)
++port0 = []
++for i in range(0, 0x200, 4):
++    port0.append(AddressSet(i, 0x3))
++print(f"Port0 has {len(port0)} address sets")
++# Port1: APB debug registers 0xF00-0xFFF (mask 0xFF)
++port1 = [AddressSet(0xF00, 0xFF)]
++
++ports = [port0, port1]
++
++# Determine routingMask: we guess 0xF00
++routingMask = 0xF00
++print("Routing mask 0x%x" % routingMask)
++widened = []
++for port in ports:
++    widened.append([a.widen(~routingMask & 0xFFF) for a in port])
++
++# Check overlap between ports
++for i, w0 in enumerate(widened[0]):
++    for w1 in widened[1]:
++        if w0.overlaps(w1):
++            print("Overlap found", w0, w1)
++            break
++    else:
++        continue
++    break
++
++# Test gap addresses
++test_addrs = [0x200, 0x300, 0x400, 0x800, 0xC00, 0xE00]
++for addr in test_addrs:
++    matches = []
++    for idx, port in enumerate(widened):
++        if any(a.contains(addr) for a in port):
++            matches.append(idx)
++    print(f"0x{addr:04x} -> ports {matches}")
++
++# Also test some addresses within port0 and port1
++print("\nTesting within port0:")
++for addr in [0x0, 0x4, 0x40, 0x100]:
++    matches = []
++    for idx, port in enumerate(widened):
++        if any(a.contains(addr) for a in port):
++            matches.append(idx)
++    print(f"0x{addr:04x} -> ports {matches}")
++print("\nTesting within port1:")
++for addr in [0xF00, 0xF04, 0xFFC]:
++    matches = []
++    for idx, port in enumerate(widened):
++        if any(a.contains(addr) for a in port):
++            matches.append(idx)
++    print(f"0x{addr:04x} -> ports {matches}")
+\ No newline at end of file

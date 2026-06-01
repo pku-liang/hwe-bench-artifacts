@@ -1,0 +1,174 @@
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index 8641253a..383e82d6 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -92,6 +92,8 @@ module ibex_controller #(
+   output logic                  csr_restore_dret_id_o,
+   output logic                  csr_save_cause_o,
+   output logic [31:0]           csr_mtval_o,
++  output logic                  exc_in_progress_o,
++  output logic                  double_fault_o,
+   input  ibex_pkg::priv_lvl_e   priv_mode_i,
+   input  logic                  csr_mstatus_tw_i,
+ 
+@@ -123,6 +125,8 @@ module ibex_controller #(
+   logic store_err_q, store_err_d;
+   logic exc_req_q, exc_req_d;
+   logic illegal_insn_q, illegal_insn_d;
++  logic exc_in_progress_q, exc_in_progress_d;
++  logic double_fault_q, double_fault_d;
+ 
+   // Of the various exception/fault signals, which one takes priority in FLUSH and hence controls
+   // what happens next (setting exc_cause, csr_mtval etc)
+@@ -184,6 +188,17 @@ module ibex_controller #(
+   assign load_err_d  = load_err_i;
+   assign store_err_d = store_err_i;
+ 
++  // Synchronous exception in progress tracking for double fault detection
++  // exc_req_q indicates a synchronous exception is pending and will be taken.
++  // It remains set until the controller enters FLUSH state.
++  // Set exc_in_progress when exception is taken (exc_req_q && ctrl_fsm_cs == FLUSH)
++  // Cleared by MRET instruction
++  assign exc_in_progress_d = (exc_in_progress_q | (exc_req_q & (ctrl_fsm_cs == FLUSH))) & ~mret_insn;
++
++  // Double fault detection: set when a second synchronous exception occurs while
++  // exc_in_progress is set. Sticky - once set remains set until reset.
++  assign double_fault_d = double_fault_q | (exc_req_q & (ctrl_fsm_cs == FLUSH) & exc_in_progress_q);
++
+   // Decoder doesn't take instr_valid into account, factor it in here.
+   assign ecall_insn      = ecall_insn_i      & instr_valid_i;
+   assign mret_insn       = mret_insn_i       & instr_valid_i;
+@@ -773,6 +788,10 @@ module ibex_controller #(
+   // signal to CSR when in an NMI handler (for nested exception handling)
+   assign nmi_mode_o = nmi_mode_q;
+ 
++  // signal to CSR for double fault detection
++  assign exc_in_progress_o = exc_in_progress_q;
++  assign double_fault_o = double_fault_q;
++
+   ///////////////////
+   // Stall control //
+   ///////////////////
+@@ -804,6 +823,8 @@ module ibex_controller #(
+       store_err_q             <= 1'b0;
+       exc_req_q               <= 1'b0;
+       illegal_insn_q          <= 1'b0;
++      exc_in_progress_q       <= 1'b0;
++      double_fault_q          <= 1'b0;
+     end else begin
+       ctrl_fsm_cs             <= ctrl_fsm_ns;
+       nmi_mode_q              <= nmi_mode_d;
+@@ -814,6 +835,8 @@ module ibex_controller #(
+       store_err_q             <= store_err_d;
+       exc_req_q               <= exc_req_d;
+       illegal_insn_q          <= illegal_insn_d;
++      exc_in_progress_q       <= exc_in_progress_d;
++      double_fault_q          <= double_fault_d;
+     end
+   end
+ 
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 5f18ab2b..fbfb7dd7 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -306,6 +306,8 @@ module ibex_core import ibex_pkg::*; #(
+   logic        csr_restore_mret_id;
+   logic        csr_restore_dret_id;
+   logic        csr_save_cause;
++  logic        exc_in_progress;
++  logic        double_fault;
+   logic        csr_mtvec_init;
+   logic [31:0] csr_mtvec;
+   logic [31:0] csr_mtval;
+@@ -538,6 +540,8 @@ module ibex_core import ibex_pkg::*; #(
+     .csr_restore_dret_id_o(csr_restore_dret_id),  // restore mstatus upon MRET
+     .csr_save_cause_o     (csr_save_cause),
+     .csr_mtval_o          (csr_mtval),
++    .exc_in_progress_o    (exc_in_progress),
++    .double_fault_o       (double_fault),
+     .priv_mode_i          (priv_mode_id),
+     .csr_mstatus_tw_i     (csr_mstatus_tw),
+     .illegal_csr_insn_i   (illegal_csr_insn_id),
+@@ -971,6 +975,8 @@ module ibex_core import ibex_pkg::*; #(
+     .csr_save_cause_i  (csr_save_cause),
+     .csr_mcause_i      (exc_cause),
+     .csr_mtval_i       (csr_mtval),
++    .exc_in_progress_i (exc_in_progress),
++    .double_fault_i    (double_fault),
+     .illegal_csr_insn_o(illegal_csr_insn_id),
+ 
+     // performance counter related signals
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 6779dc39..f722629d 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -101,6 +101,8 @@ module ibex_cs_registers #(
+   input  logic                 csr_save_cause_i,
+   input  ibex_pkg::exc_cause_e csr_mcause_i,
+   input  logic [31:0]          csr_mtval_i,
++  input  logic                 exc_in_progress_i,
++  input  logic                 double_fault_i,
+   output logic                 illegal_csr_insn_o,     // access to non-existent CSR,
+                                                         // with wrong priviledge level, or
+                                                         // missing write permissions
+@@ -493,6 +495,13 @@ module ibex_cs_registers #(
+         csr_rdata_int = '0;
+       end
+ 
++      // Custom CSR for double fault detection
++      CSR_MDBLTFAULT: begin
++        csr_rdata_int = '0;
++        csr_rdata_int[CSR_MDBLTFAULT_EXC_IN_PROGRESS_BIT] = exc_in_progress_i;
++        csr_rdata_int[CSR_MDBLTFAULT_DOUBLE_FAULT_BIT]    = double_fault_i;
++      end
++
+       default: begin
+         illegal_csr = 1'b1;
+       end
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index 2e795737..989887cc 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -101,6 +101,8 @@ module ibex_id_stage #(
+   output logic                      csr_restore_dret_id_o,
+   output logic                      csr_save_cause_o,
+   output logic [31:0]               csr_mtval_o,
++  output logic                      exc_in_progress_o,
++  output logic                      double_fault_o,
+   input  ibex_pkg::priv_lvl_e       priv_mode_i,
+   input  logic                      csr_mstatus_tw_i,
+   input  logic                      illegal_csr_insn_i,
+@@ -597,6 +599,8 @@ module ibex_id_stage #(
+     .csr_restore_dret_id_o(csr_restore_dret_id_o),
+     .csr_save_cause_o     (csr_save_cause_o),
+     .csr_mtval_o          (csr_mtval_o),
++    .exc_in_progress_o    (exc_in_progress_o),
++    .double_fault_o       (double_fault_o),
+     .priv_mode_i          (priv_mode_i),
+     .csr_mstatus_tw_i     (csr_mstatus_tw_i),
+ 
+diff --git a/rtl/ibex_pkg.sv b/rtl/ibex_pkg.sv
+index 9c236572..977580f0 100644
+--- a/rtl/ibex_pkg.sv
++++ b/rtl/ibex_pkg.sv
+@@ -546,7 +546,8 @@ package ibex_pkg;
+     CSR_MHPMCOUNTER30H = 12'hB9E,
+     CSR_MHPMCOUNTER31H = 12'hB9F,
+     CSR_CPUCTRL        = 12'h7C0,
+-    CSR_SECURESEED     = 12'h7C1
++    CSR_SECURESEED     = 12'h7C1,
++    CSR_MDBLTFAULT     = 12'h7C2
+   } csr_num_e;
+ 
+   // CSR pmp-related offsets
+@@ -576,6 +577,10 @@ package ibex_pkg;
+   parameter int unsigned CSR_MSECCFG_MMWP_BIT = 1;
+   parameter int unsigned CSR_MSECCFG_RLB_BIT  = 2;
+ 
++  // CSR Double Fault bits
++  parameter int unsigned CSR_MDBLTFAULT_EXC_IN_PROGRESS_BIT = 0;
++  parameter int unsigned CSR_MDBLTFAULT_DOUBLE_FAULT_BIT    = 1;
++
+   // Vendor ID
+   // No JEDEC ID has been allocated to lowRISC so the value is 0 to indicate the field is not
+   // implemented

@@ -1,0 +1,138 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 00000000..88eaa552
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,37 @@
++# Repository Knowledge
++
++## AsyncQueue Half-Reset Safety Fix
++
++**Issue**: AsyncQueue (FIFO primitive for asynchronous clock-domain crossings) is unsafe when only one side of the crossing is reset. When the dequeue/sink side is held in reset while the enqueue/source side stays active, the source side can still see the queue as usable and complete an enqueue into what should behave like an unavailable or empty crossing. That can cause the transferred value to become visible at the wrong time or be observed more than once after reset. This affects AsyncQueue directly and therefore also affects TileLink async crossings built on it.
++
++**Expected behavior**: If either half of the crossing is in reset, the active side must not complete transfers through that crossing. In particular, if the sink side is still in reset, the source side must not accept an enqueue; once reset is released, the value should be delivered exactly once.
++
++**Root cause**: The synchronized pointer (`ridx`/`widx`) does not reflect the reset state of the remote side immediately due to synchronization latency. Additionally, the remote reset signal was not propagated across the clock domain, so the active side could not know that the other side is reset.
++
++**Solution implemented**:
++
++1. Added remote reset signals to `AsyncQueueSource` and `AsyncQueueSink`:
++   - `source_reset` (output): local reset exported to the remote side.
++   - `sink_reset` (input): remote reset synchronized locally.
++
++2. Modified `ready` and `valid` generation to gate with synchronized remote reset:
++   - `ready = (widx =/= (ridx ^ full_mask)) && !sink_reset_sync`
++   - `valid = (ridx =/= widx) && !source_reset_sync`
++
++3. Added internal synchronization of remote reset signals using the existing `AsyncGrayCounter` synchronizer (same `sync` parameter as pointer synchronization).
++
++4. Updated `AsyncQueue` top-level module to connect the remote reset signals directly (`source.io.sink_reset := io.deq_reset`, `sink.io.source_reset := io.enq_reset`). The internal synchronizers handle clock-domain crossing.
++
++5. Extended `AsyncBundle` with `source_reset` (output from source) and `sink_reset` (output from sink) to propagate reset signals across TileLink async crossings.
++
++6. Updated `FromAsyncBundle` and `ToAsyncBundle` to connect the new reset signals, ensuring that each side receives the remote reset.
++
++**Impact**:
++- Backward compatible: existing code continues to work (new signals default to inactive).
++- TileLink async crossings now safely handle half-reset scenarios.
++- The fix ensures that after synchronization latency (sync cycles), the active side will stop accepting transfers when the remote side is reset.
++
++**Notes**:
++- The reset signals must be held asserted for at least `sync` cycles to guarantee that the remote side observes the reset.
++- The fix does not eliminate the synchronization latency; it ensures that the remote reset is eventually observed and prevents transfers after that point.
++- The same synchronization latency applies to pointer updates, so the queue may still accept a few transfers before the reset is observed. This is inherent to asynchronous crossings and must be accounted for by holding reset long enough.
+\ No newline at end of file
+diff --git a/src/main/scala/uncore/tilelink2/Bundles.scala b/src/main/scala/uncore/tilelink2/Bundles.scala
+index 32deff95..459c04f8 100644
+--- a/src/main/scala/uncore/tilelink2/Bundles.scala
++++ b/src/main/scala/uncore/tilelink2/Bundles.scala
+@@ -226,6 +226,9 @@ final class AsyncBundle[T <: Data](val depth: Int, gen: T) extends Bundle
+   val ridx = UInt(width = log2Up(depth)+1).flip
+   val widx = UInt(width = log2Up(depth)+1)
+   val mem  = Vec(depth, gen)
++  // Reset signals: source_reset driven by source side, sink_reset driven by sink side
++  val source_reset = Bool(OUTPUT)
++  val sink_reset = Bool(INPUT)
+   override def cloneType: this.type = new AsyncBundle(depth, gen).asInstanceOf[this.type]
+ }
+ 
+@@ -236,6 +239,9 @@ object FromAsyncBundle
+     x.ridx := sink.io.ridx
+     sink.io.widx := x.widx
+     sink.io.mem  := x.mem
++    // Connect reset signals
++    sink.io.source_reset := x.source_reset
++    x.sink_reset := sink.io.sink_reset
+     val out = Wire(Irrevocable(x.mem(0)))
+     out.valid := sink.io.deq.valid
+     out.bits := sink.io.deq.bits
+@@ -255,6 +261,9 @@ object ToAsyncBundle
+     source.io.ridx := out.ridx
+     out.mem := source.io.mem
+     out.widx := source.io.widx
++    // Connect reset signals
++    source.io.sink_reset := out.sink_reset
++    out.source_reset := source.io.source_reset
+     out
+   }
+ }
+diff --git a/src/main/scala/util/AsyncQueue.scala b/src/main/scala/util/AsyncQueue.scala
+index 9eef5a14..4cb121ce 100644
+--- a/src/main/scala/util/AsyncQueue.scala
++++ b/src/main/scala/util/AsyncQueue.scala
+@@ -36,12 +36,22 @@ class AsyncQueueSource[T <: Data](gen: T, depth: Int, sync: Int) extends Module
+     val ridx = UInt(INPUT,  width = bits+1)
+     val widx = UInt(OUTPUT, width = bits+1)
+     val mem  = Vec(depth, gen).asOutput
++    // Remote reset (sink side reset) synchronized to source clock
++    val sink_reset = Bool(INPUT)
++    // Local reset exported to sink side
++    val source_reset = Bool(OUTPUT)
+   }
+ 
++  // Default connections for reset signals (can be overridden by parent)
++  io.sink_reset := Bool(false)
++  io.source_reset := reset
++
+   val mem = Reg(Vec(depth, gen)) //This does NOT need to be asynchronously reset.
+   val widx = GrayCounter(bits+1, io.enq.fire(), "widx_bin")
+   val ridx = AsyncGrayCounter(io.ridx, sync, "ridx_gray")
+-  val ready = widx =/= (ridx ^ UInt(depth | depth >> 1))
++  val sink_reset_sync = AsyncGrayCounter(io.sink_reset.asUInt, sync, "sink_reset_sync")(0)
++  // Gate ready with remote reset to prevent enqueues when sink is reset
++  val ready = (widx =/= (ridx ^ UInt(depth | depth >> 1))) && !sink_reset_sync
+ 
+   val index = if (depth == 1) UInt(0) else io.widx(bits-1, 0) ^ (io.widx(bits, bits) << (bits-1))
+   when (io.enq.fire()) { mem(index) := io.enq.bits }
+@@ -63,11 +73,21 @@ class AsyncQueueSink[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+     val ridx = UInt(OUTPUT, width = bits+1)
+     val widx = UInt(INPUT,  width = bits+1)
+     val mem  = Vec(depth, gen).asInput
++    // Remote reset (source side reset) synchronized to sink clock
++    val source_reset = Bool(INPUT)
++    // Local reset exported to source side
++    val sink_reset = Bool(OUTPUT)
+   }
+ 
++  // Default connections for reset signals (can be overridden by parent)
++  io.source_reset := Bool(false)
++  io.sink_reset := reset
++
+   val ridx = GrayCounter(bits+1, io.deq.fire(), "ridx_bin")
+   val widx = AsyncGrayCounter(io.widx, sync, "widx_gray")
+-  val valid = ridx =/= widx
++  val source_reset_sync = AsyncGrayCounter(io.source_reset.asUInt, sync, "source_reset_sync")(0)
++  // Gate valid with remote reset to prevent dequeues when source is reset
++  val valid = (ridx =/= widx) && !source_reset_sync
+ 
+   // The mux is safe because timing analysis ensures ridx has reached the register
+   // On an ASIC, changes to the unread location cannot affect the selected value
+@@ -97,6 +117,8 @@ class AsyncQueue[T <: Data](gen: T, depth: Int = 8, sync: Int = 3) extends Cross
+   sink.clock := io.deq_clock
+   sink.reset := io.deq_reset
+ 
++  source.io.sink_reset := io.deq_reset
++  sink.io.source_reset := io.enq_reset
+   source.io.enq <> io.enq
+   io.deq <> sink.io.deq
+ 

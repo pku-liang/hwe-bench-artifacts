@@ -1,0 +1,87 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..de952d0bb
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,39 @@
++# XiangShan Repository Knowledge
++
++## DCache Uncache Path Bug Fix
++
++### Bug Description
++In the DCache uncache path, the buffer that tracks outstanding uncached requests can incorrectly accept a new uncached store even when it targets the same buffered word/address as an earlier uncached store and the two stores are not mergeable. When the first uncached store is still outstanding, a later store with a conflicting byte mask can still be reported as ready and accepted instead of being blocked.
++
++Expected behavior: the later non-mergeable store must be backpressured, must not be reported as accepted, and must not enter the uncache buffer until the conflict is gone.
++
++### Root Cause
++The admission logic in `Uncache.scala` only considered mergeability (`canMergePrimary`) and free slots (`e0_canAlloc`). When there is an existing valid entry with the same block address but non-mergeable masks (i.e., `canMergePrimary` false), the request could still be accepted if there is a free slot (`e0_canAlloc` true). This violates the requirement that non-mergeable stores to the same address must be serialized.
++
++### Fix
++Added conflict detection logic to reject new requests when there exists any valid entry with the same block address and non-mergeable masks.
++
++Changes in `Uncache.scala`:
++1. Added vectors `e0_sameAddrVec`, `e0_mergeableVec`, `e0_conflictVec` to track per-entry address matches and mergeability.
++2. Computed `e0_hasSameAddr` and `e0_hasMergeable` aggregate signals.
++3. Defined conflict as `e0_hasSameAddr && !e0_hasMergeable` (same block address exists but no mergeable entry).
++4. Modified `e0_reject` to include `e0_hasConflict` as an additional rejection condition.
++
++### Impact
++- Non-mergeable stores to an address already occupied by an outstanding store will now be correctly backpressured.
++- Mergeable stores (masks can be combined into a contiguous aligned region) continue to be merged or allocated with `waitSame` as before.
++- No functional change for requests to different addresses or when the buffer is empty.
++
++### Testing Considerations
++- Need to verify that the fix does not introduce deadlocks or performance regressions.
++- Test scenarios:
++  1. Two stores to same address with non-overlapping but non-contiguous byte masks.
++  2. Store followed by load to same address.
++  3. Multiple stores with mergeable masks (should still merge or waitSame).
++  4. Buffer full scenarios.
++
++### Code Location
++`src/main/scala/xiangshan/cache/dcache/Uncache.scala`, lines 338-382.
++
++### Date Fixed
++2026-04-08
+\ No newline at end of file
+diff --git a/src/main/scala/xiangshan/cache/dcache/Uncache.scala b/src/main/scala/xiangshan/cache/dcache/Uncache.scala
+index e27534062..a1de13afa 100644
+--- a/src/main/scala/xiangshan/cache/dcache/Uncache.scala
++++ b/src/main/scala/xiangshan/cache/dcache/Uncache.scala
+@@ -342,6 +342,9 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+ 
+   val e0_mergeVec = Wire(Vec(UncacheBufferSize, Bool()))
+   val e0_allocWaitSameVec = Wire(Vec(UncacheBufferSize, Bool()))
++  val e0_sameAddrVec = Wire(Vec(UncacheBufferSize, Bool()))
++  val e0_mergeableVec = Wire(Vec(UncacheBufferSize, Bool()))
++  val e0_conflictVec = Wire(Vec(UncacheBufferSize, Bool()))
+   sizeForeach(i => {
+     val valid = e0_req_valid && states(i).isValid()
+     val isAddrMatch = addrMatch(e0_req, entries(i))
+@@ -349,6 +352,9 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+     val canMerge2 = canMergeSecondary(i.U)
+     e0_mergeVec(i) := valid && isAddrMatch && canMerge1 && canMerge2
+     e0_allocWaitSameVec(i) := valid && isAddrMatch && canMerge1 && !canMerge2
++    e0_sameAddrVec(i) := valid && isAddrMatch
++    e0_mergeableVec(i) := valid && isAddrMatch && canMerge1
++    e0_conflictVec(i) := valid && isAddrMatch && !canMerge1
+   })
+   assert(PopCount(e0_mergeVec) <= 1.U, "Uncache buffer should not merge multiple entries")
+ 
+@@ -356,8 +362,15 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+   val (e0_mergeIdx, e0_canMerge) = PriorityEncoderWithFlag(e0_mergeVec)
+   val (e0_allocIdx, e0_canAlloc) = PriorityEncoderWithFlag(e0_invalidVec)
+   val e0_allocWaitSame = e0_allocWaitSameVec.reduce(_ || _)
++  val e0_hasSameAddr = e0_sameAddrVec.reduce(_ || _)
++  val e0_hasMergeable = e0_mergeableVec.reduce(_ || _)
++  // Conflict detection: there is at least one valid entry with same block address
++  // but no entry with mergeable masks (i.e., masks are non-mergeable).
++  // In this case we must reject the new request to avoid having multiple
++  // outstanding stores to the same address with non-mergeable masks.
++  val e0_hasConflict = e0_hasSameAddr && !e0_hasMergeable
+   val e0_sid = Mux(e0_canMerge, e0_mergeIdx, e0_allocIdx)
+-  val e0_reject = do_uarch_drain || (!e0_canMerge && !e0_canAlloc)
++  val e0_reject = do_uarch_drain || (!e0_canMerge && !e0_canAlloc) || e0_hasConflict
+ 
+   // e0_fire is used to guarantee that it will not be rejected
+   when(e0_canMerge && e0_fire){

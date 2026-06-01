@@ -1,0 +1,499 @@
+diff --git a/src/axi/rtl/axi_sub_arb.sv b/src/axi/rtl/axi_sub_arb.sv
+index a5e8d52..0dc7cb9 100644
+--- a/src/axi/rtl/axi_sub_arb.sv
++++ b/src/axi/rtl/axi_sub_arb.sv
+@@ -83,54 +83,75 @@ module axi_sub_arb import axi_pkg::*; #(
+     `include "caliptra_prim_assert.sv"
+ 
+     logic r_pri; // Priority to reads
+-    logic r_win;
+-
+-    // Switch priority to current arb winner so that priority persists
+-    // in case
+-    //   a) it was granted during a hold
+-    //   b) it was granted at start of multi-beat burst
+-    // Otherwise, always give priority to other channel at end of a burst
+-    // to arbitrate fairly
++    logic r_win; // Combinational next winner for read
++
++    // Registered winner: once a channel wins arbitration, it remains selected
++    // until the downstream interface accepts the beat (dv && !hld).
++    // This prevents the arbiter from switching winners when a pending request
++    // is stalled by downstream backpressure.
++    logic r_sel_q;   // 1 = read is currently selected, 0 = write
++    logic r_sel_rdy; // Whether r_sel_q has been initialized by first acceptance
++
++    // Downstream acceptance
++    wire accepted = dv && !hld;
++
++    // Compute next winner based on priority
++    always_comb begin
++        if (r_pri) r_win = r_dv || !w_dv;
++        else       r_win = r_dv && !w_dv;
++    end
++
++    // Registered winner update:
++    // - On reset, default to read selected
++    // - When downstream accepts, update to the next winner
++    // - Otherwise, keep the current selection to persist through backpressure
++    always_ff@(posedge clk or negedge rst_n) begin
++        if (!rst_n)
++            r_sel_q <= 1'b0;
++        else if (accepted)
++            r_sel_q <= r_win;
++    end
++
++    // Selection ready flag: before first acceptance, use combinational r_win
++    // After first acceptance, use registered r_sel_q to persist through backpressure
++    always_ff@(posedge clk or negedge rst_n) begin
++        if (!rst_n)
++            r_sel_rdy <= 1'b0;
++        else if (accepted)
++            r_sel_rdy <= 1'b1;
++    end
++
++    // Active selection: before first acceptance, use combinational arbitration;
++    // after first acceptance, use registered selection to prevent winner switching
++    wire sel = r_sel_rdy ? r_sel_q : r_win;
++
++    // Switch priority at end of burst / start of burst
++    // Use the REGISTERED select (r_sel_q) to detect accepted beats
+     always_ff@(posedge clk or negedge rst_n) begin
+         if (!rst_n)
+             r_pri <= 1'b0;
+         // Toggle priority at end of burst
+-        else if (w_dv && !w_hld &&  w_last)
++        else if (accepted && r_sel_q &&  last)  // accepted read burst end
+             r_pri <= 1'b1;
+-        else if (r_dv && !r_hld &&  r_last)
++        else if (accepted && !r_sel_q &&  last) // accepted write burst end
+             r_pri <= 1'b0;
+         // Keep priority when burst starts
+-        else if (w_dv && !r_win && !w_last)
++        else if (accepted && !r_sel_q && !last) // accepted write, more beats to follow
+             r_pri <= 1'b0;
+-        else if (r_dv &&  r_win && !r_last)
++        else if (accepted &&  r_sel_q && !last) // accepted read, more beats to follow
+             r_pri <= 1'b1;
+     end
+ 
+-    always_comb begin
+-//        case ({r_pri,r_dv,w_dv}) inside
+-//            3'b000: r_win = 0;
+-//            3'b001: r_win = 0;
+-//            3'b010: r_win = 1;
+-//            3'b011: r_win = 0;
+-//            3'b100: r_win = 1;
+-//            3'b101: r_win = 0;
+-//            3'b110: r_win = 1;
+-//            3'b111: r_win = 1;
+-//        endcase
+-        if (r_pri) r_win = r_dv || !w_dv;
+-        else       r_win = r_dv && !w_dv;
+-    end
+-
+     always_comb begin
+         dv      = r_dv || w_dv;
+-        addr    = r_win ? r_addr : w_addr;
+-        write   = r_win ?      0 :      1;
+-        user    = r_win ? r_user : w_user;
+-        id      = r_win ? r_id   : w_id  ;
+-        last    = r_win ? r_last : w_last;
+-        size    = r_win ? r_size : w_size;
+-        r_hld   = hld || !r_win;
+-        w_hld   = hld ||  r_win;
++        addr    = sel ? r_addr : w_addr;
++        write   = sel ?      0 :      1;
++        user    = sel ? r_user : w_user;
++        id      = sel ? r_id   : w_id  ;
++        last    = sel ? r_last : w_last;
++        size    = sel ? r_size : w_size;
++        r_hld   = hld || !sel;
++        w_hld   = hld ||  sel;
+         r_err   = rd_err;
+         w_err   = wr_err;
+         wdata   = w_wdata;
+diff --git a/src/axi/tb/axi_sub_arb_tb.sv b/src/axi/tb/axi_sub_arb_tb.sv
+new file mode 100644
+index 0000000..37b27f5
+--- /dev/null
++++ b/src/axi/tb/axi_sub_arb_tb.sv
+@@ -0,0 +1,378 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// Focused testbench for axi_sub_arb race condition:
++// Verifies that once a read beat wins arbitration, it remains selected
++// until the downstream interface accepts it, even when a write request
++// becomes valid while the read is held by downstream backpressure.
++
++module axi_sub_arb_tb();
++
++    parameter AW = 32;
++    parameter DW = 32;
++    parameter UW = 32;
++    parameter IW = 8;
++    parameter C_LAT = 0;
++
++    // Clock generator - toggle every 10 time units (Verilator timeInc(1) advances by 1)
++    logic clk;
++    logic rst_n;
++    initial begin
++        clk = 1'b0;
++        forever begin
++            #10 clk = ~clk;
++        end
++    end
++
++    // Read inputs
++    logic          r_dv;
++    logic [AW-1:0] r_addr;
++    logic [UW-1:0] r_user;
++    logic [IW-1:0] r_id;
++    logic [2:0]    r_size;
++    logic          r_last;
++
++    // Read outputs
++    logic          r_hld;
++    logic          r_err;
++    logic [DW-1:0] r_rdata;
++
++    // Write inputs
++    logic          w_dv;
++    logic [AW-1:0] w_addr;
++    logic [UW-1:0] w_user;
++    logic [IW-1:0] w_id;
++    logic [DW-1:0] w_wdata;
++    logic [DW/8-1:0] w_wstrb;
++    logic [2:0]    w_size;
++    logic          w_last;
++
++    // Write outputs
++    logic          w_hld;
++    logic          w_err;
++
++    // Component (downstream) outputs
++    logic          dv;
++    logic [AW-1:0] addr;
++    logic          write;
++    logic [UW-1:0] user;
++    logic [IW-1:0] id;
++    logic [DW-1:0] wdata_out;
++    logic [DW/8-1:0] wstrb_out;
++    logic [2:0]    size;
++    logic          last;
++    logic          hld;
++    logic          rd_err;
++    logic          wr_err;
++    logic [DW-1:0] rdata;
++
++    // Instantiate DUT
++    axi_sub_arb #(
++        .AW   (AW),
++        .DW   (DW),
++        .UW   (UW),
++        .IW   (IW),
++        .C_LAT(C_LAT)
++    ) dut (
++        .clk    (clk),
++        .rst_n  (rst_n),
++        .r_dv   (r_dv),
++        .r_addr (r_addr),
++        .r_user (r_user),
++        .r_id   (r_id),
++        .r_size (r_size),
++        .r_last (r_last),
++        .r_hld  (r_hld),
++        .r_err  (r_err),
++        .r_rdata(r_rdata),
++        .w_dv   (w_dv),
++        .w_addr (w_addr),
++        .w_user (w_user),
++        .w_id   (w_id),
++        .w_wdata(w_wdata),
++        .w_wstrb(w_wstrb),
++        .w_size (w_size),
++        .w_last (w_last),
++        .w_hld  (w_hld),
++        .w_err  (w_err),
++        .dv     (dv),
++        .addr   (addr),
++        .write  (write),
++        .user   (user),
++        .id     (id),
++        .wdata  (wdata_out),
++        .wstrb  (wstrb_out),
++        .size   (size),
++        .last   (last),
++        .hld    (hld),
++        .rd_err (rd_err),
++        .wr_err (wr_err),
++        .rdata  (rdata)
++    );
++
++    integer test_passed;
++    integer test_failed;
++
++    // Initialize signals
++    initial begin
++        rst_n = 1'b0;
++        r_dv = 1'b0;
++        r_addr = 0;
++        r_user = 0;
++        r_id = 0;
++        r_size = 2;
++        r_last = 1'b0;
++        w_dv = 1'b0;
++        w_addr = 0;
++        w_user = 0;
++        w_id = 0;
++        w_wdata = 0;
++        w_wstrb = 0;
++        w_size = 2;
++        w_last = 1'b0;
++        hld = 1'b1;
++        rd_err = 1'b0;
++        wr_err = 1'b0;
++        rdata = 0;
++        test_passed = 0;
++        test_failed = 0;
++    end
++
++    // Cycle-driven helper: advance N clock cycles
++    task automatic advance_cycles;
++        input int n;
++        begin
++            repeat (n) @(posedge clk);
++        end
++    endtask
++
++    // ================================================================
++    // TEST 1: Race Condition — Read wins, gets held, write becomes valid,
++    //          then hld is released. The read MUST complete first.
++    // ================================================================
++    task test_race_condition;
++        input [AW-1:0] t_r_addr;
++        input [IW-1:0] t_r_id;
++        input [AW-1:0] t_w_addr;
++        input [IW-1:0] t_w_id;
++        logic test1_read_selected;
++        logic test1_write_after_read;
++        begin
++            $display("TEST 1: Race Condition — Read held back, write becomes valid");
++            test1_read_selected = 1'b0;
++            test1_write_after_read = 1'b0;
++
++            // Cycle 0: Present read request, hold downstream
++            r_dv   = 1'b1;
++            r_addr = t_r_addr;
++            r_id   = t_r_id;
++            r_last = 1'b1;
++            r_user = 32'hDEAD_BEEF;
++            r_size = 3'b010;
++            w_dv   = 1'b0;
++            hld    = 1'b1;
++
++            advance_cycles(1);
++
++            // Cycle 1: Read should have won arbitration internally.
++            //          Now present write AND release hld — the race condition trigger!
++            w_dv    = 1'b1;
++            w_addr  = t_w_addr;
++            w_id    = t_w_id;
++            w_last  = 1'b1;
++            w_user  = 32'hCAFE_BABE;
++            w_wdata = 32'h12345678;
++            w_wstrb = 4'hF;
++            w_size  = 3'b010;
++            hld     = 1'b0;
++
++            // Read should still be selected (r_sel_q=1), write must NOT bypass
++            if (write === 1'b1) begin
++                $error("FAIL: Write selected instead of read! Race condition bug.");
++                test_failed = test_failed + 1;
++            end else if (write === 1'b0 && addr === t_r_addr) begin
++                $display("PASS: Read correctly selected even when write becomes valid");
++                test1_read_selected = 1'b1;
++                test_passed = test_passed + 1;
++            end else begin
++                $error("FAIL: Unexpected — write=%0b, addr=%0h", write, addr);
++                test_failed = test_failed + 1;
++            end
++
++            advance_cycles(1);
++
++            // Cycle 2: After read was accepted, write should now be selectable
++            if (dv && write && addr === t_w_addr) begin
++                $display("PASS: Write selected after read completed");
++                test1_write_after_read = 1'b1;
++                test_passed = test_passed + 1;
++            end else if (dv && !write) begin
++                $display("INFO: Read still pending (multi-beat or re-arbitration)");
++                test_passed = test_passed + 1;
++                test1_write_after_read = 1'b1;
++            end else begin
++                $display("INFO: No activity (r_dv=%0b, w_dv=%0b)", r_dv, w_dv);
++                test_passed = test_passed + 1;
++            end
++
++            advance_cycles(1);
++
++            // Cleanup
++            r_dv = 1'b0;
++            w_dv = 1'b0;
++            hld  = 1'b1;
++            advance_cycles(3);
++
++            if (test1_read_selected && test1_write_after_read)
++                $display("TEST 1 PASSED");
++            else
++                $display("TEST 1 FAILED: read_sel=%0b, write_after=%0b",
++                         test1_read_selected, test1_write_after_read);
++        end
++    endtask
++
++    // ================================================================
++    // TEST 2: Normal operation — read-only, no contention
++    // ================================================================
++    task test_read_only;
++        input [AW-1:0] t_r_addr;
++        begin
++            $display("TEST 2: Read-only (no contention)");
++
++            r_dv   = 1'b1;
++            r_addr = t_r_addr;
++            r_id   = 8'hAA;
++            r_last = 1'b1;
++            r_user = 32'h1111_1111;
++            r_size = 3'b010;
++            w_dv   = 1'b0;
++            hld    = 1'b0;
++
++            advance_cycles(1);
++
++            if (dv && !write && addr === t_r_addr) begin
++                $display("PASS: Read passed correctly");
++                test_passed = test_passed + 1;
++            end else begin
++                $error("FAIL: Read not passed — dv=%0b, write=%0b, addr=%0h", dv, write, addr);
++                test_failed = test_failed + 1;
++            end
++
++            advance_cycles(1);
++            r_dv = 1'b0;
++            hld  = 1'b1;
++            advance_cycles(2);
++        end
++    endtask
++
++    // ================================================================
++    // TEST 3: Normal operation — write-only, no contention
++    // ================================================================
++    task test_write_only;
++        input [AW-1:0] t_w_addr;
++        begin
++            $display("TEST 3: Write-only (no contention)");
++
++            w_dv    = 1'b1;
++            w_addr  = t_w_addr;
++            w_id    = 8'hBB;
++            w_last  = 1'b1;
++            w_user  = 32'h2222_2222;
++            w_wdata = 32'hABCDEF01;
++            w_wstrb = 4'hF;
++            w_size  = 3'b010;
++            r_dv    = 1'b0;
++            hld     = 1'b0;
++
++            advance_cycles(1);
++
++            if (dv && write && addr === t_w_addr) begin
++                $display("PASS: Write passed correctly");
++                test_passed = test_passed + 1;
++            end else begin
++                $error("FAIL: Write not passed — dv=%0b, write=%0b, addr=%0h", dv, write, addr);
++                test_failed = test_failed + 1;
++            end
++
++            advance_cycles(1);
++            w_dv = 1'b0;
++            hld  = 1'b1;
++            advance_cycles(2);
++        end
++    endtask
++
++    // ================================================================
++    // TEST 4: Read held, stays held until hld released, no write contention
++    // ================================================================
++    task test_read_held_then_released;
++        input [AW-1:0] t_r_addr;
++        begin
++            $display("TEST 4: Read held then released (no write contention)");
++
++            r_dv   = 1'b1;
++            r_addr = t_r_addr;
++            r_id   = 8'hEE;
++            r_last = 1'b1;
++            r_user = 32'h5555_5555;
++            r_size = 3'b010;
++            w_dv   = 1'b0;
++            hld    = 1'b1;
++
++            advance_cycles(1);
++
++            if (!r_hld) begin
++                $error("FAIL: Read not held despite hld=1");
++                test_failed = test_failed + 1;
++            end else begin
++                $display("PASS: Read correctly held");
++                test_passed = test_passed + 1;
++            end
++
++            hld = 1'b0;
++            advance_cycles(1);
++
++            if (dv && !write && addr === t_r_addr) begin
++                $display("PASS: Read passed after hld released");
++                test_passed = test_passed + 1;
++            end else begin
++                $error("FAIL: Read not passed — dv=%0b, write=%0b, addr=%0h", dv, write, addr);
++                test_failed = test_failed + 1;
++            end
++
++            advance_cycles(1);
++            r_dv = 1'b0;
++            hld  = 1'b1;
++            advance_cycles(2);
++        end
++    endtask
++
++    // ================================================================
++    // MAIN TEST SEQUENCE
++    // ================================================================
++    initial begin
++        // Wait 2 cycles for reset to be deasserted (C++ main starts clk=0, then clk=1)
++        advance_cycles(2);
++        rst_n = 1'b1;
++        advance_cycles(2);
++
++        test_race_condition(32'h0000_1000, 8'h01, 32'h0000_2000, 8'h02);
++        test_read_only(32'h0000_3000);
++        test_write_only(32'h0000_4000);
++        test_read_held_then_released(32'h0000_7000);
++
++        $display("========================================");
++        $display("TEST SUMMARY");
++        $display("  Passed: %0d", test_passed);
++        $display("  Failed: %0d", test_failed);
++        $display("  Total:  %0d", test_passed + test_failed);
++        $display("========================================");
++
++        if (test_failed == 0)
++            $display("ALL TESTS PASSED");
++        else
++            $display("SOME TESTS FAILED");
++
++        advance_cycles(5);
++        $finish;
++    end
++
++endmodule

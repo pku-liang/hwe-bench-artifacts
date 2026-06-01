@@ -1,0 +1,129 @@
+diff --git a/doc/load_store_unit.rst b/doc/load_store_unit.rst
+index 55b7737..230bdbb 100644
+--- a/doc/load_store_unit.rst
++++ b/doc/load_store_unit.rst
+@@ -56,6 +56,9 @@ This means that at least two cycles are needed for misaligned loads and stores.
+ 
+ If an error response is received for the first transaction, the second transaction will still be issued.
+ The second transaction will then follow the normal bus protocol, but its response/data will be ignored.
++The LSU reports the load/store fault only after the second transaction has completed (or been
++suppressed by a PMP error), so the split access is not marked complete while the second half is
++still outstanding.
+ If a new load/store request is received while waiting for an abandoned second part to complete, it will not be serviced until the state machine returns to IDLE.
+ 
+ .. _lsu-protocol:
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index c959ce2..bf6f82e 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -79,6 +79,8 @@ module ibex_load_store_unit (
+   logic         pmp_err_d;
+   logic         pmp_err_q;
+   logic         data_or_pmp_err;
++  logic         split_err_first;
++  logic         split_err_pending;
+ 
+   typedef enum logic [2:0]  {
+     IDLE, WAIT_GNT_MIS, WAIT_RVALID_MIS, WAIT_GNT, WAIT_RVALID,
+@@ -314,6 +316,17 @@ module ibex_load_store_unit (
+       ((data_type_ex_i == 2'b00) && (data_addr[1:0] != 2'b00)) || // misaligned word access
+       ((data_type_ex_i == 2'b01) && (data_addr[1:0] == 2'b11));   // misaligned half-word access
+ 
++  // A split access can fault on the first transaction while the second transaction is still
++  // outstanding. Keep the LSU busy until the abandoned second half is granted/suppressed and the
++  // final response has been seen.
++  assign split_err_first =
++      ((ls_fsm_cs == WAIT_RVALID_MIS) || (ls_fsm_cs == WAIT_RVALID_DONE)) &&
++      (data_rvalid_i || pmp_err_q) &&
++      (data_err_i || pmp_err_q);
++  assign split_err_pending = split_err_first ||
++                             (ls_fsm_cs == WAIT_GNT_ERR) ||
++                             (ls_fsm_cs == WAIT_RVALID_ERR);
++
+   // FSM
+   always_comb begin
+     ls_fsm_ns       = ls_fsm_cs;
+@@ -363,10 +376,9 @@ module ibex_load_store_unit (
+           // Update the PMP error for the second part
+           pmp_err_d = data_pmp_err_i;
+           if (pmp_err_q || data_err_i) begin
+-            // first part created an error, abort transaction
+-            data_valid_o        = 1'b1;
+-            data_or_pmp_err     = 1'b1;
+-            handle_misaligned_d = 1'b0;
++            // First part created an error. Keep the second part alive until it completes, then
++            // report the fault.
++            handle_misaligned_d = ~data_gnt_i;
+             // If already granted, wait for second rvalid
+             ls_fsm_ns = data_gnt_i ? WAIT_RVALID_ERR : WAIT_GNT_ERR;
+ 
+@@ -411,16 +423,23 @@ module ibex_load_store_unit (
+         // tell ID/EX stage to update the address
+         addr_incr_req_o = 1'b1;
+         if (pmp_err_q) begin
++          data_valid_o        = 1'b1;
++          data_or_pmp_err     = 1'b1;
++          handle_misaligned_d = 1'b0;
+           // The second part was suppressed by a PMP error
+           ls_fsm_ns = IDLE;
+         end else if (data_gnt_i) begin
++          handle_misaligned_d = 1'b0;
+           ls_fsm_ns = WAIT_RVALID_ERR;
+         end
+       end
+ 
+       WAIT_RVALID_ERR: begin
+-        // Wait for the rvalid, but do nothing with it
++        // Wait for the rvalid, then report the first-part fault.
+         if (data_rvalid_i || pmp_err_q) begin
++          data_valid_o        = 1'b1;
++          data_or_pmp_err     = 1'b1;
++          handle_misaligned_d = 1'b0;
+           ls_fsm_ns = IDLE;
+         end
+       end
+@@ -432,9 +451,7 @@ module ibex_load_store_unit (
+           pmp_err_d = data_pmp_err_i;
+           // The first part cannot see a PMP error in this state
+           if (data_err_i) begin
+-            // first part created an error, abort transaction and wait for second rvalid
+-            data_valid_o        = 1'b1;
+-            data_or_pmp_err     = 1'b1;
++            // First part created an error, wait for the second rvalid before reporting it.
+             handle_misaligned_d = 1'b0;
+             ls_fsm_ns           = WAIT_RVALID_ERR;
+           end else begin
+@@ -451,10 +468,11 @@ module ibex_load_store_unit (
+ 
+   // store last address for mtval + AGU for misaligned transactions:
+   // - misaligned address needed for correct generation of data_be and data_rdata_ext
+-  // - do not update in case of errors, mtval needs the failing address
++  // - once the first half of a split access faults, keep the failing address for mtval while the
++  //   abandoned second half drains
+   always_comb begin
+     addr_last_d = addr_last_q;
+-    if (data_req_o & data_gnt_i & ~(load_err_o | store_err_o)) begin
++    if (data_req_o & data_gnt_i & ~(load_err_o | store_err_o) & ~split_err_pending) begin
+       addr_last_d = data_addr;
+     end
+   end
+@@ -522,6 +540,19 @@ module ibex_load_store_unit (
+     @(posedge clk_i) (data_err_i) |-> (data_rvalid_i) ) else
+       $display("Data error not sent with rvalid");
+ 
++  // A split access that faults on the first response must wait until the second part has drained
++  // before it is reported as complete.
++  assert property (
++    @(posedge clk_i) split_err_first |-> (~data_valid_o && ~load_err_o && ~store_err_o) ) else
++      $display("Split access error reported before abandoned second half completed");
++
++  assert property (
++    @(posedge clk_i)
++      (((ls_fsm_cs == WAIT_GNT_ERR) && pmp_err_q) ||
++       ((ls_fsm_cs == WAIT_RVALID_ERR) && (data_rvalid_i || pmp_err_q))) |->
++         (data_valid_o && (load_err_o || store_err_o)) ) else
++      $display("Split access error not reported when abandoned second half completed");
++
+   // assert that the address does not contain X when request is sent
+   assert property (
+     @(posedge clk_i) (data_req_o) |-> (!$isunknown(data_addr_o)) ) else

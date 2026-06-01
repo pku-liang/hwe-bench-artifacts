@@ -1,0 +1,83 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..1b5402bc2
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,33 @@
++# XiangShan Repository Knowledge Base
++
++## TLB Module
++
++### Bug: gpaddr truncation for only-stage-2 translation with 50-bit SV48x4 guest addresses
++
++**Date:** 2026-04-08
++
++**Issue:** The guest physical address (`gpaddr`) returned for an only-stage-2 translation request (`onlyS2`) was incorrect for 50-bit SV48x4 guest addresses. In this mode, `gpaddr` is expected to be exactly the same as the original request address (`vaddr`), but when the request has non-zero bits above bit 47, the returned `gpaddr` loses those upper bits and no longer matches the input address.
++
++**Root Cause:** The TLB's only-stage-2 guest-address generation path used `req_out(i).vaddr` (which is only `VAddrBits` = 48 bits wide) instead of `req_out(i).fullva` (which carries the full XLEN‑bit address). For SV48x4 guest physical addresses, the upper bits (48 and 49) reside in `fullva` and are absent from `vaddr`. Consequently, any guest physical address with bit 48 or 49 set was truncated.
++
++**Fix:** For `onlyStage2` translations, compute `gpaddr` from `fullva` while preserving the cross‑page handling that is already present for split loads/stores.
++
++- In the hit path (`TLBRead`), introduce `full_gpa = req_out(i).fullva(GPAddrBits-1,0)` and compute `gpaddr_onlyS2` as:
++  - If the request is a cross‑page split (`!isitlb && fullva(12) != vaddr(12)`), the start address of the new page is `Cat(get_pn(full_gpa) + 1.U, 0.U(12.W))`.
++  - Otherwise, `gpaddr_onlyS2 = full_gpa`.
++- In the miss path (PTW response), add the same logic.
++- Replace the old assignment `gpaddr := Mux(s2xlate === onlyStage2, vaddr, ...)` with `gpaddr := Mux(s2xlate === onlyStage2, gpaddr_onlyS2, ...)`.
++
++**Files Modified:** `src/main/scala/xiangshan/cache/mmu/TLB.scala`
++
++**Commit:** 11c2801f3 (Fix gpaddr truncation for only-stage-2 translation with 50-bit SV48x4 guest addresses)
++
++**Lessons Learned:**
++1. When dealing with guest physical addresses wider than the virtual address width (`VAddrBits`), always consult `fullva` rather than `vaddr`.
++2. The cross‑page split logic (for unaligned loads/stores) must also be applied to guest physical addresses, using the full address to maintain correct upper bits.
++3. The same fix must be applied both in the hit path and in the miss (PTW response) path.
++
++**Related Constants:**
++- `VAddrBits`: virtual address width (48 for Sv48, 39 for Sv39).
++- `GPAddrBits`: guest physical address width (50 for Sv48x4, 41 for Sv39x4).
++- `XLEN`: machine word length (64).
+\ No newline at end of file
+diff --git a/src/main/scala/xiangshan/cache/mmu/TLB.scala b/src/main/scala/xiangshan/cache/mmu/TLB.scala
+index 452e2d1a8..da46a3ceb 100644
+--- a/src/main/scala/xiangshan/cache/mmu/TLB.scala
++++ b/src/main/scala/xiangshan/cache/mmu/TLB.scala
+@@ -310,6 +310,9 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
+     resp(i).bits.ptwBack := ptw.resp.fire
+     resp(i).bits.memidx := RegEnable(req_in(i).bits.memidx, req_in(i).valid)
+     resp(i).bits.fastMiss := !hit && enable
++    val full_gpa = req_out(i).fullva(GPAddrBits-1, 0)
++    val crossPage = !isitlb && req_out(i).fullva(12) =/= vaddr(12)
++    val gpaddr_onlyS2 = Mux(crossPage, Cat(get_pn(full_gpa) + 1.U, 0.U(12.W)), full_gpa)
+ 
+     val ppn = WireInit(VecInit(Seq.fill(nRespDups)(0.U(ppnLen.W))))
+     val pbmt = WireInit(VecInit(Seq.fill(nRespDups)(0.U(ptePbmtLen.W))))
+@@ -351,7 +354,7 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
+       val gpaddr_offset = Mux(isLeaf(d), get_off(crossPageVaddr), Cat(getVpnn(get_pn(crossPageVaddr), vpn_idx), 0.U(log2Up(XLEN/8).W)))
+       val gpaddr = Cat(gvpn(d), gpaddr_offset)
+       resp(i).bits.paddr(d) := Mux(enable, paddr, vaddr)
+-      resp(i).bits.gpaddr(d) := Mux(r_s2xlate(d) === onlyStage2, crossPageVaddr, gpaddr)
++      resp(i).bits.gpaddr(d) := Mux(r_s2xlate(d) === onlyStage2, gpaddr_onlyS2, gpaddr)
+     }
+ 
+     XSDebug(req_out_v(i), p"(${i.U}) hit:${hit} miss:${miss} ppn:${Hexadecimal(ppn(0))} perm:${perm(0)}\n")
+@@ -567,6 +570,10 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
+       val s2xlate = io.ptw.resp.bits.s2xlate
+       resp(idx).valid := true.B
+       resp(idx).bits.miss := false.B
++      val isitlb = TlbCmd.isExec(req_out(idx).cmd)
++      val full_gpa = req_out(idx).fullva(GPAddrBits-1, 0)
++      val crossPage = !isitlb && req_out(idx).fullva(12) =/= req_out(idx).vaddr(12)
++      val gpaddr_onlyS2 = Mux(crossPage, Cat(get_pn(full_gpa) + 1.U, 0.U(12.W)), full_gpa)
+       val vpn = get_pn(req_out(idx).vaddr)
+       val s1_ppn = stage1.genPPN(vpn)(ppnLen - 1, 0)
+       val s2_gvpn = Mux(s2xlate === onlyStage2, vpn, s1_ppn)
+@@ -588,7 +595,7 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
+ 
+       for (d <- 0 until nRespDups) {
+         resp(idx).bits.paddr(d) := Mux(s2xlate === onlyStage2 || s2xlate === allStage, s2_paddr, s1_paddr)
+-        resp(idx).bits.gpaddr(d) := Mux(s2xlate === onlyStage2, req_out(idx).vaddr, s1_gpaddr)
++        resp(idx).bits.gpaddr(d) := Mux(s2xlate === onlyStage2, gpaddr_onlyS2, s1_gpaddr)
+         pbmt_check(idx, d, io.ptw.resp.bits.s1.entry.pbmt, io.ptw.resp.bits.s2.entry.pbmt, s2xlate)
+         perm_check(stage1, req_out(idx).cmd, idx, d, stage2, req_out(idx).hlvx, s2xlate)
+       }

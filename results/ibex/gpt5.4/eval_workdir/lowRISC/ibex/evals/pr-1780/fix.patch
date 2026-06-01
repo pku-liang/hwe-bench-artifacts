@@ -1,0 +1,228 @@
+diff --git a/dv/cs_registers/model/base_register.cc b/dv/cs_registers/model/base_register.cc
+index a0716f5d..cedb3aa2 100644
+--- a/dv/cs_registers/model/base_register.cc
++++ b/dv/cs_registers/model/base_register.cc
+@@ -157,7 +157,7 @@ uint32_t PmpCfgRegister::RegisterWrite(uint32_t newval) {
+ 
+   register_value_ &= lock_mask;
+   register_value_ |= (newval & ~lock_mask);
+-  register_value_ = HandleReservedVals(register_value_);
++  register_value_ = HandleReservedVals(register_value_, read_value);
+ 
+   return read_value;
+ }
+@@ -167,7 +167,7 @@ uint32_t PmpCfgRegister::RegisterSet(uint32_t newval) {
+   uint32_t read_value = register_value_;
+ 
+   register_value_ |= (newval & ~lock_mask);
+-  register_value_ = HandleReservedVals(register_value_);
++  register_value_ = HandleReservedVals(register_value_, read_value);
+ 
+   return read_value;
+ }
+@@ -177,18 +177,43 @@ uint32_t PmpCfgRegister::RegisterClear(uint32_t newval) {
+   uint32_t read_value = register_value_;
+ 
+   register_value_ &= (~newval | lock_mask);
+-  register_value_ = HandleReservedVals(register_value_);
++  register_value_ = HandleReservedVals(register_value_, read_value);
+ 
+   return read_value;
+ }
+ 
+-uint32_t PmpCfgRegister::HandleReservedVals(uint32_t cfg_val) {
++bool PmpCfgRegister::IsForbiddenMmlExecutableRule(uint8_t cfg_byte) {
++  // Ignore writes that would add an executable rule while MML is set and RLB is clear:
++  // - M-mode-only executable rules
++  // - locked shared executable rules
++  // Disabled entries are not considered rules, so A must be non-zero.
++  bool pmpcfg_l = cfg_byte & 0x80;
++  bool pmpcfg_x = cfg_byte & 0x04;
++  bool pmpcfg_w = cfg_byte & 0x02;
++  bool pmpcfg_r = cfg_byte & 0x01;
++  bool pmpcfg_a = cfg_byte & 0x18;
++
++  return pmpcfg_a && pmpcfg_l &&
++         ((!pmpcfg_r && pmpcfg_w) || (pmpcfg_x && !pmpcfg_w));
++}
++
++uint32_t PmpCfgRegister::HandleReservedVals(uint32_t cfg_val, uint32_t prev_val) {
+   BaseRegister *mseccfg = GetRegisterFromMap(kCSRMSeccfg);
+   assert(mseccfg);
+ 
+   cfg_val &= raz_mask_;
+ 
+   if (mseccfg->RegisterRead() & kMSeccfgMml) {
++    if ((mseccfg->RegisterRead() & kMSeccfgRlb) == 0) {
++      for (int i = 0; i < 4; ++i) {
++        uint8_t cfg_byte = (cfg_val >> (8 * i)) & 0xff;
++        if (IsForbiddenMmlExecutableRule(cfg_byte)) {
++          cfg_val &= ~(0xffu << (8 * i));
++          cfg_val |= prev_val & (0xffu << (8 * i));
++        }
++      }
++    }
++
+     // No reserved L/R/W/X values when MML Set
+     return cfg_val;
+   }
+diff --git a/dv/cs_registers/model/base_register.h b/dv/cs_registers/model/base_register.h
+index ac30beac..030a9817 100644
+--- a/dv/cs_registers/model/base_register.h
++++ b/dv/cs_registers/model/base_register.h
+@@ -65,7 +65,8 @@ class PmpCfgRegister : public BaseRegister {
+   uint32_t RegisterClear(uint32_t newval);
+ 
+  private:
+-  uint32_t HandleReservedVals(uint32_t cfg_val);
++  bool IsForbiddenMmlExecutableRule(uint8_t cfg_byte);
++  uint32_t HandleReservedVals(uint32_t cfg_val, uint32_t prev_val);
+   const uint32_t raz_mask_ = 0x9F9F9F9F;
+ };
+ 
+diff --git a/dv/cs_registers/reg_driver/register_driver.cc b/dv/cs_registers/reg_driver/register_driver.cc
+index e9e7bcbd..9042e6e2 100644
+--- a/dv/cs_registers/reg_driver/register_driver.cc
++++ b/dv/cs_registers/reg_driver/register_driver.cc
+@@ -15,10 +15,14 @@ RegisterDriver::RegisterDriver(std::string name, RegisterModel *model,
+ 
+ void RegisterDriver::OnInitial(unsigned int seed) {
+   transactions_driven_ = 0;
+-  delay_ = 1;
++  delay_ = 5;
+   reg_access_ = false;
++  directed_transaction_idx_ = 0;
++  directed_transaction_check_idx_ = 0;
++  directed_transactions_.clear();
+   generator_.seed(seed);
+   delay_dist_ = std::uniform_int_distribution<int>(1, 20);
++  QueueDirectedTransactions();
+   reg_register_intf(name_, this);
+ }
+ 
+@@ -28,11 +32,39 @@ void RegisterDriver::OnFinal() {
+             << " register transactions" << std::endl;
+ }
+ 
++void RegisterDriver::QueueDirectedTransactions() {
++  RegisterTransaction trans;
++
++  trans = {};
++  trans.csr_op = kCSRWrite;
++  trans.csr_addr = kCSRMSeccfg;
++  trans.csr_wdata = kMSeccfgMml;
++  directed_transactions_.push_back(trans);
++
++  trans = {};
++  trans.csr_op = kCSRWrite;
++  trans.csr_addr = kCSRPMPCfg0;
++  // Byte 0 encodes L=1, A=TOR, X=1, W=0, R=0: a locked M-mode execute-only rule under MML.
++  trans.csr_wdata = 0x0000008c;
++  directed_transactions_.push_back(trans);
++
++  trans = {};
++  trans.csr_op = kCSRRead;
++  trans.csr_addr = kCSRPMPCfg0;
++  trans.csr_wdata = 0;
++  directed_transactions_.push_back(trans);
++}
++
+ void RegisterDriver::Randomize() {
+-  // generate new transaction
+-  next_transaction_.Randomize(generator_);
+-  // generate new delay
+-  delay_ = delay_dist_(generator_);
++  if (directed_transaction_idx_ < directed_transactions_.size()) {
++    next_transaction_ = directed_transactions_[directed_transaction_idx_++];
++    delay_ = 1;
++  } else {
++    // generate new transaction
++    next_transaction_.Randomize(generator_);
++    // generate new delay
++    delay_ = delay_dist_(generator_);
++  }
+ 
+   reg_access_ = true;
+ }
+@@ -44,6 +76,22 @@ void RegisterDriver::CaptureTransaction(unsigned char rst_n,
+   if (!rst_n) {
+     reg_model_->RegisterReset();
+   } else {
++    if (directed_transaction_check_idx_ < directed_transactions_.size()) {
++      const RegisterTransaction &expected =
++          directed_transactions_[directed_transaction_check_idx_++];
++      if (expected.csr_op != static_cast<CSRegisterOperation>(op) ||
++          expected.csr_addr != addr ||
++          expected.csr_wdata != wdata) {
++        std::cout << "Directed CSR transaction mismatch." << std::endl;
++        simctrl_->RequestStop(false);
++      }
++      if (illegal_csr) {
++        std::cout << "Directed CSR transaction unexpectedly raised illegal CSR."
++                  << std::endl;
++        simctrl_->RequestStop(false);
++      }
++    }
++
+     auto trans = std::make_unique<RegisterTransaction>();
+     trans->illegal_csr = illegal_csr;
+     trans->csr_op = (CSRegisterOperation)op;
+diff --git a/dv/cs_registers/reg_driver/register_driver.h b/dv/cs_registers/reg_driver/register_driver.h
+index d1b6d6c3..9ba0faf9 100644
+--- a/dv/cs_registers/reg_driver/register_driver.h
++++ b/dv/cs_registers/reg_driver/register_driver.h
+@@ -11,6 +11,7 @@
+ 
+ #include <random>
+ #include <string>
++#include <vector>
+ 
+ /**
+  * Class to randomize and drive CS register reads/writes
+@@ -30,6 +31,7 @@ class RegisterDriver {
+                     uint32_t *addr, uint32_t *wdata);
+ 
+  private:
++  void QueueDirectedTransactions();
+   void Randomize();
+ 
+   std::default_random_engine generator_;
+@@ -41,6 +43,9 @@ class RegisterDriver {
+   uint32_t reg_wdata_;
+   int transactions_driven_;
+   RegisterTransaction next_transaction_;
++  std::vector<RegisterTransaction> directed_transactions_;
++  size_t directed_transaction_idx_;
++  size_t directed_transaction_check_idx_;
+ 
+   std::string name_;
+   RegisterModel *reg_model_;
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index d1d791ae..dcc6d2a8 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -1045,6 +1045,7 @@ module ibex_cs_registers #(
+     logic                        pmp_mseccfg_err;
+     pmp_cfg_t                    pmp_cfg         [PMPNumRegions];
+     logic [PMPNumRegions-1:0]    pmp_cfg_locked;
++    logic [PMPNumRegions-1:0]    pmp_cfg_mml_forbidden;
+     pmp_cfg_t                    pmp_cfg_wdata   [PMPNumRegions];
+     logic [PMPAddrWidth-1:0]     pmp_addr        [PMPNumRegions];
+     logic [PMPNumRegions-1:0]    pmp_cfg_we;
+@@ -1100,7 +1101,15 @@ module ibex_cs_registers #(
+       // -------------------------
+       // Instantiate cfg registers
+       // -------------------------
+-      assign pmp_cfg_we[i] = csr_we_int & ~pmp_cfg_locked[i] &
++      // When MSECCFG.MML is set, adding executable M-mode-only rules or locked shared-executable
++      // rules requires MSECCFG.RLB to be set. Otherwise the PMPCFG write is ignored.
++      assign pmp_cfg_mml_forbidden[i] = pmp_mseccfg_q.mml & ~pmp_mseccfg_q.rlb &
++                                        (pmp_cfg_wdata[i].mode != PMP_MODE_OFF) &
++                                        pmp_cfg_wdata[i].lock &
++                                        ((~pmp_cfg_wdata[i].read & pmp_cfg_wdata[i].write) |
++                                         (pmp_cfg_wdata[i].exec & ~pmp_cfg_wdata[i].write));
++
++      assign pmp_cfg_we[i] = csr_we_int & ~pmp_cfg_locked[i] & ~pmp_cfg_mml_forbidden[i] &
+                              (csr_addr == (CSR_OFF_PMP_CFG + (i[11:0] >> 2)));
+ 
+       // Select the correct WDATA (each CSR contains 4 CFG fields, each with 2 RES bits)

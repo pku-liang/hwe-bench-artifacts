@@ -1,0 +1,517 @@
+diff --git a/src/main/scala/uncore/ahb/Bundles.scala b/src/main/scala/uncore/ahb/Bundles.scala
+new file mode 100644
+index 00000000..8962c661
+--- /dev/null
++++ b/src/main/scala/uncore/ahb/Bundles.scala
+@@ -0,0 +1,37 @@
++// See LICENSE.SiFive for license details.
++
++package uncore.ahb
++
++import Chisel._
++import util.GenericParameterizedBundle
++
++// AHB-lite bundle as seen from the master side.
++// The standard slave interface splits the single hready signal into:
++//   hready    (INPUT  to slave) - bus ready, driven by the interconnect/master
++//   hreadyout (OUTPUT from slave) - this slave's transfer-complete signal
++class AHBBundle(val params: AHBBundleParameters) extends GenericParameterizedBundle(params)
++{
++  // Address / control phase (master → slave)
++  val htrans    = UInt(OUTPUT, 2)
++  val hmastlock = Bool(OUTPUT)
++  val haddr     = UInt(OUTPUT, params.addrBits)
++  val hwrite    = Bool(OUTPUT)
++  val hburst    = UInt(OUTPUT, 3)
++  val hsize     = UInt(OUTPUT, 3)
++  val hprot     = UInt(OUTPUT, 4)
++
++  // Data phase (master → slave for writes, slave → master for reads)
++  val hwdata    = UInt(OUTPUT, params.dataBits)
++  val hrdata    = UInt(INPUT,  params.dataBits)
++
++  // Slave select and handshake
++  val hsel      = Bool(OUTPUT)
++  val hready    = Bool(OUTPUT) // bus-ready input to slave (driven by master/interconnect)
++  val hreadyout = Bool(INPUT)  // this slave's transfer-complete output
++  val hresp     = Bool(INPUT)  // transfer response: false = OKAY, true = ERROR
++}
++
++object AHBBundle
++{
++  def apply(params: AHBBundleParameters) = new AHBBundle(params)
++}
+diff --git a/src/main/scala/uncore/ahb/Nodes.scala b/src/main/scala/uncore/ahb/Nodes.scala
+new file mode 100644
+index 00000000..759590f1
+--- /dev/null
++++ b/src/main/scala/uncore/ahb/Nodes.scala
+@@ -0,0 +1,51 @@
++// See LICENSE.SiFive for license details.
++
++package uncore.ahb
++
++import Chisel._
++import chisel3.internal.sourceinfo.SourceInfo
++import config._
++import diplomacy._
++
++object AHBImp extends NodeImp[AHBMasterPortParameters, AHBSlavePortParameters, AHBEdgeParameters, AHBEdgeParameters, AHBBundle]
++{
++  def edgeO(pd: AHBMasterPortParameters, pu: AHBSlavePortParameters): AHBEdgeParameters = AHBEdgeParameters(pd, pu)
++  def edgeI(pd: AHBMasterPortParameters, pu: AHBSlavePortParameters): AHBEdgeParameters = AHBEdgeParameters(pd, pu)
++
++  def bundleO(eo: Seq[AHBEdgeParameters]): Vec[AHBBundle] = {
++    require (!eo.isEmpty)
++    Vec(eo.size, AHBBundle(eo.map(_.bundle).reduce(_.union(_))))
++  }
++  def bundleI(ei: Seq[AHBEdgeParameters]): Vec[AHBBundle] = {
++    require (!ei.isEmpty)
++    Vec(ei.size, AHBBundle(ei.map(_.bundle).reduce(_.union(_))))
++  }
++
++  def colour = "#00ccff" // bluish
++  override def labelI(ei: AHBEdgeParameters) = (ei.slave.beatBytes * 8).toString
++  override def labelO(eo: AHBEdgeParameters) = (eo.slave.beatBytes * 8).toString
++
++  def connect(bo: => AHBBundle, bi: => AHBBundle, ei: => AHBEdgeParameters)(implicit p: Parameters, sourceInfo: SourceInfo): (Option[LazyModule], () => Unit) = {
++    (None, () => { bi <> bo })
++  }
++
++  override def mixO(pd: AHBMasterPortParameters, node: OutwardNode[AHBMasterPortParameters, AHBSlavePortParameters, AHBBundle]): AHBMasterPortParameters =
++    pd.copy(masters = pd.masters.map { c => c.copy(nodePath = node +: c.nodePath) })
++  override def mixI(pu: AHBSlavePortParameters, node: InwardNode[AHBMasterPortParameters, AHBSlavePortParameters, AHBBundle]): AHBSlavePortParameters =
++    pu.copy(slaves  = pu.slaves.map  { m => m.copy(nodePath = node +: m.nodePath) })
++}
++
++// Nodes implemented inside modules
++case class AHBIdentityNode() extends IdentityNode(AHBImp)
++case class AHBMasterNode(portParams: AHBMasterPortParameters, numPorts: Range.Inclusive = 1 to 1)
++  extends SourceNode(AHBImp)(portParams, numPorts)
++case class AHBSlaveNode(portParams: AHBSlavePortParameters, numPorts: Range.Inclusive = 1 to 1)
++  extends SinkNode(AHBImp)(portParams, numPorts)
++
++// Nodes passed from an inner module
++case class AHBOutputNode() extends OutputNode(AHBImp)
++case class AHBInputNode()  extends InputNode (AHBImp)
++
++// Nodes used for external ports
++case class AHBBlindOutputNode(portParams: AHBSlavePortParameters)  extends BlindOutputNode(AHBImp)(portParams)
++case class AHBBlindInputNode (portParams: AHBMasterPortParameters) extends BlindInputNode (AHBImp)(portParams)
+diff --git a/src/main/scala/uncore/ahb/Parameters.scala b/src/main/scala/uncore/ahb/Parameters.scala
+new file mode 100644
+index 00000000..a0465aae
+--- /dev/null
++++ b/src/main/scala/uncore/ahb/Parameters.scala
+@@ -0,0 +1,87 @@
++// See LICENSE.SiFive for license details.
++
++package uncore.ahb
++
++import Chisel._
++import config._
++import diplomacy._
++import scala.math.max
++
++case class AHBSlaveParameters(
++  address:       Seq[AddressSet],
++  regionType:    RegionType.T  = RegionType.GET_EFFECTS,
++  executable:    Boolean       = false,
++  nodePath:      Seq[BaseNode] = Seq(),
++  supportsWrite: TransferSizes = TransferSizes.none,
++  supportsRead:  TransferSizes = TransferSizes.none)
++{
++  address.foreach { a => require (a.finite) }
++  address.combinations(2).foreach { case Seq(x,y) => require (!x.overlaps(y)) }
++
++  val name = nodePath.lastOption.map(_.lazyModule.name).getOrElse("disconnected")
++  val maxTransfer = max(supportsWrite.max, supportsRead.max)
++  val maxAddress  = address.map(_.max).max
++  val minAlignment = address.map(_.alignment).min
++
++  // The device had better not support a transfer larger than its alignment
++  require (minAlignment >= maxTransfer)
++}
++
++case class AHBSlavePortParameters(
++  slaves:    Seq[AHBSlaveParameters],
++  beatBytes: Int)
++{
++  require (!slaves.isEmpty)
++  require (isPow2(beatBytes))
++
++  val maxTransfer = slaves.map(_.maxTransfer).max
++  val maxAddress  = slaves.map(_.maxAddress).max
++
++  // Check the link is not pointlessly wide
++  require (maxTransfer >= beatBytes)
++
++  lazy val routingMask = AddressDecoder(slaves.map(_.address))
++  def findSafe(address: UInt) = Vec(slaves.map(_.address.map(_.contains(address)).reduce(_ || _)))
++  def findFast(address: UInt) = Vec(slaves.map(_.address.map(_.widen(~routingMask)).distinct.map(_.contains(address)).reduce(_ || _)))
++
++  // Require disjoint ranges for addresses
++  slaves.combinations(2).foreach { case Seq(x,y) =>
++    x.address.foreach { a => y.address.foreach { b =>
++      require (!a.overlaps(b))
++    } }
++  }
++}
++
++case class AHBMasterParameters(nodePath: Seq[BaseNode] = Seq())
++{
++  val name = nodePath.lastOption.map(_.lazyModule.name).getOrElse("disconnected")
++}
++
++case class AHBMasterPortParameters(masters: Seq[AHBMasterParameters])
++
++case class AHBBundleParameters(addrBits: Int, dataBits: Int)
++{
++  require (addrBits >= 1)
++  require (dataBits >= 8)
++  require (isPow2(dataBits))
++
++  def union(x: AHBBundleParameters) =
++    AHBBundleParameters(
++      max(addrBits, x.addrBits),
++      max(dataBits, x.dataBits))
++}
++
++object AHBBundleParameters
++{
++  def apply(master: AHBMasterPortParameters, slave: AHBSlavePortParameters) =
++    new AHBBundleParameters(
++      addrBits = log2Up(slave.maxAddress + 1),
++      dataBits = slave.beatBytes * 8)
++}
++
++case class AHBEdgeParameters(
++  master: AHBMasterPortParameters,
++  slave:  AHBSlavePortParameters)
++{
++  val bundle = AHBBundleParameters(master, slave)
++}
+diff --git a/src/main/scala/uncore/ahb/SRAM.scala b/src/main/scala/uncore/ahb/SRAM.scala
+new file mode 100644
+index 00000000..0dbbe513
+--- /dev/null
++++ b/src/main/scala/uncore/ahb/SRAM.scala
+@@ -0,0 +1,117 @@
++// See LICENSE.SiFive for license details.
++
++package uncore.ahb
++
++import Chisel._
++import config._
++import diplomacy._
++
++// A simple AHB-lite SRAM slave.  It exposes hreadyout so that the standard
++// AHB-lite transfer-complete handshake is visible through the diplomatic bundle.
++// The RAM always completes transfers in a single data-phase cycle (zero wait
++// states), so hreadyout is permanently asserted.
++class AHBRAM(address: AddressSet, executable: Boolean = true, beatBytes: Int = 4)(implicit p: Parameters)
++  extends LazyModule
++{
++  val node = AHBSlaveNode(AHBSlavePortParameters(
++    Seq(AHBSlaveParameters(
++      address       = List(address),
++      regionType    = RegionType.UNCACHED,
++      executable    = executable,
++      supportsRead  = TransferSizes(1, beatBytes),
++      supportsWrite = TransferSizes(1, beatBytes))),
++    beatBytes = beatBytes))
++
++  // The address range must be aligned to a full beat so we can build byte masks
++  require ((address.mask & (beatBytes - 1)) == beatBytes - 1)
++
++  lazy val module = new LazyModuleImp(this) {
++    val io = new Bundle {
++      val in = node.bundleIn
++    }
++
++    // Derive memory dimensions from the address mask.
++    // Each '1' bit above log2(beatBytes) gives one indexable address bit.
++    def bigBits(x: BigInt, tail: List[Boolean] = Nil): List[Boolean] =
++      if (x == 0) tail.reverse else bigBits(x >> 1, ((x & 1) == 1) :: tail)
++    val mask = bigBits(address.mask >> log2Ceil(beatBytes))
++
++    val in           = io.in(0)
++    val beatAddrBits = log2Ceil(beatBytes)
++
++    // -----------------------------------------------------------------------
++    // AHB address-phase decode
++    // -----------------------------------------------------------------------
++    // A transfer is active when the slave is selected and htrans is NONSEQ/SEQ.
++    // We also gate on hready (the bus-ready input) so we don't latch a new
++    // address while a previous data phase is still outstanding.
++    val is_trans = in.hsel &&
++                   in.hready &&
++                   (in.htrans === UInt(2) || in.htrans === UInt(3)) // NONSEQ or SEQ
++
++    // Word-aligned RAM index extracted via the address-set mask bits
++    val a_address = Cat(
++      (mask zip (in.haddr >> UInt(beatAddrBits)).toBools)
++        .filter(_._1).map(_._2).reverse)
++
++    // -----------------------------------------------------------------------
++    // Write path (address latched in address phase, data arrives next cycle)
++    // -----------------------------------------------------------------------
++    val w_valid = Reg(init = Bool(false))
++    val w_addr  = Reg(UInt())
++    val w_size  = Reg(UInt(width = 3))
++    val w_laddr = Reg(UInt(width = if (beatAddrBits == 0) 1 else beatAddrBits))
++
++    when (is_trans && in.hwrite) {
++      w_valid := Bool(true)
++      w_addr  := a_address
++      w_size  := in.hsize
++      w_laddr := (if (beatAddrBits == 0) UInt(0) else in.haddr(beatAddrBits - 1, 0))
++    } .otherwise {
++      w_valid := Bool(false)
++    }
++
++    // Byte-enable mask: depends on hsize and the byte offset within the beat
++    val wmask_lut = MuxLookup(w_size, SInt(-1, beatBytes).asUInt,
++      (0 until beatAddrBits).map { sz =>
++        UInt(sz) -> UInt((1 << (1 << sz)) - 1, width = beatBytes)
++      })
++    val wmask = if (beatAddrBits == 0) UInt(1, width = 1)
++                else (wmask_lut << w_laddr)(beatBytes - 1, 0)
++
++    // -----------------------------------------------------------------------
++    // Memory
++    // -----------------------------------------------------------------------
++    val mem   = SeqMem(1 << mask.filter(b => b).size, Vec(beatBytes, Bits(width = 8)))
++    val wdata = Vec.tabulate(beatBytes)(i => in.hwdata(8 * (i + 1) - 1, 8 * i))
++
++    when (w_valid) {
++      mem.write(w_addr, wdata, wmask.toBools)
++    }
++
++    // -----------------------------------------------------------------------
++    // Read path
++    // -----------------------------------------------------------------------
++    val ren    = is_trans && !in.hwrite
++    val bypass = Reg(init = Bool(false))
++
++    // Check whether a just-completed write targets the same word as this read
++    when (ren) {
++      bypass := w_valid && (w_addr === a_address)
++    }
++
++    val rdata = mem.read(a_address, ren)
++
++    // Mux in the pending write data for a same-cycle read-after-write
++    in.hrdata := Cat(
++      (rdata zip wmask.toBools zip wdata).map {
++        case ((rbyte, wsel), wbyte) => Mux(bypass && wsel, wbyte, rbyte)
++      }.reverse)
++
++    // -----------------------------------------------------------------------
++    // AHB response: always-ready, always-OKAY
++    // -----------------------------------------------------------------------
++    in.hreadyout := Bool(true)
++    in.hresp     := Bool(false) // OKAY
++  }
++}
+diff --git a/src/main/scala/uncore/ahb/package.scala b/src/main/scala/uncore/ahb/package.scala
+new file mode 100644
+index 00000000..5b71cb61
+--- /dev/null
++++ b/src/main/scala/uncore/ahb/package.scala
+@@ -0,0 +1,11 @@
++// See LICENSE.SiFive for license details.
++
++package uncore
++
++import diplomacy._
++
++package object ahb
++{
++  type AHBOutwardNode = OutwardNodeHandle[AHBMasterPortParameters, AHBSlavePortParameters, AHBBundle]
++  type AHBInwardNode  = InwardNodeHandle [AHBMasterPortParameters, AHBSlavePortParameters, AHBBundle]
++}
+diff --git a/src/main/scala/uncore/tilelink2/ToAHB.scala b/src/main/scala/uncore/tilelink2/ToAHB.scala
+new file mode 100644
+index 00000000..085ac993
+--- /dev/null
++++ b/src/main/scala/uncore/tilelink2/ToAHB.scala
+@@ -0,0 +1,178 @@
++// See LICENSE.SiFive for license details.
++
++package uncore.tilelink2
++
++import Chisel._
++import chisel3.internal.sourceinfo.SourceInfo
++import config._
++import diplomacy._
++import uncore.ahb._
++
++// Diplomatic node that converts one TL manager port into one AHB master port.
++//
++// Downward (dFn): the TL client parameters flowing in are discarded; we
++//   advertise a generic AHB master to the downstream AHB slave.
++// Upward (uFn): we convert the AHB slave's capabilities back into TL manager
++//   parameters so the TL crossbar / upstream clients see the correct address
++//   map and transfer-size support.
++case class TLToAHBNode() extends MixedNode(TLImp, AHBImp)(
++  dFn = { case (1, _) =>
++    Seq(AHBMasterPortParameters(Seq(AHBMasterParameters())))
++  },
++  uFn = { case (1, Seq(AHBSlavePortParameters(slaves, beatBytes))) =>
++    val managers = slaves.map { s =>
++      TLManagerParameters(
++        address            = s.address,
++        regionType         = s.regionType,
++        executable         = s.executable,
++        nodePath           = s.nodePath,
++        supportsGet        = s.supportsRead,
++        supportsPutFull    = s.supportsWrite,
++        supportsPutPartial = s.supportsWrite,
++        fifoId             = Some(0)) // AHB is strictly in-order
++    }
++    Seq(TLManagerPortParameters(managers, beatBytes, 1, 1))
++  },
++  numPO = 1 to 1,
++  numPI = 1 to 1)
++
++// TileLink-to-AHB-lite bridge.
++//
++// Protocol notes:
++//   • AHB-lite is a pipelined bus: the address phase is presented in cycle T
++//     and the data phase completes in cycle T+1 (or later if hreadyout=0).
++//   • This bridge serialises TL requests (one at a time, no pipelining).
++//   • For a point-to-point connection (one master, one slave) hready is
++//     driven permanently high; the slave controls pacing through hreadyout.
++//
++// State machine:
++//   s_idle  – No in-flight AHB transaction.  When a TL A-channel beat arrives
++//             we present the AHB address phase (htrans=NONSEQ) and immediately
++//             latch the request, then move to s_data.
++//   s_data  – AHB data phase in progress.  We wait for hreadyout=1 from the
++//             slave, latch hrdata/hresp, then move to s_resp.
++//   s_resp  – Send the TL D-channel response.  When in.d.fire() we return to
++//             s_idle.
++class TLToAHB()(implicit p: Parameters) extends LazyModule
++{
++  val node = TLToAHBNode()
++
++  lazy val module = new LazyModuleImp(this) {
++    val io = new Bundle {
++      val in  = node.bundleIn   // TL side  (accepts requests from TL master)
++      val out = node.bundleOut  // AHB side (drives an AHB slave)
++    }
++
++    val in      = io.in(0)
++    val out     = io.out(0)
++    val edgeIn  = node.edgesIn(0)
++
++    // -----------------------------------------------------------------------
++    // State machine
++    // -----------------------------------------------------------------------
++    val s_idle :: s_data :: s_resp :: Nil = Enum(UInt(), 3)
++    val state = RegInit(s_idle)
++
++    // -----------------------------------------------------------------------
++    // Per-transaction registers (latched when the TL request fires)
++    // -----------------------------------------------------------------------
++    val d_addr    = Reg(UInt())   // full byte address (for AccessAck addr_lo)
++    val d_source  = Reg(UInt())   // TL source ID to echo in D response
++    val d_size    = Reg(UInt())   // TL transfer size (log2 bytes)
++    val d_isWrite = Reg(Bool())   // true = put, false = get
++    val d_data    = Reg(UInt())   // write data, held stable through data phase
++    val d_rdata   = Reg(UInt())   // read data captured when hreadyout goes high
++    val d_error   = Reg(Bool())   // AHB hresp captured at data-phase completion
++
++    // -----------------------------------------------------------------------
++    // Address-phase combinational signals (valid only when state == s_idle
++    // and in.a.valid)
++    // -----------------------------------------------------------------------
++    val a_valid   = in.a.valid && (state === s_idle)
++    val a_addr    = edgeIn.address(in.a.bits)
++    val a_size    = edgeIn.size(in.a.bits)
++    val a_isWrite = edgeIn.hasData(in.a.bits)
++
++    // -----------------------------------------------------------------------
++    // AHB output signals
++    // -----------------------------------------------------------------------
++    // htrans: NONSEQ (2) when presenting an address phase, IDLE (0) otherwise
++    out.htrans    := Mux(a_valid, UInt(2), UInt(0))
++    // hsel: asserted during address phase and throughout the data phase
++    out.hsel      := a_valid || (state === s_data)
++    out.haddr     := a_addr
++    out.hwrite    := a_isWrite
++    out.hsize     := a_size
++    out.hburst    := UInt(0)    // HBURST_SINGLE – no burst support
++    out.hmastlock := Bool(false)
++    out.hprot     := UInt(3)    // HPROT_DATA | HPROT_PRIVILEGED
++    // hwdata: write data registered one cycle before (i.e., during the address
++    // phase the data was captured, and it is presented here in the data phase)
++    out.hwdata    := d_data
++    // hready: for a point-to-point connection this is always high; the slave
++    // asserts hreadyout to pace the data phase
++    out.hready    := Bool(true)
++
++    // -----------------------------------------------------------------------
++    // TL A-channel handshake
++    // Accept a request as soon as we are idle (the address phase is presented
++    // and latched by the slave on this same cycle because hready=1).
++    // -----------------------------------------------------------------------
++    in.a.ready := state === s_idle
++
++    when (in.a.fire()) {
++      state      := s_data
++      d_addr     := a_addr
++      d_source   := in.a.bits.source
++      d_size     := a_size
++      d_isWrite  := a_isWrite
++      d_data     := in.a.bits.data
++    }
++
++    // -----------------------------------------------------------------------
++    // Data phase: wait for the slave to assert hreadyout
++    // -----------------------------------------------------------------------
++    when (state === s_data && out.hreadyout) {
++      d_rdata := out.hrdata
++      d_error := out.hresp
++      state   := s_resp
++    }
++
++    // -----------------------------------------------------------------------
++    // TL D-channel response
++    // -----------------------------------------------------------------------
++    in.d.valid := state === s_resp
++
++    // Build the D-channel message; choose AccessAck vs AccessAckData by
++    // whether the original request was a write or a read.
++    in.d.bits := Mux(d_isWrite,
++      edgeIn.AccessAck(d_addr, UInt(0), d_source, d_size, d_error),
++      edgeIn.AccessAck(d_addr, UInt(0), d_source, d_size, d_rdata, d_error))
++
++    when (in.d.fire()) {
++      state := s_idle
++    }
++
++    // -----------------------------------------------------------------------
++    // Tie off unused TL channels (B, C, E are not used by TL-UL/TL-UH)
++    // -----------------------------------------------------------------------
++    in.b.valid := Bool(false)
++    in.c.ready := Bool(true)
++    in.e.ready := Bool(true)
++  }
++}
++
++object TLToAHB
++{
++  // Convenience constructor: applied to the outward TL node of an upstream
++  // module, returns an AHB outward node that can be connected to an AHB slave.
++  //
++  // Example:
++  //   val ahbram = LazyModule(new AHBRAM(AddressSet(0x0, 0x3ff)))
++  //   ahbram.node := TLToAHB()(xbar.node)
++  def apply()(x: TLOutwardNode)(implicit p: Parameters, sourceInfo: SourceInfo): AHBOutwardNode = {
++    val bridge = LazyModule(new TLToAHB)
++    bridge.node := x
++    bridge.node
++  }
++}

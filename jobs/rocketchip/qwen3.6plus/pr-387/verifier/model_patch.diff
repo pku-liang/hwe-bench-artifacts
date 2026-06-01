@@ -1,0 +1,156 @@
+diff --git a/src/main/scala/uncore/tilelink2/Bundles.scala b/src/main/scala/uncore/tilelink2/Bundles.scala
+index 32deff95..5a451eec 100644
+--- a/src/main/scala/uncore/tilelink2/Bundles.scala
++++ b/src/main/scala/uncore/tilelink2/Bundles.scala
+@@ -226,6 +226,9 @@ final class AsyncBundle[T <: Data](val depth: Int, gen: T) extends Bundle
+   val ridx = UInt(width = log2Up(depth)+1).flip
+   val widx = UInt(width = log2Up(depth)+1)
+   val mem  = Vec(depth, gen)
++  // Cross-domain reset synchronization for half-reset safety
++  val source_reset_sync = Bool() // From source to sink domain
++  val sink_reset_sync = Bool().flip  // From sink to source domain
+   override def cloneType: this.type = new AsyncBundle(depth, gen).asInstanceOf[this.type]
+ }
+ 
+@@ -236,6 +239,9 @@ object FromAsyncBundle
+     x.ridx := sink.io.ridx
+     sink.io.widx := x.widx
+     sink.io.mem  := x.mem
++    // Wire the cross-domain reset synchronization signals
++    sink.io.source_reset := x.source_reset_sync
++    x.sink_reset_sync := sink.io.sink_reset_sync
+     val out = Wire(Irrevocable(x.mem(0)))
+     out.valid := sink.io.deq.valid
+     out.bits := sink.io.deq.bits
+@@ -255,6 +261,9 @@ object ToAsyncBundle
+     source.io.ridx := out.ridx
+     out.mem := source.io.mem
+     out.widx := source.io.widx
++    // Wire the cross-domain reset synchronization signals
++    out.source_reset_sync := source.io.source_reset_sync
++    source.io.sink_reset := out.sink_reset_sync
+     out
+   }
+ }
+diff --git a/src/main/scala/uncore/tilelink2/Crossing.scala b/src/main/scala/uncore/tilelink2/Crossing.scala
+index 394fbcb1..f96261aa 100644
+--- a/src/main/scala/uncore/tilelink2/Crossing.scala
++++ b/src/main/scala/uncore/tilelink2/Crossing.scala
+@@ -32,9 +32,15 @@ class TLAsyncCrossingSource(sync: Int = 3) extends LazyModule
+         in.b.valid := Bool(false)
+         in.c.ready := Bool(true)
+         in.e.ready := Bool(true)
++        // out.b is flipped AsyncBundle: ridx and sink_reset_sync are outputs
+         out.b.ridx := UInt(0)
++        out.b.sink_reset_sync := Bool(false)
++        // out.c is normal AsyncBundle: widx and source_reset_sync are outputs
+         out.c.widx := UInt(0)
++        out.c.source_reset_sync := Bool(true)
++        // out.e is normal AsyncBundle: widx and source_reset_sync are outputs
+         out.e.widx := UInt(0)
++        out.e.source_reset_sync := Bool(true)
+       }
+     }
+   }
+@@ -62,8 +68,11 @@ class TLAsyncCrossingSink(depth: Int = 8, sync: Int = 3) extends LazyModule
+         out.e <> FromAsyncBundle(in.e, sync)
+       } else {
+         in.b.widx := UInt(0)
++        in.b.sink_reset_sync := Bool(false)
+         in.c.ridx := UInt(0)
++        in.c.source_reset_sync := Bool(true)
+         in.e.ridx := UInt(0)
++        in.e.source_reset_sync := Bool(true)
+         out.b.ready := Bool(true)
+         out.c.valid := Bool(false)
+         out.e.valid := Bool(false)
+diff --git a/src/main/scala/util/AsyncQueue.scala b/src/main/scala/util/AsyncQueue.scala
+index 9eef5a14..356c2df3 100644
+--- a/src/main/scala/util/AsyncQueue.scala
++++ b/src/main/scala/util/AsyncQueue.scala
+@@ -36,16 +36,32 @@ class AsyncQueueSource[T <: Data](gen: T, depth: Int, sync: Int) extends Module
+     val ridx = UInt(INPUT,  width = bits+1)
+     val widx = UInt(OUTPUT, width = bits+1)
+     val mem  = Vec(depth, gen).asOutput
++    // Cross-domain reset synchronization for half-reset safety
++    val source_reset_sync = Bool(OUTPUT) // Synchronized source reset for sink domain
++    val sink_reset = Bool(INPUT)        // Synchronized sink reset from sink domain
+   }
+ 
+   val mem = Reg(Vec(depth, gen)) //This does NOT need to be asynchronously reset.
+   val widx = GrayCounter(bits+1, io.enq.fire(), "widx_bin")
+   val ridx = AsyncGrayCounter(io.ridx, sync, "ridx_gray")
++
++  // Synchronize our own reset to expose it to the sink domain.
++  // Also synchronize the sink's reset to gate our operations safely.
++  val source_reset_sync_chain = Seq.fill(sync)(Reg(init = Bool(true))).scanLeft(reset) {
++    case (in, reg) => reg := in; reg
++  }
++  io.source_reset_sync := source_reset_sync_chain.last
++
++  val sink_reset_sync = Seq.fill(sync)(Reg(init = Bool(true))).scanLeft(io.sink_reset) {
++    case (in, reg) => reg := in; reg
++  }.last
++
+   val ready = widx =/= (ridx ^ UInt(depth | depth >> 1))
++  val ready_safe = ready && !sink_reset_sync
+ 
+   val index = if (depth == 1) UInt(0) else io.widx(bits-1, 0) ^ (io.widx(bits, bits) << (bits-1))
+   when (io.enq.fire()) { mem(index) := io.enq.bits }
+-  val ready_reg = AsyncResetReg(ready, "ready")
++  val ready_reg = AsyncResetReg(ready_safe, "ready")
+   io.enq.ready := ready_reg
+ 
+   val widx_reg = AsyncResetReg(widx, "widx_gray")
+@@ -63,11 +79,27 @@ class AsyncQueueSink[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+     val ridx = UInt(OUTPUT, width = bits+1)
+     val widx = UInt(INPUT,  width = bits+1)
+     val mem  = Vec(depth, gen).asInput
++    // Cross-domain reset synchronization for half-reset safety
++    val sink_reset_sync = Bool(OUTPUT)   // Synchronized sink reset for source domain
++    val source_reset = Bool(INPUT)       // Synchronized source reset from source domain
+   }
+ 
+   val ridx = GrayCounter(bits+1, io.deq.fire(), "ridx_bin")
+   val widx = AsyncGrayCounter(io.widx, sync, "widx_gray")
++
++  // Synchronize our own reset to expose it to the source domain.
++  // Also synchronize the source's reset to gate our operations safely.
++  val sink_reset_sync_chain = Seq.fill(sync)(Reg(init = Bool(true))).scanLeft(reset) {
++    case (in, reg) => reg := in; reg
++  }
++  io.sink_reset_sync := sink_reset_sync_chain.last
++
++  val source_reset_sync = Seq.fill(sync)(Reg(init = Bool(true))).scanLeft(io.source_reset) {
++    case (in, reg) => reg := in; reg
++  }.last
++
+   val valid = ridx =/= widx
++  val valid_safe = valid && !source_reset_sync
+ 
+   // The mux is safe because timing analysis ensures ridx has reached the register
+   // On an ASIC, changes to the unread location cannot affect the selected value
+@@ -76,10 +108,10 @@ class AsyncQueueSink[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+   val index = if (depth == 1) UInt(0) else ridx(bits-1, 0) ^ (ridx(bits, bits) << (bits-1))
+   // This register does not NEED to be reset, as its contents will not
+   // be considered unless the asynchronously reset deq valid register is set.
+-  val data = RegEnable(io.mem(index), valid)
++  val data = RegEnable(io.mem(index), valid_safe)
+   io.deq.bits := data
+     
+-  io.deq.valid := AsyncResetReg(valid, "valid_reg")
++  io.deq.valid := AsyncResetReg(valid_safe, "valid_reg")
+ 
+   io.ridx := AsyncResetReg(ridx, "ridx_gray")
+ }
+@@ -103,4 +135,10 @@ class AsyncQueue[T <: Data](gen: T, depth: Int = 8, sync: Int = 3) extends Cross
+   sink.io.mem := source.io.mem
+   sink.io.widx := source.io.widx
+   source.io.ridx := sink.io.ridx
++
++  // Cross-domain reset synchronization for half-reset safety.
++  // When either side is in reset, the other side must not complete transfers.
++  // Wire each side's synchronized reset to the other side's reset input.
++  sink.io.source_reset := source.io.source_reset_sync
++  source.io.sink_reset := sink.io.sink_reset_sync
+ }

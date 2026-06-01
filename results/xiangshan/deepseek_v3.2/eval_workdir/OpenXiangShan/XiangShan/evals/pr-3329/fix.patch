@@ -1,0 +1,128 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..4207c2461
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,29 @@
++# OpenHands Agent Memory
++
++This file contains repository-specific knowledge and context learned from previous tasks.
++
++## Bug Fix: IFU MMIO iTLB Response Handling
++
++**Date:** 2026-04-08
++**Issue:** During MMIO instruction fetches, the MMIO state machine could leave its iTLB request step before the current iTLB response is valid. If the iTLB returns translation one or more cycles after the request handshake, the IFU could treat stale response bits from an earlier request as the current result, causing incorrect physical address for MMIO resend.
++
++**Root Cause:** In state `m_sendTLB`, the transition condition used `io.iTLBInter.req.valid && !io.iTLBInter.resp.bits.miss`. This does not wait for the iTLB response valid signal, allowing stale response bits to be consumed.
++
++**Fix Applied:**
++1. Added captured registers (`captured_tlb_paddr`, `captured_tlb_gpaddr`, `captured_tlb_excp_*`) to store iTLB response when valid.
++2. Modified `m_sendTLB` state to wait for `io.iTLBInter.resp.valid` and ensure request has been sent (`tlb_req_sent` flag).
++3. Only capture response bits when `miss` is false, then transition to `m_tlbResp`.
++4. Updated `m_tlbResp` state to use captured registers instead of directly accessing `io.iTLBInter.resp.bits`.
++5. Reset captured registers and flags on flush and commit.
++
++**Code Changes:** `src/main/scala/xiangshan/frontend/IFU.scala`
++
++**Key Insights:**
++- The iTLB interface (`TlbRequestIO`) uses DecoupledIO for both request and response; the response must be validated with `resp.valid` before using its bits.
++- The MMIO state machine must track request handshake (`req.fire()`) to avoid accepting stale responses from previous requests.
++- Capturing response bits in registers ensures they remain stable across state transitions.
++
++**Testing Considerations:**
++- Verify that MMIO fetches with delayed iTLB responses still produce correct physical addresses.
++- Ensure TLB misses are handled correctly (stay in `m_sendTLB` waiting for subsequent responses).
++- Confirm that flush and commit resets properly clear internal state.
+\ No newline at end of file
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index 52af5874e..cf66487f8 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -573,6 +573,13 @@ class NewIFU(implicit p: Parameters) extends XSModule
+   val mmio_resend_pf     = RegInit(false.B)
+   val mmio_resend_gpf    = RegInit(false.B)
+   val mmio_resend_gpaddr = RegInit(0.U(GPAddrBits.W))
++  // Captured iTLB response to avoid stale bits
++  val captured_tlb_paddr   = RegInit(0.U(PAddrBits.W))
++  val captured_tlb_gpaddr  = RegInit(0.U(GPAddrBits.W))
++  val captured_tlb_excp_pf = RegInit(false.B)
++  val captured_tlb_excp_af = RegInit(false.B)
++  val captured_tlb_excp_gpf = RegInit(false.B)
++  val tlb_req_sent = RegInit(false.B)
+ 
+   //last instuction finish
+   val is_first_instr = RegInit(true.B)
+@@ -657,21 +664,35 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     }
+ 
+     is(m_sendTLB){
+-      when( io.iTLBInter.req.valid && !io.iTLBInter.resp.bits.miss ){
+-        mmio_state := m_tlbResp
++      // Track when request is sent
++      when(io.iTLBInter.req.fire()) {
++        tlb_req_sent := true.B
++      }
++      // Only accept response after request has been sent
++      when(io.iTLBInter.resp.valid && tlb_req_sent) {
++        when(!io.iTLBInter.resp.bits.miss) {
++          // Valid translation, capture response bits and proceed
++          captured_tlb_paddr   := io.iTLBInter.resp.bits.paddr(0)
++          captured_tlb_gpaddr  := io.iTLBInter.resp.bits.gpaddr(0)
++          captured_tlb_excp_pf := io.iTLBInter.resp.bits.excp(0).pf.instr
++          captured_tlb_excp_af := io.iTLBInter.resp.bits.excp(0).af.instr
++          captured_tlb_excp_gpf:= io.iTLBInter.resp.bits.excp(0).gpf.instr
++          mmio_state := m_tlbResp
++          tlb_req_sent := false.B
++        }
++        // If miss is true, stay in m_sendTLB waiting for next response
++        // (response bits are not captured, keeping previous values)
+       }
+     }
+ 
+     is(m_tlbResp){
+-      val tlbExept = io.iTLBInter.resp.bits.excp(0).pf.instr ||
+-                     io.iTLBInter.resp.bits.excp(0).af.instr ||
+-                     io.iTLBInter.resp.bits.excp(0).gpf.instr
++      val tlbExept = captured_tlb_excp_pf || captured_tlb_excp_af || captured_tlb_excp_gpf
+       mmio_state         := Mux(tlbExept, m_waitCommit, m_sendPMP)
+-      mmio_resend_addr   := io.iTLBInter.resp.bits.paddr(0)
+-      mmio_resend_af     := mmio_resend_af || io.iTLBInter.resp.bits.excp(0).af.instr
+-      mmio_resend_pf     := mmio_resend_pf || io.iTLBInter.resp.bits.excp(0).pf.instr
+-      mmio_resend_gpf    := mmio_resend_gpf || io.iTLBInter.resp.bits.excp(0).gpf.instr
+-      mmio_resend_gpaddr := io.iTLBInter.resp.bits.gpaddr(0)
++      mmio_resend_addr   := captured_tlb_paddr
++      mmio_resend_af     := mmio_resend_af || captured_tlb_excp_af
++      mmio_resend_pf     := mmio_resend_pf || captured_tlb_excp_pf
++      mmio_resend_gpf    := mmio_resend_gpf || captured_tlb_excp_gpf
++      mmio_resend_gpaddr := captured_tlb_gpaddr
+     }
+ 
+     is(m_sendPMP){
+@@ -706,6 +727,13 @@ class NewIFU(implicit p: Parameters) extends XSModule
+       mmio_resend_pf     := false.B
+       mmio_resend_gpf    := false.B
+       mmio_resend_gpaddr := 0.U
++      // Clear captured iTLB response
++      captured_tlb_paddr   := 0.U
++      captured_tlb_gpaddr  := 0.U
++      captured_tlb_excp_pf := false.B
++      captured_tlb_excp_af := false.B
++      captured_tlb_excp_gpf:= false.B
++      tlb_req_sent        := false.B
+     }
+   }
+ 
+@@ -720,6 +748,13 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     mmio_resend_gpf    := false.B
+     mmio_resend_gpaddr := 0.U
+     f3_mmio_data.map(_ := 0.U)
++    // Clear captured iTLB response
++    captured_tlb_paddr   := 0.U
++    captured_tlb_gpaddr  := 0.U
++    captured_tlb_excp_pf := false.B
++    captured_tlb_excp_af := false.B
++    captured_tlb_excp_gpf:= false.B
++    tlb_req_sent        := false.B
+   }
+ 
+   toUncache.valid     :=  ((mmio_state === m_sendReq) || (mmio_state === m_resendReq)) && f3_req_is_mmio

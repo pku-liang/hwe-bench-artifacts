@@ -1,0 +1,139 @@
+diff --git a/src/main/scala/xiangshan/Bundle.scala b/src/main/scala/xiangshan/Bundle.scala
+index d88924125..6930be9b0 100644
+--- a/src/main/scala/xiangshan/Bundle.scala
++++ b/src/main/scala/xiangshan/Bundle.scala
+@@ -142,6 +142,10 @@ class CfiUpdateInfo(implicit p: Parameters) extends XSBundle with HasBPUParamete
+ // Dequeue DecodeWidth insts from Ibuffer
+ class CtrlFlow(implicit p: Parameters) extends XSBundle {
+   val instr = UInt(32.W)
++  // Lower 16 bits of the pre-RVC-expansion instruction from the IFU.
++  // For compressed instructions this equals the original 16-bit encoding and
++  // is used to write the correct value into mtval on an illegal-instruction trap.
++  val origInstr16 = UInt(16.W)
+   val pc = UInt(VAddrBits.W)
+   val foldpc = UInt(MemPredPCWidth.W)
+   val exceptionVec = ExceptionVec()
+diff --git a/src/main/scala/xiangshan/backend/Bundles.scala b/src/main/scala/xiangshan/backend/Bundles.scala
+index e0f4d921f..f19e69484 100644
+--- a/src/main/scala/xiangshan/backend/Bundles.scala
++++ b/src/main/scala/xiangshan/backend/Bundles.scala
+@@ -41,6 +41,10 @@ object Bundles {
+   // frontend -> backend
+   class StaticInst(implicit p: Parameters) extends XSBundle {
+     val instr            = UInt(32.W)
++    // Lower 16 bits of the pre-RVC-expansion instruction from the IFU.
++    // For compressed instructions this equals the original 16-bit encoding and
++    // is used to write the correct value into mtval on an illegal-instruction trap.
++    val origInstr16      = UInt(16.W)
+     val pc               = UInt(VAddrBits.W)
+     val foldpc           = UInt(MemPredPCWidth.W)
+     val exceptionVec     = ExceptionVec()
+@@ -55,6 +59,7 @@ object Bundles {
+ 
+     def connectCtrlFlow(source: CtrlFlow): Unit = {
+       this.instr            := source.instr
++      this.origInstr16      := source.origInstr16
+       this.pc               := source.pc
+       this.foldpc           := source.foldpc
+       this.exceptionVec     := source.exceptionVec
+@@ -74,6 +79,7 @@ object Bundles {
+     def numSrc = backendParams.numSrc
+     // passed from StaticInst
+     val instr           = UInt(32.W)
++    val origInstr16     = UInt(16.W)
+     val pc              = UInt(VAddrBits.W)
+     val foldpc          = UInt(MemPredPCWidth.W)
+     val exceptionVec    = ExceptionVec()
+@@ -156,7 +162,18 @@ object Bundles {
+     }
+ 
+     def fromDecodedInst(decodedInst: DecodedInst): this.type = {
+-      this.instr     := decodedInst.instr
++      // For RVC instructions the IFU expands them to 32 bits before storing in
++      // the instruction buffer.  If an illegal-instruction exception is raised
++      // in the decode stage (e.g. fsIsOff) the expanded form is in
++      // decodedInst.instr, but the RISC-V spec requires mtval to contain the
++      // original faulting instruction encoding.  origInstr16 carries the lower
++      // 16 bits of the pre-expansion instruction, which is the correct 16-bit
++      // compressed encoding for RVC instructions.
++      this.instr     := Mux(
++        decodedInst.preDecodeInfo.isRVC,
++        Cat(0.U(16.W), decodedInst.origInstr16),
++        decodedInst.instr
++      )
+       this.ftqPtr    := decodedInst.ftqPtr
+       this.ftqOffset := decodedInst.ftqOffset
+       this
+diff --git a/src/main/scala/xiangshan/frontend/FrontendBundle.scala b/src/main/scala/xiangshan/frontend/FrontendBundle.scala
+index 208549b89..808bb2dab 100644
+--- a/src/main/scala/xiangshan/frontend/FrontendBundle.scala
++++ b/src/main/scala/xiangshan/frontend/FrontendBundle.scala
+@@ -232,6 +232,11 @@ object ExceptionType {
+ 
+ class FetchToIBuffer(implicit p: Parameters) extends XSBundle {
+   val instrs           = Vec(PredictWidth, UInt(32.W))
++  // Pre-expansion instruction bits: for RVC instructions, bits[15:0] hold the
++  // original 16-bit compressed encoding before RVC expansion in the IFU.
++  // Used to reconstruct the correct mtval for fsIsOff/vsIsOff illegal-instruction
++  // exceptions raised on compressed FP instructions.
++  val origInstrs       = Vec(PredictWidth, UInt(16.W))
+   val valid            = UInt(PredictWidth.W)
+   val enqEnable        = UInt(PredictWidth.W)
+   val pd               = Vec(PredictWidth, new PreDecodeInfo)
+diff --git a/src/main/scala/xiangshan/frontend/IBuffer.scala b/src/main/scala/xiangshan/frontend/IBuffer.scala
+index 87f50addf..4044ddb05 100644
+--- a/src/main/scala/xiangshan/frontend/IBuffer.scala
++++ b/src/main/scala/xiangshan/frontend/IBuffer.scala
+@@ -50,6 +50,10 @@ class IBufferIO(implicit p: Parameters) extends XSBundle {
+ 
+ class IBufEntry(implicit p: Parameters) extends XSBundle {
+   val inst             = UInt(32.W)
++  // Lower 16 bits of the pre-RVC-expansion instruction bytes from the IFU.
++  // For compressed instructions this is the original 16-bit encoding; used to
++  // produce the correct faulting instruction value in mtval.
++  val origInstr16      = UInt(16.W)
+   val pc               = UInt(VAddrBits.W)
+   val foldpc           = UInt(MemPredPCWidth.W)
+   val pd               = new PreDecodeInfo
+@@ -63,6 +67,7 @@ class IBufEntry(implicit p: Parameters) extends XSBundle {
+ 
+   def fromFetch(fetch: FetchToIBuffer, i: Int): IBufEntry = {
+     inst       := fetch.instrs(i)
++    origInstr16 := fetch.origInstrs(i)
+     pc         := fetch.pc(i)
+     foldpc     := fetch.foldpc(i)
+     pd         := fetch.pd(i)
+@@ -83,6 +88,7 @@ class IBufEntry(implicit p: Parameters) extends XSBundle {
+   def toCtrlFlow: CtrlFlow = {
+     val cf = Wire(new CtrlFlow)
+     cf.instr                             := inst
++    cf.origInstr16                       := origInstr16
+     cf.pc                                := pc
+     cf.foldpc                            := foldpc
+     cf.exceptionVec                      := 0.U.asTypeOf(ExceptionVec())
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index b50a70c8a..1c45b6697 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -850,6 +850,11 @@ class NewIFU(implicit p: Parameters) extends XSModule
+   /*** send to Ibuffer  ***/
+   io.toIbuffer.valid          := f3_toIbuffer_valid
+   io.toIbuffer.bits.instrs    := f3_expd_instr
++  // Capture the lower 16 bits of the pre-expansion instruction for each slot.
++  // For RVC instructions these are the original compressed encoding; they are
++  // used downstream to populate mtval correctly when a semantic illegal-instruction
++  // exception (e.g. fsIsOff) fires on an instruction that was expanded in the IFU.
++  io.toIbuffer.bits.origInstrs := VecInit(f3_instr.map(_(15, 0)))
+   io.toIbuffer.bits.valid     := f3_instr_valid.asUInt
+   io.toIbuffer.bits.enqEnable := checkerOutStage1.fixedRange.asUInt & f3_instr_valid.asUInt
+   io.toIbuffer.bits.pd        := f3_pd
+@@ -930,7 +935,8 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     val jalOffset                        = jal_offset(inst, currentIsRVC)
+     val brOffset                         = br_offset(inst, currentIsRVC)
+ 
+-    io.toIbuffer.bits.instrs(0) := Mux(mmioRVCExpander.io.ill, mmioRVCExpander.io.in, mmioRVCExpander.io.out.bits)
++    io.toIbuffer.bits.instrs(0)    := Mux(mmioRVCExpander.io.ill, mmioRVCExpander.io.in, mmioRVCExpander.io.out.bits)
++    io.toIbuffer.bits.origInstrs(0) := f3_mmio_data(0)
+ 
+     io.toIbuffer.bits.pd(0).valid  := true.B
+     io.toIbuffer.bits.pd(0).isRVC  := currentIsRVC

@@ -1,0 +1,123 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..e0060f1
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,26 @@
++# Repository Memory
++
++## Bug Fix: Direct Mailbox SRAM Read Path Incorrect Write-Back on Correctable ECC Error
++
++**Date:** 2026-04-08
++
++**Issue:** In Caliptra's `soc_ifc` mailbox block, the direct mailbox SRAM read path can incorrectly turn a read into a write when the targeted mailbox word has a correctable single-bit Error Correction Code (ECC) error. The mailbox is an SRAM-backed message buffer, so this means a requester that has already acquired the mailbox lock can perform a direct read and unexpectedly modify mailbox storage during what should be a non-destructive access.
++
++**Root Cause:** The module unconditionally triggered an ECC correction write (`sram_ecc_cor_we`) whenever a single-bit ECC error was detected (`sram_single_ecc_error`), regardless of whether the read was a direct read (uC/SoC direct access) or a mailbox-protocol read. The correction write uses the latched read address (`sram_ecc_cor_waddr`) to write back the corrected data, which modifies SRAM content.
++
++**Fix:** Added tracking of read type (`READ_DIRECT`, `READ_SHA`, `READ_MBOX`) to distinguish between direct reads (which must remain read‑only) and mailbox‑protocol reads (where correction is allowed). The correction write is now gated by `(read_type_pending == READ_MBOX)`. Also improved address latching: the read address is captured when the read request occurs (`sram_rd_req`) and held in `sram_rdaddr_latched`; this address is used for the correction write.
++
++**Changes in `src/soc_ifc/rtl/mbox.sv`:**
++1. Added `read_type_e` enum to classify read operations.
++2. Added `read_type_pending`, `sram_rd_req`, and `sram_rdaddr_latched` signals.
++3. Modified the sequential block to:
++   - Latch the read address on `sram_rd_req`.
++   - Set `read_type_pending` according to the type of read request.
++   - Clear `read_type_pending` when a single‑bit ECC error is detected.
++   - Update `sram_ecc_cor_waddr` from the latched address.
++4. Changed `sram_ecc_cor_we` assignment to:
++   `sram_ecc_cor_we = sram_single_ecc_error && (read_type_pending == READ_MBOX);`
++
++**Verification:** The fix ensures that direct reads (including SHA accelerator reads) never trigger a write‑back, preserving the non‑destructive nature of those accesses. Mailbox‑protocol reads still perform correction to maintain SRAM data integrity. The existing mutex assertion (`ERR_MBOX_ACCESS_MUTEX`) continues to guarantee exclusive access to the SRAM interface.
++
++**Note:** The `sha_sram_hold` signal remains tied to `sram_single_ecc_error`; SHA reads are stalled while any single‑bit ECC error is present, regardless of whether a correction write occurs.
+\ No newline at end of file
+diff --git a/src/soc_ifc/rtl/mbox.sv b/src/soc_ifc/rtl/mbox.sv
+index f86604b..d573028 100644
+--- a/src/soc_ifc/rtl/mbox.sv
++++ b/src/soc_ifc/rtl/mbox.sv
+@@ -17,6 +17,14 @@
+ module mbox 
+     import soc_ifc_pkg::*;
+     import mbox_csr_pkg::*;
++
++    // Read type for ECC correction tracking
++    typedef enum logic [1:0] {
++        READ_NONE,
++        READ_DIRECT,
++        READ_SHA,
++        READ_MBOX
++    } read_type_e;
+     #(
+      parameter DATA_W = 32
+     ,parameter SIZE_KB = 128
+@@ -119,6 +127,10 @@ logic sram_ecc_cor_we;
+ logic [$clog2(DEPTH)-1:0] sram_ecc_cor_waddr;
+ logic dir_req_dv_q, dir_req_rd_phase;
+ logic dir_req_wr_ph;
++// ECC correction tracking
++read_type_e read_type_pending;
++logic sram_rd_req;
++logic [$clog2(DEPTH)-1:0] sram_rdaddr_latched;
+ logic mask_rdata;
+ logic [$clog2(DEPTH)-1:0] dir_req_addr;
+ 
+@@ -396,6 +408,9 @@ assign mbox_inv_pauser_axs = req_dv && req_data.soc_req && !req_hold &&
+ always_comb mbox_protocol_sram_rd = inc_rdptr | rst_mbox_rdptr;
+ always_comb mbox_protocol_sram_we = inc_wrptr & ~mbox_wr_full;
+ 
++// Read request detection for ECC correction tracking
++always_comb sram_rd_req = mbox_protocol_sram_rd | (dir_req_dv_q & ~sha_sram_req_dv & ~req_data.write) | sha_sram_req_dv;
++
+ //flops
+ always_ff @(posedge clk or negedge rst_b) begin
+     if (!rst_b)begin
+@@ -411,6 +426,8 @@ always_ff @(posedge clk or negedge rst_b) begin
+         dlen_in_dws <= '0;
+         mbox_protocol_error <= '0;
+         sram_rd_ecc_en <= '0;
++        read_type_pending <= READ_NONE;
++        sram_rdaddr_latched <= '0;
+     end
+     else begin
+         mbox_fsm_ps <= mbox_fsm_ns;
+@@ -423,9 +440,28 @@ always_ff @(posedge clk or negedge rst_b) begin
+         mbox_protocol_sram_rd_f <= (mbox_protocol_sram_rd | mbox_protocol_sram_rd_f) ? mbox_protocol_sram_rd : mbox_protocol_sram_rd_f;
+         mbox_rd_full <= (inc_rdptr | rst_mbox_rdptr) ? mbox_rd_full_nxt : mbox_rd_full;
+         mbox_rd_valid_f <= (mbox_rd_valid | mbox_rd_valid_f) ? mbox_rd_valid : mbox_rd_valid_f;
+-        sram_ecc_cor_waddr <= /*dir_req_rd_phase ? sram_ecc_cor_waddr :*/
+-                                                 sram_rdaddr;
+-                             
++        
++        // Latch read address for ECC correction
++        if (sram_rd_req) begin
++            sram_rdaddr_latched <= sram_rdaddr;
++        end
++        // Update read type pending
++        if (sram_rd_req) begin
++            // Determine read type
++            if (mbox_protocol_sram_rd) begin
++                read_type_pending <= READ_MBOX;
++            end else if (sha_sram_req_dv) begin
++                read_type_pending <= READ_SHA;
++            end else begin
++                read_type_pending <= READ_DIRECT;
++            end
++        end else if (sram_single_ecc_error) begin
++            // Error detected, clear pending
++            read_type_pending <= READ_NONE;
++        end
++        // sram_ecc_cor_waddr is updated with latched address when error occurs (or keep previous)
++        sram_ecc_cor_waddr <= sram_rdaddr_latched;
++        
+         dlen_in_dws <= latch_dlen_in_dws ? dlen_in_dws_nxt : dlen_in_dws;                    
+         mbox_protocol_error <= mbox_protocol_error_nxt;
+         //enable ecc for mbox protocol, direct reads, or SHA direct reads
+@@ -452,7 +488,7 @@ always_comb req_hold = (dir_req_dv_q & ~req_data.write) |
+ always_comb sha_sram_hold = sram_single_ecc_error/* || sram_ecc_cor_we*/;
+ 
+ //SRAM interface
+-always_comb sram_ecc_cor_we = sram_single_ecc_error; // TODO we probably want this to be a reg-stage to reduce combo logic SRAM -> rdata -> wdata -> SRAM
++always_comb sram_ecc_cor_we = sram_single_ecc_error && (read_type_pending == READ_MBOX); // Only correct on mailbox protocol reads (not direct reads)
+ always_comb sram_we = dir_req_wr_ph | mbox_protocol_sram_we | sram_ecc_cor_we;
+ //align the direct address to a word
+ always_comb sram_rdaddr = dir_req_dv_q ? dir_req_addr : 

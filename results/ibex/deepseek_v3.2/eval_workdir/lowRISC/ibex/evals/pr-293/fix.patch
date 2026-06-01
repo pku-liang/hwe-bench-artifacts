@@ -1,0 +1,105 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..d11dcac
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,43 @@
++# Ibex Repository Knowledge
++
++## Bug Fix: Instruction Fetch Handshake in Prefetch Buffer
++
++### Issue
++Recent instruction-side logic and prefetch-buffer changes broke the instruction fetch handshake. When a fetch request is made and the grant does not arrive immediately, the prefetch buffer could stop treating that fetch as pending and advance to a different address before the original request was accepted. This caused desynchronization and execution to stop early in tracing examples.
++
++### Root Cause
++The prefetch buffer's request/address tracking logic allowed `instr_req_o` to be deasserted and `instr_addr_o` to change before `instr_gnt_i` acknowledged a pending request. Specifically:
++- `valid_req` (combinatorial request signal) could change based on FIFO readiness, dropping the request even when a previous request hadn't been granted.
++- `valid_req_q` (pending request flag) was only set by `branch_i`, not by ordinary request issuance.
++- Address stability relied on `valid_req_q`, which wasn't properly set/cleared.
++- The address mux allowed `branch_i` to change the address even when a request was pending.
++
++### Fix
++Modified `/rtl/ibex_prefetch_buffer.sv`:
++
++1. **Request suppression**: Added `(~valid_req_q | branch_i)` term to `valid_req` to prevent issuing new requests while a request is pending (unless a branch overrides).
++
++2. **Pending flag logic**: Updated `valid_req_d` to:
++   - Set the pending flag when a request is issued (`valid_req`) and not granted (`~gnt_or_pmp_err`).
++   - Clear the pending flag when a grant (or PMP-error fake grant) arrives.
++   - Give `branch_i` priority to keep the flag set (new request after branch).
++
++3. **Request output**: Changed `instr_req_o = valid_req | valid_req_q` to keep the request asserted while the pending flag is high.
++
++4. **Address stability**: Modified the address mux to ignore `branch_i` when `valid_req_q` is high, holding the address at `instr_addr_q`.
++
++5. **Address flop updates**: Added `~valid_req_q` to all terms of `addr_valid` to prevent updating the address flop while a request is pending.
++
++### Key Insights
++- The instruction fetch interface follows a request‑grant handshake: once `instr_req_o` is asserted, it must stay asserted and `instr_addr_o` must remain stable until `instr_gnt_i` acknowledges the request.
++- The prefetch buffer's outstanding‑request queue (`rdata_outstanding_q`) only tracks granted requests; a separate pending flag is needed for ungranted requests.
++- Branch requests (`branch_i`) must be allowed even when a request is pending, but the address cannot change until the pending request is granted. (This fix handles address stability but does not capture the branch target for later update; a further improvement may be needed for back‑to‑back branches while a request is pending.)
++
++### Verification
++- Lint‑clean with Verilator.
++- Commit: 650b58d "Fix instruction fetch handshake in prefetch buffer"
++
++### Related Files
++- `rtl/ibex_prefetch_buffer.sv`
++- `rtl/ibex_if_stage.sv` (consumer of prefetch buffer)
++- `examples/sim/tb/ibex_tracing_tb.sv` (failing test example)
+\ No newline at end of file
+diff --git a/rtl/ibex_prefetch_buffer.sv b/rtl/ibex_prefetch_buffer.sv
+index 649ec22..c8cb9dd 100644
+--- a/rtl/ibex_prefetch_buffer.sv
++++ b/rtl/ibex_prefetch_buffer.sv
+@@ -101,7 +101,7 @@ module ibex_prefetch_buffer (
+ 
+   // Make a new request any time there is space in the FIFO, and space in the request queue
+   assign valid_req = req_i & (fifo_ready | branch_i) &
+-                     ~&rdata_outstanding_q;
++                     ~&rdata_outstanding_q & (~valid_req_q | branch_i);
+ 
+   // If a request address triggers a PMP error, the external bus request is suppressed. We might
+   // therefore never receive a grant for such a request. The grant is faked in this case to make
+@@ -118,7 +118,8 @@ module ibex_prefetch_buffer (
+   assign rvalid_or_pmp_err = instr_rvalid_i | pmp_err_q;
+ 
+   // Hold the address stable for requests that couldn't be issued, or didn't get granted
+-  assign valid_req_d = (branch_i | valid_req_q) & ~(valid_req & instr_gnt_i);
++  assign valid_req_d = branch_i ? 1'b1 :
++                     (valid_req | valid_req_q) & ~gnt_or_pmp_err;
+ 
+   ////////////////
+   // Fetch addr //
+@@ -131,18 +132,18 @@ module ibex_prefetch_buffer (
+   // addresses will be discarded due to the branch.
+ 
+   // Update the addr_q flop on any branch, or
+-  assign addr_valid = branch_i |
++  assign addr_valid = (branch_i & ~valid_req_q) |
+                       // A new request which will be the oldest, or
+-                      (req_i & fifo_ready & ~rdata_outstanding_q[0]) |
++                      (req_i & fifo_ready & ~rdata_outstanding_q[0] & ~valid_req_q) |
+                       // each time a valid request becomes the oldest
+                       (rvalid_or_pmp_err & ~branch_abort_q[0] &
+-                       ((valid_req & instr_gnt_i) | rdata_outstanding_q[1]));
++                       ((valid_req & instr_gnt_i) | rdata_outstanding_q[1]) & ~valid_req_q);
+ 
+   // Fetch the next word-aligned instruction address
+   assign fetch_addr = {instr_addr_q[31:2], 2'b00} + 32'd4;
+ 
+   // Address mux
+-  assign instr_addr = branch_i    ? addr_i :
++  assign instr_addr = (branch_i & ~valid_req_q) ? addr_i :
+                       valid_req_q ? instr_addr_q :
+                                     fetch_addr;
+ 
+@@ -210,7 +211,7 @@ module ibex_prefetch_buffer (
+   // Outputs //
+   /////////////
+ 
+-  assign instr_req_o          = valid_req;
++  assign instr_req_o          = valid_req | valid_req_q;
+   assign instr_addr_o         =  instr_addr_w_aligned;
+ 
+   ////////////////

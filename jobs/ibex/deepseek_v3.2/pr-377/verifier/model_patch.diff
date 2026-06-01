@@ -1,0 +1,137 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 0000000..0030d7e
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,35 @@
++# Ibex Repository Knowledge
++
++## Load-Store Unit Misaligned Store Fault Handling Bug
++
++### Problem
++When a misaligned store is split into two internal memory transactions, if the first transaction returns a memory fault, the LSU could report the store as complete and raise the store fault immediately, even though the second half of the split access is still outstanding. This violates the expected behavior that the second transaction should still be issued and allowed to finish, and the store fault should be reported only after responses for both halves of the split access have been received.
++
++### Root Cause
++In `ibex_load_store_unit.sv`, the FSM state `WAIT_RVALID_MIS` (and `WAIT_RVALID_DONE`) asserted `data_valid_o` and `data_or_pmp_err` as soon as the first part's error was detected, while the second part of the split access was still pending. This caused the controller to see the store as complete and take an exception, while the LSU remained busy waiting for the second transaction.
++
++### Solution
++Introduced an `error_pending_q` flag that is set when the first half of a split access encounters an error (memory fault or PMP error). The flag defers the assertion of `data_valid_o` and `data_or_pmp_err` until the second half of the access has completed (or has been suppressed by a PMP error). The flag is cleared when the error is finally signaled.
++
++### Changes Made
++1. Added `error_pending_q` and `error_pending_d` registers.
++2. Modified `WAIT_RVALID_MIS` error handling to set `error_pending_d` instead of asserting `data_valid_o` and `data_or_pmp_err`.
++3. Modified `WAIT_RVALID_DONE` error handling similarly.
++4. In `WAIT_GNT_ERR`, when the second part is suppressed by a PMP error, assert `data_valid_o` and `data_or_pmp_err` only if `error_pending_q` is set.
++5. In `WAIT_RVALID_ERR`, when the second part's response arrives, assert `data_valid_o` and `data_or_pmp_err` only if `error_pending_q` is set.
++6. Clear `error_pending_d` in `WAIT_RVALID` and when starting a new request in `IDLE`.
++
++### Testing Considerations
++- Misaligned stores with first-half memory fault should still issue the second request and only raise the fault after the second response.
++- Misaligned stores with first-half PMP error should behave similarly.
++- Misaligned loads with errors should also be handled correctly (distinguished by `data_we_q`).
++- Aligned accesses (non-split) should remain unchanged.
++
++### Files Modified
++- `rtl/ibex_load_store_unit.sv`
++
++### Related Issues
++- This fix ensures correct memory ordering and exception timing for misaligned accesses.
++
++### Future Work
++- Consider adding assertions to verify that `data_valid_o` and `data_or_pmp_err` are never asserted while a split transaction is still pending.
+\ No newline at end of file
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index c959ce2..884cd1d 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -78,6 +78,8 @@ module ibex_load_store_unit (
+                                                           // part of a misaligned access
+   logic         pmp_err_d;
+   logic         pmp_err_q;
++  logic         error_pending_d;
++  logic         error_pending_q;
+   logic         data_or_pmp_err;
+ 
+   typedef enum logic [2:0]  {
+@@ -324,6 +326,7 @@ module ibex_load_store_unit (
+     handle_misaligned_d = handle_misaligned_q;
+     data_or_pmp_err     = 1'b0;
+     pmp_err_d           = pmp_err_q;
++    error_pending_d     = error_pending_q;
+ 
+     unique case (ls_fsm_cs)
+ 
+@@ -331,6 +334,7 @@ module ibex_load_store_unit (
+         if (data_req_ex_i) begin
+           data_req_o = 1'b1;
+           pmp_err_d  = data_pmp_err_i;
++          error_pending_d = 1'b0;
+           if (data_gnt_i) begin
+             handle_misaligned_d = split_misaligned_access;
+             ls_fsm_ns           = split_misaligned_access ? WAIT_RVALID_MIS : WAIT_RVALID;
+@@ -364,9 +368,7 @@ module ibex_load_store_unit (
+           pmp_err_d = data_pmp_err_i;
+           if (pmp_err_q || data_err_i) begin
+             // first part created an error, abort transaction
+-            data_valid_o        = 1'b1;
+-            data_or_pmp_err     = 1'b1;
+-            handle_misaligned_d = 1'b0;
++            error_pending_d     = 1'b1;
+             // If already granted, wait for second rvalid
+             ls_fsm_ns = data_gnt_i ? WAIT_RVALID_ERR : WAIT_GNT_ERR;
+ 
+@@ -399,6 +401,7 @@ module ibex_load_store_unit (
+           data_valid_o        = 1'b1;
+           data_or_pmp_err     = data_err_i | pmp_err_q;
+           handle_misaligned_d = 1'b0;
++          error_pending_d     = 1'b0;
+           ls_fsm_ns           = IDLE;
+         end else begin
+           ls_fsm_ns           = WAIT_RVALID;
+@@ -412,6 +415,10 @@ module ibex_load_store_unit (
+         addr_incr_req_o = 1'b1;
+         if (pmp_err_q) begin
+           // The second part was suppressed by a PMP error
++          data_valid_o        = error_pending_q;
++          data_or_pmp_err     = error_pending_q;
++          handle_misaligned_d = 1'b0;
++          error_pending_d     = 1'b0;
+           ls_fsm_ns = IDLE;
+         end else if (data_gnt_i) begin
+           ls_fsm_ns = WAIT_RVALID_ERR;
+@@ -421,6 +428,10 @@ module ibex_load_store_unit (
+       WAIT_RVALID_ERR: begin
+         // Wait for the rvalid, but do nothing with it
+         if (data_rvalid_i || pmp_err_q) begin
++          data_valid_o        = error_pending_q;
++          data_or_pmp_err     = error_pending_q;
++          handle_misaligned_d = 1'b0;
++          error_pending_d     = 1'b0;
+           ls_fsm_ns = IDLE;
+         end
+       end
+@@ -433,9 +444,7 @@ module ibex_load_store_unit (
+           // The first part cannot see a PMP error in this state
+           if (data_err_i) begin
+             // first part created an error, abort transaction and wait for second rvalid
+-            data_valid_o        = 1'b1;
+-            data_or_pmp_err     = 1'b1;
+-            handle_misaligned_d = 1'b0;
++            error_pending_d     = 1'b1;
+             ls_fsm_ns           = WAIT_RVALID_ERR;
+           end else begin
+             ls_fsm_ns           = WAIT_RVALID;
+@@ -466,11 +475,13 @@ module ibex_load_store_unit (
+       addr_last_q         <= '0;
+       handle_misaligned_q <= '0;
+       pmp_err_q           <= '0;
++      error_pending_q     <= 1'b0;
+     end else begin
+       ls_fsm_cs           <= ls_fsm_ns;
+       addr_last_q         <= addr_last_d;
+       handle_misaligned_q <= handle_misaligned_d;
+       pmp_err_q           <= pmp_err_d;
++      error_pending_q     <= error_pending_d;
+     end
+   end
+ 

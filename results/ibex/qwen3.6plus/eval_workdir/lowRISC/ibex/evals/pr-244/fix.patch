@@ -1,0 +1,668 @@
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index 1e03adf..d622bd2 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -318,6 +318,9 @@ module ibex_controller (
+             ctrl_fsm_ns = FLUSH;
+             halt_if     = 1'b1;
+             halt_id     = 1'b1;
++            // pipeline will be flushed; if this is a CSR write that makes a
++            // pending interrupt eligible, the FLUSH state will take it before
++            // normal execution can resume
+           end
+ 
+           // stall IF stage to not starve debug and interrupt requests, these just
+@@ -443,11 +446,11 @@ module ibex_controller (
+         // flush the pipeline
+         halt_if     = 1'b1;
+         halt_id     = 1'b1;
+-        ctrl_fsm_ns = DECODE;
+ 
+         // exceptions: set exception PC, save PC and exception cause
+         // exc_req_lsu is high for one clock cycle only (in DECODE)
+         if (exc_req || store_err_q || load_err_q) begin
++          ctrl_fsm_ns = DECODE;
+           pc_set_o         = 1'b1;
+           pc_mux_o         = PC_EXC;
+           exc_pc_mux_o     = debug_mode_q ? EXC_PC_DBG_EXC : EXC_PC_EXC;
+@@ -514,6 +517,7 @@ module ibex_controller (
+         end else begin
+           // special instructions
+           if (mret_insn_i) begin
++            ctrl_fsm_ns           = DECODE;
+             pc_mux_o              = PC_ERET;
+             pc_set_o              = 1'b1;
+             csr_restore_mret_id_o = 1'b1;
+@@ -521,11 +525,21 @@ module ibex_controller (
+               nmi_mode_d          = 1'b0; // exit NMI mode
+             end
+           end else if (dret_insn_i) begin
++            ctrl_fsm_ns           = DECODE;
+             pc_mux_o              = PC_DRET;
+             pc_set_o              = 1'b1;
+             debug_mode_d          = 1'b0;
+           end else if (wfi_insn_i) begin
+             ctrl_fsm_ns           = WAIT_SLEEP;
++          end else if (handle_irq) begin
++            // Handle pending interrupt if CSR writes in the flushed instruction
++            // (e.g., writes to mie / mstatus.mie) have just made it eligible.
++            // This ensures that once a pending interrupt becomes eligible due to
++            // CSR updates, the core takes the interrupt before normal execution
++            // resumes, even if the next instruction would disable interrupts again.
++            ctrl_fsm_ns = IRQ_TAKEN;
++          end else begin
++            ctrl_fsm_ns = DECODE;
+           end
+         end // exc_req
+ 
+diff --git a/test/csr_interrupt_flush/prim_clock_gating_sim.sv b/test/csr_interrupt_flush/prim_clock_gating_sim.sv
+new file mode 100644
+index 0000000..ec047dd
+--- /dev/null
++++ b/test/csr_interrupt_flush/prim_clock_gating_sim.sv
+@@ -0,0 +1,20 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Simplified clock gating for Verilator simulation
++// Just passes through the clock without gating
++
++module prim_clock_gating (
++    input        clk_i,
++    input        en_i,
++    input        test_en_i,
++    output logic clk_o
++);
++
++  // For simulation, just pass through the clock
++  // The en_i signal is used to determine if the core is busy,
++  // but for testing we always pass the clock through
++  assign clk_o = clk_i;
++
++endmodule
+diff --git a/test/csr_interrupt_flush/run_test.sh b/test/csr_interrupt_flush/run_test.sh
+new file mode 100644
+index 0000000..3ec6f50
+--- /dev/null
++++ b/test/csr_interrupt_flush/run_test.sh
+@@ -0,0 +1,77 @@
++#!/bin/bash
++# Build and run the CSR interrupt flush test
++set -e
++
++SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
++IBEX_ROOT="$(dirname "$SCRIPT_DIR")/.."
++
++# Build the Verilator model
++BUILD_DIR="$SCRIPT_DIR/build"
++mkdir -p "$BUILD_DIR"
++
++# Collect all RTL source files
++RTL_DIR="$IBEX_ROOT/rtl"
++
++# Get all RTL files (package must come first)
++RTL_FILES=(
++    "$RTL_DIR/ibex_pkg.sv"
++    "$RTL_DIR/ibex_prefetch_buffer.sv"
++    "$RTL_DIR/ibex_fetch_fifo.sv"
++    "$RTL_DIR/ibex_compressed_decoder.sv"
++    "$RTL_DIR/ibex_decoder.sv"
++    "$RTL_DIR/ibex_alu.sv"
++    "$RTL_DIR/ibex_multdiv_slow.sv"
++    "$RTL_DIR/ibex_multdiv_fast.sv"
++    "$RTL_DIR/ibex_load_store_unit.sv"
++    "$RTL_DIR/ibex_register_file_ff.sv"
++    "$RTL_DIR/ibex_ex_block.sv"
++    "$RTL_DIR/ibex_cs_registers.sv"
++    "$RTL_DIR/ibex_controller.sv"
++    "$RTL_DIR/ibex_id_stage.sv"
++    "$RTL_DIR/ibex_if_stage.sv"
++    "$RTL_DIR/ibex_core.sv"
++    "$IBEX_ROOT/examples/sim/rtl/prim_clock_gating.sv"
++)
++
++# Use the simulation-friendly clock gating instead
++RTL_FILES[-1]="$SCRIPT_DIR/prim_clock_gating_sim.sv"
++
++# Start with the test C++ file
++VERILATOR_ARGS=(
++    "$SCRIPT_DIR/test_csr_interrupt_flush.cc"
++)
++
++# Add all RTL files
++for f in "${RTL_FILES[@]}"; do
++    VERILATOR_ARGS+=("$f")
++done
++
++verilator \
++    --cc \
++    --exe \
++    --top-module ibex_core \
++    -Wall \
++    -Wno-DECLFILENAME \
++    -Wno-PINCONNECTEMPTY \
++    -Wno-UNUSED \
++    -Wno-UNOPTFLAT \
++    --trace \
++    "${VERILATOR_ARGS[@]}" \
++    --Mdir "$BUILD_DIR" \
++    --build \
++    -o "$BUILD_DIR/test_csr_interrupt_flush"
++
++# Run the test
++echo "Running CSR interrupt flush test..."
++"$BUILD_DIR/test_csr_interrupt_flush"
++exit_code=$?
++
++if [ $exit_code -eq 0 ]; then
++    echo ""
++    echo "=== TEST PASSED ==="
++else
++    echo ""
++    echo "=== TEST FAILED ==="
++fi
++
++exit $exit_code
+diff --git a/test/csr_interrupt_flush/tb_csr_interrupt_flush.sv b/test/csr_interrupt_flush/tb_csr_interrupt_flush.sv
+new file mode 100644
+index 0000000..db49d56
+--- /dev/null
++++ b/test/csr_interrupt_flush/tb_csr_interrupt_flush.sv
+@@ -0,0 +1,235 @@
++// Testbench for Ibex CSR interrupt flush bug
++// Tests that pending interrupts are properly taken when CSR writes to
++// mie/mstatus make them eligible, even if the next instruction would
++// disable interrupts.
++//
++// This testbench instantiates the Ibex core with a simple instruction ROM
++// containing the test program, and an external interrupt signal that is
++// always asserted. It checks that the interrupt handler is called.
++
++`include "ibex_pkg.sv"
++
++module tb_csr_interrupt_flush;
++
++  localparam CLK_PERIOD = 10;
++  localparam TIMEOUT = 10000; // 10000 clock cycles max
++
++  logic clk;
++  logic rst_ni;
++  logic test_en_i;
++  logic [3:0] core_id_i;
++  logic [5:0] cluster_id_i;
++  logic [31:0] boot_addr_i;
++
++  // Instruction memory interface
++  logic instr_req;
++  logic instr_gnt_i;
++  logic instr_rvalid_i;
++  logic [31:0] instr_addr;
++  logic [31:0] instr_rdata_i;
++  logic instr_err_i;
++
++  // Data memory interface
++  logic data_req;
++  logic data_gnt_i;
++  logic data_rvalid_i;
++  logic data_we;
++  logic [3:0] data_be;
++  logic [31:0] data_addr;
++  logic [31:0] data_wdata;
++  logic [31:0] data_rdata_i;
++  logic data_err_i;
++
++  // Interrupt inputs
++  logic irq_software_i;
++  logic irq_timer_i;
++  logic irq_external_i;
++  logic [14:0] irq_fast_i;
++  logic irq_nm_i;
++
++  // Debug Interface
++  logic debug_req_i;
++
++  // Fetch enable
++  logic fetch_enable_i;
++
++  // Test result signal (set by CPU writing to test_result address)
++  logic [7:0] test_result;
++  logic test_done;
++  logic test_pass;
++
++  // Instruction ROM
++  localparam int INSTR_ROM_SIZE = 256;
++  logic [31:0] instr_rom [INSTR_ROM_SIZE];
++
++  // Data RAM
++  localparam int DATA_RAM_SIZE = 1024;
++  logic [31:0] data_ram [DATA_RAM_SIZE];
++
++  // Instruction fetch state
++  logic [31:0] pending_instr;
++  logic pending_valid;
++  integer fetch_cycle;
++
++  assign instr_gnt_i = 1'b1;
++  assign instr_err_i = 1'b0;
++  assign data_gnt_i = 1'b1;
++  assign data_err_i = 1'b0;
++  assign data_rdata_i = 32'h0;
++
++  assign test_en_i = 1'b0;
++  assign core_id_i = 4'h0;
++  assign cluster_id_i = 6'h0;
++  assign boot_addr_i = 32'h0;
++
++  // External interrupt is ALWAYS asserted to ensure a pending interrupt
++  assign irq_external_i = 1'b1;
++  assign irq_software_i = 1'b0;
++  assign irq_timer_i = 1'b0;
++  assign irq_fast_i = 15'b0;
++  assign irq_nm_i = 1'b0;
++  assign debug_req_i = 1'b0;
++
++  // Clock generation
++  initial begin
++    clk = 0;
++    forever #(CLK_PERIOD/2) clk = ~clk;
++  end
++
++  // Load instructions from hex file
++  initial begin
++    // Initialize ROM with NOPs
++    for (int i = 0; i < INSTR_ROM_SIZE; i++) begin
++      instr_rom[i] = 32'h00000013; // nop
++    end
++    // Initialize RAM
++    for (int i = 0; i < DATA_RAM_SIZE; i++) begin
++      data_ram[i] = 32'h0;
++    end
++    $display("ROM and RAM initialized");
++  end
++
++  // Instruction memory simulation
++  always @(posedge clk) begin
++    if (instr_req && instr_gnt_i) begin
++      // Read instruction from ROM (address must be 4-byte aligned)
++      if (instr_addr < INSTR_ROM_SIZE * 4) begin
++        pending_instr <= instr_rom[instr_addr / 4];
++        pending_valid <= 1'b1;
++      end else begin
++        pending_valid <= 1'b0;
++        $display("ERROR: Instruction fetch out of bounds: 0x%0h", instr_addr);
++      end
++    end
++  end
++
++  // Handle instruction return
++  always @(posedge clk) begin
++    if (pending_valid) begin
++      instr_rvalid_i <= 1'b1;
++      instr_rdata_i <= pending_instr;
++      pending_valid <= 1'b0;
++    end else begin
++      instr_rvalid_i <= 1'b0;
++    end
++  end
++
++  // Data memory simulation
++  always @(posedge clk) begin
++    if (data_req && data_gnt_i && data_we) begin
++      if (data_addr < DATA_RAM_SIZE * 4) begin
++        // Simple word-aligned store
++        if (data_be == 4'b1111) begin
++          data_ram[data_addr / 4] <= data_wdata;
++          // Check if this is writing to test_result
++          if (data_addr == 32'hDEADBEEF || data_addr == 32'h0) begin
++            test_result <= data_wdata[7:0];
++            test_done <= 1'b1;
++            if (data_wdata[7:0] == 8'hAA) begin
++              test_pass <= 1'b1;
++              $display("TEST PASSED: Interrupt handler was called (result=0x%0h)", data_wdata[7:0]);
++            end else begin
++              test_pass <= 1'b0;
++              $display("TEST FAILED: Interrupt was lost (result=0x%0h)", data_wdata[7:0]);
++            end
++          end
++        end
++      end
++    end
++    if (data_req && data_gnt_i) begin
++      data_rvalid_i <= 1'b1;
++    end else begin
++      data_rvalid_i <= 1'b0;
++    end
++  end
++
++  // Reset and test sequence
++  initial begin
++    rst_ni = 1'b0;
++    fetch_enable_i = 1'b0;
++    test_done = 1'b0;
++    test_pass = 1'b0;
++    test_result = 8'h00;
++
++    // Reset
++    #(CLK_PERIOD * 5);
++    rst_ni = 1'b1;
++
++    // Enable fetch
++    #(CLK_PERIOD * 2);
++    fetch_enable_i = 1'b1;
++
++    // Wait for test completion or timeout
++    wait (test_done);
++    #(CLK_PERIOD * 5);
++    $finish;
++  end
++
++  // Timeout check
++  initial begin
++    #(CLK_PERIOD * TIMEOUT);
++    $display("TIMEOUT: Test did not complete within %0d cycles", TIMEOUT);
++    $finish;
++  end
++
++  // Monitor
++  initial begin
++    $monitor("Time=%0t: pc=%0h, instr_req=%0b, data_req=%0b, data_we=%0b, data_addr=%0h, data_wdata=%0h, test_result=%0h, test_done=%0b",
++             $time, instr_addr, instr_req, data_req, data_we, data_addr, data_wdata, test_result, test_done);
++  end
++
++  // Instantiate Ibex core
++  ibex_core #(
++      .RV32M(1)
++  ) u_ibex_core (
++      .clk_i(clk),
++      .rst_ni(rst_ni),
++      .test_en_i(test_en_i),
++      .core_id_i(core_id_i),
++      .cluster_id_i(cluster_id_i),
++      .boot_addr_i(boot_addr_i),
++      .instr_req_o(instr_req),
++      .instr_gnt_i(instr_gnt_i),
++      .instr_rvalid_i(instr_rvalid_i),
++      .instr_addr_o(instr_addr),
++      .instr_rdata_i(instr_rdata_i),
++      .instr_err_i(instr_err_i),
++      .data_req_o(data_req),
++      .data_gnt_i(data_gnt_i),
++      .data_rvalid_i(data_rvalid_i),
++      .data_we_o(data_we),
++      .data_be_o(data_be),
++      .data_addr_o(data_addr),
++      .data_wdata_o(data_wdata),
++      .data_rdata_i(data_rdata_i),
++      .data_err_i(data_err_i),
++      .irq_software_i(irq_software_i),
++      .irq_timer_i(irq_timer_i),
++      .irq_external_i(irq_external_i),
++      .irq_fast_i(irq_fast_i),
++      .irq_nm_i(irq_nm_i),
++      .debug_req_i(debug_req_i),
++      .fetch_enable_i(fetch_enable_i)
++  );
++
++endmodule
+diff --git a/test/csr_interrupt_flush/test_csr_interrupt_flush.S b/test/csr_interrupt_flush/test_csr_interrupt_flush.S
+new file mode 100644
+index 0000000..e950752
+--- /dev/null
++++ b/test/csr_interrupt_flush/test_csr_interrupt_flush.S
+@@ -0,0 +1,77 @@
++// Test: CSR write to mie/mstatus should take pending interrupt even if next
++// instruction clears MIE. This tests the Ibex bug where a pending interrupt
++// can be lost when CSR writes to mie and mstatus happen back-to-back.
++//
++// Sequence under test:
++//   csrw mie, 0x4     // enable external interrupt
++//   csrsi mstatus, 8  // set MIE bit (global interrupt enable)
++//   csrci mstatus, 8  // clear MIE bit (should not prevent interrupt!)
++//
++// Expected behavior: The pending external interrupt MUST be taken before the
++// csrci mstatus, 8 instruction can retire. If the interrupt is lost and the
++// csrci instruction executes, the test will fail.
++
++  .section .text.init
++  .globl _start
++  .align 2
++
++_start:
++  // Setup: Set trap vector to our handler
++  la   t0, irq_handler
++  csrw mtvec, t0
++
++  // Setup: Ensure interrupts are disabled initially
++  csrci mstatus, 8  // clear MIE
++
++  // Setup: Ensure no interrupts are enabled
++  csrw mie, zero
++
++  // Setup: Mark that we expect an interrupt (flag = 0x5A)
++  li   t0, 0x5A
++  li   t1, 0xDEADBEEF
++  sw   t0, 0(t1)    // This will fault if no handler, but that's OK for test
++
++  // The test writes a known pattern to memory that the testbench checks.
++  // The interrupt handler will write 0xAA to signal success.
++  // If we reach the 'fail' label, the interrupt was lost.
++
++  // Initialize the test flag
++  li   t0, 0x55
++  li   t1, test_result
++  sw   t0, 0(t1)
++
++  // Now simulate a pending external interrupt by enabling it in mie
++  // while irq_external is already asserted (simulated by testbench)
++  csrw mie, zero       // clear all mie bits first
++  li   t0, 0x40        // Set MEIE bit (bit 6) = external interrupt enable
++  csrw mie, t0         // Enable external interrupt
++
++  // Set MIE bit - at this point, with irq_external asserted and mie enabled,
++  // the interrupt should become eligible
++  li   t0, 0x80
++  csrrsi x0, mstatus, t0   // Set MIE bit (csrrsi with rd=x0 is like csrsi)
++
++  // If the interrupt is properly taken, we should never reach this next
++  // instruction. If the bug exists, this instruction will execute and
++  // clear MIE, causing the interrupt to be lost.
++  csrrci x0, mstatus, t0   // Clear MIE bit - SHOULD NOT EXECUTE!
++
++  // If we reach here, the interrupt was LOST - write failure code
++  li   t0, 0xFF
++  li   t1, test_result
++  sw   t0, 0(t1)
++
++  // Spin forever at fail
++fail:
++  j fail
++
++  // Interrupt handler
++  .align 2
++irq_handler:
++  // We got the interrupt! Write success code
++  li   t0, 0xAA
++  li   t1, test_result
++  sw   t0, 0(t1)
++
++  // Return from interrupt
++  mret
+diff --git a/test/csr_interrupt_flush/test_csr_interrupt_flush.cc b/test/csr_interrupt_flush/test_csr_interrupt_flush.cc
+new file mode 100644
+index 0000000..e7dc27d
+--- /dev/null
++++ b/test/csr_interrupt_flush/test_csr_interrupt_flush.cc
+@@ -0,0 +1,172 @@
++/**
++ * Testbench for Ibex CSR interrupt flush bug fix.
++ */
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include "Vibex_core.h"
++#include "verilated.h"
++
++double sc_time_stamp() { return 0; }
++
++static constexpr uint32_t BOOT_PC = 0x00000080;
++static constexpr uint32_t HANDLER_PC = 0x00000100;
++static constexpr uint32_t RESULT_ADDR = 0x000001FC;
++static constexpr uint32_t TEST_PENDING = 0x00;
++static constexpr uint32_t TEST_SUCCESS = 0xAA;
++static constexpr uint32_t TEST_FAILED  = 0xFF;
++
++static uint32_t instr_mem[1024];
++static uint32_t data_mem[1024];
++static volatile bool test_complete = false;
++static volatile uint32_t test_result = TEST_PENDING;
++
++static uint32_t addi_u32(uint32_t rd, uint32_t rs1, int32_t imm) {
++    uint32_t i = 0x13 | (rd<<7) | (rs1<<15) | ((imm&0xFFF)<<20);
++    if (imm < 0) i |= 0xFFFFF000;
++    return i;
++}
++static uint32_t nop_u32() { return addi_u32(0, 0, 0); }
++static uint32_t sw_u32(uint32_t rs2, uint32_t rs1, int32_t off) {
++    return 0x23 | ((off&0x1F)<<7) | (rs1<<15) | (rs2<<20) | ((off&0xFE0)<<20) | (2<<12);
++}
++static uint32_t csrrw(uint32_t rd, uint32_t csr, uint32_t rs1) {
++    return 0x73 | (rd<<7) | (rs1<<15) | (1<<12) | ((csr&0xFFF)<<20);
++}
++static uint32_t csrrsi(uint32_t rd, uint32_t csr, uint32_t uimm) {
++    return 0x73 | (rd<<7) | ((uimm&0x1F)<<15) | (6<<12) | ((csr&0xFFF)<<20);
++}
++static uint32_t csrrci(uint32_t rd, uint32_t csr, uint32_t uimm) {
++    return 0x73 | (rd<<7) | ((uimm&0x1F)<<15) | (7<<12) | ((csr&0xFFF)<<20);
++}
++static uint32_t mret_u32() { return 0x73 | (0x302<<20); }
++static uint32_t jal_u32(uint32_t rd, int32_t off) {
++    uint32_t i = 0x6F | ((uint32_t)rd<<7);
++    uint32_t u = (uint32_t)off;
++    i |= ((u>>20)&1)<<31 | ((u>>1)&0x3FF)<<21 | ((u>>11)&1)<<20 | ((u>>12)&0xFF)<<12;
++    return i;
++}
++
++static void load_program() {
++    memset(instr_mem, 0, sizeof(instr_mem));
++    memset(data_mem, 0, sizeof(data_mem));
++    data_mem[RESULT_ADDR/4] = TEST_PENDING;
++    uint32_t T0=5, T1=6, X0=0;
++    int idx = BOOT_PC/4;
++
++    // Setup phase with NOPs between CSR writes to allow pipeline flush
++    #define SETUP_NOPS \
++        instr_mem[idx++] = nop_u32(); instr_mem[idx++] = nop_u32(); \
++        instr_mem[idx++] = nop_u32(); instr_mem[idx++] = nop_u32(); \
++        instr_mem[idx++] = nop_u32(); instr_mem[idx++] = nop_u32();
++
++    instr_mem[idx++] = addi_u32(T0, X0, HANDLER_PC);
++    instr_mem[idx++] = csrrw(X0, 0x305, T0); SETUP_NOPS
++    instr_mem[idx++] = csrrci(X0, 0x300, 8); SETUP_NOPS
++    instr_mem[idx++] = csrrw(X0, 0x304, X0); SETUP_NOPS
++    instr_mem[idx++] = addi_u32(T0, X0, 0x40);
++    instr_mem[idx++] = csrrw(X0, 0x304, T0); SETUP_NOPS
++
++    // CRITICAL: set MIE then immediately clear it
++    instr_mem[idx++] = csrrsi(X0, 0x300, 8);
++    instr_mem[idx++] = csrrci(X0, 0x300, 8);
++
++    // FAIL path
++    instr_mem[idx++] = addi_u32(T0, X0, TEST_FAILED);
++    instr_mem[idx++] = addi_u32(T1, X0, RESULT_ADDR);
++    instr_mem[idx++] = sw_u32(T0, T1, 0);
++    instr_mem[idx++] = jal_u32(X0, 0);
++
++    // Handler
++    idx = HANDLER_PC/4;
++    instr_mem[idx++] = addi_u32(T0, X0, TEST_SUCCESS);
++    instr_mem[idx++] = addi_u32(T1, X0, RESULT_ADDR);
++    instr_mem[idx++] = sw_u32(T0, T1, 0);
++    instr_mem[idx++] = mret_u32();
++    instr_mem[idx++] = jal_u32(X0, 0);
++
++    printf("Program loaded\n");
++}
++
++static uint32_t read_instr(uint32_t addr) {
++    uint32_t w = addr / 4;
++    return (w < 1024) ? instr_mem[w] : 0x00000013;
++}
++static uint32_t read_data(uint32_t addr) {
++    uint32_t w = addr / 4;
++    return (w < 1024) ? data_mem[w] : 0;
++}
++static void write_data(uint32_t addr, uint32_t data, uint8_t be) {
++    uint32_t w = addr / 4;
++    if (w < 1024) {
++        uint32_t cur = data_mem[w];
++        if (be&1) cur = (cur&0xFFFFFF00) | (data&0xFF);
++        if (be&2) cur = (cur&0xFFFF00FF) | (data&0xFF00);
++        if (be&4) cur = (cur&0xFF00FFFF) | (data&0xFF0000);
++        if (be&8) cur = (cur&0x00FFFFFF) | (data&0xFF000000);
++        data_mem[w] = cur;
++        if (addr == RESULT_ADDR) {
++            test_result = data & 0xFF;
++            test_complete = true;
++        }
++    }
++}
++
++int main(int argc, char **argv) {
++    Verilated::commandArgs(argc, argv);
++    load_program();
++    Vibex_core* top = new Vibex_core;
++    bool rst_ni = false, fetch_en = false;
++    int cycles = 0;
++    const int MAX = 50000;
++    while (cycles < MAX && !test_complete) {
++        if (cycles < 3) rst_ni = false;
++        else if (cycles == 3) rst_ni = true;
++        if (cycles >= 6) fetch_en = true;
++        top->clk_i = 1;
++        top->rst_ni = rst_ni;
++        top->test_en_i = 0;
++        top->core_id_i = 0;
++        top->cluster_id_i = 0;
++        top->boot_addr_i = 0;
++        if (top->instr_req_o) {
++            uint32_t a = top->instr_addr_o;
++            if (a < 4096) {
++                top->instr_rvalid_i = 1; top->instr_gnt_i = 1;
++                top->instr_rdata_i = read_instr(a); top->instr_err_i = 0;
++            } else {
++                top->instr_rvalid_i = 0; top->instr_gnt_i = 0; top->instr_err_i = 1;
++            }
++        } else {
++            top->instr_rvalid_i = 0; top->instr_gnt_i = 1; top->instr_err_i = 0;
++        }
++        if (top->data_req_o) {
++            uint32_t a = top->data_addr_o;
++            if (top->data_we_o) write_data(a, top->data_wdata_o, top->data_be_o);
++            top->data_rvalid_i = 1; top->data_gnt_i = 1; top->data_err_i = 0;
++            top->data_rdata_i = read_data(a);
++        } else {
++            top->data_rvalid_i = 0; top->data_gnt_i = 1; top->data_err_i = 0;
++        }
++        top->irq_external_i = 1;
++        top->irq_software_i = 0; top->irq_timer_i = 0;
++        top->irq_fast_i = 0; top->irq_nm_i = 0;
++        top->debug_req_i = 0; top->fetch_enable_i = fetch_en;
++        top->eval(); top->clk_i = 0; top->eval();
++        cycles++;
++    }
++    printf("\n=== Test Results ===\n");
++    printf("Cycles: %d, Complete: %s, Result: 0x%02X\n",
++           cycles, test_complete ? "yes" : "no", test_result);
++    bool pass = false;
++    if (test_complete) {
++        if (test_result == TEST_SUCCESS) {
++            printf("PASS: Interrupt handler called\n"); pass = true;
++        } else if (test_result == TEST_FAILED) {
++            printf("FAIL: Interrupt lost\n");
++        } else { printf("FAIL: Unexpected result\n"); }
++    } else { printf("FAIL: Timeout\n"); }
++    delete top;
++    return pass ? 0 : 1;
++}

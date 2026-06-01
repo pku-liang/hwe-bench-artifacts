@@ -1,0 +1,134 @@
+diff --git a/src/main/scala/uncore/tilelink2/Bundles.scala b/src/main/scala/uncore/tilelink2/Bundles.scala
+index 32deff95..8948b884 100644
+--- a/src/main/scala/uncore/tilelink2/Bundles.scala
++++ b/src/main/scala/uncore/tilelink2/Bundles.scala
+@@ -226,6 +226,9 @@ final class AsyncBundle[T <: Data](val depth: Int, gen: T) extends Bundle
+   val ridx = UInt(width = log2Up(depth)+1).flip
+   val widx = UInt(width = log2Up(depth)+1)
+   val mem  = Vec(depth, gen)
++  // Reset handshake: signals cross to the other side to indicate out-of-reset status
++  val sink_reset_n   = Bool()       // From sink to source (true = sink out of reset); source reads this
++  val source_reset_n = Bool().flip  // From source to sink (true = source out of reset); source drives this
+   override def cloneType: this.type = new AsyncBundle(depth, gen).asInstanceOf[this.type]
+ }
+ 
+@@ -236,6 +239,7 @@ object FromAsyncBundle
+     x.ridx := sink.io.ridx
+     sink.io.widx := x.widx
+     sink.io.mem  := x.mem
++    sink.io.source_reset_n := x.source_reset_n
+     val out = Wire(Irrevocable(x.mem(0)))
+     out.valid := sink.io.deq.valid
+     out.bits := sink.io.deq.bits
+@@ -253,6 +257,7 @@ object ToAsyncBundle
+     x.ready := source.io.enq.ready
+     val out = Wire(new AsyncBundle(depth, x.bits))
+     source.io.ridx := out.ridx
++    source.io.sink_reset_n := out.sink_reset_n
+     out.mem := source.io.mem
+     out.widx := source.io.widx
+     out
+diff --git a/src/main/scala/uncore/tilelink2/Crossing.scala b/src/main/scala/uncore/tilelink2/Crossing.scala
+index 394fbcb1..47977571 100644
+--- a/src/main/scala/uncore/tilelink2/Crossing.scala
++++ b/src/main/scala/uncore/tilelink2/Crossing.scala
+@@ -23,6 +23,10 @@ class TLAsyncCrossingSource(sync: Int = 3) extends LazyModule
+ 
+       out.a <> ToAsyncBundle(in.a, depth, sync)
+       in.d <> FromAsyncBundle(out.d, sync)
++      // Source drives its reset status (true = out of reset)
++      out.a.source_reset_n := !reset
++      out.c.source_reset_n := !reset
++      out.e.source_reset_n := !reset
+ 
+       if (bce) {
+         in.b <> FromAsyncBundle(out.b, sync)
+@@ -35,6 +39,9 @@ class TLAsyncCrossingSource(sync: Int = 3) extends LazyModule
+         out.b.ridx := UInt(0)
+         out.c.widx := UInt(0)
+         out.e.widx := UInt(0)
++        out.b.sink_reset_n := Bool(true)
++        out.c.source_reset_n := Bool(true)
++        out.e.source_reset_n := Bool(true)
+       }
+     }
+   }
+@@ -55,6 +62,10 @@ class TLAsyncCrossingSink(depth: Int = 8, sync: Int = 3) extends LazyModule
+ 
+       out.a <> FromAsyncBundle(in.a, sync)
+       in.d <> ToAsyncBundle(out.d, depth, sync)
++      // Sink drives its reset status (true = out of reset)
++      in.a.sink_reset_n := !reset
++      in.c.sink_reset_n := !reset
++      in.e.sink_reset_n := !reset
+ 
+       if (bce) {
+         in.b <> ToAsyncBundle(out.b, depth, sync)
+@@ -67,6 +78,9 @@ class TLAsyncCrossingSink(depth: Int = 8, sync: Int = 3) extends LazyModule
+         out.b.ready := Bool(true)
+         out.c.valid := Bool(false)
+         out.e.valid := Bool(false)
++        in.a.sink_reset_n := Bool(true)
++        in.c.sink_reset_n := Bool(true)
++        in.e.sink_reset_n := Bool(true)
+       }
+     }
+   }
+diff --git a/src/main/scala/util/AsyncQueue.scala b/src/main/scala/util/AsyncQueue.scala
+index 9eef5a14..d8d17cce 100644
+--- a/src/main/scala/util/AsyncQueue.scala
++++ b/src/main/scala/util/AsyncQueue.scala
+@@ -36,6 +36,8 @@ class AsyncQueueSource[T <: Data](gen: T, depth: Int, sync: Int) extends Module
+     val ridx = UInt(INPUT,  width = bits+1)
+     val widx = UInt(OUTPUT, width = bits+1)
+     val mem  = Vec(depth, gen).asOutput
++    // Synchronized sink reset status (true = sink is out of reset)
++    val sink_reset_n = Bool(INPUT)
+   }
+ 
+   val mem = Reg(Vec(depth, gen)) //This does NOT need to be asynchronously reset.
+@@ -45,7 +47,8 @@ class AsyncQueueSource[T <: Data](gen: T, depth: Int, sync: Int) extends Module
+ 
+   val index = if (depth == 1) UInt(0) else io.widx(bits-1, 0) ^ (io.widx(bits, bits) << (bits-1))
+   when (io.enq.fire()) { mem(index) := io.enq.bits }
+-  val ready_reg = AsyncResetReg(ready, "ready")
++  // Only assert ready when sink is out of reset
++  val ready_reg = AsyncResetReg(ready && io.sink_reset_n, "ready")
+   io.enq.ready := ready_reg
+ 
+   val widx_reg = AsyncResetReg(widx, "widx_gray")
+@@ -63,6 +66,8 @@ class AsyncQueueSink[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+     val ridx = UInt(OUTPUT, width = bits+1)
+     val widx = UInt(INPUT,  width = bits+1)
+     val mem  = Vec(depth, gen).asInput
++    // Source reset status (true = source is out of reset), synchronized in AsyncQueue
++    val source_reset_n = Bool(INPUT)
+   }
+ 
+   val ridx = GrayCounter(bits+1, io.deq.fire(), "ridx_bin")
+@@ -78,8 +83,8 @@ class AsyncQueueSink[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+   // be considered unless the asynchronously reset deq valid register is set.
+   val data = RegEnable(io.mem(index), valid)
+   io.deq.bits := data
+-    
+-  io.deq.valid := AsyncResetReg(valid, "valid_reg")
++  // Only assert valid when source is out of reset  
++  io.deq.valid := AsyncResetReg(valid && io.source_reset_n, "valid_reg")
+ 
+   io.ridx := AsyncResetReg(ridx, "ridx_gray")
+ }
+@@ -103,4 +108,14 @@ class AsyncQueue[T <: Data](gen: T, depth: Int = 8, sync: Int = 3) extends Cross
+   sink.io.mem := source.io.mem
+   sink.io.widx := source.io.widx
+   source.io.ridx := sink.io.ridx
++
++  // Synchronize the sink's reset status to the source clock domain
++  // When sink is in reset, deq_reset is asserted (high), so sink_reset_n is low
++  val sink_reset_n = AsyncResetReg(!io.deq_reset, io.enq_clock, io.enq_reset, true, Some("sink_reset_n"))
++  source.io.sink_reset_n := sink_reset_n
++
++  // Synchronize the source's reset status to the sink clock domain
++  // When source is in reset, enq_reset is asserted (high), so source_reset_n is low
++  val source_reset_n = AsyncResetReg(!io.enq_reset, io.deq_clock, io.deq_reset, true, Some("source_reset_n"))
++  sink.io.source_reset_n := source_reset_n
+ }

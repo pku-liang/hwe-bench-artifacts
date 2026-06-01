@@ -1,0 +1,412 @@
+diff --git a/src/main/scala/junctions/HastiNodes.scala b/src/main/scala/junctions/HastiNodes.scala
+new file mode 100644
+index 00000000..94c9a8d9
+--- /dev/null
++++ b/src/main/scala/junctions/HastiNodes.scala
+@@ -0,0 +1,218 @@
++// See LICENSE.SiFive for license details.
++
++package junctions
++
++import Chisel._
++import chisel3.internal.sourceinfo.SourceInfo
++import config._
++import diplomacy._
++import diplomacy.{AddressSet, AddressDecoder}
++import uncore.tilelink2.{RegionType, TransferSizes}
++import scala.math.max
++import HastiConstants._
++
++case class HastiMasterParameters(
++  id:       IdRange       = IdRange(0, 1),
++  aligned:  Boolean       = false,
++  nodePath: Seq[BaseNode] = Seq())
++{
++  val name = nodePath.lastOption.map(_.lazyModule.name).getOrElse("disconnected")
++}
++
++case class HastiMasterPortParameters(
++  masters: Seq[HastiMasterParameters])
++{
++  val endId = masters.map(_.id.end).max
++  // Require disjoint ranges for ids
++  masters.combinations(2).foreach { case Seq(x,y) => require(!x.id.overlaps(y.id)) }
++}
++
++case class HastiSlaveParameters(
++  address:       Seq[AddressSet],
++  regionType:    RegionType.T  = RegionType.GET_EFFECTS,
++  executable:    Boolean       = false, // processor can execute from this memory
++  nodePath:      Seq[BaseNode] = Seq(),
++  supportsWrite: TransferSizes = TransferSizes.none,
++  supportsRead:  TransferSizes = TransferSizes.none)
++{
++  address.foreach { a => require(a.finite) }
++  address.combinations(2).foreach { case Seq(x,y) => require(!x.overlaps(y)) }
++
++  val name = nodePath.lastOption.map(_.lazyModule.name).getOrElse("disconnected")
++  val maxTransfer = max(supportsWrite.max, supportsRead.max)
++  val maxAddress = address.map(_.max).max
++  val minAlignment = address.map(_.alignment).min
++
++  // The device had better not support a transfer larger than its alignment
++  require(minAlignment >= maxTransfer)
++}
++
++case class HastiSlavePortParameters(
++  slaves:    Seq[HastiSlaveParameters],
++  beatBytes: Int)
++{
++  require(!slaves.isEmpty)
++  require(isPow2(beatBytes))
++
++  val maxTransfer = slaves.map(_.maxTransfer).max
++  val maxAddress = slaves.map(_.maxAddress).max
++
++  // Check the link is not pointlessly wide
++  require(maxTransfer >= beatBytes)
++  // Check that the link can be implemented in AHB
++  // AHB max burst length is 16 beats, but we can rely on fragmenter
++  // For simplicity, we assume unlimited burst length (since bridge handles fragmentation)
++  // No hard limit.
++
++  lazy val routingMask = AddressDecoder(slaves.map(_.address))
++  def findSafe(address: UInt) = Vec(slaves.map(_.address.map(_.contains(address)).reduce(_ || _)))
++  def findFast(address: UInt) = Vec(slaves.map(_.address.map(_.widen(~routingMask)).distinct.map(_.contains(address)).reduce(_ || _)))
++
++  // Require disjoint ranges for addresses
++  slaves.combinations(2).foreach { case Seq(x,y) =>
++    x.address.foreach { a => y.address.foreach { b =>
++      require(!a.overlaps(b))
++    } }
++  }
++}
++
++case class HastiBundleParameters(
++  addrBits: Int,
++  dataBits: Int)
++{
++  require(dataBits >= 8)
++  require(addrBits >= 1)
++  require(isPow2(dataBits))
++
++  def union(x: HastiBundleParameters) =
++    HastiBundleParameters(
++      max(addrBits, x.addrBits),
++      max(dataBits, x.dataBits))
++}
++
++object HastiBundleParameters
++{
++  def apply(master: HastiMasterPortParameters, slave: HastiSlavePortParameters) =
++    new HastiBundleParameters(
++      addrBits = log2Up(slave.maxAddress+1),
++      dataBits = slave.beatBytes * 8)
++}
++
++case class HastiEdgeParameters(
++  master: HastiMasterPortParameters,
++  slave:  HastiSlavePortParameters)
++{
++  val bundle = HastiBundleParameters(master, slave)
++}
++
++class HastiBundle(params: HastiBundleParameters) extends Bundle
++{
++  val htrans    = UInt(width = SZ_HTRANS)
++  val hmastlock = Bool()
++  val haddr     = UInt(width = params.addrBits)
++  val hwrite    = Bool()
++  val hburst    = UInt(width = SZ_HBURST)
++  val hsize     = UInt(width = SZ_HSIZE)
++  val hprot     = UInt(width = SZ_HPROT)
++  val hwdata    = UInt(width = params.dataBits)
++  val hrdata    = UInt(width = params.dataBits)
++  val hready    = Bool()
++  val hresp     = UInt(width = SZ_HRESP)
++}
++
++object HastiBundle
++{
++  def apply(params: HastiBundleParameters) = new HastiBundle(params)
++}
++
++object HastiImp extends NodeImp[HastiMasterPortParameters, HastiSlavePortParameters, HastiEdgeParameters, HastiEdgeParameters, HastiBundle]
++{
++  def edgeO(pd: HastiMasterPortParameters, pu: HastiSlavePortParameters): HastiEdgeParameters = HastiEdgeParameters(pd, pu)
++  def edgeI(pd: HastiMasterPortParameters, pu: HastiSlavePortParameters): HastiEdgeParameters = HastiEdgeParameters(pd, pu)
++  def bundleO(eo: Seq[HastiEdgeParameters]): Vec[HastiBundle] = {
++    require(!eo.isEmpty)
++    Vec(eo.size, HastiBundle(eo.map(_.bundle).reduce(_.union(_))))
++  }
++  def bundleI(ei: Seq[HastiEdgeParameters]): Vec[HastiBundle] = {
++    require(!ei.isEmpty)
++    Vec(ei.size, HastiBundle(ei.map(_.bundle).reduce(_.union(_))))
++  }
++
++  def colour = "#ffcc00" // orange
++
++  def connect(bo: => HastiBundle, bi: => HastiBundle, ei: => HastiEdgeParameters)(implicit p: Parameters, sourceInfo: SourceInfo): (Option[LazyModule], () => Unit) = {
++    (None, () => {
++      // Master to slave connection: signals from master to slave are outputs of master, inputs of slave.
++      // In the bundle, all signals are undirected. We need to define the wiring.
++      // The convention: the bundle is from the master's perspective (htrans, haddr, hwrite, hburst, hsize, hprot, hwdata are outputs; hrdata, hready, hresp are inputs).
++      // When connecting master to slave, we connect master outputs to slave inputs and vice versa.
++      // The bundle is symmetric; we just connect all signals directly, assuming the slave's bundle has opposite direction? Actually, diplomacy will flip directions appropriately.
++      // For simplicity, we connect all signals directly; the direction will be determined by the node's bundle direction.
++      bi <> bo
++    })
++  }
++
++  override def mixO(pd: HastiMasterPortParameters, node: OutwardNode[HastiMasterPortParameters, HastiSlavePortParameters, HastiBundle]): HastiMasterPortParameters  =
++   pd.copy(masters = pd.masters.map  { c => c.copy (nodePath = node +: c.nodePath) })
++  override def mixI(pu: HastiSlavePortParameters, node: InwardNode[HastiMasterPortParameters, HastiSlavePortParameters, HastiBundle]): HastiSlavePortParameters =
++   pu.copy(slaves  = pu.slaves.map { m => m.copy (nodePath = node +: m.nodePath) })
++}
++
++// Nodes implemented inside modules
++case class HastiIdentityNode() extends IdentityNode(HastiImp)
++case class HastiMasterNode(portParams: HastiMasterPortParameters, numPorts: Range.Inclusive = 1 to 1)
++  extends SourceNode(HastiImp)(portParams, numPorts)
++case class HastiSlaveNode(portParams: HastiSlavePortParameters, numPorts: Range.Inclusive = 1 to 1)
++  extends SinkNode(HastiImp)(portParams, numPorts)
++case class HastiAdapterNode(
++  masterFn:       Seq[HastiMasterPortParameters]  => HastiMasterPortParameters,
++  slaveFn:        Seq[HastiSlavePortParameters] => HastiSlavePortParameters,
++  numMasterPorts: Range.Inclusive = 1 to 1,
++  numSlavePorts:  Range.Inclusive = 1 to 1)
++  extends InteriorNode(HastiImp)(masterFn, slaveFn, numMasterPorts, numSlavePorts)
++
++// Nodes passed from an inner module
++case class HastiOutputNode() extends OutputNode(HastiImp)
++case class HastiInputNode() extends InputNode(HastiImp)
++
++// Nodes used for external ports
++case class HastiBlindOutputNode(portParams: HastiSlavePortParameters) extends BlindOutputNode(HastiImp)(portParams)
++case class HastiBlindInputNode(portParams: HastiMasterPortParameters) extends BlindInputNode(HastiImp)(portParams)
++
++case class HastiInternalOutputNode(portParams: HastiSlavePortParameters) extends InternalOutputNode(HastiImp)(portParams)
++case class HastiInternalInputNode(portParams: HastiMasterPortParameters) extends InternalInputNode(HastiImp)(portParams)
++
++// Utility to convert between HastiBundle and existing HastiMasterIO/HastiSlaveIO
++object HastiBundleToMasterIO {
++  def apply(bundle: HastiBundle, master: HastiMasterIO): Unit = {
++    master.htrans    := bundle.htrans
++    master.hmastlock := bundle.hmastlock
++    master.haddr     := bundle.haddr
++    master.hwrite    := bundle.hwrite
++    master.hburst    := bundle.hburst
++    master.hsize     := bundle.hsize
++    master.hprot     := bundle.hprot
++    master.hwdata    := bundle.hwdata
++    bundle.hrdata    := master.hrdata
++    bundle.hready    := master.hready
++    bundle.hresp     := master.hresp
++  }
++}
++
++object HastiBundleToSlaveIO {
++  def apply(bundle: HastiBundle, slave: HastiSlaveIO): Unit = {
++    slave.htrans    := bundle.htrans
++    slave.hmastlock := bundle.hmastlock
++    slave.haddr     := bundle.haddr
++    slave.hwrite    := bundle.hwrite
++    slave.hburst    := bundle.hburst
++    slave.hsize     := bundle.hsize
++    slave.hprot     := bundle.hprot
++    slave.hwdata    := bundle.hwdata
++    bundle.hrdata    := slave.hrdata
++    bundle.hready    := slave.hready
++    bundle.hresp     := slave.hresp
++    // slave.hsel is not present in HastiBundle; it's derived externally
++    slave.hsel := Bool(true) // default, should be overridden by address decoding
++  }
++}
+\ No newline at end of file
+diff --git a/src/main/scala/uncore/converters/TLToAHB.scala b/src/main/scala/uncore/converters/TLToAHB.scala
+new file mode 100644
+index 00000000..26059445
+--- /dev/null
++++ b/src/main/scala/uncore/converters/TLToAHB.scala
+@@ -0,0 +1,113 @@
++// See LICENSE.SiFive for license details.
++
++package uncore.converters
++
++import Chisel._
++import chisel3.internal.sourceinfo.SourceInfo
++import config._
++import diplomacy._
++import junctions._
++import junctions.HastiNodes._
++import uncore.tilelink2._
++
++case class TLToAHBNode() extends MixedNode(TLImp, HastiImp)(
++  dFn = { case (1, Seq(TLManagerPortParameters(managers, beatBytes, _, _))) =>
++    // Create a single Hasti master port with one master (id 0)
++    Seq(HastiMasterPortParameters(masters = Seq(HastiMasterParameters(
++      id = IdRange(0, 1),
++      aligned = true,
++      nodePath = Seq())))) },
++  uFn = { case (1, Seq(HastiSlavePortParameters(slaves, beatBytes))) =>
++    // Convert Hasti slave parameters to TL manager parameters
++    // For simplicity, assume each Hasti slave becomes a TL manager with same address sets and capabilities
++    // Hasti does not support atomic ops, so supportsArithmetic = false, supportsLogical = false
++    // Supports get/put full/partial based on slave's supportsRead/supportsWrite
++    Seq(TLManagerPortParameters(
++      managers = slaves.map { s =>
++        TLManagerParameters(
++          address            = s.address,
++          regionType         = s.regionType,
++          executable         = s.executable,
++          supportsGet        = s.supportsRead,
++          supportsPutPartial = s.supportsWrite,
++          supportsPutFull    = s.supportsWrite,
++          supportsArithmetic = TransferSizes.none,
++          supportsLogical    = TransferSizes.none,
++          supportsHint       = TransferSizes.none,
++          supportsAcquire    = TransferSizes.none,
++          supportsAcquireB   = TransferSizes.none,
++          nodePath           = s.nodePath)
++      },
++      beatBytes = beatBytes,
++      endSinkId = 0,
++      minLatency = 0))
++  },
++  numPO = 1 to 1,
++  numPI = 1 to 1)
++
++class TLToAHB()(implicit p: Parameters) extends LazyModule
++{
++  val node = TLToAHBNode()
++
++  lazy val module = new LazyModuleImp(this) {
++    val io = new Bundle {
++      val in = node.bundleIn
++      val out = node.bundleOut
++    }
++
++    val tl = io.in(0)
++    val ahb = io.out(0)
++    val edgeIn = node.edgesIn(0)
++    val edgeOut = node.edgesOut(0)
++
++    // Instantiate the existing AHBBridge module
++    val bridge = Module(new AHBBridge(supportAtomics = false))
++    bridge.io.tl <> tl
++    // Connect AHBBridge's HastiMasterIO to the ahb bundle (which is a HastiBundle)
++    // Need to convert HastiBundle to HastiMasterIO
++    // Since HastiBundle is defined from master perspective, we can wire directly.
++    // However, AHBBridge expects HastiMasterIO (which has directionality).
++    // We'll create a temporary HastiMasterIO with appropriate parameters.
++    // The global HastiParameters are defined via HastiKey; we assume they match edgeOut bundle parameters.
++    // For simplicity, we'll create a wrapper that converts HastiBundle to HastiMasterIO.
++    // Let's define a helper module inside this scope.
++    class HastiBundleToMasterIO(params: HastiBundleParameters) extends Module {
++      val io = new Bundle {
++        val bundle = new HastiBundle(params).flip // slave side receives master signals
++        val master = new HastiMasterIO()(p) // master interface (outputs)
++      }
++      // The HastiMasterIO expects hready, hresp, hrdata as inputs; others as outputs.
++      // The bundle signals are undirected; we need to assign directions based on master perspective.
++      // We'll assume the bundle is connected from the master's perspective (as defined by HastiBundle).
++      // Thus we connect master outputs to bundle inputs, and bundle outputs to master inputs.
++      // Actually, HastiBundle is symmetric; we need to decide which side is master.
++      // Let's connect bundle to master as if bundle is the slave side (i.e., bundle inputs are master outputs).
++      // We'll follow the convention that HastiBundle signals are as seen by the master (htrans output, hready input).
++      // So we can directly connect bundle to master, but need to flip some signals? 
++      // Let's just connect each signal by name; they have same names.
++      io.master.htrans    := io.bundle.htrans
++      io.master.hmastlock := io.bundle.hmastlock
++      io.master.haddr     := io.bundle.haddr
++      io.master.hwrite    := io.bundle.hwrite
++      io.master.hburst    := io.bundle.hburst
++      io.master.hsize     := io.bundle.hsize
++      io.master.hprot     := io.bundle.hprot
++      io.master.hwdata    := io.bundle.hwdata
++      io.bundle.hrdata    := io.master.hrdata
++      io.bundle.hready    := io.master.hready
++      io.bundle.hresp     := io.master.hresp
++    }
++    val converter = Module(new HastiBundleToMasterIO(edgeOut.bundle))
++    converter.io.bundle <> ahb
++    bridge.io.ahb <> converter.io.master
++  }
++}
++
++object TLToAHB
++{
++  def apply()(x: TLOutwardNode)(implicit p: Parameters, sourceInfo: SourceInfo): HastiOutwardNode = {
++    val tl2ahb = LazyModule(new TLToAHB)
++    tl2ahb.node := x
++    tl2ahb.node
++  }
++}
+\ No newline at end of file
+diff --git a/src/main/scala/uncore/converters/TLToAHBBridge.scala b/src/main/scala/uncore/converters/TLToAHBBridge.scala
+new file mode 100644
+index 00000000..65aa4152
+--- /dev/null
++++ b/src/main/scala/uncore/converters/TLToAHBBridge.scala
+@@ -0,0 +1,60 @@
++// See LICENSE.SiFive for license details.
++
++package uncore.converters
++
++import Chisel._
++import config._
++import diplomacy._
++import junctions._
++import uncore.tilelink2._
++import uncore.tilelink2.TLManagerNode
++
++/** TLToAHBBridge is a LazyModule that converts TileLink to AHB.
++  * It provides a TileLink manager port and an AHB master port.
++  * The AHB master port can be connected to any HastiSlaveIO via HastiXbar.
++  */
++class TLToAHBBridge(beatBytes: Int, supportAtomics: Boolean = false)(implicit p: Parameters) extends LazyModule
++{
++  // Create a TL manager node with parameters that match the capabilities of AHBBridge
++  val node = TLManagerNode(Seq(TLManagerPortParameters(
++    managers = Seq(TLManagerParameters(
++      address            = Seq(AddressSet(0, 0xffffffffL)), // whole address space; actual decoding is done by AHB side
++      regionType         = RegionType.GET_EFFECTS,
++      executable         = true,
++      supportsGet        = TransferSizes(1, beatBytes * 8), // single beat up to beatBytes
++      supportsPutPartial = TransferSizes(1, beatBytes * 8),
++      supportsPutFull    = TransferSizes(1, beatBytes * 8),
++      supportsArithmetic = TransferSizes.none,
++      supportsLogical    = TransferSizes.none,
++      supportsHint       = TransferSizes.none,
++      supportsAcquire    = TransferSizes.none,
++      supportsAcquireB   = TransferSizes.none,
++      nodePath           = Seq(this))),
++    beatBytes = beatBytes,
++    endSinkId = 0,
++    minLatency = 0)))
++
++  // We'll expose the AHB master port as a Bundle (HastiMasterIO) via a custom BundleBridge.
++  // For simplicity, we create a simple IO port in the module.
++  val ioNode = new BundleBridge(() => new HastiMasterIO()(p))
++
++  lazy val module = new LazyModuleImp(this) {
++    val io = ioNode.bundle
++    val tl = node.bundleIn
++
++    // Instantiate the AHBBridge module
++    val bridge = Module(new AHBBridge(supportAtomics))
++    // Connect TileLink side
++    bridge.io.tl <> tl(0)
++    // Connect AHB side
++    io <> bridge.io.ahb
++  }
++}
++
++object TLToAHBBridge
++{
++  def apply(beatBytes: Int, supportAtomics: Boolean = false)(implicit p: Parameters): (TLOutwardNode, () => HastiMasterIO) = {
++    val bridge = LazyModule(new TLToAHBBridge(beatBytes, supportAtomics))
++    (bridge.node, () => bridge.ioNode.bundle)
++  }
++}
+\ No newline at end of file

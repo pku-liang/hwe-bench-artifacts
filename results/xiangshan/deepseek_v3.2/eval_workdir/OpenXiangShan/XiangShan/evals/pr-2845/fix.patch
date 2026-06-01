@@ -1,0 +1,119 @@
+diff --git a/AGENTS.md b/AGENTS.md
+new file mode 100644
+index 000000000..de234ce7d
+--- /dev/null
++++ b/AGENTS.md
+@@ -0,0 +1,23 @@
++# OpenHands Agent Memory
++
++## Fix for IPrefetchPipe Reset Initialization (2026-04-08)
++
++### Problem
++The ICache prefetch pipeline (`IPrefetchPipe`) did not reset its stage-1 and stage-2 virtual-address registers to a defined value. After reset, those registers held X/unknown state, which could be consulted when the first prefetch request entered the pipeline. This caused the first post-reset prefetch request to be cancelled spuriously, so the normal iTLB lookup and metadata-read request were not issued.
++
++### Root Cause
++- RegEnable registers (no reset) used for p1_vaddr, p2_vaddr, p2_paddr, p1_meta_ptags_reg, p1_meta_valids_reg, and tlb response registers.
++- p0_hit_behind comparison used uninitialized addresses, leading to X propagation.
++- ResultHoldBypass and DataHoldBypass internally use RegEnable without reset, causing held values to be X.
++
++### Solution
++1. Replace RegEnable with RegInit + when(enable) update for all pipeline registers.
++2. Initialize address registers to zero (safe sentinel values).
++3. Gate p0_hit_behind with stage valid signals (p1_valid, p2_valid) to avoid comparing against stale addresses.
++4. Replace ResultHoldBypass/DataHoldBypass with explicit registers and mux for tlb responses, tag match, and PMP exception.
++5. Remove unused p0_vaddr_reg.
++
++### Learnings
++- In Chisel, RegEnable does not provide a reset value; use RegInit when reset state matters.
++- Pipeline address registers should be initialized to defined values, and comparisons should be gated by valid signals.
++- When using utility functions like ResultHoldBypass, ensure they handle reset properly or replace with explicit reset-aware logic.
+\ No newline at end of file
+diff --git a/src/main/scala/xiangshan/frontend/icache/IPrefetch.scala b/src/main/scala/xiangshan/frontend/icache/IPrefetch.scala
+index 33180ab97..fdbee205c 100644
+--- a/src/main/scala/xiangshan/frontend/icache/IPrefetch.scala
++++ b/src/main/scala/xiangshan/frontend/icache/IPrefetch.scala
+@@ -315,7 +315,6 @@ class IPrefetchPipe(implicit p: Parameters) extends  IPrefetchModule
+   val p0_valid  = fromFtq.req.valid
+ 
+   val p0_vaddr      = addrAlign(fromFtq.req.bits.target, blockBytes, VAddrBits)
+-  val p0_vaddr_reg  = RegEnable(p0_vaddr, p0_fire)
+   val p0_req_cancel = Wire(Bool())
+ 
+   /** 1. send req to IMeta */
+@@ -366,21 +365,35 @@ class IPrefetchPipe(implicit p: Parameters) extends  IPrefetchModule
+     */
+   val p1_valid  = generatePipeControl(lastFire = p0_fire, thisFire = p1_fire || p1_discard, thisFlush = false.B, lastFlush = false.B)
+ 
+-  val p1_vaddr      = RegEnable(p0_vaddr, p0_fire)
++  val p1_vaddr      = RegInit(0.U(VAddrBits.W))
++  when (p0_fire) { p1_vaddr := p0_vaddr }
+   val p1_req_cancel = Wire(Bool())
+ 
+   /** 1. Receive resp from ITLB (no blocked) */
+-  val p1_tlb_resp_miss  = ResultHoldBypass(valid = RegNext(p0_fire), data = fromITLB.bits.miss)
+-  val p1_tlb_resp_paddr = ResultHoldBypass(valid = RegNext(p0_fire), data = fromITLB.bits.paddr(0))
+-  val p1_tlb_resp_pf    = ResultHoldBypass(valid = RegNext(p0_fire), data = fromITLB.bits.excp(0).pf.instr)
+-  val p1_tlb_resp_af    = ResultHoldBypass(valid = RegNext(p0_fire), data = fromITLB.bits.excp(0).af.instr)
++  val p1_tlb_resp_miss_reg = RegInit(false.B)
++  when (RegNext(p0_fire)) { p1_tlb_resp_miss_reg := fromITLB.bits.miss }
++  val p1_tlb_resp_miss = Mux(RegNext(p0_fire), fromITLB.bits.miss, p1_tlb_resp_miss_reg)
++
++  val p1_tlb_resp_paddr_reg = RegInit(0.U(PAddrBits.W))
++  when (RegNext(p0_fire)) { p1_tlb_resp_paddr_reg := fromITLB.bits.paddr(0) }
++  val p1_tlb_resp_paddr = Mux(RegNext(p0_fire), fromITLB.bits.paddr(0), p1_tlb_resp_paddr_reg)
++
++  val p1_tlb_resp_pf_reg = RegInit(false.B)
++  when (RegNext(p0_fire)) { p1_tlb_resp_pf_reg := fromITLB.bits.excp(0).pf.instr }
++  val p1_tlb_resp_pf = Mux(RegNext(p0_fire), fromITLB.bits.excp(0).pf.instr, p1_tlb_resp_pf_reg)
++
++  val p1_tlb_resp_af_reg = RegInit(false.B)
++  when (RegNext(p0_fire)) { p1_tlb_resp_af_reg := fromITLB.bits.excp(0).af.instr }
++  val p1_tlb_resp_af = Mux(RegNext(p0_fire), fromITLB.bits.excp(0).af.instr, p1_tlb_resp_af_reg)
+   val p1_exception      = VecInit(Seq(p1_tlb_resp_pf, p1_tlb_resp_af))
+   val p1_has_except     = p1_exception.reduce(_ || _)
+   val p1_paddr          = p1_tlb_resp_paddr
+ 
+   /** 2. Receive resp from IMeta. Register the data first because of strict timing. */
+-  val p1_meta_ptags_reg   = RegEnable(VecInit(fromIMeta.map(way => way.tag)), RegNext(p0_fire))
+-  val p1_meta_valids_reg  = RegEnable(fromIMetaValid, RegNext(p0_fire))
++  val p1_meta_ptags_reg   = RegInit(VecInit(Seq.fill(ICacheWays)(0.U(tagBits.W))))
++  when (RegNext(p0_fire)) { p1_meta_ptags_reg := VecInit(fromIMeta.map(way => way.tag)) }
++  val p1_meta_valids_reg  = RegInit(VecInit(Seq.fill(ICacheWays)(false.B)))
++  when (RegNext(p0_fire)) { p1_meta_valids_reg := fromIMetaValid }
+ 
+   /** Stage 1 control */
+   p1_req_cancel := p1_tlb_resp_miss || p1_has_except || io.fencei
+@@ -407,22 +420,28 @@ class IPrefetchPipe(implicit p: Parameters) extends  IPrefetchModule
+     */
+   val p2_valid  = generatePipeControl(lastFire = p1_fire, thisFire = p2_fire || p2_discard, thisFlush = false.B, lastFlush = false.B)
+   
+-  val p2_paddr      = RegEnable(p1_paddr, p1_fire)
+-  val p2_vaddr      = RegEnable(p1_vaddr, p1_fire)
++  val p2_paddr      = RegInit(0.U(PAddrBits.W))
++  when (p1_fire) { p2_paddr := p1_paddr }
++  val p2_vaddr      = RegInit(0.U(VAddrBits.W))
++  when (p1_fire) { p2_vaddr := p1_vaddr }
+   val p2_req_cancel = Wire(Bool())
+   val p2_vidx       = get_idx(p2_vaddr)
+ 
+-  p0_hit_behind := (p0_vaddr === p1_vaddr) || (p0_vaddr === p2_vaddr)
++  p0_hit_behind := (p1_valid && p0_vaddr === p1_vaddr) || (p2_valid && p0_vaddr === p2_vaddr)
+ 
+   /** 1. IMeta Check */
+   val p2_ptag           = get_phy_tag(p2_paddr)
+   val p2_tag_eq_vec     = VecInit(p1_meta_ptags_reg.map(_  ===  p2_ptag ))
+   val p2_tag_match_vec  = VecInit(p2_tag_eq_vec.zipWithIndex.map{ case(way_tag_eq, w) => way_tag_eq && p1_meta_valids_reg(w)})
+-  val p2_tag_match      = DataHoldBypass(ParallelOR(p2_tag_match_vec), RegNext(p1_fire))
++  val p2_tag_match_reg = RegInit(false.B)
++  when (RegNext(p1_fire)) { p2_tag_match_reg := ParallelOR(p2_tag_match_vec) }
++  val p2_tag_match = Mux(RegNext(p1_fire), ParallelOR(p2_tag_match_vec), p2_tag_match_reg)
+ 
+   /** 2. PMP Check */
+   // TODO: When fromPMP.mmio is low but fromPMP.instr is high, which is a except?
+-  val p2_exception  = DataHoldBypass((fromPMP.mmio && !fromPMP.instr) || fromPMP.instr, RegNext(p1_fire))
++  val p2_exception_reg = RegInit(false.B)
++  when (RegNext(p1_fire)) { p2_exception_reg := (fromPMP.mmio && !fromPMP.instr) || fromPMP.instr }
++  val p2_exception = Mux(RegNext(p1_fire), (fromPMP.mmio && !fromPMP.instr) || fromPMP.instr, p2_exception_reg)
+   // PMP request
+   toPMP.valid     := p2_valid
+   toPMP.bits.addr := p2_paddr
