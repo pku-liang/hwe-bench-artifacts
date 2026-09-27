@@ -1,0 +1,310 @@
+diff --git a/hw/dv/sv/dv_base_reg/dv_base_reg.sv b/hw/dv/sv/dv_base_reg/dv_base_reg.sv
+index 6737adf27..74db233d2 100644
+--- a/hw/dv/sv/dv_base_reg/dv_base_reg.sv
++++ b/hw/dv/sv/dv_base_reg/dv_base_reg.sv
+@@ -199,8 +199,9 @@ class dv_base_reg extends uvm_reg;
+             end
+           end
+           shadow_update_err = 1;
++        end else begin
++          committed_val = staged_shadow_val;
+         end
+-        committed_val = staged_shadow_val;
+         shadowed_val  = ~committed_val;
+       end
+       lock_lockable_flds(committed_val);
+diff --git a/hw/ip/aes/data/aes.hjson b/hw/ip/aes/data/aes.hjson
+index 546aa0d64..3b4de2ddf 100644
+--- a/hw/ip/aes/data/aes.hjson
++++ b/hw/ip/aes/data/aes.hjson
+@@ -329,6 +329,8 @@
+       AES unit is non-idle, writes to this register are ignored.
+       This register is shadowed, meaning two subsequent write operations are required to change its content.
+       If the two write operations try to set a different value, a recoverable alert is triggered (See Status Register).
++      Fields written with matching values are updated even if another field mismatches. A mismatching
++      field retains its previously committed value.
+       A read operation clears the internal phase tracking: The next write operation is always considered a first write operation of an update sequence.
+       Any write operation to this register will clear the status tracking required for automatic mode (See MANUAL_OPERATION field).
+       A write to the Control Register is considered the start of a new message.
+@@ -454,7 +456,11 @@
+            // Updates based on writes to this reg (reset test possible).
+            // Exclude from write-read checks.
+            "excl:CsrNonInitTests:CsrExclWriteCheck",
+-           "shadowed_reg_path:u_aes_core.u_ctrl_reg_shadowed"]
++           "shadowed_reg_path:operation:u_aes_core.u_ctrl_operation_shadowed",
++           "shadowed_reg_path:mode:u_aes_core.u_ctrl_mode_shadowed",
++           "shadowed_reg_path:key_len:u_aes_core.u_ctrl_key_len_shadowed",
++           "shadowed_reg_path:manual_operation:u_aes_core.u_ctrl_manual_operation_shadowed",
++           "shadowed_reg_path:force_zero_masks:u_aes_core.u_ctrl_force_zero_masks_shadowed"]
+   },
+   { name: "TRIGGER",
+     desc: '''
+diff --git a/hw/ip/aes/dv/env/seq_lib/aes_alert_reset_vseq.sv b/hw/ip/aes/dv/env/seq_lib/aes_alert_reset_vseq.sv
+index 305550315..1ab8839d5 100644
+--- a/hw/ip/aes/dv/env/seq_lib/aes_alert_reset_vseq.sv
++++ b/hw/ip/aes/dv/env/seq_lib/aes_alert_reset_vseq.sv
+@@ -31,14 +31,17 @@ class aes_alert_reset_vseq extends aes_base_vseq;
+             cfg.clk_rst_vif.wait_clks(cfg.inj_delay);
+             if (cfg.error_types.mal_inject && (cfg.flip_rst == Flip_bits)) begin
+               void'(randomize(mal_error)  with { $countones(mal_error) > 1; });
+-              if (!uvm_hdl_check_path("tb.dut.u_aes_core.u_ctrl_reg_shadowed.committed_q")) begin
++              if (!uvm_hdl_check_path(
++                  "tb.dut.u_aes_core.u_ctrl_mode_shadowed.committed_q")) begin
+                 `uvm_fatal(`gfn, $sformatf("\n\t ----| PATH NOT FOUND"))
+               end else begin
+                 $assertoff(0, "tb.dut.u_aes_core.AesModeValid");
+                 $assertoff(0, "tb.dut.u_aes_core.u_aes_control.AesModeValid");
+-                void'(uvm_hdl_force("tb.dut.u_aes_core.u_ctrl_reg_shadowed.committed_q[6:1]", mal_error));
++                void'(uvm_hdl_force(
++                    "tb.dut.u_aes_core.u_ctrl_mode_shadowed.committed_q", mal_error));
+                 wait(!cfg.clk_rst_vif.rst_n);
+-                void'(uvm_hdl_release("tb.dut.u_aes_core.u_ctrl_reg_shadowed.committed_q[6:1]"));
++                void'(uvm_hdl_release(
++                    "tb.dut.u_aes_core.u_ctrl_mode_shadowed.committed_q"));
+                 // turn assertions back on
+                 $asserton(0, "tb.dut.u_aes_core.AesModeValid");
+                 $asserton(0, "tb.dut.u_aes_core.u_aes_control.AesModeValid");
+diff --git a/hw/ip/aes/dv/env/seq_lib/aes_common_vseq.sv b/hw/ip/aes/dv/env/seq_lib/aes_common_vseq.sv
+index 402d0b764..50ad211d2 100644
+--- a/hw/ip/aes/dv/env/seq_lib/aes_common_vseq.sv
++++ b/hw/ip/aes/dv/env/seq_lib/aes_common_vseq.sv
+@@ -64,6 +64,43 @@ class aes_common_vseq extends aes_base_vseq;
+     val = ctrl_shadowed_val;
+   endfunction
+ 
++  virtual task run_shadow_reg_errors(int num_times);
++    bit [TL_DW-1:0] first_write;
++    bit [TL_DW-1:0] second_write;
++    bit             alert_triggered;
++    string          alert_name;
++
++    // First exercise a directed mismatch in MANUAL_OPERATION. The other fields all differ from
++    // reset and must commit, while MANUAL_OPERATION must retain its reset value.
++    first_write  = {20'b0, 1'b0, 1'b1, AES_256, AES_ECB, AES_DEC};
++    second_write = {20'b0, 1'b0, 1'b0, AES_256, AES_ECB, AES_DEC};
++
++    csr_spinwait(.ptr(ral.status.idle), .exp_data(1'b1));
++    shadow_reg_wr(ral.ctrl_shadowed, first_write, alert_triggered);
++    `DV_CHECK_EQ(alert_triggered, 1'b0,
++                 "First CTRL_SHADOWED write unexpectedly triggered an alert")
++
++    shadow_reg_wr(ral.ctrl_shadowed, second_write, alert_triggered);
++    `DV_CHECK_EQ(ral.ctrl_shadowed.get_shadow_update_err(), 1'b1,
++                 "MANUAL_OPERATION mismatch did not cause an update error")
++
++    alert_name = ral.ctrl_shadowed.get_update_err_alert_name();
++    `DV_SPINWAIT(if (!alert_triggered) begin
++                   while (!cfg.m_alert_agent_cfg[alert_name].vif.get_alert())
++                     cfg.clk_rst_vif.wait_clks(1);
++                 end,
++                 "CTRL_SHADOWED update_err alert not detected")
++    `DV_SPINWAIT(cfg.m_alert_agent_cfg[alert_name].vif.wait_ack_complete();,
++                 $sformatf("timeout for alert:%0s", alert_name))
++
++    ral.ctrl_shadowed.clear_shadow_update_err();
++    csr_rd_check(.ptr(ral.ctrl_shadowed), .compare_value(second_write));
++
++    // Clear the recoverable alert status and restore all shadow state before the random test.
++    dut_init();
++    super.run_shadow_reg_errors(num_times);
++  endtask
++
+   virtual task body();
+     run_common_vseq_wrapper(num_trans);
+   endtask : body
+diff --git a/hw/ip/aes/rtl/aes_core.sv b/hw/ip/aes/rtl/aes_core.sv
+index 87cde5458..7d646edca 100644
+--- a/hw/ip/aes/rtl/aes_core.sv
++++ b/hw/ip/aes/rtl/aes_core.sv
+@@ -64,8 +64,10 @@ module aes_core
+   logic                                       force_zero_masks_q;
+   ctrl_reg_t                                  ctrl_d, ctrl_q;
+   logic                                       ctrl_err_update;
++  logic                               [4:0]   ctrl_field_err_update;
+   logic                                       ctrl_err_storage;
+   logic                                       ctrl_err_storage_d;
++  logic                               [4:0]   ctrl_field_err_storage;
+   logic                                       ctrl_err_storage_q;
+   logic                                       ctrl_alert;
+   logic                                       mux_sel_err;
+@@ -494,26 +496,106 @@ module aes_core
+       reg2hw.ctrl_shadowed.key_len.qe & reg2hw.ctrl_shadowed.manual_operation.qe &
+       reg2hw.ctrl_shadowed.force_zero_masks.qe;
+ 
+-  // Shadowed register primitve
++  // Instantiate a separate shadowed register primitive for each field. This allows fields with
++  // matching first and second writes to commit even if another field has an update error.
+   prim_subreg_shadow #(
+-    .DW       ( $bits(ctrl_reg_t)           ),
+-    .SwAccess ( prim_subreg_pkg::SwAccessWO ),
+-    .RESVAL   ( CTRL_RESET                  )
+-  ) u_ctrl_reg_shadowed (
+-    .clk_i       ( clk_i              ),
+-    .rst_ni      ( rst_ni             ),
+-    .re          ( ctrl_re            ),
+-    .we          ( ctrl_we            ),
+-    .wd          ( ctrl_d             ),
+-    .de          ( 1'b0               ),
+-    .d           ( '0                 ),
+-    .qe          (                    ),
+-    .q           ( ctrl_q             ),
+-    .qs          (                    ),
+-    .err_update  ( ctrl_err_update    ),
+-    .err_storage ( ctrl_err_storage_d )
++    .DW       ( $bits(aes_op_e)              ),
++    .SwAccess ( prim_subreg_pkg::SwAccessWO  ),
++    .RESVAL   ( CTRL_RESET.operation         )
++  ) u_ctrl_operation_shadowed (
++    .clk_i       ( clk_i                       ),
++    .rst_ni      ( rst_ni                      ),
++    .re          ( ctrl_re                     ),
++    .we          ( ctrl_we                     ),
++    .wd          ( ctrl_d.operation            ),
++    .de          ( 1'b0                        ),
++    .d           ( '0                          ),
++    .qe          (                             ),
++    .q           ( ctrl_q.operation            ),
++    .qs          (                             ),
++    .err_update  ( ctrl_field_err_update[0]    ),
++    .err_storage ( ctrl_field_err_storage[0]   )
+   );
+ 
++  prim_subreg_shadow #(
++    .DW       ( $bits(aes_mode_e)            ),
++    .SwAccess ( prim_subreg_pkg::SwAccessWO  ),
++    .RESVAL   ( CTRL_RESET.mode              )
++  ) u_ctrl_mode_shadowed (
++    .clk_i       ( clk_i                       ),
++    .rst_ni      ( rst_ni                      ),
++    .re          ( ctrl_re                     ),
++    .we          ( ctrl_we                     ),
++    .wd          ( ctrl_d.mode                 ),
++    .de          ( 1'b0                        ),
++    .d           ( '0                          ),
++    .qe          (                             ),
++    .q           ( ctrl_q.mode                 ),
++    .qs          (                             ),
++    .err_update  ( ctrl_field_err_update[1]    ),
++    .err_storage ( ctrl_field_err_storage[1]   )
++  );
++
++  prim_subreg_shadow #(
++    .DW       ( $bits(key_len_e)             ),
++    .SwAccess ( prim_subreg_pkg::SwAccessWO  ),
++    .RESVAL   ( CTRL_RESET.key_len           )
++  ) u_ctrl_key_len_shadowed (
++    .clk_i       ( clk_i                       ),
++    .rst_ni      ( rst_ni                      ),
++    .re          ( ctrl_re                     ),
++    .we          ( ctrl_we                     ),
++    .wd          ( ctrl_d.key_len              ),
++    .de          ( 1'b0                        ),
++    .d           ( '0                          ),
++    .qe          (                             ),
++    .q           ( ctrl_q.key_len              ),
++    .qs          (                             ),
++    .err_update  ( ctrl_field_err_update[2]    ),
++    .err_storage ( ctrl_field_err_storage[2]   )
++  );
++
++  prim_subreg_shadow #(
++    .DW       ( 1                            ),
++    .SwAccess ( prim_subreg_pkg::SwAccessWO  ),
++    .RESVAL   ( CTRL_RESET.manual_operation  )
++  ) u_ctrl_manual_operation_shadowed (
++    .clk_i       ( clk_i                       ),
++    .rst_ni      ( rst_ni                      ),
++    .re          ( ctrl_re                     ),
++    .we          ( ctrl_we                     ),
++    .wd          ( ctrl_d.manual_operation     ),
++    .de          ( 1'b0                        ),
++    .d           ( '0                          ),
++    .qe          (                             ),
++    .q           ( ctrl_q.manual_operation     ),
++    .qs          (                             ),
++    .err_update  ( ctrl_field_err_update[3]    ),
++    .err_storage ( ctrl_field_err_storage[3]   )
++  );
++
++  prim_subreg_shadow #(
++    .DW       ( 1                            ),
++    .SwAccess ( prim_subreg_pkg::SwAccessWO  ),
++    .RESVAL   ( CTRL_RESET.force_zero_masks  )
++  ) u_ctrl_force_zero_masks_shadowed (
++    .clk_i       ( clk_i                       ),
++    .rst_ni      ( rst_ni                      ),
++    .re          ( ctrl_re                     ),
++    .we          ( ctrl_we                     ),
++    .wd          ( ctrl_d.force_zero_masks     ),
++    .de          ( 1'b0                        ),
++    .d           ( '0                          ),
++    .qe          (                             ),
++    .q           ( ctrl_q.force_zero_masks     ),
++    .qs          (                             ),
++    .err_update  ( ctrl_field_err_update[4]    ),
++    .err_storage ( ctrl_field_err_storage[4]   )
++  );
++
++  assign ctrl_err_update    = |ctrl_field_err_update;
++  assign ctrl_err_storage_d = |ctrl_field_err_storage;
++
+   // Get shorter references.
+   assign aes_op_q           = ctrl_q.operation;
+   assign aes_mode_q         = ctrl_q.mode;
+diff --git a/util/reggen/uvm_reg_base.sv.tpl b/util/reggen/uvm_reg_base.sv.tpl
+index 6dc78a8db..49a6afc06 100644
+--- a/util/reggen/uvm_reg_base.sv.tpl
++++ b/util/reggen/uvm_reg_base.sv.tpl
+@@ -511,13 +511,20 @@ ${_create_reg_field(dv_base_prefix, reg_width, reg_block_path, reg.shadowed, reg
+ <%
+     if reg.hwext:
+       shadowed_reg_path = ''
++      shadowed_reg_field_paths = {}
++      # A two-part tag maps the whole register. Three-part tags map individual fields.
+       for tag in reg.tags:
+         parts = tag.split(':')
+         if parts[0] == 'shadowed_reg_path':
+-          shadowed_reg_path = parts[1]
++          if len(parts) == 2:
++            shadowed_reg_path = parts[1]
++          elif len(parts) == 3:
++            shadowed_reg_field_paths[parts[1].lower()] = parts[2]
+ 
+-      if not shadowed_reg_path:
+-        print("ERROR: ext shadow_reg does not have tags for shadowed_reg_path!")
++      shadowed_reg_field_names = {field.name.lower() for field in reg.fields}
++      if (not shadowed_reg_path and
++          set(shadowed_reg_field_paths) != shadowed_reg_field_names):
++        print("ERROR: ext shadow_reg does not have a complete shadowed_reg_path!")
+         assert 0
+ 
+       bit_idx = reg.fields[-1].bits.msb + 1
+@@ -531,12 +538,28 @@ ${_create_reg_field(dv_base_prefix, reg_width, reg_block_path, reg.shadowed, reg
+       % endif
+ 
+   % if reg.hwext:
++    % if shadowed_reg_path:
+       ${reg_inst}.add_hdl_path_slice(
+           "${shadowed_reg_path}.committed_reg.q",
+           0, ${bit_idx}, 0, "BkdrRegPathRtlCommitted");
+       ${reg_inst}.add_hdl_path_slice(
+           "${shadowed_reg_path}.shadow_reg.q",
+           0, ${bit_idx}, 0, "BkdrRegPathRtlShadow");
++    % else:
++      % for field in reg.fields:
++<%
++        field_name = field.name.lower()
++        field_path = shadowed_reg_field_paths[field_name]
++        field_size = field.bits.width()
++%>\
++      ${reg_inst}.add_hdl_path_slice(
++          "${field_path}.committed_reg.q",
++          ${field.bits.lsb}, ${field_size}, 0, "BkdrRegPathRtlCommitted");
++      ${reg_inst}.add_hdl_path_slice(
++          "${field_path}.shadow_reg.q",
++          ${field.bits.lsb}, ${field_size}, 0, "BkdrRegPathRtlShadow");
++      % endfor
++    % endif
+   % endif
+ % endif
+ % for field in reg.fields:

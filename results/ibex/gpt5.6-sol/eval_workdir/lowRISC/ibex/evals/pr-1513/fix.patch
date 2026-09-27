@@ -1,0 +1,170 @@
+diff --git a/doc/03_reference/cs_registers.rst b/doc/03_reference/cs_registers.rst
+index c73894a6..f88d746c 100644
+--- a/doc/03_reference/cs_registers.rst
++++ b/doc/03_reference/cs_registers.rst
+@@ -70,7 +70,7 @@ Ibex implements all the Control and Status Registers (CSRs) listed in the follow
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x7B3  | ``dscratch1``      | RW     | Debug Scratch Register 1                      |
+ +---------+--------------------+--------+-----------------------------------------------+
+-|  0x7C0  | ``cpuctrl``        | WARL   | CPU Control Register (Custom CSR)             |
++|  0x7C0  | ``cpuctrl``        | WARL   | CPU Control and Status Register (Custom CSR)  |
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x7C1  | ``secureseed``     | WARL   | Security feature random seed (Custom CSR)     |
+ +---------+--------------------+--------+-----------------------------------------------+
+@@ -524,14 +524,14 @@ Reset Value: ``0x0000_0000``
+ Scratch register to be used by the debug module.
+ Accessible in Debug Mode only.
+ 
+-CPU Control Register (cpuctrl)
+-------------------------------
++CPU Control and Status Register (cpuctrl)
++-----------------------------------------
+ 
+ CSR Address: ``0x7C0``
+ 
+ Reset Value: ``0x0000_0000``
+ 
+-Custom CSR to control runtime configuration of CPU components.
++Custom CSR to control runtime configuration of CPU components and report double faults.
+ Accessible in Machine Mode only.
+ Ibex implements the following bit fields.
+ Other bit fields read as zero.
+@@ -539,6 +539,13 @@ Other bit fields read as zero.
+ +-------+------+------------------------------------------------------------------+
+ | Bit#  | R/W  | Description                                                      |
+ +-------+------+------------------------------------------------------------------+
++| 7     | R    | **double_fault_seen:** Sticky status bit set when a synchronous  |
++|       |      | exception is taken while **sync_exc_seen** is already set. This  |
++|       |      | bit is cleared only by reset.                                    |
+++-------+------+------------------------------------------------------------------+
++| 6     | R    | **sync_exc_seen:** Set when a synchronous exception is taken and |
++|       |      | cleared when an ``mret`` instruction is executed.                |
+++-------+------+------------------------------------------------------------------+
+ | 5:3   | WARL | **dummy_instr_mask:** Mask to control frequency of dummy         |
+ |       |      | instruction insertion. If the core has not been configured with  |
+ |       |      | security features (SecureIbex parameter == 0), this field will   |
+diff --git a/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml b/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml
+index b8876f95..bd8af3ae 100644
+--- a/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml
++++ b/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml
+@@ -354,10 +354,24 @@
+ #
+ - csr: cpuctrl
+   description: >
+-    CPU control register (custom)
++    CPU control and status register (custom)
+   address: 0x7C0
+   privilege_mode: M
+   rv32:
++    - field_name: double_fault_seen
++      description: >
++        Sticky status bit indicating that a double fault has been seen
++      type: R
++      reset_val: 0
++      msb: 7
++      lsb: 7
++    - field_name: sync_exc_seen
++      description: >
++        Status bit indicating that a synchronous exception is being handled
++      type: R
++      reset_val: 0
++      msb: 6
++      lsb: 6
+     - field_name: dumm_instr_mask
+       description: >
+         Mask to control frequency of dummy instruction insertion
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 6779dc39..8a724b7b 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -173,8 +173,10 @@ module ibex_cs_registers #(
+       priv_lvl_e    prv;
+   } dcsr_t;
+ 
+-  // CPU control register fields
++  // CPU control and status register fields
+   typedef struct packed {
++    logic        double_fault_seen;
++    logic        sync_exc_seen;
+     logic [2:0]  dummy_instr_mask;
+     logic        dummy_instr_en;
+     logic        data_ind_timing;
+@@ -250,10 +252,12 @@ module ibex_cs_registers #(
+   logic [31:0] tmatch_control_rdata;
+   logic [31:0] tmatch_value_rdata;
+ 
+-  // CPU control bits
++  // CPU control and status bits
+   cpu_ctrl_t   cpuctrl_q, cpuctrl_d, cpuctrl_wdata;
+   logic        cpuctrl_we;
+   logic        cpuctrl_err;
++  logic        sync_exc;
++  logic [1:0]  unused_cpuctrl_status_wdata;
+ 
+   // CSR update logic
+   logic [31:0] csr_wdata_int;
+@@ -1471,16 +1475,28 @@ module ibex_cs_registers #(
+     assign trigger_match_o      = 'b0;
+   end
+ 
+-  //////////////////////////
+-  // CPU control register //
+-  //////////////////////////
++  /////////////////////////////////////
++  // CPU control and status register //
++  /////////////////////////////////////
+ 
+   // Cast register write data
+   assign cpuctrl_wdata = cpu_ctrl_t'(csr_wdata_int[$bits(cpu_ctrl_t)-1:0]);
++  assign unused_cpuctrl_status_wdata =
++      {cpuctrl_wdata.double_fault_seen, cpuctrl_wdata.sync_exc_seen};
++
++  // Track synchronous exceptions to detect double faults. Debug entry and exceptions taken while
++  // in debug mode do not update machine-mode exception state.
++  assign sync_exc = csr_save_cause_i & ~csr_mcause_i[5] &
++                    ~debug_csr_save_i & ~debug_mode_i;
++  assign cpuctrl_d.sync_exc_seen =
++      (cpuctrl_q.sync_exc_seen | sync_exc) & ~csr_restore_mret_i;
++  assign cpuctrl_d.double_fault_seen =
++      cpuctrl_q.double_fault_seen | (cpuctrl_q.sync_exc_seen & sync_exc);
+ 
+   // Generate fixed time execution bit
+   if (DataIndTiming) begin : gen_dit
+-    assign cpuctrl_d.data_ind_timing = cpuctrl_wdata.data_ind_timing;
++    assign cpuctrl_d.data_ind_timing =
++        cpuctrl_we ? cpuctrl_wdata.data_ind_timing : cpuctrl_q.data_ind_timing;
+ 
+   end else begin : gen_no_dit
+     // tieoff for the unused bit
+@@ -1495,8 +1511,10 @@ module ibex_cs_registers #(
+ 
+   // Generate dummy instruction signals
+   if (DummyInstructions) begin : gen_dummy
+-    assign cpuctrl_d.dummy_instr_en   = cpuctrl_wdata.dummy_instr_en;
+-    assign cpuctrl_d.dummy_instr_mask = cpuctrl_wdata.dummy_instr_mask;
++    assign cpuctrl_d.dummy_instr_en =
++        cpuctrl_we ? cpuctrl_wdata.dummy_instr_en : cpuctrl_q.dummy_instr_en;
++    assign cpuctrl_d.dummy_instr_mask =
++        cpuctrl_we ? cpuctrl_wdata.dummy_instr_mask : cpuctrl_q.dummy_instr_mask;
+ 
+     // Signal a write to the seed register
+     assign dummy_instr_seed_en_o = csr_we_int && (csr_addr == CSR_SECURESEED);
+@@ -1521,7 +1539,8 @@ module ibex_cs_registers #(
+ 
+   // Generate icache enable bit
+   if (ICache) begin : gen_icache_enable
+-    assign cpuctrl_d.icache_enable = cpuctrl_wdata.icache_enable;
++    assign cpuctrl_d.icache_enable =
++        cpuctrl_we ? cpuctrl_wdata.icache_enable : cpuctrl_q.icache_enable;
+   end else begin : gen_no_icache
+     // tieoff for the unused icen bit
+     logic unused_icen;
+@@ -1541,7 +1560,7 @@ module ibex_cs_registers #(
+     .clk_i     (clk_i),
+     .rst_ni    (rst_ni),
+     .wr_data_i ({cpuctrl_d}),
+-    .wr_en_i   (cpuctrl_we),
++    .wr_en_i   (cpuctrl_we | sync_exc | csr_restore_mret_i),
+     .rd_data_o (cpuctrl_q),
+     .rd_error_o(cpuctrl_err)
+   );

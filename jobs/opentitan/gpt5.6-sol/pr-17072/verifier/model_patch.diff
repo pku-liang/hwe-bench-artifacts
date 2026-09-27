@@ -1,0 +1,195 @@
+diff --git a/hw/ip/sram_ctrl/data/sram_ctrl_testplan.hjson b/hw/ip/sram_ctrl/data/sram_ctrl_testplan.hjson
+index 7f612aba1..e5f1fe26f 100644
+--- a/hw/ip/sram_ctrl/data/sram_ctrl_testplan.hjson
++++ b/hw/ip/sram_ctrl/data/sram_ctrl_testplan.hjson
+@@ -99,6 +99,9 @@
+             lifecycle escalation signal.
+             Upon sending an escalation request, we verify that the DUT has properly latched it,
+             and all scrambling state has been reset.
++            Any memory transaction accepted before escalation, including a partial write with an
++            internal read-modify-write operation still in progress, must return a completion
++            response.
+             In this state, we perform some memory accesses, they should all be blocked and not go
+             through.
+             We then issue a reset to the SRAM to get it out of the terminal state, and issue a
+diff --git a/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_lc_escalation_vseq.sv b/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_lc_escalation_vseq.sv
+index e76082fb8..120a1de30 100644
+--- a/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_lc_escalation_vseq.sv
++++ b/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_lc_escalation_vseq.sv
+@@ -31,18 +31,98 @@ class sram_ctrl_lc_escalation_vseq extends sram_ctrl_multiple_keys_vseq;
+     cfg.m_tl_agent_cfgs[cfg.sram_ral_name].a_valid_len_max = 10;
+   endtask
+ 
++  // Wait for a memory request to be accepted on the SRAM TL-UL interface.
++  virtual task wait_sram_a_ack();
++    do begin
++      @(cfg.m_tl_agent_cfgs[cfg.sram_ral_name].vif.mon_cb);
++    end while (!(cfg.m_tl_agent_cfgs[cfg.sram_ral_name].vif.mon_cb.h2d.a_valid &&
++                 cfg.m_tl_agent_cfgs[cfg.sram_ral_name].vif.mon_cb.d2h.a_ready));
++  endtask
++
++  // Exercise escalation while a partial write is waiting to finish its internal RMW sequence.
++  //
++  // The first write fills the response path. Holding d_ready low keeps that response outstanding,
++  // so the following partial write cannot advance from its internal read to its writeback. Once
++  // both requests have been accepted, escalation is asserted. The delayed d_ready then lets the
++  // partial write advance and verifies that its internal writeback can still complete.
++  virtual task partial_write_during_lc_escalation(lc_tx_t lc_esc_val);
++    tl_agent_cfg sram_tl_cfg = cfg.m_tl_agent_cfgs[cfg.sram_ral_name];
++    bit old_host_can_stall_rsp_when_a_valid_high = sram_tl_cfg.host_can_stall_rsp_when_a_valid_high;
++    int unsigned old_a_valid_delay_min = sram_tl_cfg.a_valid_delay_min;
++    int unsigned old_a_valid_delay_max = sram_tl_cfg.a_valid_delay_max;
++    int unsigned old_d_ready_delay_min = sram_tl_cfg.d_ready_delay_min;
++    int unsigned old_d_ready_delay_max = sram_tl_cfg.d_ready_delay_max;
++    bit [TL_DW-1:0] full_write_data, partial_write_data;
++    bit full_write_completed, partial_write_completed;
++    bit full_write_saw_err, partial_write_saw_err;
++
++    `DV_CHECK_STD_RANDOMIZE_FATAL(full_write_data)
++    `DV_CHECK_STD_RANDOMIZE_FATAL(partial_write_data)
++
++    // Start immediately after a d_ready pulse and delay the next pulse long enough for escalation
++    // to propagate through its synchronizer before the partial write can issue its writeback.
++    sram_tl_cfg.host_can_stall_rsp_when_a_valid_high = 1'b1;
++    sram_tl_cfg.a_valid_delay_min = 0;
++    sram_tl_cfg.a_valid_delay_max = 0;
++    sram_tl_cfg.d_ready_delay_min = 20;
++    sram_tl_cfg.d_ready_delay_max = 20;
++    wait (sram_tl_cfg.vif.h2d.d_ready);
++    @(negedge sram_tl_cfg.vif.h2d.d_ready);
++
++    fork
++      begin
++        tl_access_w_abort(
++            .addr('0),
++            .write(1'b1),
++            .data(full_write_data),
++            .completed(full_write_completed),
++            .saw_err(full_write_saw_err),
++            .mask('1),
++            .blocking(1'b1),
++            .tl_sequencer_h(p_sequencer.tl_sequencer_hs[cfg.sram_ral_name]));
++        `DV_CHECK(full_write_completed)
++        `DV_CHECK_EQ(full_write_saw_err, 0)
++      end
++      begin
++        wait_sram_a_ack();
++        tl_access_w_abort(
++            .addr(TL_AW'(4)),
++            .write(1'b1),
++            .data(partial_write_data),
++            .completed(partial_write_completed),
++            .saw_err(partial_write_saw_err),
++            .mask(TL_DBW'(1)),
++            .blocking(1'b1),
++            .tl_sequencer_h(p_sequencer.tl_sequencer_hs[cfg.sram_ral_name]));
++        `DV_CHECK(partial_write_completed)
++        `DV_CHECK_EQ(partial_write_saw_err, 0)
++      end
++      begin
++        repeat (2) wait_sram_a_ack();
++        cfg.lc_vif.drive_lc_esc_en(lc_esc_val);
++      end
++    join
++
++    sram_tl_cfg.host_can_stall_rsp_when_a_valid_high = old_host_can_stall_rsp_when_a_valid_high;
++    sram_tl_cfg.a_valid_delay_min = old_a_valid_delay_min;
++    sram_tl_cfg.a_valid_delay_max = old_a_valid_delay_max;
++    sram_tl_cfg.d_ready_delay_min = old_d_ready_delay_min;
++    sram_tl_cfg.d_ready_delay_max = old_d_ready_delay_max;
++  endtask
++
+   virtual task body();
+     repeat (num_trans) begin
++      lc_tx_t lc_esc_val;
++
+       req_mem_init();
+ 
+       do_rand_ops(.num_ops($urandom_range(10, 100)), .blocking(0), .abort(0),
+                   .wait_complete(1));
+ 
+       // any non-off value is treated as true
+-      cfg.lc_vif.drive_lc_esc_en(get_rand_lc_tx_val(.t_weight(1),
+-                                                    .f_weight(0),
+-                                                    .other_weight(1)));
+-      // After escalation, key becomes invalid and design returns invalid integrity
++      lc_esc_val = get_rand_lc_tx_val(.t_weight(1), .f_weight(0), .other_weight(1));
++      partial_write_during_lc_escalation(lc_esc_val);
++      // After escalation, the key is replaced and the design returns invalid integrity.
+       cfg.disable_d_user_data_intg_check_for_passthru_mem = 1;
+ 
+       `uvm_info(`gfn, "Esc_en is on", UVM_MEDIUM);
+diff --git a/hw/ip/sram_ctrl/dv/env/sram_ctrl_scoreboard.sv b/hw/ip/sram_ctrl/dv/env/sram_ctrl_scoreboard.sv
+index 722c5a971..67f159be3 100644
+--- a/hw/ip/sram_ctrl/dv/env/sram_ctrl_scoreboard.sv
++++ b/hw/ip/sram_ctrl/dv/env/sram_ctrl_scoreboard.sv
+@@ -85,6 +85,11 @@ class sram_ctrl_scoreboard #(parameter int AddrWidth = 10) extends cip_base_scor
+ 
+   bit [TL_AW-1:0] sram_addr_mask = (1 << (AddrWidth + 2)) - 1;
+ 
++  // Track whether each accepted request arrived after LC escalation took effect. A response can
++  // return after status_lc_esc is set even though its request was accepted before escalation and
++  // must therefore be allowed to complete without an error.
++  bit lc_esc_err_by_source[bit [TL_AIW-1:0]];
++
+   // Only LSB is used in the sram, the other MSB bits will be ignored. Use the simplified
+   // address for mem_bkdr_scb
+   function bit [TL_AW-1:0] simplify_addr(bit [TL_AW-1:0] addr);
+@@ -116,6 +121,7 @@ class sram_ctrl_scoreboard #(parameter int AddrWidth = 10) extends cip_base_scor
+   //       any CSRs or uvm_mems.
+   virtual function bit get_sram_predict_tl_err(tl_seq_item item, tl_channels_e channel);
+     bit is_tl_err;
++    bit lc_esc_err;
+     bit allow_ifetch;
+     tlul_pkg::tl_a_user_t a_user       = tlul_pkg::tl_a_user_t'(item.a_user);
+     prim_mubi_pkg::mubi8_t sram_ifetch = cfg.exec_vif.otp_en_sram_ifetch;
+@@ -145,7 +151,18 @@ class sram_ctrl_scoreboard #(parameter int AddrWidth = 10) extends cip_base_scor
+       is_tl_err = !allow_ifetch;
+     end
+ 
+-    if (status_lc_esc) is_tl_err |= 1;
++    // Determine escalation errors from the state at request acceptance, rather than the state when
++    // its response returns. The LC gate drains previously accepted requests during escalation.
++    if (channel == AddrChannel) begin
++      lc_esc_err_by_source[item.a_source] = status_lc_esc;
++      lc_esc_err = status_lc_esc;
++    end else begin
++      `DV_CHECK_FATAL(lc_esc_err_by_source.exists(item.d_source),
++                      $sformatf("No escalation state for source 0x%0x", item.d_source))
++      lc_esc_err = lc_esc_err_by_source[item.d_source];
++      lc_esc_err_by_source.delete(item.d_source);
++    end
++    is_tl_err |= lc_esc_err;
+ 
+     if (channel == DataChannel && is_tl_err) begin
+       `DV_CHECK_EQ(item.d_error, 1,
+@@ -590,6 +607,7 @@ class sram_ctrl_scoreboard #(parameter int AddrWidth = 10) extends cip_base_scor
+     handling_lc_esc = 0;
+     status_lc_esc = 0;
+     write_item_q.delete();
++    lc_esc_err_by_source.delete();
+     exp_mem[cfg.sram_ral_name].init();
+   endfunction
+ 
+diff --git a/hw/ip/sram_ctrl/rtl/sram_ctrl.sv b/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
+index 1e7fa6014..882e27d7f 100644
+--- a/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
++++ b/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
+@@ -261,12 +261,14 @@ module sram_ctrl
+   assign key_req_pending_d = (key_req) ? 1'b1 :
+                              (key_ack) ? 1'b0 : key_req_pending_q;
+ 
+-  // The SRAM scrambling wrapper will not accept any transactions while
+-  // the key req is pending or if we have escalated.
++  // The SRAM scrambling wrapper will not accept any transactions while the key request is pending.
++  // Transactions are blocked upon escalation by the TL-UL life cycle gate below. Do not invalidate
++  // the key here upon escalation since the gate first drains all transactions that it has already
++  // accepted. In particular, a partial write may still need to issue its internal RMW writeback.
+   // Note that we're not using key_valid_q here, such that the SRAM can be used
+   // right after reset, where the keys are reset to the default netlist constant.
+   logic key_valid;
+-  assign key_valid = ~(key_req_pending_q | reg2hw.status.escalated.q);
++  assign key_valid = ~key_req_pending_q;
+ 
+   // Clear this bit on local escalation.
+   assign hw2reg.status.scr_key_valid.d   = key_ack & ~key_req & ~local_esc;

@@ -1,0 +1,184 @@
+diff --git a/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala b/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
+index 0564ae95a..05d3904ac 100644
+--- a/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
++++ b/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
+@@ -189,10 +189,17 @@ class TLBFA(
+   val sfence_vpn = sfence.bits.addr(VAddrBits - 1, offLen)
+   val sfenceHit = entries.map(_.hit(sfence_vpn, sfence.bits.id, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt))
+   val sfenceHit_noasid = entries.map(_.hit(sfence_vpn, sfence.bits.id, ignoreAsid = true, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt))
++  val bitmapEnable = if (HasBitmapCheck) {
++    io.csr.mbmc.BME === 1.U && io.csr.mbmc.CMODE === 0.U
++  } else {
++    false.B
++  }
+   // Sfence will flush all sectors of an entry when hit
+   when (sfence_valid) {
+-    when (sfence.bits.rs1 || io.csr.priv.virt) { // virtual address *.rs1 <- (rs1===0.U)
+-      // Note: when virt=1, always flush all addr. See hfence.vvma comment.
++    when (sfence.bits.rs1 || io.csr.priv.virt || bitmapEnable) { // virtual address *.rs1 <- (rs1===0.U)
++      // Note: when virt=1 or bitmap check is enabled, always flush all addr.
++      // See hfence.vvma comment. Bitmap check may narrow a cached entry to a 4 KB sector,
++      // so its address match cannot safely determine whether sfence.vma should invalidate it.
+       when (sfence.bits.rs2) { // asid, but i do not want to support asid, *.rs2 <- (rs2===0.U)
+         // all addr and all asid
+         v.zipWithIndex.map{ case(a, i) => a := a && !((io.csr.priv.virt === false.B && entries(i).s2xlate === noS2xlate) ||
+diff --git a/src/test/scala/xiangshan/cache/mmu/TLBFAFlushTest.scala b/src/test/scala/xiangshan/cache/mmu/TLBFAFlushTest.scala
+new file mode 100644
+index 000000000..182e24f05
+--- /dev/null
++++ b/src/test/scala/xiangshan/cache/mmu/TLBFAFlushTest.scala
+@@ -0,0 +1,154 @@
++package xiangshan.cache.mmu
++
++import chisel3._
++import chisel3.util._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.{LogUtilsOptions, LogUtilsOptionsKey, PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{TlbCsrBundle, XSCoreParamsKey, XSTileKey}
++
++class TLBFAFlushTestHarness(implicit p: Parameters) extends TlbModule {
++  val io = IO(new Bundle {
++    val refillValid = Input(Bool())
++    val refillVpn = Input(UInt(vpnLen.W))
++    val lookupValid = Input(Bool())
++    val lookupVpn = Input(UInt(vpnLen.W))
++    val asid = Input(UInt(asidLen.W))
++    val bitmapEnable = Input(Bool())
++    val bitmapCMode = Input(Bool())
++    val sfenceValid = Input(Bool())
++    val sfenceAddr = Input(UInt(VAddrBits.W))
++    val lookupRespValid = Output(Bool())
++    val lookupHit = Output(Bool())
++  })
++
++  val tlb = Module(new TLBFA(
++    parentName = "tlbfa_sfence_test",
++    ports = 1,
++    nDups = 1,
++    nSets = 1,
++    nWays = 2,
++    normalPage = true,
++    superPage = true
++  ))
++
++  tlb.io.r.req(0).valid := io.lookupValid
++  tlb.io.r.req(0).bits.vpn := io.lookupVpn
++  tlb.io.r.req(0).bits.s2xlate := noS2xlate
++  io.lookupRespValid := tlb.io.r.resp(0).valid
++  io.lookupHit := tlb.io.r.resp(0).bits.hit
++
++  val refill = WireInit(0.U.asTypeOf(new PtwRespS2))
++  refill.s2xlate := noS2xlate
++  refill.s1.entry.tag := io.refillVpn(vpnLen - 1, sectortlbwidth)
++  refill.s1.entry.asid := io.asid
++  refill.s1.entry.level.get := 0.U
++  refill.s1.entry.perm.get.r := true.B
++  refill.s1.entry.v := true.B
++  refill.s1.valididx := UIntToOH(io.refillVpn(sectortlbwidth - 1, 0)).asBools
++  refill.s1.pteidx := UIntToOH(io.refillVpn(sectortlbwidth - 1, 0)).asBools
++  tlb.io.w.valid := io.refillValid
++  tlb.io.w.bits.wayIdx := 0.U
++  tlb.io.w.bits.data := refill
++
++  val csr = WireInit(0.U.asTypeOf(new TlbCsrBundle))
++  csr.satp.asid := io.asid
++  csr.mbmc.BME := io.bitmapEnable
++  csr.mbmc.CMODE := io.bitmapCMode
++  tlb.io.csr := csr
++
++  val sfence = WireInit(0.U.asTypeOf(new xiangshan.SfenceBundle))
++  sfence.valid := io.sfenceValid
++  sfence.bits.addr := io.sfenceAddr
++  sfence.bits.id := io.asid
++  tlb.io.sfence := sfence
++}
++
++class TLBFAFlushTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "TLBFA sfence.vma"
++
++  it should "invalidate a matching-ASID entry despite a bitmap-mode 4 KB address miss" in {
++    val defaultConfig = new DefaultConfig
++    implicit val p: Parameters = defaultConfig.alterPartial {
++      case XSCoreParamsKey => defaultConfig(XSTileKey).head.copy(HasBitmapCheck = true)
++      case PerfCounterOptionsKey => PerfCounterOptions(
++        enablePerfPrint = false,
++        enablePerfDB = false,
++        perfLevel = XSPerfLevel.VERBOSE,
++        perfDBHartID = 0
++      )
++      case LogUtilsOptionsKey => LogUtilsOptions(
++        enableDebug = false,
++        enablePerf = false,
++        fpgaPlatform = true,
++        enableXMR = false
++      )
++    }
++
++    test(new TLBFAFlushTestHarness) { dut =>
++      val pageGroupBaseVpn = BigInt("12000", 16)
++      val cachedVpn = pageGroupBaseVpn + 1
++      val flushVpn = pageGroupBaseVpn + 64
++      val asid = 3
++
++      dut.io.refillValid.poke(false.B)
++      dut.io.refillVpn.poke(cachedVpn.U)
++      dut.io.lookupValid.poke(false.B)
++      dut.io.lookupVpn.poke(cachedVpn.U)
++      dut.io.asid.poke(asid.U)
++      dut.io.bitmapEnable.poke(false.B)
++      dut.io.bitmapCMode.poke(false.B)
++      dut.io.sfenceValid.poke(false.B)
++      dut.io.sfenceAddr.poke((flushVpn << 12).U)
++      dut.reset.poke(true.B)
++      dut.clock.step(2)
++      dut.reset.poke(false.B)
++
++      def refillEntry(): Unit = {
++        dut.io.refillValid.poke(true.B)
++        dut.clock.step()
++        dut.io.refillValid.poke(false.B)
++      }
++
++      def lookupEntry(expectedHit: Boolean): Unit = {
++        dut.io.lookupValid.poke(true.B)
++        dut.clock.step()
++        dut.io.lookupValid.poke(false.B)
++        dut.io.lookupRespValid.expect(true.B)
++        dut.io.lookupHit.expect(expectedHit.B)
++      }
++
++      def sfenceEntry(): Unit = {
++        dut.io.sfenceValid.poke(true.B)
++        dut.clock.step()
++        dut.io.sfenceValid.poke(false.B)
++      }
++
++      refillEntry()
++      lookupEntry(expectedHit = true)
++
++      // Address matching remains precise when bitmap checking is inactive.
++      sfenceEntry()
++      lookupEntry(expectedHit = true)
++
++      // BME alone is not enough: CMODE=1 must retain the normal address match.
++      dut.io.bitmapEnable.poke(true.B)
++      dut.io.bitmapCMode.poke(true.B)
++      sfenceEntry()
++      lookupEntry(expectedHit = true)
++
++      // The conservative flush must still honor the requested ASID.
++      dut.io.bitmapCMode.poke(false.B)
++      dut.io.asid.poke((asid + 1).U)
++      sfenceEntry()
++      dut.io.asid.poke(asid.U)
++      lookupEntry(expectedHit = true)
++
++      // In BME=1, CMODE=0, the cached 4 KB address is not a safe sfence filter.
++      sfenceEntry()
++      lookupEntry(expectedHit = false)
++    }
++  }
++}

@@ -1,0 +1,118 @@
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+index 5cd1c0455..e9f21e2fc 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+@@ -993,8 +993,17 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+   endfunction
+ 
+   virtual function bit is_tl_mem_access_allowed(tl_seq_item item);
+-    // If sw partition is read locked, then access policy changes from RO to no access
+     uvm_reg_addr_t addr = ral.get_word_aligned_addr(item.a_addr);
++
++    // Escalation puts the unbuffered partitions into their terminal error state. Software-window
++    // reads must still complete, but with an error response and zero data.
++    if (cfg.otp_ctrl_vif.lc_esc_on && is_mem_addr(item) &&
++        item.a_opcode == tlul_pkg::Get) begin
++      `DV_CHECK_EQ(item.d_data, 0, "escalated partition mem read returned nonzero data")
++      return 0;
++    end
++
++    // If sw partition is read locked, then access policy changes from RO to no access
+     if (`gmv(ral.creator_sw_cfg_read_lock) == 0) begin
+       if (addr inside {[cfg.mem_ranges[0].start_addr :
+                        cfg.mem_ranges[0].start_addr + CreatorSwCfgSize - 1]}) begin
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_parallel_lc_esc_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_parallel_lc_esc_vseq.sv
+index 9ee55b82f..a69dd180e 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_parallel_lc_esc_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_parallel_lc_esc_vseq.sv
+@@ -41,6 +41,10 @@ class otp_ctrl_parallel_lc_esc_vseq extends otp_ctrl_dai_errs_vseq;
+   endtask
+ 
+   virtual task set_lc_esc_and_check();
++    bit [TL_DW-1:0] tlul_val;
++    uvm_reg_addr_t tlul_addr =
++        cfg.ral.get_addr_from_offset(get_sw_window_offset(CreatorSwCfgOffset));
++
+     // TODO: random drive any values instead of just on and off
+     cfg.otp_ctrl_vif.drive_lc_escalate_en(lc_ctrl_pkg::On);
+ 
+@@ -55,6 +59,11 @@ class otp_ctrl_parallel_lc_esc_vseq extends otp_ctrl_dai_errs_vseq;
+     // Wait 5 clock cycles until async lc_escalate_en propogate to each state machine.
+     cfg.clk_rst_vif.wait_clks(5);
+ 
++    // A read through an unbuffered partition's software window must still complete after
++    // escalation, returning an error and zero data.
++    tl_access(.addr(tlul_addr), .write(0), .data(tlul_val), .exp_err_rsp(1),
++              .exp_data('0), .check_exp_data(1), .blocking(1));
++
+     // After LC_escalate is On, we trigger the dai_errs_vseq to check interfaces will return
+     // default values and the design won't hang.
+     otp_ctrl_dai_errs_vseq::body();
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
+index 6ab42eef4..40c85102f 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
+@@ -111,6 +111,8 @@ module otp_ctrl_part_unbuf
+   logic ecc_err;
+ 
+   logic [SwWindowAddrWidth-1:0] tlul_addr_d, tlul_addr_q;
++  // The TL-UL adapter registers a granted read before it can accept the response.
++  logic tlul_read_pending_q;
+ 
+   part_access_t access;
+ 
+@@ -245,11 +247,18 @@ module otp_ctrl_part_unbuf
+       ///////////////////////////////////////////////////////////////////
+       // Terminal Error State. This locks access to the partition.
+       // Make sure the partition signals an error state if no error
+-      // code has been latched so far.
++      // code has been latched so far. Complete pending and new TL-UL
++      // reads with an error response so that they do not hang the bus.
+       ErrorSt: begin
+         if (!error_q) begin
+           error_d = FsmStateError;
+         end
++        if (tlul_read_pending_q) begin
++          tlul_rvalid_o = 1'b1;
++          tlul_rerror_o = 2'b11;
++        end else if (tlul_req_i) begin
++          tlul_gnt_o = 1'b1;
++        end
+       end
+       ///////////////////////////////////////////////////////////////////
+       // We should never get here. If we do (e.g. via a malicious
+@@ -372,13 +381,19 @@ module otp_ctrl_part_unbuf
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin : p_regs
+     if (!rst_ni) begin
+-      error_q       <= NoError;
+-      tlul_addr_q   <= '0;
++      error_q            <= NoError;
++      tlul_addr_q        <= '0;
++      tlul_read_pending_q <= 1'b0;
+     end else begin
+-      error_q       <= error_d;
++      error_q <= error_d;
+       if (tlul_gnt_o) begin
+         tlul_addr_q <= tlul_addr_d;
+       end
++      if (tlul_rvalid_o) begin
++        tlul_read_pending_q <= 1'b0;
++      end else if (tlul_gnt_o) begin
++        tlul_read_pending_q <= 1'b1;
++      end
+     end
+   end
+ 
+@@ -424,6 +439,11 @@ module otp_ctrl_part_unbuf
+       tlul_req_i && tlul_gnt_o ##1 access_o.read_lock != Unlocked
+       |->
+       tlul_rerror_o > '0 && tlul_rvalid_o)
++  // Reads accepted in the terminal error state must complete with a bus error.
++  `ASSERT(TlulReadInErrorState_A,
++      state_q == ErrorSt && tlul_req_i && tlul_gnt_o
++      |=>
++      tlul_rvalid_o && tlul_rerror_o == 2'b11 && tlul_rdata_o == '0)
+   // ECC error in buffer regs.
+   `ASSERT(EccErrorState_A,
+       ecc_err

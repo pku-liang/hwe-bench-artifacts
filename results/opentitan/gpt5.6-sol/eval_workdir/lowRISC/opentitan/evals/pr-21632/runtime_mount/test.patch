@@ -1,0 +1,389 @@
+diff --git a/sw/device/lib/dif/autogen/dif_uart_autogen_unittest.cc b/sw/device/lib/dif/autogen/dif_uart_autogen_unittest.cc
+index c59e787e2ddff..ef3cecfd0cb04 100644
+--- a/sw/device/lib/dif/autogen/dif_uart_autogen_unittest.cc
++++ b/sw/device/lib/dif/autogen/dif_uart_autogen_unittest.cc
+@@ -80,7 +80,7 @@ TEST_F(IrqGetTypeTest, Success) {
+   dif_irq_type_t type;
+ 
+   EXPECT_DIF_OK(dif_uart_irq_get_type(&uart_, kDifUartIrqTxWatermark, &type));
+-  EXPECT_EQ(type, kDifIrqTypeEvent);
++  EXPECT_EQ(type, kDifIrqTypeStatus);
+ }
+ 
+ class IrqGetStateTest : public UartTest {};
+diff --git a/sw/device/lib/testing/autogen/isr_testutils.c b/sw/device/lib/testing/autogen/isr_testutils.c
+index 8854acbbb9438..0708e32b90b01 100644
+--- a/sw/device/lib/testing/autogen/isr_testutils.c
++++ b/sw/device/lib/testing/autogen/isr_testutils.c
+@@ -901,6 +901,7 @@ void isr_testutils_sysrst_ctrl_isr(
+ }
+ 
+ void isr_testutils_uart_isr(plic_isr_ctx_t plic_ctx, uart_isr_ctx_t uart_ctx,
++                            bool mute_status_irq,
+                             top_earlgrey_plic_peripheral_t *peripheral_serviced,
+                             dif_uart_irq_t *irq_serviced) {
+   // Claim the IRQ at the PLIC.
+@@ -931,6 +932,9 @@ void isr_testutils_uart_isr(plic_isr_ctx_t plic_ctx, uart_isr_ctx_t uart_ctx,
+   CHECK_DIF_OK(dif_uart_irq_get_type(uart_ctx.uart, irq, &type));
+   if (type == kDifIrqTypeEvent) {
+     CHECK_DIF_OK(dif_uart_irq_acknowledge(uart_ctx.uart, irq));
++  } else if (mute_status_irq) {
++    CHECK_DIF_OK(
++        dif_uart_irq_set_enabled(uart_ctx.uart, irq, kDifToggleDisabled));
+   }
+ 
+   // Complete the IRQ at the PLIC.
+diff --git a/sw/device/lib/testing/autogen/isr_testutils.h b/sw/device/lib/testing/autogen/isr_testutils.h
+index 4494c3a79ab7b..f134fab5b503a 100644
+--- a/sw/device/lib/testing/autogen/isr_testutils.h
++++ b/sw/device/lib/testing/autogen/isr_testutils.h
+@@ -859,11 +859,13 @@ void isr_testutils_sysrst_ctrl_isr(
+  *
+  * @param plic_ctx A PLIC ISR context handle.
+  * @param uart_ctx A(n) uart ISR context handle.
++ * @param mute_status_irq set to true to disable the serviced status type IRQ.
+  * @param[out] peripheral_serviced Out param for the peripheral that was
+  * serviced.
+  * @param[out] irq_serviced Out param for the IRQ that was serviced.
+  */
+ void isr_testutils_uart_isr(plic_isr_ctx_t plic_ctx, uart_isr_ctx_t uart_ctx,
++                            bool mute_status_irq,
+                             top_earlgrey_plic_peripheral_t *peripheral_serviced,
+                             dif_uart_irq_t *irq_serviced);
+ 
+diff --git a/sw/device/lib/testing/test_framework/ottf_console.c b/sw/device/lib/testing/test_framework/ottf_console.c
+index c207ea492f9bb..078dc5983893d 100644
+--- a/sw/device/lib/testing/test_framework/ottf_console.c
++++ b/sw/device/lib/testing/test_framework/ottf_console.c
+@@ -173,10 +173,18 @@ static status_t manage_flow_control(const dif_uart_t *uart,
+     TRY(dif_uart_rx_bytes_available(uart, &avail));
+     if (avail < kFlowControlLowWatermark &&
+         flow_control_state != kOttfConsoleFlowControlResume) {
++      // Enable RX watermark interrupt when RX FIFO level is below the
++      // watermark.
++      CHECK_DIF_OK(dif_uart_irq_set_enabled(uart, kDifUartIrqRxWatermark,
++                                            kDifToggleEnabled));
+       ctrl = kOttfConsoleFlowControlResume;
+     } else if (avail >= kFlowControlHighWatermark &&
+                flow_control_state != kOttfConsoleFlowControlPause) {
+       ctrl = kOttfConsoleFlowControlPause;
++      // RX watermark interrupt is status type, so disable the interrupt whilst
++      // RX FIFO is above the watermark to avoid an inifite loop of ISRs.
++      CHECK_DIF_OK(dif_uart_irq_set_enabled(uart, kDifUartIrqRxWatermark,
++                                            kDifToggleDisabled));
+     } else {
+       return OK_STATUS((int32_t)flow_control_state);
+     }
+diff --git a/sw/device/tests/autogen/plic_all_irqs_test.c b/sw/device/tests/autogen/plic_all_irqs_test.c
+index 9c2eb33742d18..b5726f091659b 100644
+--- a/sw/device/tests/autogen/plic_all_irqs_test.c
++++ b/sw/device/tests/autogen/plic_all_irqs_test.c
+@@ -976,11 +976,23 @@ void ottf_external_isr(uint32_t *exc_info) {
+ 
+         dif_uart_irq_state_snapshot_t snapshot;
+         CHECK_DIF_OK(dif_uart_irq_get_state(&uart0, &snapshot));
+-        CHECK(snapshot == (dif_uart_irq_state_snapshot_t)(1 << irq),
+-              "Only uart0 IRQ %d expected to fire. Actual interrupt "
+-              "status = %x", irq, snapshot);
++        CHECK(snapshot == (dif_uart_irq_state_snapshot_t)((1 << irq) | 0x1),
++              "Expected uart0 interrupt status %x. Actual interrupt "
++              "status = %x", (1 << irq) | 0x1, snapshot);
+ 
+-        CHECK_DIF_OK(dif_uart_irq_acknowledge(&uart0, irq));
++        // If this is a status type interrupt, we do not have to acknowledge the interrupt at
++        // the IP side, but we need to clear the test force register.
++        if (0x3 & (1 << irq)) {
++          CHECK_DIF_OK(dif_uart_irq_force(&uart0, irq, false));
++          // In case this status interrupt is asserted by default, we also disable it at
++          // this point so that it does not interfere with the rest of the test.
++          if ((0x1 & (1 << irq))) {
++            CHECK_DIF_OK(dif_uart_irq_set_enabled(&uart0, irq, false));
++          }
++        // If this is a regular event type interrupt, we acknowledge it at this point.
++        } else {
++          CHECK_DIF_OK(dif_uart_irq_acknowledge(&uart0, irq));
++        }
+         break;
+       }
+ #endif
+@@ -997,11 +1009,23 @@ void ottf_external_isr(uint32_t *exc_info) {
+ 
+         dif_uart_irq_state_snapshot_t snapshot;
+         CHECK_DIF_OK(dif_uart_irq_get_state(&uart1, &snapshot));
+-        CHECK(snapshot == (dif_uart_irq_state_snapshot_t)(1 << irq),
+-              "Only uart1 IRQ %d expected to fire. Actual interrupt "
+-              "status = %x", irq, snapshot);
++        CHECK(snapshot == (dif_uart_irq_state_snapshot_t)((1 << irq) | 0x1),
++              "Expected uart1 interrupt status %x. Actual interrupt "
++              "status = %x", (1 << irq) | 0x1, snapshot);
+ 
+-        CHECK_DIF_OK(dif_uart_irq_acknowledge(&uart1, irq));
++        // If this is a status type interrupt, we do not have to acknowledge the interrupt at
++        // the IP side, but we need to clear the test force register.
++        if (0x3 & (1 << irq)) {
++          CHECK_DIF_OK(dif_uart_irq_force(&uart1, irq, false));
++          // In case this status interrupt is asserted by default, we also disable it at
++          // this point so that it does not interfere with the rest of the test.
++          if ((0x1 & (1 << irq))) {
++            CHECK_DIF_OK(dif_uart_irq_set_enabled(&uart1, irq, false));
++          }
++        // If this is a regular event type interrupt, we acknowledge it at this point.
++        } else {
++          CHECK_DIF_OK(dif_uart_irq_acknowledge(&uart1, irq));
++        }
+         break;
+       }
+ #endif
+@@ -1018,11 +1042,23 @@ void ottf_external_isr(uint32_t *exc_info) {
+ 
+         dif_uart_irq_state_snapshot_t snapshot;
+         CHECK_DIF_OK(dif_uart_irq_get_state(&uart2, &snapshot));
+-        CHECK(snapshot == (dif_uart_irq_state_snapshot_t)(1 << irq),
+-              "Only uart2 IRQ %d expected to fire. Actual interrupt "
+-              "status = %x", irq, snapshot);
++        CHECK(snapshot == (dif_uart_irq_state_snapshot_t)((1 << irq) | 0x1),
++              "Expected uart2 interrupt status %x. Actual interrupt "
++              "status = %x", (1 << irq) | 0x1, snapshot);
+ 
+-        CHECK_DIF_OK(dif_uart_irq_acknowledge(&uart2, irq));
++        // If this is a status type interrupt, we do not have to acknowledge the interrupt at
++        // the IP side, but we need to clear the test force register.
++        if (0x3 & (1 << irq)) {
++          CHECK_DIF_OK(dif_uart_irq_force(&uart2, irq, false));
++          // In case this status interrupt is asserted by default, we also disable it at
++          // this point so that it does not interfere with the rest of the test.
++          if ((0x1 & (1 << irq))) {
++            CHECK_DIF_OK(dif_uart_irq_set_enabled(&uart2, irq, false));
++          }
++        // If this is a regular event type interrupt, we acknowledge it at this point.
++        } else {
++          CHECK_DIF_OK(dif_uart_irq_acknowledge(&uart2, irq));
++        }
+         break;
+       }
+ #endif
+@@ -1039,11 +1075,23 @@ void ottf_external_isr(uint32_t *exc_info) {
+ 
+         dif_uart_irq_state_snapshot_t snapshot;
+         CHECK_DIF_OK(dif_uart_irq_get_state(&uart3, &snapshot));
+-        CHECK(snapshot == (dif_uart_irq_state_snapshot_t)(1 << irq),
+-              "Only uart3 IRQ %d expected to fire. Actual interrupt "
+-              "status = %x", irq, snapshot);
++        CHECK(snapshot == (dif_uart_irq_state_snapshot_t)((1 << irq) | 0x1),
++              "Expected uart3 interrupt status %x. Actual interrupt "
++              "status = %x", (1 << irq) | 0x1, snapshot);
+ 
+-        CHECK_DIF_OK(dif_uart_irq_acknowledge(&uart3, irq));
++        // If this is a status type interrupt, we do not have to acknowledge the interrupt at
++        // the IP side, but we need to clear the test force register.
++        if (0x3 & (1 << irq)) {
++          CHECK_DIF_OK(dif_uart_irq_force(&uart3, irq, false));
++          // In case this status interrupt is asserted by default, we also disable it at
++          // this point so that it does not interfere with the rest of the test.
++          if ((0x1 & (1 << irq))) {
++            CHECK_DIF_OK(dif_uart_irq_set_enabled(&uart3, irq, false));
++          }
++        // If this is a regular event type interrupt, we acknowledge it at this point.
++        } else {
++          CHECK_DIF_OK(dif_uart_irq_acknowledge(&uart3, irq));
++        }
+         break;
+       }
+ #endif
+@@ -1486,8 +1534,12 @@ static void peripheral_irqs_enable(void) {
+ #endif
+ 
+ #if TEST_MIN_IRQ_PERIPHERAL <= 21 && 21 < TEST_MAX_IRQ_PERIPHERAL
++  // Note: this peripheral contains status interrupts that are asserted by
++  // default. Therefore, not all interrupts are enabled here, since that
++  // would interfere with this test. Instead, these interrupts are enabled on
++  // demand once they are being tested.
+   dif_uart_irq_state_snapshot_t uart_irqs =
+-      (dif_uart_irq_state_snapshot_t)0xffffffff;
++      (dif_uart_irq_state_snapshot_t)0xfffffffe;
+ #endif
+ 
+ #if TEST_MIN_IRQ_PERIPHERAL <= 22 && 22 < TEST_MAX_IRQ_PERIPHERAL
+@@ -2135,6 +2187,7 @@ static void peripheral_irqs_trigger(void) {
+   // non-DV setups.
+   if (kDeviceType == kDeviceSimDV) {
+     peripheral_expected = kTopEarlgreyPlicPeripheralUart0;
++    status_default_mask = 0x1;
+     for (dif_uart_irq_t irq = kDifUartIrqTxWatermark;
+          irq <= kDifUartIrqRxParityErr; ++irq) {
+ 
+@@ -2142,6 +2195,14 @@ static void peripheral_irqs_trigger(void) {
+       LOG_INFO("Triggering uart0 IRQ %d.", irq);
+       CHECK_DIF_OK(dif_uart_irq_force(&uart0, irq, true));
+ 
++      // In this case, the interrupt has not been enabled yet because that would
++      // interfere with testing other interrupts. We enable it here and let the
++      // interrupt handler disable it again.
++      if ((status_default_mask & 0x1)) {
++         CHECK_DIF_OK(dif_uart_irq_set_enabled(&uart0, irq, true));
++      }
++      status_default_mask >>= 1;
++
+       // This avoids a race where *irq_serviced is read before
+       // entering the ISR.
+       IBEX_SPIN_FOR(uart_irq_serviced == irq, 1);
+@@ -2152,6 +2213,7 @@ static void peripheral_irqs_trigger(void) {
+ 
+ #if TEST_MIN_IRQ_PERIPHERAL <= 21 && 21 < TEST_MAX_IRQ_PERIPHERAL
+   peripheral_expected = kTopEarlgreyPlicPeripheralUart1;
++  status_default_mask = 0x1;
+   for (dif_uart_irq_t irq = kDifUartIrqTxWatermark;
+        irq <= kDifUartIrqRxParityErr; ++irq) {
+ 
+@@ -2159,6 +2221,14 @@ static void peripheral_irqs_trigger(void) {
+     LOG_INFO("Triggering uart1 IRQ %d.", irq);
+     CHECK_DIF_OK(dif_uart_irq_force(&uart1, irq, true));
+ 
++    // In this case, the interrupt has not been enabled yet because that would
++    // interfere with testing other interrupts. We enable it here and let the
++    // interrupt handler disable it again.
++    if ((status_default_mask & 0x1)) {
++       CHECK_DIF_OK(dif_uart_irq_set_enabled(&uart1, irq, true));
++    }
++    status_default_mask >>= 1;
++
+     // This avoids a race where *irq_serviced is read before
+     // entering the ISR.
+     IBEX_SPIN_FOR(uart_irq_serviced == irq, 1);
+@@ -2168,6 +2238,7 @@ static void peripheral_irqs_trigger(void) {
+ 
+ #if TEST_MIN_IRQ_PERIPHERAL <= 21 && 21 < TEST_MAX_IRQ_PERIPHERAL
+   peripheral_expected = kTopEarlgreyPlicPeripheralUart2;
++  status_default_mask = 0x1;
+   for (dif_uart_irq_t irq = kDifUartIrqTxWatermark;
+        irq <= kDifUartIrqRxParityErr; ++irq) {
+ 
+@@ -2175,6 +2246,14 @@ static void peripheral_irqs_trigger(void) {
+     LOG_INFO("Triggering uart2 IRQ %d.", irq);
+     CHECK_DIF_OK(dif_uart_irq_force(&uart2, irq, true));
+ 
++    // In this case, the interrupt has not been enabled yet because that would
++    // interfere with testing other interrupts. We enable it here and let the
++    // interrupt handler disable it again.
++    if ((status_default_mask & 0x1)) {
++       CHECK_DIF_OK(dif_uart_irq_set_enabled(&uart2, irq, true));
++    }
++    status_default_mask >>= 1;
++
+     // This avoids a race where *irq_serviced is read before
+     // entering the ISR.
+     IBEX_SPIN_FOR(uart_irq_serviced == irq, 1);
+@@ -2184,6 +2263,7 @@ static void peripheral_irqs_trigger(void) {
+ 
+ #if TEST_MIN_IRQ_PERIPHERAL <= 21 && 21 < TEST_MAX_IRQ_PERIPHERAL
+   peripheral_expected = kTopEarlgreyPlicPeripheralUart3;
++  status_default_mask = 0x1;
+   for (dif_uart_irq_t irq = kDifUartIrqTxWatermark;
+        irq <= kDifUartIrqRxParityErr; ++irq) {
+ 
+@@ -2191,6 +2271,14 @@ static void peripheral_irqs_trigger(void) {
+     LOG_INFO("Triggering uart3 IRQ %d.", irq);
+     CHECK_DIF_OK(dif_uart_irq_force(&uart3, irq, true));
+ 
++    // In this case, the interrupt has not been enabled yet because that would
++    // interfere with testing other interrupts. We enable it here and let the
++    // interrupt handler disable it again.
++    if ((status_default_mask & 0x1)) {
++       CHECK_DIF_OK(dif_uart_irq_set_enabled(&uart3, irq, true));
++    }
++    status_default_mask >>= 1;
++
+     // This avoids a race where *irq_serviced is read before
+     // entering the ISR.
+     IBEX_SPIN_FOR(uart_irq_serviced == irq, 1);
+diff --git a/sw/device/tests/uart_tx_rx_test.c b/sw/device/tests/uart_tx_rx_test.c
+index f91852615c850..303b1e4899cdb 100644
+--- a/sw/device/tests/uart_tx_rx_test.c
++++ b/sw/device/tests/uart_tx_rx_test.c
+@@ -224,10 +224,14 @@ void ottf_external_isr(uint32_t *exc_info) {
+   // Correlate the interrupt fired at PLIC with UART.
+   dif_uart_irq_t uart_irq;
+   if (plic_irq_id == uart_irq_tx_watermartk_id) {
++    CHECK_DIF_OK(dif_uart_irq_set_enabled(&uart, kDifUartIrqTxWatermark,
++                                          kDifToggleDisabled));
+     CHECK(exp_uart_irq_tx_watermark, "Unexpected TX watermark interrupt");
+     uart_irq_tx_watermark_fired = true;
+     uart_irq = kDifUartIrqTxWatermark;
+   } else if (plic_irq_id == uart_irq_rx_watermartk_id) {
++    CHECK_DIF_OK(dif_uart_irq_set_enabled(&uart, kDifUartIrqRxWatermark,
++                                          kDifToggleDisabled));
+     CHECK(exp_uart_irq_rx_watermark, "Unexpected RX watermark interrupt");
+     uart_irq_rx_watermark_fired = true;
+     uart_irq = kDifUartIrqRxWatermark;
+@@ -285,9 +289,9 @@ static void uart_init_with_irqs(mmio_region_t base_addr, dif_uart_t *uart) {
+   CHECK_DIF_OK(dif_uart_watermark_tx_set(uart, kDifUartWatermarkByte16));
+   CHECK_DIF_OK(dif_uart_watermark_rx_set(uart, kDifUartWatermarkByte16));
+ 
+-  // Enable these UART interrupts - TX/TX watermark, TX empty and RX overflow.
+-  CHECK_DIF_OK(dif_uart_irq_set_enabled(uart, kDifUartIrqTxWatermark,
+-                                        kDifToggleEnabled));
++  // Enable these UART interrupts - RX watermark, TX empty and RX overflow.
++  // TX watermark is enabled once the TX buffer has been written (otherwise it
++  // will fire immediately).
+   CHECK_DIF_OK(dif_uart_irq_set_enabled(uart, kDifUartIrqRxWatermark,
+                                         kDifToggleEnabled));
+   CHECK_DIF_OK(
+@@ -374,19 +378,28 @@ static bool uart_transfer_ongoing_bytes(const dif_uart_t *uart,
+                                         uart_direction_t uart_direction,
+                                         uint8_t *data, size_t dataset_size,
+                                         size_t *dataset_index,
++                                        size_t max_xfer_size,
+                                         bool *transfer_done) {
+   size_t bytes_remaining = dataset_size - *dataset_index;
++  size_t bytes_to_xfer =
++      max_xfer_size < bytes_remaining ? max_xfer_size : bytes_remaining;
+   size_t bytes_transferred = 0;
+   bool result = false;
+   switch (uart_direction) {
+     case kUartSend:
+-      result = dif_uart_bytes_send(uart, &data[*dataset_index], bytes_remaining,
++      result = dif_uart_bytes_send(uart, &data[*dataset_index], bytes_to_xfer,
+                                    &bytes_transferred) == kDifOk;
++
++      CHECK_DIF_OK(dif_uart_irq_set_enabled(uart, kDifUartIrqTxWatermark,
++                                            kDifToggleEnabled));
+       break;
+     case kUartReceive:
+       result =
+-          dif_uart_bytes_receive(uart, bytes_remaining, &data[*dataset_index],
++          dif_uart_bytes_receive(uart, bytes_to_xfer, &data[*dataset_index],
+                                  &bytes_transferred) == kDifOk;
++
++      CHECK_DIF_OK(dif_uart_irq_set_enabled(uart, kDifUartIrqRxWatermark,
++                                            kDifToggleEnabled));
+       break;
+     default:
+       LOG_FATAL("Invalid UART data transfer direction!");
+@@ -427,9 +440,11 @@ static void execute_test(const dif_uart_t *uart) {
+       uart_irq_tx_watermark_fired = false;
+ 
+       // Send the remaining kUartTxData as and when the TX watermark fires.
+-      CHECK(uart_transfer_ongoing_bytes(uart, kUartSend, (uint8_t *)kUartTxData,
+-                                        UART_DATASET_SIZE,
+-                                        &uart_tx_bytes_written, &uart_tx_done));
++      // Intentionally limit the transfer size to 32 bytes at a time. This means
++      // we see multiple TX watermark interrupts in the test.
++      CHECK(uart_transfer_ongoing_bytes(
++          uart, kUartSend, (uint8_t *)kUartTxData, UART_DATASET_SIZE,
++          &uart_tx_bytes_written, 32, &uart_tx_done));
+ 
+       if (uart_tx_done) {
+         // At this point, we have sent the required number of bytes.
+@@ -445,9 +460,9 @@ static void execute_test(const dif_uart_t *uart) {
+       // than 16, RX watermark won't fire. In that case, keep reading until all
+       // item are received.
+       do {
+-        CHECK(uart_transfer_ongoing_bytes(uart, kUartReceive, uart_rx_data,
+-                                          UART_DATASET_SIZE,
+-                                          &uart_rx_bytes_read, &uart_rx_done));
++        CHECK(uart_transfer_ongoing_bytes(
++            uart, kUartReceive, uart_rx_data, UART_DATASET_SIZE,
++            &uart_rx_bytes_read, UART_DATASET_SIZE, &uart_rx_done));
+       } while (!uart_rx_done && (UART_DATASET_SIZE - uart_rx_bytes_read < 16));
+ 
+       if (uart_rx_done) {

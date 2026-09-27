@@ -1,0 +1,154 @@
+diff --git a/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv b/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
+index c0388a813..89847143f 100644
+--- a/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
++++ b/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
+@@ -267,7 +267,7 @@ program prog_passthrough_sw
+     $display("SW: Received Command: %2Xh", opcode);
+ 
+     if (opcode != spi_device_pkg::CmdChipErase) begin
+-      $display("SW: Unexpected Command: %2Xh / EXP(%2Xh)",
++      $error("SW: Unexpected Command: %2Xh / EXP(%2Xh)",
+         opcode,
+         spi_device_pkg::CmdChipErase);
+     end
+@@ -290,13 +290,19 @@ program prog_passthrough_sw
+     );
+ 
+     if (tl_rdata[4:0] != 0) begin
+-      $display("SW: CMDFIFO not empty after fetching: %2d", tl_rdata[4:0]);
++      $error("SW: CMDFIFO not empty after fetching: %2d", tl_rdata[4:0]);
+     end
+ 
+     // Will have two or more Read Status
+ 
+     #($urandom_range(5,2) * 1us);
+ 
++    // READ_STATUS is handled in hardware and must not report the previous
++    // uploaded transaction again.
++    if (intr.upload_cmdfifo_not_empty) begin
++      $error("SW: CMDFIFO interrupt re-asserted without a new uploaded command");
++    end
++
+     @(negedge clk);
+ 
+     // Clear BUSY
+@@ -322,9 +328,9 @@ program prog_passthrough_sw
+     $display("SW: Received Command: %2Xh", opcode);
+ 
+     if (opcode != spi_device_pkg::CmdPageProgram) begin
+-      $display("SW: Unexpected Command: %2Xh / EXP(%2Xh)",
++      $error("SW: Unexpected Command: %2Xh / EXP(%2Xh)",
+         opcode,
+-        spi_device_pkg::CmdChipErase);
++        spi_device_pkg::CmdPageProgram);
+     end
+ 
+   endtask : test_upload
+diff --git a/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv b/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv
+index 8f751715a..b238baf6d 100644
+--- a/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv
++++ b/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv
+@@ -436,6 +436,7 @@ module spid_upload_tb;
+ 
+     .clk_csb_i  (sif.csb),
+ 
++    .sck_csb_asserted_pulse_i  (csb_asserted_pulse_sckin),
+     .sys_csb_deasserted_pulse_i (csb_deasserted_busclk),
+ 
+     .sel_dp_i (dut_sel_dp),
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index 1324f2622..e215c02c6 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -1053,7 +1053,11 @@ module spi_device
+       end
+ 
+       FlashMode, PassThrough: begin
+-        unique case (cmd_dp_sel_outclk)
++        // Upload writes the opcode to SRAM as soon as command parsing
++        // completes. Select it without the out-clock delay so the SRAM write
++        // and the command FIFO pointer advance on the same SCK edge.
++        // All other datapaths retain the registered selection.
++        unique case ((cmd_dp_sel == DpUpload) ? DpUpload : cmd_dp_sel_outclk)
+           DpNone: begin
+             io_mode = sub_iomode[IoModeCmdParse];
+ 
+@@ -1458,6 +1462,7 @@ module spi_device
+ 
+     .clk_csb_i (clk_csb),
+ 
++    .sck_csb_asserted_pulse_i  (sck_csb_asserted_pulse),
+     .sys_csb_deasserted_pulse_i (sys_csb_deasserted_pulse),
+ 
+     .sel_dp_i (cmd_dp_sel),
+diff --git a/hw/ip/spi_device/rtl/spid_upload.sv b/hw/ip/spi_device/rtl/spid_upload.sv
+index 64fcee6f3..6fb2acbb3 100644
+--- a/hw/ip/spi_device/rtl/spid_upload.sv
++++ b/hw/ip/spi_device/rtl/spid_upload.sv
+@@ -57,6 +57,7 @@ module spid_upload
+ 
+   input clk_csb_i, // CSb as a clock source
+ 
++  input sck_csb_asserted_pulse_i,
+   input sys_csb_deasserted_pulse_i,
+ 
+   input sel_datapath_e sel_dp_i,
+@@ -183,7 +184,7 @@ module spid_upload
+   logic               cmdfifo_wvalid;
+   logic               cmdfifo_wready; // Assume always ready
+   logic [7:0]         cmdfifo_wdata ;
+-  logic [CmdPtrW-1:0] cmdfifo_depth; // Write side depth to check if FIFO empty
++  logic [CmdPtrW-1:0] cmdfifo_depth; // Write-side depth for assertion
+ 
+   logic        addrfifo_wvalid;
+   logic        addrfifo_wready; // Assume always ready
+@@ -263,41 +264,21 @@ module spid_upload
+     end
+   end
+ 
+-  // sys_cmdfifo_not_empty_o -> sys_cmdfifo_set_o
++  // Delay the CMDFIFO event until the current SPI transaction is complete so
++  // that its address and payload are also ready when software observes it.
+   //
+-  // The signal is generated from SCK domain write fifo depth signal. The
+-  // reason is to delay the interrupt. If the notempty interrupt comes from
+-  // the CMDFIFO directly, then SW waits the SPI transaction to be completed
+-  // in order to get the correct address and payload.
+-  //
+-  // cmdfifo_depth (SCK) is a registered signal. So, it becomes notempty after
+-  // 8th beat of the SCK. The CSb as a clock latches the signal to be != 0,
+-  // then sys_csb_deasserted_pulse_i signal let SYS_CLK latch the notemtpy
+-  // signal. as CSb as a clock is synced clock to the SCK, there is no CDC
+-  // issue here. Please check the chip Synopsys Design Constraints (SDC) file.
+-  //
+-  // The case to be considered: If two commands are back-to-back and uploaded
+-  // into the CMDFIFO. Then, if SW pops the first one, the notempty keeps
+-  // high. The edge detector could not catch the change.
+-  //
+-  // To resolve the issue describe above, the notempty interrupt @ SCK catches
+-  // the current transaction only. It means that the notempty becomes one if
+-  // the FIFO is empty and becomes notempty. If the FIFO is not empty and
+-  // the logic pushes one more to the FIFO, it does not generate event
+-  // signal.
+-  //
+-  // In the SYS_CLK, logics see the event. If it is high, the logic generates
+-  // a pulse to set the interrupt (along with the status). So that the SW can
+-  // get the event.
++  // Track whether the current transaction pushed a command rather than
++  // deriving the event from FIFO depth. The depth also reflects software
++  // reads, which cross back into the SCK domain asynchronously and may not be
++  // observed until a later transaction. Using it to clear this flag can make
++  // a non-uploaded transaction inherit the preceding upload event.
+ 
+   logic sck_cmdfifo_set;
+   always_ff @(posedge clk_i or negedge sys_rst_ni) begin
+     // Can't use rst_ni, as it is basically CSb. conflict to @posedge CSb
+     if (!sys_rst_ni)                           sck_cmdfifo_set <= 1'b 0;
+-    // Can't use cmdfifo_depth != '0 as cmdfifo_depth is latched by SCK
+-    // CmdOnly SPI transaction cannot catch
++    else if (sck_csb_asserted_pulse_i)         sck_cmdfifo_set <= 1'b 0;
+     else if (cmdfifo_wvalid && cmdfifo_wready) sck_cmdfifo_set <= 1'b 1;
+-    else if (cmdfifo_depth == '0)              sck_cmdfifo_set <= 1'b 0;
+   end
+   `ASSERT(CmdFifoPush_A,
+           cmdfifo_wvalid && cmdfifo_wready |=> cmdfifo_depth != 0,

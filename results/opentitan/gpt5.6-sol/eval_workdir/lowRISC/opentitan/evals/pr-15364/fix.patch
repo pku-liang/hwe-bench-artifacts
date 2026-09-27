@@ -1,0 +1,143 @@
+diff --git a/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv b/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
+index 544d9b97e..07e242aa0 100644
+--- a/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
++++ b/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
+@@ -35,6 +35,8 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+   // so we track it in a separate variable for fw_ov
+   bit fw_ov_sha_enabled    = 0;
+   bit fw_ov_pipe_enabled   = 0;
++  // Number of conditioned outputs to drop after SHA3 is disabled with input still pending.
++  int unsigned fw_ov_sha3_discard_count = 0;
+ 
+   // This scoreboard is not capable of anticipating with single-cycle accuracy whether the observe
+   // and entropy data FIFOs are empty.  However, we can note when they have been explicitly cleared
+@@ -942,6 +944,7 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+     if(rst_type == HardReset) begin
+       sha_process_q.delete();
+       raw_process_q.delete();
++      fw_ov_sha3_discard_count = 0;
+     end
+     if (rst_type == Disable) begin
+       raw_process_q.delete();
+@@ -1464,11 +1467,12 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+                   if (cfg.precon_fifo_vif.write_forbidden) begin
+                     // SW _shouldn't_ turn off the SHA3 processing until the last data word
+                     // has been processed.  However if it _does_, we should note an alert.
+-                    // We can also make an accurate prediction of the output (to pass our sims).
++                    // The current and following SHA3 outputs are ambiguous and are discarded.
+                     //
+                     // Process the entropy EXCEPT for the last stuck word
+                     // which we load into the next round.
+                     bit [SHACondWidth - 1:0] sha_temp = sha_process_q.pop_back();
++                    fw_ov_sha3_discard_count = 2;
+                     `uvm_info(`gfn, "SHA3 disabled for FW_OV (Illegally, data present)", UVM_FULL)
+                     package_and_release_entropy();
+                     sha_process_q.push_back(sha_temp);
+@@ -1483,6 +1487,7 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+                   // SHA is disabled while the DUT is disabled.
+                   // Another Illegal use case, one that doesn't even process the data.
+                   // Expect an alert even though the dut won't do anything with it
++                  fw_ov_sha3_discard_count = 2;
+                   set_exp_alert(.alert_name("recov_alert"), .is_fatal(0));
+                   `DV_CHECK_FATAL(recov_sts_fld.predict(.value(1'b1), .kind(UVM_PREDICT_READ)));
+                     `uvm_info(`gfn, "SHA3 disabled for FW_OV (Illegally, disabled)", UVM_FULL)
+@@ -2074,9 +2079,11 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+     bit [FIPS_CSRNG_BUS_WIDTH - 1:0] fips_csrng;
+     bit [CSRNG_BUS_WIDTH - 1:0] csrng_seed;
+     bit entropy_data_reg_enable;
++    bit discard_fw_ov_sha3_output;
+ 
+     entropy_data_reg_enable = (cfg.otp_en_es_fw_read == MuBi8True) &&
+                               (ral.conf.entropy_data_reg_enable.get_mirrored_value() == MuBi4True);
++    discard_fw_ov_sha3_output = do_condition_data() && (fw_ov_sha3_discard_count != 0);
+ 
+     `uvm_info(`gfn, $sformatf("raw_process_q.size(): %01d", raw_process_q.size()), UVM_FULL)
+     `uvm_info(`gfn, $sformatf("sha_process_q.size(): %01d", sha_process_q.size()), UVM_FULL)
+@@ -2085,20 +2092,25 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+     // package data for routing to SW and to CSRNG:
+     csrng_seed = get_csrng_seed(fips_csrng);
+ 
+-    // Only inject entropy data if entropy data is enabled
+-    if (entropy_data_reg_enable) begin
+-      entropy_data_q.push_back(csrng_seed);
+-    end
++    if (discard_fw_ov_sha3_output) begin
++      fw_ov_sha3_discard_count--;
++      `uvm_info(`gfn, "Discarding ambiguous FW_OV SHA3 output", UVM_MEDIUM)
++    end else begin
++      // Only inject entropy data if entropy data is enabled
++      if (entropy_data_reg_enable) begin
++        entropy_data_q.push_back(csrng_seed);
++      end
+ 
+-    fips_csrng_q.push_back(fips_csrng);
++      fips_csrng_q.push_back(fips_csrng);
+ 
+-    // Check to see whether a recov_alert should be expected
+-    if (seed_idx != 0 && csrng_seed == prev_csrng_seed) begin
+-      `uvm_info(`gfn, "Repeated seed, expecting recov_alert", UVM_MEDIUM)
+-      set_exp_alert(.alert_name("recov_alert"), .is_fatal(0), .max_delay(cfg.alert_max_delay));
+-    end
++      // Check to see whether a recov_alert should be expected
++      if (seed_idx != 0 && csrng_seed == prev_csrng_seed) begin
++        `uvm_info(`gfn, "Repeated seed, expecting recov_alert", UVM_MEDIUM)
++        set_exp_alert(.alert_name("recov_alert"), .is_fatal(0), .max_delay(cfg.alert_max_delay));
++      end
+ 
+-    prev_csrng_seed = csrng_seed;
++      prev_csrng_seed = csrng_seed;
++    end
+ 
+   endfunction
+ 
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 5b3980f65..00b4abc4c 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -479,6 +479,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic        sha3_start_mask_q, sha3_start_mask_d;
+   logic        main_sm_extd_en_n_d, main_sm_extd_en_n_q;
+   logic        sha3_flush_q, sha3_flush_d;
++  logic [1:0]  fw_ov_sha3_discard_cnt_q, fw_ov_sha3_discard_cnt_d;
++  logic        fw_ov_sha3_discard;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -496,6 +498,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+       sha3_start_mask_q      <= '0;
+       main_sm_extd_en_n_q    <= 1'b1;
+       sha3_done_q            <= prim_mubi_pkg::MuBi4False;
++      fw_ov_sha3_discard_cnt_q <= '0;
+     end else begin
+       ht_failed_q            <= ht_failed_d;
+       ht_done_pulse_q        <= ht_done_pulse_d;
+@@ -511,6 +514,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+       main_sm_extd_en_n_q    <= main_sm_extd_en_n_d;
+       mubi_mod_en_dly_q      <= mubi_mod_en_dly_d;
+       sha3_done_q            <= sha3_done_d;
++      fw_ov_sha3_discard_cnt_q <= fw_ov_sha3_discard_cnt_d;
+     end
+   end
+ 
+@@ -2594,7 +2598,20 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign sha3_flush_d = stale_seed_processing ? 1'b1 :
+                         main_stage_push_raw ? 1'b0 :
+                         sha3_flush_q;
+-  assign main_stage_push = main_stage_push_raw & !sha3_flush_q;
++
++  // If FW disables SHA3 while a complete input word is still pending, the word can affect both
++  // the digest currently being processed and the following digest. Since it is not possible to
++  // determine whether either digest is valid, conservatively discard both SHA3 outputs. Bypass
++  // outputs are unrelated to the SHA3 state and must not consume the discard count.
++  assign fw_ov_sha3_discard = !es_bypass_mode &&
++                              (es_fw_ov_disable_alert || (fw_ov_sha3_discard_cnt_q != '0));
++  assign fw_ov_sha3_discard_cnt_d =
++      es_fw_ov_disable_alert && !es_bypass_mode ?
++          (main_stage_push_raw ? 2'd1 : 2'd2) :
++      main_stage_push_raw && fw_ov_sha3_discard ?
++          fw_ov_sha3_discard_cnt_q - 2'd1 :
++          fw_ov_sha3_discard_cnt_q;
++  assign main_stage_push = main_stage_push_raw & !sha3_flush_q & !fw_ov_sha3_discard;
+ 
+   // If the SHA3 processing endures all the way through a disable pulse, the SM may miss
+   // disable events entirely.  This extends any disable pulses until they can be seen

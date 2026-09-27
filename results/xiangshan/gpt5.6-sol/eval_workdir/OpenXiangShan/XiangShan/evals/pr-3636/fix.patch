@@ -1,0 +1,77 @@
+diff --git a/src/main/scala/xiangshan/frontend/BPU.scala b/src/main/scala/xiangshan/frontend/BPU.scala
+index 98bd35d2e..533acdd3b 100644
+--- a/src/main/scala/xiangshan/frontend/BPU.scala
++++ b/src/main/scala/xiangshan/frontend/BPU.scala
+@@ -712,7 +712,7 @@ class Predictor(implicit p: Parameters) extends XSModule with HasBPUConst with H
+ 
+   val s3_redirect_on_br_taken_dup = resp.s3.full_pred.zip(previous_s2_pred.full_pred).map {case (fp1, fp2) => fp1.real_br_taken_mask().asUInt =/= fp2.real_br_taken_mask().asUInt}
+   val s3_both_first_taken_dup = resp.s3.full_pred.zip(previous_s2_pred.full_pred).map {case (fp1, fp2) => fp1.real_br_taken_mask()(0) && fp2.real_br_taken_mask()(0)}
+-  val s3_redirect_on_target_dup = resp.s3.getTarget.zip(previous_s2_pred.getTarget).map {case (t1, t2) => t1 =/= t2}
++  val s3_redirect_on_target_dup = resp.s3.getS3Target.zip(previous_s2_pred.getTarget).map {case (t1, t2) => t1 =/= t2}
+   val s3_redirect_on_jalr_target_dup = resp.s3.full_pred.zip(previous_s2_pred.full_pred).map {case (fp1, fp2) => fp1.hit_taken_on_jalr && fp1.jalr_target =/= fp2.jalr_target}
+   val s3_redirect_on_fall_thru_error_dup = resp.s3.fallThruError
+   val s3_redirect_on_ftb_multi_hit_dup = resp.s3.ftbMultiHit
+@@ -725,16 +725,11 @@ class Predictor(implicit p: Parameters) extends XSModule with HasBPUConst with H
+     )
+   }
+ 
+-  val s3_redirect_target_dup = dup_wire(UInt(VAddrBits.W))
+-  for ((((s3_redirect_target, s3_fall_thru_error), s3_fallThroughAddr), s3_target) <- s3_redirect_target_dup zip s3_redirect_on_fall_thru_error_dup zip resp.s3.fallThroughAddr zip resp.s3.getTarget){
+-    s3_redirect_target := Mux(s3_fall_thru_error, s3_fallThroughAddr, s3_target)
+-  }
+-
+   XSPerfAccumulate(f"s3_redirect_on_br_taken", s3_fire_dup(0) && s3_redirect_on_br_taken_dup(0))
+   XSPerfAccumulate(f"s3_redirect_on_jalr_target", s3_fire_dup(0) && s3_redirect_on_jalr_target_dup(0))
+   XSPerfAccumulate(f"s3_redirect_on_others", s3_redirect_dup(0) && !(s3_redirect_on_br_taken_dup(0) || s3_redirect_on_jalr_target_dup(0)))
+ 
+-  for (((npcGen, s3_redirect), s3_target) <- npcGen_dup zip s3_redirect_dup zip s3_redirect_target_dup)
++  for (((npcGen, s3_redirect), s3_target) <- npcGen_dup zip s3_redirect_dup zip resp.s3.getS3Target)
+     npcGen.register(s3_redirect, s3_target, Some("s3_target"), 3)
+   for (((foldedGhGen, s3_redirect), s3_predicted_fh) <- foldedGhGen_dup zip s3_redirect_dup zip s3_predicted_fh_dup)
+     foldedGhGen.register(s3_redirect, s3_predicted_fh, Some("s3_FGH"), 3)
+diff --git a/src/main/scala/xiangshan/frontend/FrontendBundle.scala b/src/main/scala/xiangshan/frontend/FrontendBundle.scala
+index d0756c7e2..977d6f645 100644
+--- a/src/main/scala/xiangshan/frontend/FrontendBundle.scala
++++ b/src/main/scala/xiangshan/frontend/FrontendBundle.scala
+@@ -710,11 +710,15 @@ class BranchPredictionBundle(implicit p: Parameters) extends XSBundle
+   def shouldShiftVec   = VecInit(full_pred.map(_.shouldShiftVec))
+   def fallThruError    = VecInit(full_pred.map(_.fallThruError))
+   def ftbMultiHit      = VecInit(full_pred.map(_.ftbMultiHit))
+-  def fallThroughAddr  = VecInit(full_pred.map(_.fallThroughAddr))
+ 
+   def taken = VecInit(cfiIndex.map(_.valid))
+ 
+   def getTarget = targets(pc)
++  // S3 must advance sequentially on an invalid fall-through entry, even if it predicts taken.
++  def getS3Target = VecInit((getTarget zip full_pred zip pc).map {
++    case ((target, pred), currentPc) =>
++      Mux(pred.fallThroughErr, currentPc + (FetchWidth * 4).U, target)
++  })
+   def getAllTargets = allTargets(pc)
+ 
+   def display(cond: Bool): Unit = {
+diff --git a/src/main/scala/xiangshan/frontend/NewFtq.scala b/src/main/scala/xiangshan/frontend/NewFtq.scala
+index 42449b48f..78e954e84 100644
+--- a/src/main/scala/xiangshan/frontend/NewFtq.scala
++++ b/src/main/scala/xiangshan/frontend/NewFtq.scala
+@@ -595,6 +595,11 @@ class Ftq(implicit p: Parameters) extends XSModule with HasCircularQueuePtrHelpe
+   val bpu_in_stage = io.fromBpu.resp.bits.selectedRespIdxForFtq
+   val bpu_in_resp_ptr = Mux(bpu_in_stage === BP_S1, bpuPtr, bpu_in_resp.ftq_idx)
+   val bpu_in_resp_idx = bpu_in_resp_ptr.value
++  val bpu_in_target = Mux(
++    bpu_in_stage === BP_S3,
++    bpu_in_resp.getS3Target(3),
++    bpu_in_resp.getTarget(3)
++  )
+ 
+   // read ports:      pfReq1 + pfReq2 ++  ifuReq1 + ifuReq2 + ifuReq3 + commitUpdate2 + commitUpdate
+   val ftq_pc_mem = Module(new FtqPcMemWrapper(2))
+@@ -660,7 +665,7 @@ class Ftq(implicit p: Parameters) extends XSModule with HasCircularQueuePtrHelpe
+   val last_cycle_bpu_in = RegNext(bpu_in_fire)
+   val last_cycle_bpu_in_ptr = RegEnable(bpu_in_resp_ptr, bpu_in_fire)
+   val last_cycle_bpu_in_idx = last_cycle_bpu_in_ptr.value
+-  val last_cycle_bpu_target = RegEnable(bpu_in_resp.getTarget(3), bpu_in_fire)
++  val last_cycle_bpu_target = RegEnable(bpu_in_target, bpu_in_fire)
+   val last_cycle_cfiIndex = RegEnable(bpu_in_resp.cfiIndex(3), bpu_in_fire)
+   val last_cycle_bpu_in_stage = RegEnable(bpu_in_stage, bpu_in_fire)
+ 

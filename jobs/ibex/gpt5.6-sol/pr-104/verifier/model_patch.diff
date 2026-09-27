@@ -1,0 +1,337 @@
+diff --git a/doc/cs_registers.rst b/doc/cs_registers.rst
+index c4edb28..c653460 100644
+--- a/doc/cs_registers.rst
++++ b/doc/cs_registers.rst
+@@ -22,10 +22,14 @@ Ibex implements all the Control and Status Registers (CSRs) listed in the follow
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x33F  | ``mhpmevent31``    | WARL   | Machine performance-monitoring event selector |
+ +---------+--------------------+--------+-----------------------------------------------+
++|  0x340  | ``mscratch``       | RW     | Machine Scratch Register                      |
+++---------+--------------------+--------+-----------------------------------------------+
+ |  0x341  | ``mepc``           | RW     | Machine Exception Program Counter             |
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x342  | ``mcause``         | RW     | Machine Trap Cause                            |
+ +---------+--------------------+--------+-----------------------------------------------+
++|  0x343  | ``mtval``          | RW     | Machine Trap Value                            |
+++---------+--------------------+--------+-----------------------------------------------+
+ |  0x7B0  | ``dcsr``           | RW     | Debug Control and Status Register             |
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x7B1  | ``dpc``            | RW     | Debug PC                                      |
+@@ -87,7 +91,17 @@ Machine Trap-Vector Base Address (mtvec)
+ CSR Address: ``0x305``
+ 
+ When an exception is encountered, the core jumps to the corresponding handler using the content of ``mtvec`` as base address.
+-It is a read-only register which contains the boot address.
++It is a read-only register which contains the boot address in vectored mode (``MODE=1``).
++
++
++Machine Scratch Register (mscratch)
++-----------------------------------
++
++CSR Address: ``0x340``
++
++Reset Value: ``0x0000_0000``
++
++Software can use this read/write register to retain machine-mode trap-handler context.
+ 
+ 
+ Machine Exception PC (mepc)
+@@ -118,6 +132,18 @@ Reset Value: ``0x0000_0000``
+ +-------+-----+------------------------------------------------------------------+
+ 
+ 
++Machine Trap Value (mtval)
++--------------------------
++
++CSR Address: ``0x343``
++
++Reset Value: ``0x0000_0000``
++
++When a trap is taken, ``mtval`` is set to the faulting instruction for an illegal-instruction
++exception, or to the faulting address for a load/store access fault. It is zero for other traps.
++Software can also read and write this register directly.
++
++
+ .. _csr-mhartid:
+ 
+ Hardware Thread ID (mhartid)
+diff --git a/rtl/ibex_compressed_decoder.sv b/rtl/ibex_compressed_decoder.sv
+index 536d384..46d1560 100644
+--- a/rtl/ibex_compressed_decoder.sv
++++ b/rtl/ibex_compressed_decoder.sv
+@@ -255,6 +255,12 @@ module ibex_compressed_decoder (
+         instr_o = instr_i;
+       end
+     endcase
++
++    // Preserve the original encoding for mtval when a compressed instruction
++    // is illegal.
++    if (illegal_instr_o) begin
++      instr_o = {16'b0, instr_i[15:0]};
++    end
+   end
+ 
+   assign is_compressed_o = (instr_i[1:0] != 2'b11);
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index d99366d..145bbfe 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -47,6 +47,7 @@ module ibex_controller (
+     // from IF/ID pipeline
+     input  logic                      instr_valid_i,         // instruction coming from IF/ID stage
+                                                              // is valid
++    input  logic [31:0]               instr_i,
+ 
+     // from prefetcher
+     output logic                      instr_req_o,           // start fetching instructions
+@@ -61,6 +62,7 @@ module ibex_controller (
+     input  logic                      data_misaligned_i,
+     input  logic                      load_err_i,
+     input  logic                      store_err_i,
++    input  logic [31:0]               data_addr_i,
+ 
+     // jump/branch signals
+     input  logic                      branch_in_id_i,        // branch in id
+@@ -94,6 +96,7 @@ module ibex_controller (
+     output logic                      csr_save_if_o,
+     output logic                      csr_save_id_o,
+     output ibex_defines::exc_cause_e  csr_cause_o,
++    output logic [31:0]               csr_mtval_o,
+     output logic                      csr_restore_mret_id_o,
+     output logic                      csr_restore_dret_id_o,
+     output logic                      csr_save_cause_o,
+@@ -167,6 +170,7 @@ module ibex_controller (
+     exc_pc_mux_o           = EXC_PC_IRQ;
+ 
+     csr_cause_o            = EXC_CAUSE_INSN_ADDR_MISA; // = 6'h00
++    csr_mtval_o            = '0;
+ 
+     pc_mux_o               = PC_BOOT;
+     pc_set_o               = 1'b0;
+@@ -437,6 +441,7 @@ module ibex_controller (
+             end
+             exc_cause_o           = EXC_CAUSE_ILLEGAL_INSN;
+             csr_cause_o           = EXC_CAUSE_ILLEGAL_INSN;
++            csr_mtval_o           = instr_i;
+           end
+           mret_insn_i: begin
+             //mret
+@@ -496,6 +501,7 @@ module ibex_controller (
+             exc_pc_mux_o     = EXC_PC_LOAD;
+             exc_cause_o      = EXC_CAUSE_LOAD_ACCESS_FAULT;
+             csr_cause_o      = EXC_CAUSE_LOAD_ACCESS_FAULT;
++            csr_mtval_o      = data_addr_i;
+           end
+           store_err_q: begin
+             pc_mux_o         = PC_EXCEPTION;
+@@ -505,6 +511,7 @@ module ibex_controller (
+             exc_pc_mux_o     = EXC_PC_STORE;
+             exc_cause_o      = EXC_CAUSE_STORE_ACCESS_FAULT;
+             csr_cause_o      = EXC_CAUSE_STORE_ACCESS_FAULT;
++            csr_mtval_o      = data_addr_i;
+           end
+ 
+           default:;
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 0b4c2e4..be9e81e 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -200,6 +200,7 @@ module ibex_core #(
+   logic        csr_save_if;
+   logic        csr_save_id;
+   exc_cause_e  csr_cause;
++  logic [31:0] csr_mtval;
+   logic        csr_restore_mret_id;
+   logic        csr_restore_dret_id;
+ 
+@@ -408,6 +409,7 @@ module ibex_core #(
+       .csr_access_ex_o              ( csr_access_ex        ),
+       .csr_op_ex_o                  ( csr_op_ex            ),
+       .csr_cause_o                  ( csr_cause            ),
++      .csr_mtval_o                  ( csr_mtval            ),
+       .csr_save_if_o                ( csr_save_if          ), // control signal to save pc
+       .csr_save_id_o                ( csr_save_id          ), // control signal to save pc
+       .csr_restore_mret_id_o        ( csr_restore_mret_id  ), // control signal to restore pc
+@@ -425,6 +427,7 @@ module ibex_core #(
+ 
+       .data_misaligned_i            ( data_misaligned      ),
+       .misaligned_addr_i            ( misaligned_addr      ),
++      .data_addr_i                  ( alu_adder_result_ex   ),
+ 
+       .lsu_load_err_i               ( lsu_load_err         ),
+       .lsu_store_err_i              ( lsu_store_err        ),
+@@ -597,6 +600,7 @@ module ibex_core #(
+       .csr_restore_mret_i      ( csr_restore_mret_id ),
+       .csr_restore_dret_i      ( csr_restore_dret_id ),
+       .csr_cause_i             ( csr_cause           ),
++      .csr_mtval_i             ( csr_mtval           ),
+       .csr_save_cause_i        ( csr_save_cause      ),
+       .illegal_csr_insn_o      ( illegal_csr_insn_id ),
+ 
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 2f7f516..f8afe1e 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -68,6 +68,7 @@ module ibex_cs_registers #(
+     input  logic                      csr_restore_dret_i,
+ 
+     input  ibex_defines::exc_cause_e  csr_cause_i,
++    input  logic [31:0]               csr_mtval_i,
+     input  logic                      csr_save_cause_i,
+ 
+     output logic                      illegal_csr_insn_o, // access to non-existent CSR,
+@@ -168,7 +169,10 @@ module ibex_cs_registers #(
+   logic        csr_wreq;
+ 
+   // Interrupt control signals
++  logic [31:0] mtvec;
++  logic [31:0] mscratch_q, mscratch_n;
+   logic [31:0] mepc_q, mepc_n;
++  logic [31:0] mtval_q, mtval_n;
+   Dcsr_t       dcsr_q, dcsr_n;
+   logic [31:0] depc_q, depc_n;
+   logic [31:0] dscratch0_q, dscratch0_n;
+@@ -194,6 +198,10 @@ module ibex_cs_registers #(
+   assign illegal_csr_write  = (csr_addr[11:10] == 2'b11) && csr_wreq;
+   assign illegal_csr_insn_o = illegal_csr | illegal_csr_write | illegal_csr_priv;
+ 
++  // The trap vector is fixed by the configured boot address. Report
++  // vectored mode, matching the interrupt-vector behavior in ibex_if_stage.
++  assign mtvec = boot_addr_i | 32'h0000_0001;
++
+   // read logic
+   always_comb begin
+     csr_rdata_int = '0;
+@@ -214,13 +222,17 @@ module ibex_cs_registers #(
+       end
+ 
+       // mtvec: machine trap-handler base address
+-      CSR_MTVEC: csr_rdata_int = boot_addr_i;
++      CSR_MTVEC: csr_rdata_int = mtvec;
+ 
++      // mscratch: machine scratch register
++      CSR_MSCRATCH: csr_rdata_int = mscratch_q;
+       // mepc: exception program counter
+       CSR_MEPC: csr_rdata_int = mepc_q;
+ 
+       // mcause: exception cause
+       CSR_MCAUSE: csr_rdata_int = {mcause_q[5], 26'b0, mcause_q[4:0]};
++      // mtval: machine trap value
++      CSR_MTVAL: csr_rdata_int = mtval_q;
+ 
+       // mhartid: unique hardware thread id
+       CSR_MHARTID: csr_rdata_int = {21'b0, cluster_id_i[5:0], 1'b0, core_id_i[3:0]};
+@@ -276,7 +288,9 @@ module ibex_cs_registers #(
+ 
+   // write logic
+   always_comb begin
++    mscratch_n   = mscratch_q;
+     mepc_n       = mepc_q;
++    mtval_n      = mtval_q;
+     depc_n       = depc_q;
+     dcsr_n       = dcsr_q;
+     dscratch0_n  = dscratch0_q;
+@@ -301,10 +315,14 @@ module ibex_cs_registers #(
+         end
+       end
+ 
++      // mscratch: machine scratch register
++      CSR_MSCRATCH: if (csr_we_int) mscratch_n = csr_wdata_int;
+       // mepc: exception program counter
+       CSR_MEPC: if (csr_we_int) mepc_n = csr_wdata_int;
+       // mcause
+       CSR_MCAUSE: if (csr_we_int) mcause_n = {csr_wdata_int[31], csr_wdata_int[4:0]};
++      // mtval: machine trap value
++      CSR_MTVAL: if (csr_we_int) mtval_n = csr_wdata_int;
+ 
+       CSR_DCSR: begin
+         if (csr_we_int) begin
+@@ -412,6 +430,7 @@ module ibex_cs_registers #(
+           mstatus_n.mpp  = PRIV_LVL_M;
+           mepc_n         = exception_pc;
+           mcause_n       = csr_cause_i;
++          mtval_n        = csr_mtval_i;
+         end
+       end //csr_save_cause_i
+ 
+@@ -469,8 +488,10 @@ module ibex_cs_registers #(
+           mpie: 1'b0,
+           mpp:  PRIV_LVL_M
+       };
++      mscratch_q <= '0;
+       mepc_q     <= '0;
+       mcause_q   <= '0;
++      mtval_q    <= '0;
+ 
+       depc_q     <= '0;
+       dcsr_q     <= '{
+@@ -488,8 +509,10 @@ module ibex_cs_registers #(
+           mpie: mstatus_n.mpie,
+           mpp:  PRIV_LVL_M
+       };
++      mscratch_q  <= mscratch_n;
+       mepc_q      <= mepc_n;
+       mcause_q    <= mcause_n;
++      mtval_q     <= mtval_n;
+ 
+       depc_q      <= depc_n;
+       dcsr_q      <= dcsr_n;
+diff --git a/rtl/ibex_defines.sv b/rtl/ibex_defines.sv
+index ec4943c..c7c5315 100644
+--- a/rtl/ibex_defines.sv
++++ b/rtl/ibex_defines.sv
+@@ -228,8 +228,10 @@ typedef enum logic[11:0] {
+   CSR_MTVEC     = 12'h305,
+ 
+   // Machine trap handling
++  CSR_MSCRATCH  = 12'h340,
+   CSR_MEPC      = 12'h341,
+   CSR_MCAUSE    = 12'h342,
++  CSR_MTVAL     = 12'h343,
+ 
+   // Debug/trace
+   CSR_DCSR      = 12'h7b0,
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index a435f02..1846362 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -93,6 +93,7 @@ module ibex_id_stage #(
+     output logic                      csr_access_ex_o,
+     output ibex_defines::csr_op_e     csr_op_ex_o,
+     output ibex_defines::exc_cause_e  csr_cause_o,
++    output logic [31:0]               csr_mtval_o,
+     output logic                      csr_save_if_o,
+     output logic                      csr_save_id_o,
+     output logic                      csr_restore_mret_id_o,
+@@ -110,6 +111,7 @@ module ibex_id_stage #(
+ 
+     input  logic                      data_misaligned_i,
+     input  logic [31:0]               misaligned_addr_i,
++    input  logic [31:0]               data_addr_i,
+ 
+     // Interrupt signals
+     input  logic                      irq_i,
+@@ -470,6 +472,7 @@ module ibex_id_stage #(
+ 
+       // from IF/ID pipeline
+       .instr_valid_i                  ( instr_valid_i          ),
++      .instr_i                        ( instr_rdata_i           ),
+ 
+       // from prefetcher
+       .instr_req_o                    ( instr_req_o            ),
+@@ -484,6 +487,7 @@ module ibex_id_stage #(
+       .data_misaligned_i              ( data_misaligned_i      ),
+       .load_err_i                     ( lsu_load_err_i         ),
+       .store_err_i                    ( lsu_store_err_i        ),
++      .data_addr_i                    ( data_addr_i            ),
+ 
+       // jump/branch control
+       .branch_in_id_i                 ( branch_in_id           ),
+@@ -507,6 +511,7 @@ module ibex_id_stage #(
+       // CSR Controller Signals
+       .csr_save_cause_o               ( csr_save_cause_o       ),
+       .csr_cause_o                    ( csr_cause_o            ),
++      .csr_mtval_o                    ( csr_mtval_o            ),
+       .csr_save_if_o                  ( csr_save_if_o          ),
+       .csr_save_id_o                  ( csr_save_id_o          ),
+       .csr_restore_mret_id_o          ( csr_restore_mret_id_o  ),

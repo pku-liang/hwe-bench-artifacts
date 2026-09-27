@@ -1,0 +1,167 @@
+diff --git a/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala b/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala
+index 2d9c8e31d..f7fd74d85 100644
+--- a/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala
++++ b/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala
+@@ -54,11 +54,19 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
+   private val readPtr  = RegInit(ICacheWayLookupPtr(false.B, 0.U))
+   private val writePtr = RegInit(ICacheWayLookupPtr(false.B, 0.U))
+ 
+-  private val tailFtqIdx = RegInit(0.U.asTypeOf(new FtqPtr))
++  private val tailFtqIdx     = RegInit(0.U.asTypeOf(new FtqPtr))
++  private val exceptionStall = RegInit(false.B)
+ 
+   private val empty = readPtr === writePtr
+   private val full  = (readPtr.value === writePtr.value) && (readPtr.flag ^ writePtr.flag)
+ 
++  // An accepted exception invalidates the current fetch path until the redirect flush arrives.
++  when(io.flush) {
++    exceptionStall := false.B
++  }.elsewhen(io.write.fire && io.write.bits.itlbException.hasException) {
++    exceptionStall := true.B
++  }
++
+   // NOTE: May be unportable, we have bp3 == pf2 now, and WayLookup is written in pf1,
+   // so the tailing 0 (already bypassed to if1) or 1 (if1 stall, stored here) entries might be flushed by bp3,
+   // therefore, when shouldFlushByStage3, we need to move back writePtr by 0 (empty) or 1.
+@@ -124,7 +132,7 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
+ 
+   /* *** read *** */
+   // if the entry is empty, but there is a valid write, we can bypass it to read port (maybe timing critical)
+-  private val canBypass = empty && io.write.valid
++  private val canBypass = empty && io.write.valid && !exceptionStall
+   private val canRead   = !empty && !updateStall
+   io.read.valid := canRead || canBypass
+   when(canBypass) {
+@@ -149,7 +157,7 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
+     */
+   // if there is a valid gpf to be read, we should stall write
+   private val gpfStall = gpfEntry.valid && !(io.read.fire && gpfHit)
+-  io.write.ready := !full && !gpfStall
++  io.write.ready := !full && !gpfStall && !exceptionStall
+   when(io.write.fire) {
+     entries(writePtr.value) := io.write.bits.entry
+     when(io.write.bits.itlbException.isGpf) {
+diff --git a/src/test/scala/xiangshan/frontend/icache/ICacheWayLookupTest.scala b/src/test/scala/xiangshan/frontend/icache/ICacheWayLookupTest.scala
+new file mode 100644
+index 000000000..b15fe962a
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/icache/ICacheWayLookupTest.scala
+@@ -0,0 +1,118 @@
++// Copyright (c) 2026 Beijing Institute of Open Source Chip (BOSC)
++//
++// XiangShan is licensed under Mulan PSL v2.
++// You can use this software according to the terms and conditions of the Mulan PSL v2.
++// You may obtain a copy of Mulan PSL v2 at:
++//          https://license.coscl.org.cn/MulanPSL2
++//
++// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
++// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
++// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
++
++package xiangshan.frontend.icache
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.LogUtilsOptions
++import utility.LogUtilsOptionsKey
++import utility.PerfCounterOptions
++import utility.PerfCounterOptionsKey
++import utility.XSPerfLevel
++import xiangshan.DebugOptionsKey
++import xiangshan.XSCoreParameters
++import xiangshan.XSCoreParamsKey
++import xiangshan.frontend.ExceptionType
++import xiangshan.frontend.ftq.BpuFlushInfo
++
++class ICacheWayLookupTestWrapper(implicit p: Parameters) extends Module {
++  val io = IO(new Bundle {
++    val flush:             Bool = Input(Bool())
++    val readReady:         Bool = Input(Bool())
++    val writeValid:        Bool = Input(Bool())
++    val writeHasException: Bool = Input(Bool())
++    val readValid:         Bool = Output(Bool())
++    val readHasException:  Bool = Output(Bool())
++    val writeReady:        Bool = Output(Bool())
++  })
++
++  private val wayLookup = Module(new ICacheWayLookup)
++
++  wayLookup.io.flush        := io.flush
++  wayLookup.io.flushFromBpu := 0.U.asTypeOf(new BpuFlushInfo)
++  wayLookup.io.read.ready   := io.readReady
++  wayLookup.io.write.valid  := io.writeValid
++  wayLookup.io.write.bits   := 0.U.asTypeOf(new WayLookupWriteBundle)
++  wayLookup.io.write.bits.itlbException := Mux(
++    io.writeHasException,
++    ExceptionType.Af,
++    ExceptionType.None
++  )
++  wayLookup.io.update.valid := false.B
++  wayLookup.io.update.bits  := 0.U.asTypeOf(new MissRespBundle)
++
++  io.readValid        := wayLookup.io.read.valid
++  io.readHasException := wayLookup.io.read.bits.itlbException.hasException
++  io.writeReady       := wayLookup.io.write.ready
++}
++
++class ICacheWayLookupTest extends AnyFlatSpec with ChiselScalatestTester {
++  implicit val defaultConfig: Parameters = (new DefaultConfig).alterPartial {
++    case XSCoreParamsKey => XSCoreParameters()
++  }.alter((site, here, up) => {
++    case LogUtilsOptionsKey => LogUtilsOptions(
++      here(DebugOptionsKey).EnableDebug,
++      here(DebugOptionsKey).EnablePerfDebug,
++      here(DebugOptionsKey).FPGAPlatform,
++      here(DebugOptionsKey).EnableXMR
++    )
++    case PerfCounterOptionsKey => PerfCounterOptions(
++      enablePerfPrint = false,
++      enablePerfDB = false,
++      perfLevel = XSPerfLevel.VERBOSE,
++      perfDBHartID = 0
++    )
++  })
++
++  behavior of "ICacheWayLookup"
++
++  it should "block writes after accepting an exception until flush" in {
++    test(new ICacheWayLookupTestWrapper).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
++      dut.io.flush.poke(false.B)
++      dut.io.readReady.poke(false.B)
++      dut.io.writeValid.poke(false.B)
++      dut.io.writeHasException.poke(false.B)
++      dut.reset.poke(true.B)
++      dut.clock.step()
++      dut.reset.poke(false.B)
++
++      dut.io.writeValid.poke(true.B)
++      dut.io.writeHasException.poke(true.B)
++      dut.io.writeReady.expect(true.B)
++      dut.clock.step()
++
++      dut.io.writeHasException.poke(false.B)
++      dut.io.writeReady.expect(false.B)
++      dut.io.readValid.expect(true.B)
++      dut.io.readHasException.expect(true.B)
++
++      dut.io.readReady.poke(true.B)
++      dut.clock.step()
++
++      dut.io.writeReady.expect(false.B)
++      dut.io.readValid.expect(false.B)
++      dut.clock.step()
++      dut.io.writeReady.expect(false.B)
++      dut.io.readValid.expect(false.B)
++
++      dut.io.flush.poke(true.B)
++      dut.clock.step()
++      dut.io.flush.poke(false.B)
++
++      dut.io.writeReady.expect(true.B)
++      dut.io.readValid.expect(true.B)
++    }
++  }
++}

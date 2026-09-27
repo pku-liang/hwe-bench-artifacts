@@ -1,0 +1,110 @@
+diff --git a/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson b/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson
+index 33c588e39..5045e244f 100644
+--- a/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson
++++ b/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson
+@@ -43,6 +43,8 @@
+ 
+             Check if alert sender/receiver pairs can resume normal handshake after init_trigger_i
+             is set.
++            Assert `ping_req` while the receiver is waiting for the initialization response to
++            clear, and verify the ping completes once normal operation resumes.
+             For fatal alert, check if fatal alerts keep firing until reset is issued.
+             '''
+       milestone: V1
+diff --git a/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv b/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv
+index f7ddac1ea..c45ada69d 100644
+--- a/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv
++++ b/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv
+@@ -4,12 +4,13 @@
+ //
+ // Testbench module for prim_alert_sender and prim_alert_receiver pair.
+ //
+-// This direct test has five test sequences:
++// This direct test has six test sequences:
+ // 1). Alert request sequence.
+ // 2). Alert test sequence.
+ // 3). Ping request sequence.
+-// 4). `Ack_p/n` integrity check sequence.
+-// 5). `Ping_p/n` integrity check sequence.
++// 4). Ping request during alert-channel initialization sequence.
++// 5). `Ack_p/n` integrity check sequence.
++// 6). `Ping_p/n` integrity check sequence.
+ //
+ // This direct sequence did not drive `ack_p/n` to trigger integrity error because this sequence is
+ // covered in alert_handler IP level test.
+@@ -221,7 +222,23 @@ module prim_alert_tb;
+       $display($sformatf("[prim_alert_seq] Ping request sequence[%0d] finished!", i));
+     end
+ 
+-    // Sequence 4) `Ack_p/n` integrity check sequence.
++    // Sequence 4) Ping request during alert-channel initialization sequence.
++    // Issue the request while the sender's initialization response is still asserted. The
++    // receiver must retain the request and send it after the initialization handshake completes.
++    main_clk.wait_clks(MinHandshakeWait);
++    init_trig = prim_mubi_pkg::MuBi4True;
++    main_clk.wait_clks(1);
++    init_trig = prim_mubi_pkg::MuBi4False;
++    `DV_SPINWAIT(wait (i_alert_receiver.state_q == i_alert_receiver.InitAckWait &&
++                       i_alert_receiver.alert_sigint);,
++                 , , "Wait for alert initialization response timeout")
++    ping_req = 1;
++    `DV_SPINWAIT(wait (ping_ok == 1);, , , "Wait for ping_ok after initialization timeout")
++    ping_req = 0;
++    main_clk.wait_clks(WaitCycle + WaitAlertHandshakeDone);
++    $display("[prim_alert_seq] Ping request during initialization sequence finished!");
++
++    // Sequence 5) `Ack_p/n` integrity check sequence.
+     // Note that alert_tx signal interigy errors are verified in alert_handler testbench.
+     main_clk.wait_clks($urandom_range(MinHandshakeWait, 10));
+     alert_req = 1;
+@@ -237,7 +254,7 @@ module prim_alert_tb;
+     $asserton(0, prim_alert_tb.i_alert_receiver.AckDiffOk_A);
+     $display("[prim_alert_seq] Ack signal integrity error sequence finished!");
+ 
+-    // Sequence 5) `Ping_p/n` integrity check sequence.
++    // Sequence 6) `Ping_p/n` integrity check sequence.
+     // Disable the assertion at least two clock cycles before sending the ping request, because the
+     // `PingDiffOk_A` assertion has ##2 delay.
+     $assertoff(0, prim_alert_tb.i_alert_receiver.PingDiffOk_A);
+diff --git a/hw/ip/prim/rtl/prim_alert_receiver.sv b/hw/ip/prim/rtl/prim_alert_receiver.sv
+index b4f7f7fb4..0dd1443c8 100644
+--- a/hw/ip/prim/rtl/prim_alert_receiver.sv
++++ b/hw/ip/prim/rtl/prim_alert_receiver.sv
+@@ -92,7 +92,7 @@ module prim_alert_receiver
+   /////////////////////////////////////////////////////
+   typedef enum logic [2:0] {Idle, HsAckWait, Pause0, Pause1, InitReq, InitAckWait} state_e;
+   state_e state_d, state_q;
+-  logic ping_rise;
++  logic ping_rise, ping_send;
+   logic ping_tog_pd, ping_tog_pq, ping_tog_dn, ping_tog_nq;
+   logic ack_pd, ack_pq, ack_dn, ack_nq;
+   logic ping_req_d, ping_req_q;
+@@ -103,8 +103,14 @@ module prim_alert_receiver
+   // signalling is performed by a level change event on the diff output
+   assign ping_req_d  = ping_req_i;
+   assign ping_rise   = ping_req_i && !ping_req_q;
++  // A ping request that arrives while the sender is still responding to an in-band reset must be
++  // held back. Otherwise, the sender may consume the ping transition while leaving its signal
++  // integrity state. Replay the pending request once the sender's initialization response drops.
++  assign ping_send = (ping_rise && !(state_q == InitAckWait && alert_sigint)) ||
++                     (ping_req_i && ping_pending_q &&
++                      state_q == InitAckWait && !alert_sigint);
+   assign ping_tog_pd = (send_init) ? 1'b0         :
+-                       (ping_rise) ? ~ping_tog_pq : ping_tog_pq;
++                       (ping_send) ? ~ping_tog_pq : ping_tog_pq;
+ 
+   // in-band reset is performed by sending out an integrity error on purpose.
+   assign ack_dn      = (send_init) ? ack_pd      : ~ack_pd;
+@@ -276,7 +282,11 @@ module prim_alert_receiver
+           !(state_q inside {InitReq, InitAckWait}) |=> send_init)
+ 
+   // ping request at input -> need to see encoded ping request
+-  `ASSERT(PingRequest0_A, ##1 $rose(ping_req_i) && !send_init |=> $changed(alert_rx_o.ping_p))
++  `ASSERT(PingRequest0_A, ##1 $rose(ping_req_i) && !send_init &&
++      !(state_q == InitAckWait && alert_sigint) |=> $changed(alert_rx_o.ping_p))
++  // ping requests deferred at the end of initialization are sent once the sender is ready
++  `ASSERT(PingRequest1_A, ##1 state_q == InitAckWait && !alert_sigint &&
++      ping_req_i && ping_pending_q |=> $changed(alert_rx_o.ping_p))
+   // ping response implies it has been requested
+   `ASSERT(PingResponse0_A, ping_ok_o |-> ping_pending_q)
+   // correctly latch ping request

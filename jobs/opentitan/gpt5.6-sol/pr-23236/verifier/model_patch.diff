@@ -1,0 +1,206 @@
+diff --git a/hw/ip/hmac/data/hmac_testplan.hjson b/hw/ip/hmac/data/hmac_testplan.hjson
+index b44469d4ea..3ada159b63 100644
+--- a/hw/ip/hmac/data/hmac_testplan.hjson
++++ b/hw/ip/hmac/data/hmac_testplan.hjson
+@@ -71,7 +71,11 @@
+             - Write msg_fifo or set hash_start when sha is disabled
+             - Update secret key when hash is in process
+             - Set hash_start when hash is active
+-            - Write msg before hash_start is set'''
++            - Write msg before hash_start is set
++            - Set hash_start with an invalid digest size
++            - Set hash_start in HMAC mode without a valid key length
++            - Set hash_start for HMAC-SHA-256 with a 1024-bit key
++            - Check that invalid configuration takes priority over coincident start errors'''
+       stage: V2
+       tests: ["hmac_error"]
+     }
+diff --git a/hw/ip/hmac/dv/env/hmac_scoreboard.sv b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+index a819661f64..1952e9d68c 100644
+--- a/hw/ip/hmac/dv/env/hmac_scoreboard.sv
++++ b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+@@ -85,7 +85,26 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+         bit do_predict = 1'b1;
+         case (csr_name)
+           "cmd": begin
+-            if (sha_en && !(hmac_start && item.a_data[HashStart])) begin
++            // Check configuration validity before other start-command errors. This mirrors the
++            // RTL priority when an invalid configuration coincides with SHA being disabled or
++            // another hash operation being active.
++            if (item.a_data[HashStart]) begin
++              invalid_cfg =
++                  !(ral.cfg.digest_size.get_mirrored_value()
++                    inside {SHA2_256, SHA2_384, SHA2_512}) |
++                  (ral.cfg.hmac_en.get_mirrored_value() &&
++                   !(ral.cfg.key_length.get_mirrored_value()
++                     inside {Key_128, Key_256, Key_384, Key_512, Key_1024})) |
++                  ((ral.cfg.digest_size.get_mirrored_value() == SHA2_256) &&
++                   (ral.cfg.key_length.get_mirrored_value() == Key_1024) &&
++                   ral.cfg.hmac_en.get_mirrored_value());
++            end
++
++            if (item.a_data[HashStart] && invalid_cfg) begin
++              {hmac_process, hmac_start} = item.a_data[1:0];
++              `uvm_info(`gfn, "invalid config at starting: 1", UVM_LOW)
++              update_err_intr_code(SwInvalidConfig);
++            end else if (sha_en && !(hmac_start && item.a_data[HashStart])) begin
+               if (item.a_data[HashProcess] && hmac_start) begin
+                 {hmac_process, hmac_start} = item.a_data[1:0];
+                 if (!invalid_cfg) begin
+@@ -100,30 +119,18 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                 end
+               end else if (item.a_data[HashStart]) begin
+                 {hmac_process, hmac_start} = item.a_data[1:0];
+-                // check that HMAC is configured correctly before starting
+-                invalid_cfg = (ral.cfg.digest_size.get_mirrored_value() == SHA2_None) |
+-                              ((ral.cfg.key_length.get_mirrored_value() == Key_None)  &
+-                                ral.cfg.hmac_en.get_mirrored_value())                  |
+-                              ((ral.cfg.digest_size.get_mirrored_value() == SHA2_256) &
+-                               (ral.cfg.key_length.get_mirrored_value() == Key_1024) &
+-                                ral.cfg.hmac_en.get_mirrored_value());
+-
+                 `uvm_info(`gfn, $sformatf("invalid config at starting: %1b", invalid_cfg), UVM_LOW)
+ 
+-                if (invalid_cfg) begin
+-                  // TODO: check if we need to update_err_intro_code and block hmac_start here
+-                end else begin
+-                  check_idle_o(1'b0);
+-                  msg_q.delete(); // make sure next transaction won't include this msg_q
+-                  update_wr_msg_length(0);
+-                  // update digest size and swap to the new one only at the start signal
+-                  previous_digest_size = ral.cfg.digest_size.get_mirrored_value();
+-                  previous_digest_swap = ral.cfg.digest_swap.get_mirrored_value();
+-
+-                  `uvm_info(`gfn, $sformatf(
+-                            "setting previous digest and digest swap: %4b",
+-                            previous_digest_size), UVM_HIGH)
+-                end
++                check_idle_o(1'b0);
++                msg_q.delete(); // make sure next transaction won't include this msg_q
++                update_wr_msg_length(0);
++                // update digest size and swap to the new one only at the start signal
++                previous_digest_size = ral.cfg.digest_size.get_mirrored_value();
++                previous_digest_swap = ral.cfg.digest_swap.get_mirrored_value();
++
++                `uvm_info(`gfn, $sformatf(
++                          "setting previous digest and digest swap: %4b",
++                          previous_digest_size), UVM_HIGH)
+               end
+             end else if (item.a_data[HashStart] == 1) begin
+               if (!sha_en) begin
+diff --git a/hw/ip/hmac/dv/env/seq_lib/hmac_error_vseq.sv b/hw/ip/hmac/dv/env/seq_lib/hmac_error_vseq.sv
+index 5370328be9..0b8289c4e9 100644
+--- a/hw/ip/hmac/dv/env/seq_lib/hmac_error_vseq.sv
++++ b/hw/ip/hmac/dv/env/seq_lib/hmac_error_vseq.sv
+@@ -8,8 +8,73 @@ class hmac_error_vseq extends hmac_long_msg_vseq;
+   `uvm_object_utils(hmac_error_vseq)
+   `uvm_object_new
+ 
++  virtual task pre_start();
++    do_hmac_init = 1'b0;
++    super.pre_start();
++  endtask
++
+   function void pre_randomize();
+     this.legal_seq_c.constraint_mode(0);
+   endfunction
+ 
++  virtual task check_invalid_start(bit sha_enable,
++                                   bit hmac_enable,
++                                   bit [3:0] selected_digest_size,
++                                   bit [5:0] selected_key_length);
++    hmac_init(.sha_en(sha_enable),
++              .hmac_en(hmac_enable),
++              .digest_size(selected_digest_size),
++              .key_length(selected_key_length),
++              .intr_fifo_empty_en(1'b0),
++              .intr_hmac_done_en(1'b0),
++              .intr_hmac_err_en(1'b1));
++
++    csr_wr(.ptr(ral.cmd), .value(1'b1 << HashStart));
++    csr_spinwait(.ptr(ral.intr_state.hmac_err), .exp_data(1'b1));
++    `DV_WAIT(cfg.intr_vif.pins[HmacErr] === 1'b1)
++    csr_rd_check(.ptr(ral.err_code), .compare_value(SwInvalidConfig));
++    `DV_CHECK_EQ(cfg.hmac_vif.is_idle(), 1'b1)
++    check_interrupts(.interrupts(1 << HmacErr), .check_set(1'b1));
++  endtask
++
++  virtual task body();
++    // Invalid/unsupported digest size.
++    check_invalid_start(.sha_enable(1'b1),
++                        .hmac_enable(1'b0),
++                        .selected_digest_size(SHA2_None),
++                        .selected_key_length(Key_256));
++
++    // An unsupported digest-size encoding is also mapped to SHA2_None.
++    check_invalid_start(.sha_enable(1'b1),
++                        .hmac_enable(1'b0),
++                        .selected_digest_size(4'b0011),
++                        .selected_key_length(Key_256));
++
++    // HMAC mode without a valid key length.
++    check_invalid_start(.sha_enable(1'b1),
++                        .hmac_enable(1'b1),
++                        .selected_digest_size(SHA2_384),
++                        .selected_key_length(Key_None));
++
++    // An unsupported key-length encoding is also mapped to Key_None.
++    check_invalid_start(.sha_enable(1'b1),
++                        .hmac_enable(1'b1),
++                        .selected_digest_size(SHA2_384),
++                        .selected_key_length(6'b00_0011));
++
++    // The SHA-256 block size does not support a 1024-bit HMAC key.
++    check_invalid_start(.sha_enable(1'b1),
++                        .hmac_enable(1'b1),
++                        .selected_digest_size(SHA2_256),
++                        .selected_key_length(Key_1024));
++
++    // Invalid configuration must take priority when SHA is disabled at the same time.
++    check_invalid_start(.sha_enable(1'b0),
++                        .hmac_enable(1'b0),
++                        .selected_digest_size(SHA2_None),
++                        .selected_key_length(Key_256));
++
++    super.body();
++  endtask
++
+ endclass : hmac_error_vseq
+diff --git a/hw/ip/hmac/rtl/hmac.sv b/hw/ip/hmac/rtl/hmac.sv
+index dd5ff77a70..bfc85e6bc9 100644
+--- a/hw/ip/hmac/rtl/hmac.sv
++++ b/hw/ip/hmac/rtl/hmac.sv
+@@ -801,12 +801,19 @@ module hmac
+   // It is recommended that the software reads ERR_CODE register when interrupt
+   // is pending to avoid any race conditions.
+   assign err_valid = ~reg2hw.intr_state.hmac_err.q &
+-                   ( hash_start_sha_disabled | update_seckey_inprocess
+-                   | hash_start_active | msg_push_not_allowed | invalid_config_atstart);
++                   ( invalid_config_atstart | hash_start_sha_disabled
++                   | update_seckey_inprocess | hash_start_active | msg_push_not_allowed);
+ 
+   always_comb begin
+     err_code = NoError;
+-    unique case (1'b1)
++    // An invalid configuration takes priority over all other errors that can coincide with a
++    // hash_start request. In particular, an invalid start while SHA is disabled must report
++    // SwInvalidConfig rather than SwHashStartWhenShaDisabled.
++    priority case (1'b1)
++      invalid_config_atstart: begin
++        err_code = SwInvalidConfig;
++      end
++
+       hash_start_sha_disabled: begin
+         err_code = SwHashStartWhenShaDisabled;
+       end
+@@ -823,10 +830,6 @@ module hmac
+         err_code = SwPushMsgWhenDisallowed;
+       end
+ 
+-      invalid_config_atstart: begin
+-        err_code = SwInvalidConfig;
+-      end
+-
+       default: begin
+         err_code = NoError;
+       end

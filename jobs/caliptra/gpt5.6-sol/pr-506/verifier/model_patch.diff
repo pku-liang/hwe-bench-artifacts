@@ -1,0 +1,150 @@
+diff --git a/src/entropy_src/rtl/entropy_src_core.sv b/src/entropy_src/rtl/entropy_src_core.sv
+index be691a1..9d8598c 100644
+--- a/src/entropy_src/rtl/entropy_src_core.sv
++++ b/src/entropy_src/rtl/entropy_src_core.sv
+@@ -2335,9 +2335,14 @@ module entropy_src_core
+   // the FIFO avoids unnecessary segmentation, and guarantees that the remaining RNG data is as
+   // contiguous as possible.
+   logic sfifo_observe_gate_d, sfifo_observe_gate_q;
++  logic sfifo_observe_overflow;
+ 
+-  assign sfifo_observe_gate_d = (sfifo_observe_push && sfifo_observe_full) ? 1'b0 :
+-                                !sfifo_observe_not_empty                   ? 1'b1 :
++  // sfifo_observe_push is suppressed when the FIFO is full, so detect an
++  // overflow from the attempted write rather than the accepted write.
++  assign sfifo_observe_overflow = fw_ov_mode && pfifo_postht_pop && sfifo_observe_full;
++
++  assign sfifo_observe_gate_d = sfifo_observe_overflow    ? 1'b0 :
++                                !sfifo_observe_not_empty   ? 1'b1 :
+                                 sfifo_observe_gate_q;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -2348,7 +2353,10 @@ module entropy_src_core
+     end
+   end
+ 
+-  assign hw2reg.fw_ov_rd_fifo_overflow.d  = (pfifo_postht_pop && sfifo_observe_full);
++  // Keep the overflow indication asserted while the observe FIFO contains
++  // samples from before the discontinuity.  It clears when the FIFO becomes
++  // empty and the gate reopens for a new contiguous stream.
++  assign hw2reg.fw_ov_rd_fifo_overflow.d  = ~sfifo_observe_gate_d;
+   assign hw2reg.fw_ov_rd_fifo_overflow.de = 1'b1;
+ 
+   assign observe_fifo_thresh_met = fw_ov_mode && (observe_fifo_thresh != '0) &&
+diff --git a/src/entropy_src/tb/entropy_src_tb.sv b/src/entropy_src/tb/entropy_src_tb.sv
+index c01cb59..784f195 100644
+--- a/src/entropy_src/tb/entropy_src_tb.sv
++++ b/src/entropy_src/tb/entropy_src_tb.sv
+@@ -104,6 +104,7 @@ module entropy_src_tb
+ 
+   parameter AHB_ADDR_WIDTH = 32;
+   parameter AHB_DATA_WIDTH = 32;
++  parameter OBSERVE_FIFO_DEPTH = 64;
+ 
+   //----------------------------------------------------------------
+   // Register and Wire declarations.
+@@ -343,6 +344,96 @@ module entropy_src_tb
+     end
+   endtask // read_word
+ 
++  //----------------------------------------------------------------
++  // expect_read_single_word()
++  //
++  // Read a register and compare the masked result against an expected value.
++  //----------------------------------------------------------------
++  task expect_read_single_word(input [31 : 0] address,
++                               input [31 : 0] expected,
++                               input [31 : 0] mask);
++    begin
++      read_single_word(address);
++      if ((read_data & mask) !== (expected & mask)) begin
++        $display("ERROR: addr 0x%x returned 0x%x, expected 0x%x (mask 0x%x)",
++                 address, read_data, expected, mask);
++        error_ctr += 1;
++      end
++    end
++  endtask // expect_read_single_word
++
++  //----------------------------------------------------------------
++  // run_fw_ov_observe_fifo_overflow_test()
++  //
++  // Fill and overflow the firmware observe FIFO, then verify that the
++  // software-visible overflow status remains asserted until every entry from
++  // before the discontinuity has been read and a new contiguous stream starts.
++  //----------------------------------------------------------------
++  task run_fw_ov_observe_fifo_overflow_test;
++    begin
++      tc_ctr += 1;
++      generate_rng = 1'b0;
++
++      // Drive the post-health-test interface directly so this test is
++      // independent of the physical RNG's intentionally slow data rate.
++      force dut.u_entropy_src_core.fw_ov_mode = 1'b1;
++      force dut.u_entropy_src_core.sfifo_observe_clr = 1'b0;
++      force dut.u_entropy_src_core.pfifo_postht_rdata = 32'hc001_d00d;
++      force dut.u_entropy_src_core.pfifo_postht_pop = 1'b1;
++
++      // Account for the FIFO's post-reset guard cycle, fill all entries, and
++      // leave enough time for one additional sample to be dropped.
++      repeat (OBSERVE_FIFO_DEPTH + 3) @(posedge clk_tb);
++      force dut.u_entropy_src_core.pfifo_postht_pop = 1'b0;
++      repeat (2) @(posedge clk_tb);
++
++      if (!dut.u_entropy_src_core.sfifo_observe_full ||
++          dut.u_entropy_src_core.sfifo_observe_gate_q) begin
++        $display("ERROR: observe FIFO did not enter its overflow drain state");
++        error_ctr += 1;
++      end
++
++      // The dropped sample is no longer present.  The status must nevertheless
++      // be stable across software reads rather than collapsing to a pulse.
++      expect_read_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW, 32'h1, 32'h1);
++      expect_read_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW, 32'h1, 32'h1);
++
++      // Keep presenting new samples while draining.  The closed gate must
++      // discard them so the old FIFO contents can drain without segmentation.
++      force dut.u_entropy_src_core.pfifo_postht_pop = 1'b1;
++      for (int i = 0; i < OBSERVE_FIFO_DEPTH - 1; i += 1) begin
++        read_single_word(ADDR_FW_OV_RD_DATA);
++      end
++
++      if (dut.u_entropy_src_core.sfifo_observe_depth != 1) begin
++        $display("ERROR: observe FIFO refilled before the overflow drain completed");
++        error_ctr += 1;
++      end
++      expect_read_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW, 32'h1, 32'h1);
++
++      // Reading the last old entry makes the FIFO empty.  On the following
++      // cycle the gate admits the first sample of the new contiguous stream,
++      // which is the point at which the status is allowed to clear.
++      read_single_word(ADDR_FW_OV_RD_DATA);
++      @(negedge clk_tb);
++      force dut.u_entropy_src_core.pfifo_postht_pop = 1'b0;
++      expect_read_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW, 32'h0, 32'h1);
++
++      if ((dut.u_entropy_src_core.sfifo_observe_depth == 0) ||
++          !dut.u_entropy_src_core.sfifo_observe_gate_q) begin
++        $display("ERROR: observe FIFO did not restart after the overflow drain");
++        error_ctr += 1;
++      end
++
++      release dut.u_entropy_src_core.pfifo_postht_pop;
++      release dut.u_entropy_src_core.pfifo_postht_rdata;
++      release dut.u_entropy_src_core.sfifo_observe_clr;
++      release dut.u_entropy_src_core.fw_ov_mode;
++
++      reset_dut();
++    end
++  endtask // run_fw_ov_observe_fifo_overflow_test
++
+   logic [31:0] test_vector_q[$];  // queue of random input
+ 
+   //----------------------------------------------------------------
+@@ -430,6 +521,7 @@ module entropy_src_tb
+       init_sim();
+       reset_dut();
+ 
++      run_fw_ov_observe_fifo_overflow_test();
+       run_hw_if_test();
+ 
+       display_test_result();
