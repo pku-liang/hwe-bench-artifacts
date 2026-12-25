@@ -1,0 +1,155 @@
+diff --git a/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv b/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv
+index f573585a2..9052798e6 100644
+--- a/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv
++++ b/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv
+@@ -24,18 +24,21 @@ module adc_ctrl_intr import adc_ctrl_reg_pkg::*; (
+   output intr_debug_cable_o
+ );
+ 
+-  // synchronize status into appropriate interrupts
+-  logic [NumAdcFilter-1:0] filter_match_event;
+-  for (genvar i = 0; i < NumAdcFilter; i++) begin : gen_filter_status_sync
+-    prim_pulse_sync u_sync (
+-      .clk_src_i(clk_aon_i),
+-      .rst_src_ni(rst_aon_ni),
+-      .src_pulse_i(aon_filter_match_i[i]),
+-      .clk_dst_i(clk_i),
+-      .rst_dst_ni(rst_ni),
+-      .dst_pulse_o(filter_match_event[i])
+-    );
+-  end
++   // synchronize filter-match events from always-on to main clock domain
++   // using prim_cdc_latch which accumulates events with OR-based latching
++   // instead of prim_pulse_sync's XOR-based approach that causes event
++   // cancellation when the main clock gates and multiple pulses arrive.
++   logic [NumAdcFilter-1:0] filter_match_event;
++   for (genvar i = 0; i < NumAdcFilter; i++) begin : gen_filter_status_sync
++     prim_cdc_latch u_sync (
++       .clk_src_i(clk_aon_i),
++       .rst_src_ni(rst_aon_ni),
++       .src_pulse_i(aon_filter_match_i[i]),
++       .clk_dst_i(clk_i),
++       .rst_dst_ni(rst_ni),
++       .dst_pulse_o(filter_match_event[i])
++     );
++   end
+ 
+   //To write into interrupt status register
+   logic [1+NumAdcFilter-1:0] intr_events;
+diff --git a/hw/ip/prim/prim.core b/hw/ip/prim/prim.core
+index 7437d81dd..03968cf23 100644
+--- a/hw/ip/prim/prim.core
++++ b/hw/ip/prim/prim.core
+@@ -38,6 +38,7 @@ filesets:
+       - rtl/prim_packer.sv
+       - rtl/prim_packer_fifo.sv
+       - rtl/prim_gate_gen.sv
++      - rtl/prim_cdc_latch.sv
+       - rtl/prim_pulse_sync.sv
+       - rtl/prim_filter.sv
+       - rtl/prim_filter_ctr.sv
+diff --git a/hw/ip/prim/rtl/prim_cdc_latch.sv b/hw/ip/prim/rtl/prim_cdc_latch.sv
+new file mode 100644
+index 000000000..62d647794
+--- /dev/null
++++ b/hw/ip/prim/rtl/prim_cdc_latch.sv
+@@ -0,0 +1,99 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Pulse synchronizer with event accumulation for clock-gated destinations.
++//
++// Problem solved
++// prim_pulse_sync uses XOR to toggle a source-level signal (src_lvl). When
++// multiple pulses from the same source arrive during clock gating, the XOR
++// toggles back and forth: after an even number of pulses, src_lvl returns
++// to its original value, causing event cancellation.
++//
++// Solution
++// OR-based latching: src_lvl accumulates src_pulse_i. Once src_lvl goes high,
++// it stays high until dst_lvl syncs back and clears it. Events accumulate,
++// they don't cancel.
++//
++// Architecture:
++// src_lvl (OR latch, src_domain) --> prim_flop_2sync --> dst_lvl (dst_domain)
++// dst_lvl edge detect --> dst_pulse_o
++// dst_lvl --> prim_flop_2sync --> src_lvl_c (src_level, implements clear)
++// src_lvl_d = (src_lvl | src_pulse_i) & ~src_lvl_c (event OR-latch)
++//
++// Rising-edge detect only prevents false edges on src_lvl fall:
++// rising_edge = ~dst_lvl_q & dst_lvl only (no 1->0 edge)
++// When src_lvl_c syncs back to clear src_lvl: dst_lvl syncs down.
++// rising_edge = ~dst_lvl_q & 0 = no false pulse for correct operation.
++
++`include "prim_assert.sv"
++
++module prim_cdc_latch (
++  // === Source domain ===
++  input  logic clk_src_i,
++  input  logic rst_src_ni,
++  input  logic src_pulse_i,  // One-cycle pulse input from source domain
++  // === Destination domain ===
++  input  logic clk_dst_i,
++  input  logic rst_dst_ni,
++  output logic dst_pulse_o   // One-cycle pulse output to destination domain
++);
++
++  // === Source domain OR-based latch ===
++  // src_lvl accumulates src_pulse_i via OR. It stays 1 until
++  // src_lvl_c syncs from dst_lvl indicating the destination
++  // has processed the event.
++  logic src_lvl;
++  logic src_lvl_c;
++
++  // src_lvl_c syncs dst_lvl back to src domain via prim_flop_2sync
++  prim_flop_2sync #(
++    .Width(1)
++  ) u_lvl_c_sync_back (
++    .clk_i (clk_src_i),
++    .rst_ni(rst_src_ni),
++    .d_i   (dst_lvl),
++    .q_o   (src_lvl_c)
++  );
++
++  always_ff @(posedge clk_src_i or negedge rst_src_ni) begin
++    if (!rst_src_ni) begin
++      src_lvl <= 1'b0;
++    end else begin
++      // OR-latch: accumulate events (src_pulse_i) OR-in OR/src_lvl
++      // Primal sync'd back from dst_lvl via prim_flop_2sync clear's
++      src_lvl <= (src_lvl | src_pulse_i) & ~src_lvl_c;
++    end
++  end
++
++  // === Destination domain sync, edge detect ===
++  logic dst_lvl;
++  logic dst_lvl_q;
++
++  // Sync src_lvl to dst domain
++  prim_flop_2sync #(
++    .Width(1)
++  ) u_lvl_sync_forward (
++    .clk_i (clk_dst_i),
++    .rst_ni(rst_dst_ni),
++    .d_i   (src_lvl),
++    .q_o   (dst_lvl)
++  );
++
++  // Rising-edge detector: dst_pulse_o on 0->1 transition only
++  // Uses rising-edge detector only to prevent false edges
++  // when src_lvl is cleared by an ack from the destination
++  always_ff @(posedge clk_dst_i or negedge rst_dst_ni) begin
++    if (!rst_dst_ni) begin
++      dst_lvl_q <= 1'b0;
++    end else begin
++      dst_lvl_q <= dst_lvl;
++    end
++  end
++
++  assign dst_pulse_o = ~dst_lvl_q & dst_lvl;
++
++  // Output should be known value after reset
++  `ASSERT_KNOWN(OutKnown, dst_pulse_o)
++
++endmodule

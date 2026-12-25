@@ -1,0 +1,145 @@
+diff --git a/src/main/scala/xiangshan/backend/dispatch/Dispatch.scala b/src/main/scala/xiangshan/backend/dispatch/Dispatch.scala
+index f9a6ca9a3..c63892d9a 100644
+--- a/src/main/scala/xiangshan/backend/dispatch/Dispatch.scala
++++ b/src/main/scala/xiangshan/backend/dispatch/Dispatch.scala
+@@ -199,6 +199,14 @@ class Dispatch(implicit p: Parameters) extends XSModule with HasPerfEvents {
+   // Singlestep should only commit one machine instruction after dret, and then hart enter debugMode according to singlestep exception.
+   val s_holdRobidx :: s_updateRobidx :: Nil = Enum(2)
+   val singleStepState = RegInit(s_updateRobidx)
++
++  // A self-flush can reuse the stepped instruction's ROB index for a new instruction.
++  val singleStepSelfFlushed = RegInit(false.B)
++  when(!io.singleStep) {
++    singleStepSelfFlushed := false.B
++  }.elsewhen(io.redirect.valid && io.redirect.bits.flushItself()) {
++    singleStepSelfFlushed := true.B
++  }
+   
+   val robidxStepNext  = WireInit(0.U.asTypeOf(io.fromRename(0).bits.robIdx))
+   val robidxStepReg   = RegInit(0.U.asTypeOf(io.fromRename(0).bits.robIdx))
+@@ -248,7 +256,8 @@ class Dispatch(implicit p: Parameters) extends XSModule with HasPerfEvents {
+       updatedUop(i).loadWaitBit := isLs(i) && !isStore(i) && io.fromRename(i).bits.loadWaitBit
+     }
+     // // update singleStep, singleStep exception only enable in next machine instruction.
+-    updatedUop(i).singleStep := io.singleStep && (io.fromRename(i).bits.robIdx =/= robidxCanCommitStepping)
++    updatedUop(i).singleStep := io.singleStep &&
++      ((io.fromRename(i).bits.robIdx =/= robidxCanCommitStepping) || singleStepSelfFlushed)
+     when (io.fromRename(i).fire) {
+       XSDebug(TriggerAction.isDmode(updatedUop(i).trigger) || updatedUop(i).exceptionVec(breakPoint), s"Debug Mode: inst ${i} has frontend trigger exception\n")
+       XSDebug(updatedUop(i).singleStep, s"Debug Mode: inst ${i} has single step exception\n")
+diff --git a/src/test/scala/xiangshan/backend/dispatch/DispatchSingleStepTest.scala b/src/test/scala/xiangshan/backend/dispatch/DispatchSingleStepTest.scala
+new file mode 100644
+index 000000000..96d6b7b4b
+--- /dev/null
++++ b/src/test/scala/xiangshan/backend/dispatch/DispatchSingleStepTest.scala
+@@ -0,0 +1,110 @@
++package xiangshan.backend.dispatch
++
++import chisel3._
++import chisel3.reflect.DataMirror
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.{LogUtilsOptions, LogUtilsOptionsKey, PerfCounterOptions, PerfCounterOptionsKey}
++import xiangshan.{RedirectLevel, XSCoreParamsKey, XSTileKey}
++import xiangshan.backend.fu.FuType
++
++class DispatchSingleStepTest extends AnyFlatSpec with ChiselScalatestTester {
++  private val defaultConfig = new DefaultConfig
++  private val config = defaultConfig.alterPartial {
++    case XSCoreParamsKey => defaultConfig(XSTileKey).head
++    case LogUtilsOptionsKey => LogUtilsOptions(false, false, true)
++    case PerfCounterOptionsKey => PerfCounterOptions(false, false, 0)
++  }
++
++  private def clearInputs(data: Data): Unit = data match {
++    case aggregate: Aggregate => aggregate.getElements.foreach(clearInputs)
++    case value: Bool if DataMirror.directionOf(value) == ActualDirection.Input => value.poke(false.B)
++    case value: UInt if DataMirror.directionOf(value) == ActualDirection.Input => value.poke(0.U)
++    case value: SInt if DataMirror.directionOf(value) == ActualDirection.Input => value.poke(0.S)
++    case _ =>
++  }
++
++  private def initialize(dut: Dispatch): Unit = {
++    clearInputs(dut.io)
++    dut.io.enqRob.canAccept.poke(true.B)
++    dut.io.enqRob.isEmpty.poke(true.B)
++    dut.io.toDq.foreach(_.canAccept.poke(true.B))
++    dut.clock.step()
++    dut.io.singleStep.poke(true.B)
++  }
++
++  private def expectEnqueue(dut: Dispatch, robIdx: Int, stepped: Boolean, lane: Int = 0): Unit = {
++    val in = dut.io.fromRename(lane)
++    in.valid.poke(true.B)
++    in.bits.robIdx.flag.poke(false.B)
++    in.bits.robIdx.value.poke(robIdx.U)
++    in.bits.fuType.poke(FuType.alu.U)
++    in.bits.numWB.poke(1.U)
++    in.ready.expect(true.B)
++    val out = dut.io.enqRob.req(lane)
++    out.valid.expect(true.B)
++    out.bits.singleStep.expect(stepped.B)
++    out.bits.hasException.expect(stepped.B)
++    out.bits.numWB.expect((if (stepped) 0 else 1).U)
++  }
++
++  private def redirect(dut: Dispatch, selfFlush: Boolean, valid: Boolean = true): Unit = {
++    dut.io.fromRename.foreach(_.valid.poke(false.B))
++    dut.io.redirect.valid.poke(valid.B)
++    dut.io.redirect.bits.robIdx.flag.poke(dut.io.fromRename.head.bits.robIdx.flag.peek())
++    dut.io.redirect.bits.robIdx.value.poke(dut.io.fromRename.head.bits.robIdx.value.peek())
++    dut.io.redirect.bits.level.poke(if (selfFlush) RedirectLevel.flush else RedirectLevel.flushAfter)
++    dut.clock.step()
++    dut.io.redirect.valid.poke(false.B)
++    dut.clock.step(3)
++  }
++
++  behavior of "Dispatch single-step handling"
++
++  it should "mark a reused ROB entry after a self-flush, including after idle cycles" in {
++    test(new Dispatch()(config)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
++      initialize(dut)
++      expectEnqueue(dut, 7, stepped = false)
++      dut.clock.step()
++
++      redirect(dut, selfFlush = true)
++      dut.io.fromRename.indices.foreach(i => expectEnqueue(dut, 7, stepped = true, lane = i))
++      dut.clock.step()
++      expectEnqueue(dut, 7, stepped = true)
++    }
++  }
++
++  it should "keep ROB-index filtering for invalid redirects and flush-after redirects" in {
++    test(new Dispatch()(config)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
++      initialize(dut)
++      expectEnqueue(dut, 7, stepped = false)
++      dut.clock.step()
++
++      redirect(dut, selfFlush = true, valid = false)
++      expectEnqueue(dut, 7, stepped = false)
++      redirect(dut, selfFlush = false)
++      expectEnqueue(dut, 7, stepped = false)
++      expectEnqueue(dut, 8, stepped = true)
++    }
++  }
++
++  it should "clear self-flush history when single-step mode is disabled" in {
++    test(new Dispatch()(config)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
++      initialize(dut)
++      expectEnqueue(dut, 7, stepped = false)
++      dut.clock.step()
++      redirect(dut, selfFlush = true)
++      expectEnqueue(dut, 7, stepped = true)
++
++      dut.io.singleStep.poke(false.B)
++      expectEnqueue(dut, 7, stepped = false)
++      redirect(dut, selfFlush = true)
++
++      dut.io.singleStep.poke(true.B)
++      expectEnqueue(dut, 7, stepped = false)
++      dut.clock.step()
++      expectEnqueue(dut, 8, stepped = true)
++    }
++  }
++}

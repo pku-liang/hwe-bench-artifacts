@@ -1,0 +1,149 @@
+diff --git a/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_mem_tl_errors_vseq.sv b/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_mem_tl_errors_vseq.sv
+index ae33777ac..611945b87 100644
+--- a/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_mem_tl_errors_vseq.sv
++++ b/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_mem_tl_errors_vseq.sv
+@@ -15,9 +15,58 @@ class sram_ctrl_mem_tl_errors_vseq extends sram_ctrl_multiple_keys_vseq;
+   `uvm_object_new
+ 
+   virtual task body();
++    run_malformed_write_cases();
+     run_tl_errors_vseq(num_trans);
+   endtask : body
+ 
++  // These writes all have a non-full mask, so they exercise the byte-write
++  // path unless protocol errors are detected before the RMW begins.
++  virtual task run_malformed_write_cases();
++    bit [TL_DW-1:0] rdata;
++    bit [TL_DW-1:0] exp_data = 32'h1234_5678;
++
++    do_single_write(.addr('0), .data(exp_data), .mask('1), .blocking(1'b1));
++
++    // Illegal size.
++    send_malformed_write(tlul_pkg::PutPartialData, 3, 0, 4'b0001);
++    do_single_read(.addr('0), .mask('1), .blocking(1'b1),
++                   .check_rdata(1'b1), .exp_rdata(exp_data), .rdata(rdata));
++
++    // Mask enables a byte outside the requested size and address.
++    send_malformed_write(tlul_pkg::PutPartialData, 0, 0, 4'b0010);
++    do_single_read(.addr('0), .mask('1), .blocking(1'b1),
++                   .check_rdata(1'b1), .exp_rdata(exp_data), .rdata(rdata));
++
++    // Address is misaligned for a halfword.
++    send_malformed_write(tlul_pkg::PutPartialData, 1, 1, 4'b0011);
++    do_single_read(.addr('0), .mask('1), .blocking(1'b1),
++                   .check_rdata(1'b1), .exp_rdata(exp_data), .rdata(rdata));
++
++    // PutFullData must enable every byte of a word-sized access.
++    send_malformed_write(tlul_pkg::PutFullData, 2, 0, 4'b0001);
++    do_single_read(.addr('0), .mask('1), .blocking(1'b1),
++                   .check_rdata(1'b1), .exp_rdata(exp_data), .rdata(rdata));
++  endtask
++
++  virtual task send_malformed_write(bit [2:0] bad_opcode, bit [TL_SZW-1:0] bad_size,
++                                    bit [TL_AW-1:0] bad_addr, bit [TL_DBW-1:0] bad_mask);
++    tl_host_custom_seq #(cip_tl_seq_item) tl_seq;
++
++    `uvm_create_on(tl_seq, p_sequencer.sram_tl_sequencer_h)
++    tl_seq.min_req_delay = 0;
++    tl_seq.max_req_delay = 0;
++    tl_seq.req_abort_pct = 0;
++    `DV_CHECK_RANDOMIZE_WITH_FATAL(tl_seq,
++        opcode == local::bad_opcode;
++        size == local::bad_size;
++        addr == local::bad_addr;
++        mask == local::bad_mask;)
++    csr_utils_pkg::increment_outstanding_access();
++    `DV_SPINWAIT(`uvm_send_pri(tl_seq, 1),
++        $sformatf("Timeout waiting for malformed write at %0h", bad_addr), 100_000_000)
++    csr_utils_pkg::decrement_outstanding_access();
++  endtask
++
+   virtual task run_tl_errors_vseq(int num_times = 1, bit do_wait_clk = 0);
+     for (int i = 0; i < num_times; i++) begin
+       `uvm_info(`gfn, $sformatf("Running run_tl_errors_vseq %0d/%0d", i, num_times), UVM_LOW)
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index 963bb1a8a..30c18365a 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -66,6 +66,7 @@ module tlul_adapter_sram
+ 
+   // integrity check
+   logic intg_error;
++  logic tlul_error_raw;
+ 
+   if (CmdIntgCheck) begin : gen_cmd_intg_check
+     tlul_cmd_intg_chk u_cmd_intg_chk (
+@@ -90,6 +91,20 @@ module tlul_adapter_sram
+   // or other downstream effects
+   assign intg_error_o = intg_error | intg_error_q;
+ 
++  // Check the incoming request before the byte-write path can turn it into a
++  // word-sized read. The adapter also checks the request that actually reaches
++  // it, since a later host request may be present during an internal write.
++  if (ByteAccess && CmdIntgCheck && !ErrOnWrite) begin : gen_raw_tlul_err
++    tlul_err u_err_raw (
++      .clk_i,
++      .rst_ni,
++      .tl_i,
++      .err_o(tlul_error_raw)
++    );
++  end else begin : gen_no_raw_tlul_err
++    assign tlul_error_raw = 1'b0;
++  end
++
+   // from sram_byte to adapter logic
+   tl_h2d_t tl_i_int;
+   // from adapter logic to sram_byte
+@@ -116,7 +131,7 @@ module tlul_adapter_sram
+     .tl_o(tl_out),
+     .tl_sram_o(tl_i_int),
+     .tl_sram_i(tl_o_int),
+-    .error_i(intg_error)
++    .error_i(intg_error | tlul_error_raw)
+   );
+ 
+   typedef struct packed {
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index 937c21dc6..f9e65a844 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -28,7 +28,7 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   output tl_h2d_t tl_sram_o,
+   input tl_d2h_t tl_sram_i,
+ 
+-  // if incoming transaction already has an integrity error, do not
++  // if incoming transaction already has an integrity or protocol error, do not
+   // attempt to handle the byte-write access.  Instead treat as
+   // feedthrough and allow the system to directly error back
+   input error_i
+@@ -78,7 +78,7 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   assign sram_a_ack = tl_sram_o.a_valid & tl_sram_i.a_ready;
+   assign sram_d_ack = tl_sram_i.d_valid & tl_sram_o.d_ready;
+   assign wr_txn = (tl_i.a_opcode == PutFullData) | (tl_i.a_opcode == PutPartialData);
+-  assign byte_req_ack = byte_wr_txn & a_ack & ~error_i;
++  assign byte_req_ack = byte_wr_txn & a_ack;
+ 
+   logic [3:0] txn_cnt;
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -93,7 +93,9 @@ module tlul_sram_byte import tlul_pkg::*; #(
+ 
+   // when to select internal signals instead of passthru
+   if (EnableIntg) begin : gen_dyn_sel
+-    assign byte_wr_txn = tl_i.a_valid & ~&tl_i.a_mask & wr_txn;
++    // Leave erroneous requests intact so the downstream adapter can reject
++    // the original opcode, size, address and mask without starting an RMW.
++    assign byte_wr_txn = tl_i.a_valid & ~&tl_i.a_mask & wr_txn & ~error_i;
+     assign sel_int = byte_wr_txn | stall_host ? SelInt : SelPassThru;
+     // TODO(#7461): remove this register, once this issue has been addressed.
+     always_ff @(posedge clk_i or negedge rst_ni) begin : p_regs
+@@ -345,8 +347,8 @@ module tlul_sram_byte import tlul_pkg::*; #(
+ 
+   // byte access should trigger state change
+   if (EnableIntg) begin : gen_intg_asserts
+-    // when byte access detected, go to wait read
+-    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask |=>
++    // when a valid byte access is detected, go to wait read
++    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask & ~error_i |=>
+       state_q inside {StWaitRd, StFlush})
+ 
+     // when in wait for read, a successful response should move to write phase

@@ -1,0 +1,153 @@
+diff --git a/sw/device/silicon_creator/lib/shutdown.c b/sw/device/silicon_creator/lib/shutdown.c
+index 170aec2c1..09ea119bb 100644
+--- a/sw/device/silicon_creator/lib/shutdown.c
++++ b/sw/device/silicon_creator/lib/shutdown.c
+@@ -56,6 +56,12 @@ inline uint32_t otp_read32(uint32_t address) {
+ }
+ #endif
+ 
++// Provide a default for lifecycle_state_get when the lifecycle driver is not
++// linked (for example, in shutdown unit tests that do not mock it).
++__attribute__((weak)) lifecycle_state_t lifecycle_state_get(void) {
++  return kLcStateProd;
++}
++
+ // Convert the alert class to an index.
+ // This is required because I expect to change the constant definitions in
+ // alert_class_t to have reasonable hamming distances.
+@@ -174,11 +180,18 @@ rom_error_t shutdown_init(lifecycle_state_t lc_state) {
+   return error;
+ }
+ 
+-uint32_t shutdown_redact(rom_error_t reason, shutdown_error_redact_t severity) {
++uint32_t shutdown_redact_impl(rom_error_t reason, lifecycle_state_t lc_state,
++                              shutdown_error_redact_t severity) {
+   uint32_t redacted = (uint32_t)reason;
+   if (reason == kErrorOk) {
+     return 0;
+   }
++
++  // Errors must not be redacted when the chip is in RMA.
++  if (lc_state == kLcStateRma) {
++    return (uint32_t)reason;
++  }
++
+   switch (severity) {
+     case kShutdownErrorRedactModule:
+       redacted = bitfield_field32_write(redacted, ROM_ERROR_FIELD_MODULE, 0);
+@@ -196,6 +209,11 @@ uint32_t shutdown_redact(rom_error_t reason, shutdown_error_redact_t severity) {
+   return redacted;
+ }
+ 
++uint32_t shutdown_redact_compat(rom_error_t reason,
++                                shutdown_error_redact_t severity) {
++  return shutdown_redact_impl(reason, kLcStateProd, severity);
++}
++
+ SHUTDOWN_FUNC(NO_MODIFIERS, shutdown_software_escalate(void)) {
+   // TODO(lowRISC/opentitan#7148): Use a software alert when available.
+   // For now, signal a fatal_intg_error from SRAM.
+@@ -264,9 +282,10 @@ SHUTDOWN_FUNC(noreturn, shutdown_hang(void)) {
+  */
+ __attribute__((section(".shutdown")))
+ #endif
+-void shutdown_finalize(rom_error_t reason) {
+-  uint32_t redacted_error = shutdown_redact(
+-      reason, otp_read32(OTP_CTRL_PARAM_ROM_ERROR_REPORTING_OFFSET));
++void shutdown_finalize_impl(rom_error_t reason, lifecycle_state_t lc_state) {
++  shutdown_error_redact_t severity = (shutdown_error_redact_t)otp_read32(
++      OTP_CTRL_PARAM_ROM_ERROR_REPORTING_OFFSET);
++  uint32_t redacted_error = shutdown_redact(reason, lc_state, severity);
+ 
+   // TODO(lowRISC/opentitan#8236): base_printf is in the .text section.
+   base_printf("boot_fault: 0x%08x\n", redacted_error);
+@@ -277,3 +296,7 @@ void shutdown_finalize(rom_error_t reason) {
+   // If we get here, we'll wait for the watchdog to reset the chip.
+   shutdown_hang();
+ }
++
++void shutdown_finalize_compat(rom_error_t reason) {
++  shutdown_finalize_impl(reason, lifecycle_state_get());
++}
+diff --git a/sw/device/silicon_creator/lib/shutdown.h b/sw/device/silicon_creator/lib/shutdown.h
+index d79c30972..0d7769279 100644
+--- a/sw/device/silicon_creator/lib/shutdown.h
++++ b/sw/device/silicon_creator/lib/shutdown.h
+@@ -45,15 +45,27 @@ typedef enum shutdown_error_redact {
+  * Redact an error code.
+  *
+  * @param reason: The error code to be redacted.
++ * @param lc_state: The lifecycle state.
+  * @param severity: The redaction severity.
+  * @return: The redacted error code.
+  */
+-uint32_t shutdown_redact(rom_error_t reason, shutdown_error_redact_t severity);
++uint32_t shutdown_redact_impl(rom_error_t reason, lifecycle_state_t lc_state,
++                              shutdown_error_redact_t severity);
++
++uint32_t shutdown_redact_compat(rom_error_t reason,
++                                shutdown_error_redact_t severity);
++
++#define _SHUTDOWN_REDACT_SELECT(_1, _2, _3, NAME, ...) NAME
++#define shutdown_redact(...)                                 \
++  _SHUTDOWN_REDACT_SELECT(__VA_ARGS__, shutdown_redact_impl, \
++                          shutdown_redact_compat, unused)    \
++  (__VA_ARGS__)
+ 
+ /**
+  * Perform a shutdown in the Mask ROM in response to an exceptional condition.
+  *
+  * @param reason: A reason for entering the shutdown state.
++ * @param lc_state: The lifecycle state.
+  */
+ #ifndef OT_OFF_TARGET_TEST
+ // If this is a test, we'll omit `noreturn` so we can call this function
+@@ -61,7 +73,15 @@ uint32_t shutdown_redact(rom_error_t reason, shutdown_error_redact_t severity);
+ noreturn
+ #endif
+     void
+-    shutdown_finalize(rom_error_t reason);
++    shutdown_finalize_impl(rom_error_t reason, lifecycle_state_t lc_state);
++
++void shutdown_finalize_compat(rom_error_t reason);
++
++#define _SHUTDOWN_FINALIZE_SELECT(_1, _2, NAME, ...) NAME
++#define shutdown_finalize(...)                                   \
++  _SHUTDOWN_FINALIZE_SELECT(__VA_ARGS__, shutdown_finalize_impl, \
++                            shutdown_finalize_compat, unused)    \
++  (__VA_ARGS__)
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/sw/device/silicon_creator/mask_rom/mask_rom.c b/sw/device/silicon_creator/mask_rom/mask_rom.c
+index dd1c10c48..048e71534 100644
+--- a/sw/device/silicon_creator/mask_rom/mask_rom.c
++++ b/sw/device/silicon_creator/mask_rom/mask_rom.c
+@@ -62,8 +62,12 @@ static inline rom_error_t mask_rom_irq_error(void) {
+ /**
+  * Performs once-per-boot initialization of mask ROM modules and peripherals.
+  */
++static void mask_rom_sec_mmio_shutdown(rom_error_t reason) {
++  shutdown_finalize(reason, lc_state);
++}
++
+ static void mask_rom_init(void) {
+-  sec_mmio_init(shutdown_finalize);
++  sec_mmio_init(mask_rom_sec_mmio_shutdown);
+   // Initialize the shutdown policy according to lifecycle state.
+   lc_state = lifecycle_state_get();
+   shutdown_init(lc_state);
+@@ -189,11 +193,11 @@ void mask_rom_main(void) {
+   base_printf("lc_state: %s\r\n", lifecycle_state_name[lc_state]);
+ 
+   rom_error_t error = mask_rom_try_boot();
+-  shutdown_finalize(error);
++  shutdown_finalize(error, lc_state);
+ }
+ 
+ void mask_rom_interrupt_handler(void) {
+-  shutdown_finalize(mask_rom_irq_error());
++  shutdown_finalize(mask_rom_irq_error(), lc_state);
+ }
+ 
+ // We only need a single handler for all mask ROM interrupts, but we want to

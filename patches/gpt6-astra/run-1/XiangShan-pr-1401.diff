@@ -1,0 +1,356 @@
+diff --git a/src/main/scala/xiangshan/backend/MemBlock.scala b/src/main/scala/xiangshan/backend/MemBlock.scala
+index cff30d1f..9a61b859 100644
+--- a/src/main/scala/xiangshan/backend/MemBlock.scala
++++ b/src/main/scala/xiangshan/backend/MemBlock.scala
+@@ -103,6 +103,10 @@ class MemBlockImp(outer: MemBlock) extends LazyModuleImp(outer)
+   val dcache = outer.dcache.module
+   val uncache = outer.uncache.module
+ 
++  // Delay the refill once so load units and the load queue observe the same data.
++  // TODO: remove RegNext after fixing refill paddr timing
++  val dcacheRefill = RegNext(dcache.io.lsu.lsq)
++
+   val csrCtrl = DelayN(io.csrCtrl, 2)
+   dcache.io.csr.distribute_csr <> csrCtrl.distribute_csr
+   io.csrUpdate := RegNext(dcache.io.csr.update)
+@@ -251,6 +255,7 @@ class MemBlockImp(outer: MemBlock) extends LazyModuleImp(outer)
+     loadUnits(i).io.ldin <> io.issue(i)
+     // dcache access
+     loadUnits(i).io.dcache <> dcache.io.lsu.load(i)
++    loadUnits(i).io.refill := dcacheRefill
+     // forward
+     loadUnits(i).io.lsq.forward <> lsq.io.forward(i)
+     loadUnits(i).io.sbuffer <> sbuffer.io.forward(i)
+@@ -413,10 +418,7 @@ class MemBlockImp(outer: MemBlock) extends LazyModuleImp(outer)
+   lsq.io.brqRedirect    <> io.redirect
+   io.memoryViolation    <> lsq.io.rollback
+   lsq.io.uncache        <> uncache.io.lsq
+-  // delay dcache refill for 1 cycle for better timing
+-  // TODO: remove RegNext after fixing refill paddr timing
+-  // lsq.io.dcache         <> dcache.io.lsu.lsq
+-  lsq.io.dcache         := RegNext(dcache.io.lsu.lsq)
++  lsq.io.dcache         := dcacheRefill
+   lsq.io.release        := dcache.io.lsu.release
+   lsq.io.lqCancelCnt <> io.lqCancelCnt
+   lsq.io.sqCancelCnt <> io.sqCancelCnt
+diff --git a/src/main/scala/xiangshan/mem/lsqueue/LoadQueue.scala b/src/main/scala/xiangshan/mem/lsqueue/LoadQueue.scala
+index 79ddc8e4..845b9d72 100644
+--- a/src/main/scala/xiangshan/mem/lsqueue/LoadQueue.scala
++++ b/src/main/scala/xiangshan/mem/lsqueue/LoadQueue.scala
+@@ -239,11 +239,8 @@ class LoadQueue(implicit p: Parameters) extends XSModule
+       debug_paddr(loadWbIndex) := io.loadIn(i).bits.paddr
+ 
+       val dcacheMissed = io.loadIn(i).bits.miss && !io.loadIn(i).bits.mmio
+-      if(EnableFastForward){
+-        miss(loadWbIndex) := dcacheMissed && !io.loadDataForwarded(i) && !io.dcacheRequireReplay(i)
+-      } else {
+-        miss(loadWbIndex) := dcacheMissed && !io.loadDataForwarded(i)
+-      }
++      // Listen for a refill until the slow replay feedback is resolved next cycle.
++      miss(loadWbIndex) := dcacheMissed && !io.loadDataForwarded(i)
+       pending(loadWbIndex) := io.loadIn(i).bits.mmio
+       // dirty code for load instr
+       uop(loadWbIndex).pdest := io.loadIn(i).bits.uop.pdest
+@@ -269,7 +266,9 @@ class LoadQueue(implicit p: Parameters) extends XSModule
+   dataModule.io.refill.data := io.dcache.bits.data
+ 
+   val dcacheRequireReplay = WireInit(VecInit((0 until LoadPipelineWidth).map(i =>{
+-    RegNext(io.loadIn(i).fire()) && RegNext(io.dcacheRequireReplay(i))
++    val loadWbIndex = RegNext(io.loadIn(i).bits.uop.lqIdx.value)
++    val refillHit = io.dcache.valid && dataModule.io.refill.matchMask(loadWbIndex)
++    RegNext(io.loadIn(i).fire()) && RegNext(io.dcacheRequireReplay(i)) && !refillHit
+   })))
+   dontTouch(dcacheRequireReplay)
+ 
+@@ -289,17 +288,12 @@ class LoadQueue(implicit p: Parameters) extends XSModule
+ 
+   for (i <- 0 until LoadPipelineWidth) {
+     val loadWbIndex = io.loadIn(i).bits.uop.lqIdx.value
+-    if(!EnableFastForward){
+-      // dcacheRequireReplay will be used to update lq flag 1 cycle after for better timing
+-      //
+-      // io.dcacheRequireReplay comes from dcache miss req reject, which is quite slow to generate 
+-      when(dcacheRequireReplay(i)) {
+-        // do not writeback if that inst will be resend from rs
+-        // rob writeback will not be triggered by a refill before inst replay
+-        miss(RegNext(loadWbIndex)) := false.B // disable refill listening
+-        datavalid(RegNext(loadWbIndex)) := false.B // disable refill listening
+-        assert(!datavalid(RegNext(loadWbIndex)))
+-      }
++    // Apply miss-queue rejection one cycle later for timing, unless a matching
++    // refill satisfies the load in the same cycle as its slow replay feedback.
++    when(dcacheRequireReplay(i)) {
++      miss(RegNext(loadWbIndex)) := false.B // disable refill listening
++      datavalid(RegNext(loadWbIndex)) := false.B // disable refill listening
++      assert(!datavalid(RegNext(loadWbIndex)))
+     }
+   }
+ 
+diff --git a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+index b2e57395..51b1f09f 100644
+--- a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
++++ b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+@@ -490,7 +490,7 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+   XSPerfAccumulate("replay_from_fetch_load_vio", io.out.valid && ldldVioReplay)
+ }
+ 
+-class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with HasPerfEvents {
++class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with HasPerfEvents with HasDCacheParameters {
+   val io = IO(new Bundle() {
+     val ldin = Flipped(Decoupled(new ExuInput))
+     val ldout = Decoupled(new ExuOutput)
+@@ -500,6 +500,7 @@ class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with
+     val rsIdx = Input(UInt(log2Up(IssQueSize).W))
+     val isFirstIssue = Input(Bool())
+     val dcache = new DCacheLoadIO
++    val refill = Flipped(ValidIO(new Refill))
+     val sbuffer = new LoadForwardQueryIO
+     val lsq = new LoadToLsqIO
+     val fastUop = ValidIO(new MicroOp) // early wakeup signal generated in load_s1
+@@ -563,7 +564,15 @@ class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with
+   io.lsq.dcacheRequireReplay := load_s2.io.dcacheRequireReplay
+ 
+   // feedback tlb miss / dcache miss queue full
+-  io.feedbackSlow.bits := RegNext(load_s2.io.rsFeedback.bits)
++  // The load queue can satisfy a rejected miss with a refill in the feedback cycle.
++  // Require a valid miss in the queue so TLB misses and invalid forwarding still replay.
++  val s3_rs_feedback = RegNext(load_s2.io.rsFeedback.bits)
++  val s3_paddr = RegNext(load_s2.io.out.bits.paddr)
++  val s3_refill_hit = RegNext(load_s2.io.out.valid && load_s2.io.out.bits.miss &&
++    !load_s2.io.out.bits.mmio && load_s2.io.dcacheRequireReplay) &&
++    io.refill.valid && get_refill_addr(io.refill.bits.addr) === get_refill_addr(s3_paddr)
++  io.feedbackSlow.bits := s3_rs_feedback
++  io.feedbackSlow.bits.hit := s3_rs_feedback.hit || s3_refill_hit
+   io.feedbackSlow.valid := RegNext(load_s2.io.rsFeedback.valid && !load_s2.io.out.bits.uop.robIdx.needFlush(io.redirect))
+ 
+   // feedback bank conflict to rs
+diff --git a/src/test/scala/mem/LoadRefillReplayTest.scala b/src/test/scala/mem/LoadRefillReplayTest.scala
+new file mode 100644
+index 00000000..8627fb5c
+--- /dev/null
++++ b/src/test/scala/mem/LoadRefillReplayTest.scala
+@@ -0,0 +1,224 @@
++/***************************************************************************************
++* Copyright (c) 2020-2021 Institute of Computing Technology, Chinese Academy of Sciences
++* Copyright (c) 2020-2021 Peng Cheng Laboratory
++*
++* XiangShan is licensed under Mulan PSL v2.
++* You can use this software according to the terms and conditions of the Mulan PSL v2.
++* You may obtain a copy of Mulan PSL v2 at:
++*          http://license.coscl.org.cn/MulanPSL2
++*
++* THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
++* EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
++* MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
++*
++* See the Mulan PSL v2 for more details.
++***************************************************************************************/
++
++package xiangshan.mem
++
++import chipsalliance.rocketchip.config.Parameters
++import chisel3._
++import chisel3.experimental.DataMirror
++import chisel3.util._
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import top.MinimalConfig
++import xiangshan._
++import xiangshan.cache.Refill
++
++class LoadRefillReplayHarness(implicit p: Parameters) extends XSModule {
++  val io = IO(new Bundle {
++    val allocate = Input(Bool())
++    val issue = Input(Bool())
++    val ready = Output(Bool())
++    val addr = Input(UInt(PAddrBits.W))
++    val tlbMiss = Input(Bool())
++    val reject = Input(Bool())
++    val dataInvalid = Input(Bool())
++    val forwardMask = Input(UInt(8.W))
++    val forwardData = Input(UInt(XLEN.W))
++    val refill = Flipped(Valid(new Refill))
++    val feedback = Valid(new RSFeedback)
++    val writeback = Valid(UInt(XLEN.W))
++  })
++
++  val load = Module(new LoadUnit)
++  val queue = Module(new LoadQueue)
++
++  // Default unused interfaces to inactive, including the other load/store lanes.
++  def tieOffInputs(data: Data): Unit = data match {
++    case record: Record => record.elements.values.foreach(tieOffInputs)
++    case vec: Vec[_] => vec.foreach(tieOffInputs)
++    case leaf if DataMirror.directionOf(leaf) == ActualDirection.Input =>
++      leaf := 0.U.asTypeOf(leaf)
++    case _ =>
++  }
++  tieOffInputs(load.io)
++  tieOffInputs(queue.io)
++
++  load.io.ldin.valid := io.issue
++  load.io.ldin.bits.src(0) := io.addr
++  load.io.ldin.bits.uop.ctrl.fuOpType := LSUOpType.ld
++  load.io.rsIdx := 3.U
++  load.io.ldout.ready := true.B
++  io.ready := load.io.ldin.ready
++
++  load.io.tlb.req.ready := true.B
++  load.io.tlb.resp.valid := RegNext(load.io.ldin.fire(), false.B)
++  load.io.tlb.resp.bits.paddr := RegEnable(io.addr, load.io.ldin.fire())
++  load.io.tlb.resp.bits.miss := RegEnable(io.tlbMiss, load.io.ldin.fire())
++  load.io.dcache.req.ready := true.B
++  load.io.dcache.resp.valid := RegNext(load.io.tlb.resp.valid, false.B)
++  load.io.dcache.resp.bits.miss := true.B
++  load.io.dcache.resp.bits.replay := io.reject
++  load.io.lsq.forward.dataInvalid := io.dataInvalid
++  load.io.lsq.forward.forwardMask := io.forwardMask.asBools
++  load.io.lsq.forward.forwardMaskFast := io.forwardMask.asBools
++  load.io.lsq.forward.forwardData := io.forwardData.asTypeOf(Vec(8, UInt(8.W)))
++
++  queue.io.enq.sqCanAccept := true.B
++  queue.io.enq.needAlloc(0) := io.allocate
++  queue.io.enq.req(0).valid := io.allocate
++  queue.io.enq.req(0).bits := load.io.ldin.bits.uop
++  queue.io.loadIn(0) := load.io.lsq.loadIn
++  queue.io.loadDataForwarded(0) := load.io.lsq.loadDataForwarded
++  queue.io.dcacheRequireReplay(0) := load.io.lsq.dcacheRequireReplay
++  queue.io.ldout(1).ready := true.B
++  load.io.lsq.ldout <> queue.io.ldout(0)
++  load.io.lsq.trigger <> queue.io.trigger(0)
++  load.io.lsq.loadViolationQuery <> queue.io.loadViolationQuery(0)
++
++  // Match MemBlock's shared, one-cycle refill delay.
++  val refill = RegNext(io.refill)
++  load.io.refill := refill
++  queue.io.dcache := refill
++  io.feedback := load.io.feedbackSlow
++  io.writeback.valid := load.io.ldout.valid
++  io.writeback.bits := load.io.ldout.bits.data
++}
++
++class LoadRefillReplayTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "LoadUnit miss-queue replay feedback"
++
++  for (fastForward <- Seq(false, true)) {
++    it should s"keep refill completion and replay feedback consistent with EnableFastForward=$fastForward" in {
++      val config = new MinimalConfig
++      implicit val p: Parameters = config.alterPartial {
++        case XSCoreParamsKey => config(XSTileKey).head.copy(EnableFastForward = fastForward)
++        case DebugOptionsKey => DebugOptions(FPGAPlatform = true, EnablePerfDebug = false)
++      }
++
++      test(new LoadRefillReplayHarness) { dut =>
++        val base = BigInt("80001000", 16)
++        val refillData = BigInt(
++          "88776655443322110123456789abcdeffedcba9876543210aabbccddeeff0011", 16)
++        val word = BigInt("8877665544332211", 16)
++
++        def start(refillValid: Boolean, refillAddr: BigInt = base,
++                  tlbMiss: Boolean = false, dataInvalid: Boolean = false,
++                  reject: Boolean = true, forwardMask: Int = 0): Unit = {
++          dut.io.allocate.poke(false.B)
++          dut.io.issue.poke(false.B)
++          dut.io.addr.poke((base + 24).U)
++          dut.io.tlbMiss.poke(tlbMiss.B)
++          dut.io.reject.poke(reject.B)
++          dut.io.dataInvalid.poke(dataInvalid.B)
++          dut.io.forwardMask.poke(forwardMask.U)
++          dut.io.forwardData.poke("h1020304050607080".U)
++          dut.io.refill.valid.poke(false.B)
++          dut.io.refill.bits.addr.poke(refillAddr.U)
++          dut.io.refill.bits.data.poke(refillData.U)
++          dut.io.refill.bits.error.poke(false.B)
++          dut.io.refill.bits.data_raw.poke(0.U)
++          dut.io.refill.bits.hasdata.poke(true.B)
++          dut.io.refill.bits.refill_done.poke(false.B)
++          dut.reset.poke(true.B)
++          dut.clock.step(2)
++          dut.reset.poke(false.B)
++          dut.clock.step(2)
++
++          dut.io.allocate.poke(true.B)
++          dut.clock.step()
++          dut.io.allocate.poke(false.B)
++          dut.io.issue.poke(true.B)
++          dut.io.ready.expect(true.B)
++          dut.clock.step() // S1: translation
++          dut.io.issue.poke(false.B)
++          dut.clock.step() // S2: DCache rejection and load-queue write
++          dut.io.refill.valid.poke(refillValid.B)
++          dut.clock.step() // S3: delayed refill and slow feedback
++          dut.io.refill.valid.poke(false.B)
++          dut.io.feedback.valid.expect(true.B)
++          dut.io.feedback.bits.rsIdx.expect(3.U)
++        }
++
++        def checkWriteback(expected: Option[BigInt]): Unit = {
++          var count = 0
++          for (_ <- 0 until 6) {
++            if (dut.io.writeback.valid.peek().litToBoolean) {
++              assert(expected.nonEmpty, "a load that still needs replay must not write back")
++              dut.io.writeback.bits.expect(expected.get.U)
++              count += 1
++            }
++            dut.clock.step()
++          }
++          assert(count == expected.size, "a satisfied load must write back exactly once")
++        }
++
++        withClue("matching refill at a different byte address in the same beat: ") {
++          start(refillValid = true)
++          dut.io.feedback.bits.hit.expect(true.B)
++          checkWriteback(Some(word))
++        }
++
++        withClue("partial store forwarding must survive refill completion: ") {
++          start(refillValid = true, forwardMask = 0xa5)
++          dut.io.feedback.bits.hit.expect(true.B)
++          checkWriteback(Some(BigInt("1077305544602280", 16)))
++        }
++
++        for ((description, valid, addr) <- Seq(
++          ("invalid refill", false, base),
++          ("different cache line", true, base + 64),
++          ("other refill beat of the same cache line", true, base + 32)
++        )) {
++          withClue(s"$description: ") {
++            start(refillValid = valid, refillAddr = addr)
++            dut.io.feedback.bits.hit.expect(false.B)
++            dut.io.feedback.bits.sourceType.expect(RSFeedbackType.mshrFull)
++            // Once replay feedback has been sent, a later refill cannot complete this issue.
++            dut.io.refill.bits.addr.poke(base.U)
++            dut.io.refill.valid.poke(true.B)
++            dut.clock.step()
++            dut.io.refill.valid.poke(false.B)
++            checkWriteback(None)
++          }
++        }
++
++        withClue("matching refill must not hide a TLB miss: ") {
++          start(refillValid = true, tlbMiss = true)
++          dut.io.feedback.bits.hit.expect(false.B)
++          dut.io.feedback.bits.sourceType.expect(RSFeedbackType.tlbMiss)
++          checkWriteback(None)
++        }
++
++        for (reject <- Seq(false, true)) {
++          withClue(s"matching refill with unavailable store data and reject=$reject: ") {
++            start(refillValid = true, dataInvalid = true, reject = reject)
++            dut.io.feedback.bits.hit.expect(false.B)
++            checkWriteback(None)
++          }
++        }
++
++        withClue("accepted cache miss still waits for a later refill: ") {
++          start(refillValid = false, reject = false)
++          dut.io.feedback.bits.hit.expect(true.B)
++          dut.io.refill.valid.poke(true.B)
++          dut.clock.step()
++          dut.io.refill.valid.poke(false.B)
++          checkWriteback(Some(word))
++        }
++      }
++    }
++  }
++}

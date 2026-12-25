@@ -1,0 +1,137 @@
+diff --git a/src/main/scala/xiangshan/backend/MemBlock.scala b/src/main/scala/xiangshan/backend/MemBlock.scala
+index cff30d1f..fc16708e 100644
+--- a/src/main/scala/xiangshan/backend/MemBlock.scala
++++ b/src/main/scala/xiangshan/backend/MemBlock.scala
+@@ -416,7 +416,11 @@ class MemBlockImp(outer: MemBlock) extends LazyModuleImp(outer)
+   // delay dcache refill for 1 cycle for better timing
+   // TODO: remove RegNext after fixing refill paddr timing
+   // lsq.io.dcache         <> dcache.io.lsu.lsq
+-  lsq.io.dcache         := RegNext(dcache.io.lsu.lsq)
++  val dcacheRefill      = RegNext(dcache.io.lsu.refill)
++  lsq.io.dcache         := dcacheRefill
++  for (i <- 0 until LoadPipelineWidth) {
++    loadUnits(i).io.refill <> dcacheRefill
++  }
+   lsq.io.release        := dcache.io.lsu.release
+   lsq.io.lqCancelCnt <> io.lqCancelCnt
+   lsq.io.sqCancelCnt <> io.sqCancelCnt
+diff --git a/src/main/scala/xiangshan/cache/dcache/DCacheWrapper.scala b/src/main/scala/xiangshan/cache/dcache/DCacheWrapper.scala
+index 6ce8af3d..189c0dd4 100644
+--- a/src/main/scala/xiangshan/cache/dcache/DCacheWrapper.scala
++++ b/src/main/scala/xiangshan/cache/dcache/DCacheWrapper.scala
+@@ -353,6 +353,7 @@ class DCacheToSbufferIO(implicit p: Parameters) extends DCacheBundle {
+ class DCacheToLsuIO(implicit p: Parameters) extends DCacheBundle {
+   val load  = Vec(LoadPipelineWidth, Flipped(new DCacheLoadIO)) // for speculative load
+   val lsq = ValidIO(new Refill)  // refill to load queue, wake up load misses
++  val refill = ValidIO(new Refill)
+   val store = new DCacheToSbufferIO // for sbuffer
+   val atomics  = Flipped(new DCacheWordIOWithVaddr)  // atomics reqs
+   val release = ValidIO(new Release) // cacheline release hint for ld-ld violation check 
+@@ -534,6 +535,7 @@ class DCacheImp(outer: DCache) extends LazyModuleImp(outer) with HasDCacheParame
+ 
+   // refill to load queue
+   io.lsu.lsq <> missQueue.io.refill_to_ldq
++  io.lsu.refill <> missQueue.io.refill_to_ldq
+ 
+   // tilelink stuff
+   bus.a <> missQueue.io.mem_acquire
+diff --git a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+index b2e57395..2647bb7f 100644
+--- a/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
++++ b/src/main/scala/xiangshan/mem/pipeline/LoadUnit.scala
+@@ -268,7 +268,8 @@ class LoadUnit_S1(implicit p: Parameters) extends XSModule {
+ 
+ // Load Pipeline Stage 2
+ // DCache resp
+-class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
++class LoadUnit_S2(implicit p: Parameters)
++  extends XSModule with HasLoadHelper with HasXSParameter {
+   val io = IO(new Bundle() {
+     val in = Flipped(Decoupled(new LsPipelineBundle))
+     val out = Decoupled(new LsPipelineBundle)
+@@ -287,6 +288,7 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+     val csrCtrl = Flipped(new CustomCSRCtrlIO)
+     val sentFastUop = Input(Bool())
+     val static_pm = Input(Valid(Bool())) // valid for static, bits for mmio
++    val refill = Flipped(ValidIO(new Refill))
+   })
+ 
+   val pmp = WireInit(io.pmpResp)
+@@ -329,9 +331,12 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+   val s2_mask = io.in.bits.mask
+   val s2_paddr = io.in.bits.paddr
+   val s2_tlb_miss = io.in.bits.tlbMiss
++  val refillOffBits = log2Up(l1BusDataWidth / 8)
+   val s2_mmio = !s2_is_prefetch && actually_mmio && !s2_exception
+   val s2_cache_miss = io.dcacheResp.bits.miss
+   val s2_cache_replay = io.dcacheResp.bits.replay
++  val s2_refill_hit = io.refill.valid && !s2_tlb_miss && !s2_is_prefetch && s2_cache_replay &&
++    io.refill.bits.addr(PAddrBits-1, refillOffBits) === s2_paddr(PAddrBits-1, refillOffBits)
+   val s2_cache_error = io.dcacheResp.bits.error
+   val s2_forward_fail = io.lsq.matchInvalid || io.sbuffer.matchInvalid
+   val s2_ldld_violation = io.loadViolationQueryResp.valid &&
+@@ -442,7 +447,8 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+       s2_data_invalid && !s2_is_prefetch && !s2_forward_fail && !s2_ldld_violation // replay if store to load forward data is not ready
+   }
+   assert(!RegNext(io.in.valid && s2_need_replay_from_rs && s2_need_replay_from_fetch))
+-  io.rsFeedback.bits.hit := !s2_need_replay_from_rs
++  io.rsFeedback.bits.hit :=
++    !s2_need_replay_from_rs || s2_refill_hit
+   io.rsFeedback.bits.rsIdx := io.in.bits.rsIdx
+   io.rsFeedback.bits.flushState := io.in.bits.ptwBack
+   io.rsFeedback.bits.sourceType := Mux(s2_tlb_miss, RSFeedbackType.tlbMiss,
+@@ -490,7 +496,8 @@ class LoadUnit_S2(implicit p: Parameters) extends XSModule with HasLoadHelper {
+   XSPerfAccumulate("replay_from_fetch_load_vio", io.out.valid && ldldVioReplay)
+ }
+ 
+-class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with HasPerfEvents {
++class LoadUnit(implicit p: Parameters)
++  extends XSModule with HasLoadHelper with HasXSParameter with HasPerfEvents {
+   val io = IO(new Bundle() {
+     val ldin = Flipped(Decoupled(new ExuInput))
+     val ldout = Decoupled(new ExuOutput)
+@@ -500,6 +507,7 @@ class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with
+     val rsIdx = Input(UInt(log2Up(IssQueSize).W))
+     val isFirstIssue = Input(Bool())
+     val dcache = new DCacheLoadIO
++    val refill = Flipped(ValidIO(new Refill))
+     val sbuffer = new LoadForwardQueryIO
+     val lsq = new LoadToLsqIO
+     val fastUop = ValidIO(new MicroOp) // early wakeup signal generated in load_s1
+@@ -545,6 +553,7 @@ class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with
+   load_s2.io.pmpResp <> io.pmp
+   load_s2.io.static_pm := RegNext(io.tlb.resp.bits.static_pm)
+   load_s2.io.lsq.forwardData <> io.lsq.forward.forwardData
++  load_s2.io.refill := io.refill
+   load_s2.io.lsq.forwardMask <> io.lsq.forward.forwardMask
+   load_s2.io.lsq.forwardMaskFast <> io.lsq.forward.forwardMaskFast // should not be used in load_s2
+   load_s2.io.lsq.dataInvalid <> io.lsq.forward.dataInvalid
+@@ -563,8 +572,26 @@ class LoadUnit(implicit p: Parameters) extends XSModule with HasLoadHelper with
+   io.lsq.dcacheRequireReplay := load_s2.io.dcacheRequireReplay
+ 
+   // feedback tlb miss / dcache miss queue full
+-  io.feedbackSlow.bits := RegNext(load_s2.io.rsFeedback.bits)
+-  io.feedbackSlow.valid := RegNext(load_s2.io.rsFeedback.valid && !load_s2.io.out.bits.uop.robIdx.needFlush(io.redirect))
++  val replayFromMshr = load_s2.io.in.valid && !load_s2.io.in.bits.isSoftPrefetch &&
++    load_s2.io.dcacheResp.bits.replay && !load_s2.io.in.bits.tlbMiss
++  val flushReplayedLoad = load_s2.io.out.bits.uop.robIdx.needFlush(io.redirect)
++  val refillOffBits = log2Up(l1BusDataWidth / 8)
++  def isSameRefillAddr(addr1: UInt, addr2: UInt): Bool =
++    addr1(PAddrBits-1, refillOffBits) === addr2(PAddrBits-1, refillOffBits)
++  val matchAtS2 =
++    replayFromMshr && io.refill.valid &&
++      isSameRefillAddr(io.refill.bits.addr, load_s2.io.in.bits.paddr)
++  val replayFeedbackPending = RegNext(replayFromMshr && !flushReplayedLoad)
++  val replayFeedbackAddr = RegNext(load_s2.io.in.bits.paddr)
++  val matchAtFeedback =
++    replayFeedbackPending && io.refill.valid &&
++      isSameRefillAddr(io.refill.bits.addr, replayFeedbackAddr)
++
++  val feedbackSlowBits = RegNext(load_s2.io.rsFeedback.bits)
++  feedbackSlowBits.hit :=
++    feedbackSlowBits.hit || RegNext(matchAtS2) || matchAtFeedback
++  io.feedbackSlow.bits := feedbackSlowBits
++  io.feedbackSlow.valid := RegNext(load_s2.io.rsFeedback.valid && !flushReplayedLoad)
+ 
+   // feedback bank conflict to rs
+   io.feedbackFast.bits := load_s1.io.rsFeedback.bits

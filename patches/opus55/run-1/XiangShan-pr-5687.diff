@@ -1,0 +1,344 @@
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index 0f1ea78fd..3776667ce 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -662,8 +662,11 @@ class NewIFU(implicit p: Parameters) extends XSModule
+   /* FIXME: we do not distinguish pbmt is NC or IO now
+    *        but we actually can do speculative execution if pbmt is NC, maybe fix this later for performance
+    */
++  /* NOTE: check exception on the first cacheline only, as mmio fetch only fetches the first instruction,
++   *       if it crosses into the next cacheline (page), the exception there is handled in m_waitResp
++   */
+   val f3_req_is_mmio =
+-    f3_valid && (f3_pmp_mmio || Pbmt.isUncache(f3_itlb_pbmt)) && !ExceptionType.hasException(f3_exception)
++    f3_valid && (f3_pmp_mmio || Pbmt.isUncache(f3_itlb_pbmt)) && !ExceptionType.hasException(f3_exception(0))
+   val mmio_commit = VecInit(io.rob_commits.map { commit =>
+     commit.valid && commit.bits.ftqIdx === f3_ftq_req.ftqIdx && commit.bits.ftqOffset === 0.U
+   }).asUInt.orR
+@@ -751,12 +754,21 @@ class NewIFU(implicit p: Parameters) extends XSModule
+         val isRVC      = fromUncache.bits.data(1, 0) =/= 3.U
+         val exception  = ExceptionType.fromTilelink(fromUncache.bits.corrupt)
+         val needResend = !isRVC && f3_paddrs(0)(2, 1) === 3.U && !ExceptionType.hasException(exception)
+-        mmio_state      := Mux(needResend, m_sendTLB, m_waitCommit)
+-        mmio_exception  := exception
++        // if the latter half is in the next cacheline (maybe also next page), and ICache has already reported
++        // exception on it, there's no need to resend, just raise that exception
++        val skipResend =
++          needResend && isLastInLine(f3_ftq_req.startAddr) && ExceptionType.hasException(f3_exception(1))
++        mmio_state      := Mux(needResend && !skipResend, m_sendTLB, m_waitCommit)
++        mmio_exception  := Mux(skipResend, f3_exception(1), exception)
+         mmio_is_RVC     := isRVC
+         mmio_has_resend := needResend
+         f3_mmio_data(0) := fromUncache.bits.data(15, 0)
+         f3_mmio_data(1) := fromUncache.bits.data(31, 16)
++        // save gpaddr like m_tlbResp does, f3_gpaddr is valid iff gpf is detected (here, on the next cacheline)
++        when(skipResend) {
++          mmio_resend_gpaddr            := f3_gpaddr
++          mmio_resend_isForVSnonLeafPTE := f3_isForVSnonLeafPTE
++        }
+       }
+     }
+ 
+@@ -1055,7 +1067,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     io.toIbuffer.bits.pd(0).isRet  := isRet
+ 
+     io.toIbuffer.bits.exceptionType(0) := mmio_exception
+-    // exception can happens in next page only when resend
++    // exception can happens in next page only when resend (including the case resend is skipped)
+     io.toIbuffer.bits.crossPageIPFFix(0) := mmio_has_resend && ExceptionType.hasException(mmio_exception)
+     io.toIbuffer.bits.illegalInstr(0)    := mmioRVCExpander.io.ill
+ 
+diff --git a/src/test/scala/xiangshan/frontend/IFUUncacheCrossPageTest.scala b/src/test/scala/xiangshan/frontend/IFUUncacheCrossPageTest.scala
+new file mode 100644
+index 000000000..d7da8e655
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/IFUUncacheCrossPageTest.scala
+@@ -0,0 +1,288 @@
++package xiangshan.frontend
++
++import chisel3._
++import chisel3.reflect.DataMirror
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import org.scalatest.matchers.must.Matchers
++import top.DefaultConfig
++import utility.Constantin
++import utility.LogUtilsOptions
++import utility.LogUtilsOptionsKey
++import utility.PerfCounterOptions
++import utility.PerfCounterOptionsKey
++import utility.XSPerfLevel
++import xiangshan.DebugOptionsKey
++import xiangshan.XSCoreParameters
++import xiangshan.XSCoreParamsKey
++
++/* Uncache (mmio) fetch of an instruction starting at the last halfword of a cacheline,
++ * where the next cacheline (in the next page) may have exception reported by ICache.
++ */
++class IFUUncacheCrossPageTest extends AnyFlatSpec with ChiselScalatestTester with Matchers {
++  // no DPI-C in standalone simulation
++  Constantin.init(false)
++
++  private val config = (new DefaultConfig).alterPartial {
++    case XSCoreParamsKey => XSCoreParameters()
++  }.alter((site, here, up) => {
++    case LogUtilsOptionsKey => LogUtilsOptions(
++        here(DebugOptionsKey).EnableDebug,
++        here(DebugOptionsKey).EnablePerfDebug,
++        here(DebugOptionsKey).FPGAPlatform,
++        here(DebugOptionsKey).EnableXMR
++      )
++    case PerfCounterOptionsKey => PerfCounterOptions(
++        enablePerfPrint = false,
++        enablePerfDB = false,
++        perfLevel = XSPerfLevel.VERBOSE,
++        perfDBHartID = 0
++      )
++  })
++
++  private val excpNone = 0
++  private val excpPf   = 1
++  private val excpGpf  = 2
++  private val excpAf   = 3
++
++  // last halfword of a cacheline, which is also the last halfword of a page
++  private val crossPageVAddr = BigInt("10000ffe", 16)
++  private val crossPagePAddr = BigInt("80000ffe", 16)
++
++  private val rviLowHalf = BigInt("0013", 16) // lower half of `addi x0, x0, 0`
++  private val rvc        = BigInt("0001", 16) // c.nop
++
++  private case class Result(
++      uncacheAddrs: Seq[BigInt],
++      tlbReqVAddrs: Seq[BigInt],
++      ibufEnqEnable: BigInt,
++      ibufExceptionType: Int,
++      ibufCrossPage: Boolean,
++      ibufIsRVC: Boolean,
++      gpaddrWrite: Option[BigInt]
++  )
++
++  private def pokeAllInputsZero(dut: NewIFU): Unit =
++    DataMirror.collectLeafMembers(dut.io).filter(DataMirror.directionOf(_) == ActualDirection.Input).foreach {
++      case b: Bool => b.poke(false.B)
++      case u: UInt => u.poke(0.U)
++      case s: SInt => s.poke(0.S)
++      case _       =>
++    }
++
++  /* Send one fetch block to IFU and run the uncache fsm until the instruction is sent to IBuffer.
++   * @param uncacheResp responses for uncache requests, in order (data, corrupt)
++   * @param tlbExcp exception responded by itlb if IFU re-checks the latter half
++   */
++  private def runFetch(
++      dut: NewIFU,
++      startAddr: BigInt,
++      paddr: BigInt,
++      icacheExcp: Seq[Int],
++      uncacheResp: Seq[(BigInt, Boolean)],
++      tlbExcp: Int = excpNone,
++      gpaddr: BigInt = 0
++  ): Result = {
++    dut.reset.poke(true.B)
++    pokeAllInputsZero(dut)
++    dut.clock.step(2)
++    dut.reset.poke(false.B)
++
++    val fromFtq     = dut.io.ftqInter.fromFtq
++    val icache      = dut.io.icacheInter
++    val toUncache   = dut.io.uncacheInter.toUncache
++    val fromUncache = dut.io.uncacheInter.fromUncache
++    val itlb        = dut.io.iTLBInter
++    val nextline    = startAddr + 64
++
++    icache.icacheReady.poke(true.B)
++    dut.io.toIbuffer.ready.poke(true.B)
++    toUncache.ready.poke(true.B)
++    itlb.req.ready.poke(true.B)
++    itlb.resp.bits.paddr(0).poke((paddr + 2).U)
++    dut.io.pmp.resp.mmio.poke(true.B)
++
++    // ftq request
++    fromFtq.req.valid.poke(true.B)
++    fromFtq.req.bits.startAddr.poke(startAddr.U)
++    fromFtq.req.bits.nextlineStart.poke(nextline.U)
++    fromFtq.req.bits.nextStartAddr.poke((startAddr + 32).U)
++    fromFtq.req.bits.ftqIdx.flag.poke(false.B)
++    fromFtq.req.bits.ftqIdx.value.poke(1.U)
++    fromFtq.req.bits.ftqOffset.valid.poke(false.B)
++    fromFtq.req.ready.expect(true.B)
++    dut.clock.step()
++    fromFtq.req.valid.poke(false.B)
++
++    // icache response, mmio region (pmp_mmio), pbmt = pma
++    // keep it valid, as there is only one request in flight, IFU takes it when the request reaches f2
++    val doubleLine = ((startAddr >> 5) & 1) == 1
++    icache.resp.valid.poke(true.B)
++    icache.resp.bits.doubleline.poke(doubleLine.B)
++    icache.resp.bits.vaddr(0).poke(startAddr.U)
++    icache.resp.bits.vaddr(1).poke(nextline.U)
++    icache.resp.bits.paddr(0).poke(paddr.U)
++    icache.resp.bits.paddr(1).poke((paddr + 64).U)
++    icache.resp.bits.exception(0).poke(icacheExcp(0).U)
++    icache.resp.bits.exception(1).poke(icacheExcp(1).U)
++    icache.resp.bits.pmp_mmio(0).poke(true.B)
++    icache.resp.bits.pmp_mmio(1).poke(doubleLine.B)
++    icache.resp.bits.gpaddr.poke(gpaddr.U)
++
++    var uncacheAddrs = Seq.empty[BigInt]
++    var tlbReqVAddrs = Seq.empty[BigInt]
++    var pendingResp  = uncacheResp
++    var respValid    = false
++    var tlbRespValid = false
++    var gpaddrWrite  = Option.empty[BigInt]
++    var result       = Option.empty[Result]
++
++    var cycle = 0
++    while (result.isEmpty && cycle < 100) {
++      fromUncache.valid.poke(respValid.B)
++      if (respValid) {
++        fromUncache.bits.data.poke(pendingResp.head._1.U)
++        fromUncache.bits.corrupt.poke(pendingResp.head._2.B)
++      }
++      itlb.resp.valid.poke(tlbRespValid.B)
++      itlb.resp.bits.excp(0).pf.instr.poke((tlbExcp == excpPf).B)
++      itlb.resp.bits.excp(0).gpf.instr.poke((tlbExcp == excpGpf).B)
++      itlb.resp.bits.excp(0).af.instr.poke((tlbExcp == excpAf).B)
++
++      if (toUncache.valid.peekBoolean()) {
++        uncacheAddrs :+= toUncache.bits.addr.peekInt()
++      }
++      if (itlb.req.valid.peekBoolean()) {
++        tlbReqVAddrs :+= itlb.req.bits.vaddr.peekInt()
++      }
++      if (dut.io.toBackend.gpaddrMem_wen.peekBoolean()) {
++        gpaddrWrite = Some(dut.io.toBackend.gpaddrMem_wdata.gpaddr.peekInt())
++      }
++      if (dut.io.toIbuffer.valid.peekBoolean()) {
++        dut.io.toIbuffer.bits.pc(0).expect(startAddr.U)
++        result = Some(Result(
++          uncacheAddrs,
++          tlbReqVAddrs,
++          dut.io.toIbuffer.bits.enqEnable.peekInt(),
++          dut.io.toIbuffer.bits.exceptionType(0).peekInt().toInt,
++          dut.io.toIbuffer.bits.crossPageIPFFix(0).peekBoolean(),
++          dut.io.toIbuffer.bits.pd(0).isRVC.peekBoolean(),
++          gpaddrWrite
++        ))
++      }
++
++      val respFire = respValid
++      val reqFire  = toUncache.valid.peekBoolean()
++      val tlbFire  = tlbRespValid
++      val tlbReq   = itlb.req.valid.peekBoolean()
++      dut.clock.step()
++      cycle += 1
++
++      // respond to uncache request in the next cycle
++      if (respFire) {
++        pendingResp = pendingResp.tail
++      }
++      respValid = reqFire && pendingResp.nonEmpty
++      tlbRespValid = tlbReq && !tlbFire
++    }
++    // check nothing more is sent out after the instruction is enqueued
++    for (_ <- 0 until 5) {
++      toUncache.valid.expect(false.B)
++      itlb.req.valid.expect(false.B)
++      dut.clock.step()
++    }
++    result.getOrElse(fail("instruction is not sent to IBuffer"))
++  }
++
++  behavior of "IFU uncache fetch"
++
++  it should "fetch the first half, and report exception of the next page without resend" in {
++    test(new NewIFU()(config)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
++      // RVI crosses into the next page, which has access fault
++      val af = runFetch(dut, crossPageVAddr, crossPagePAddr, Seq(excpNone, excpAf), Seq((rviLowHalf, false)))
++      af.uncacheAddrs mustBe Seq(crossPagePAddr)
++      af.ibufEnqEnable mustBe 1
++      af.tlbReqVAddrs mustBe empty
++      af.ibufExceptionType mustBe excpAf
++      af.ibufCrossPage mustBe true
++      af.ibufIsRVC mustBe false
++
++      // also page fault
++      val pf = runFetch(dut, crossPageVAddr, crossPagePAddr, Seq(excpNone, excpPf), Seq((rviLowHalf, false)))
++      pf.uncacheAddrs mustBe Seq(crossPagePAddr)
++      pf.ibufEnqEnable mustBe 1
++      pf.tlbReqVAddrs mustBe empty
++      pf.ibufExceptionType mustBe excpPf
++      pf.ibufCrossPage mustBe true
++
++      // guest page fault, gpaddr from ICache should be written to gpaMem
++      val gpaddr = BigInt("12340ffe", 16)
++      val gpf = runFetch(
++        dut,
++        crossPageVAddr,
++        crossPagePAddr,
++        Seq(excpNone, excpGpf),
++        Seq((rviLowHalf, false)),
++        gpaddr = gpaddr
++      )
++      gpf.uncacheAddrs mustBe Seq(crossPagePAddr)
++      gpf.ibufEnqEnable mustBe 1
++      gpf.tlbReqVAddrs mustBe empty
++      gpf.ibufExceptionType mustBe excpGpf
++      gpf.ibufCrossPage mustBe true
++      gpf.gpaddrWrite mustBe Some(gpaddr)
++
++      // RVC does not cross page, so no exception
++      val c = runFetch(dut, crossPageVAddr, crossPagePAddr, Seq(excpNone, excpAf), Seq((rvc, false)))
++      c.uncacheAddrs mustBe Seq(crossPagePAddr)
++      c.ibufEnqEnable mustBe 1
++      c.tlbReqVAddrs mustBe empty
++      c.ibufExceptionType mustBe excpNone
++      c.ibufCrossPage mustBe false
++      c.ibufIsRVC mustBe true
++
++      // exception of the first half has higher priority
++      val corrupt = runFetch(dut, crossPageVAddr, crossPagePAddr, Seq(excpNone, excpPf), Seq((rviLowHalf, true)))
++      corrupt.uncacheAddrs mustBe Seq(crossPagePAddr)
++      corrupt.ibufEnqEnable mustBe 1
++      corrupt.tlbReqVAddrs mustBe empty
++      corrupt.ibufExceptionType mustBe excpAf
++      corrupt.ibufCrossPage mustBe false
++    }
++  }
++
++  it should "still resend the latter half if the next cacheline has no exception" in {
++    test(new NewIFU()(config)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
++      // resend, and itlb re-check reports page fault
++      val pf = runFetch(
++        dut,
++        crossPageVAddr,
++        crossPagePAddr,
++        Seq(excpNone, excpNone),
++        Seq((rviLowHalf, false)),
++        tlbExcp = excpPf
++      )
++      pf.uncacheAddrs mustBe Seq(crossPagePAddr)
++      pf.ibufEnqEnable mustBe 1
++      pf.tlbReqVAddrs mustBe Seq(crossPageVAddr + 2)
++      pf.ibufExceptionType mustBe excpPf
++      pf.ibufCrossPage mustBe true
++
++      // the latter half is in the same cacheline, exception on the next cacheline should be ignored
++      val inLineVAddr = crossPageVAddr - 0x18 // 0x...fe6, (2, 1) === 3, but not the last halfword of cacheline
++      val inLinePAddr = crossPagePAddr - 0x18
++      val inLine = runFetch(
++        dut,
++        inLineVAddr,
++        inLinePAddr,
++        Seq(excpNone, excpAf),
++        Seq((rviLowHalf, false), (BigInt(0), false))
++      )
++      inLine.uncacheAddrs mustBe Seq(inLinePAddr, inLinePAddr + 2)
++      inLine.ibufEnqEnable mustBe 1
++      inLine.tlbReqVAddrs mustBe Seq(inLineVAddr + 2)
++      inLine.ibufExceptionType mustBe excpNone
++      inLine.ibufCrossPage mustBe false
++    }
++  }
++}

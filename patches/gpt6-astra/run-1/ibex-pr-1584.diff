@@ -1,0 +1,627 @@
+diff --git a/doc/03_reference/load_store_unit.rst b/doc/03_reference/load_store_unit.rst
+index 0898fc11..0442c6cf 100644
+--- a/doc/03_reference/load_store_unit.rst
++++ b/doc/03_reference/load_store_unit.rst
+@@ -60,6 +60,9 @@ Bus Integrity Checking
+ The core can optionally generate and verify check bits sent alongside the data for memory accesses.
+ Checkbits are generated and checked using an inverted 39/32 Hsaio code (see :file:`vendor/lowrisc_ip/ip/prim/rtl/prim_secded_inv_39_32_enc.sv`).
+ When this feature is used, any mismatch in checkbits will generate a major alert.
++A load-data integrity failure also raises an internal non-maskable interrupt, entering the NMI vector at ``mtvec`` + 0x7C with interrupt cause 31.
++The interrupt remains pending until it can be taken, independently of ``mstatus``.MIE and ``mie``.
++Bus and PMP errors continue to raise synchronous access-fault exceptions.
+ 
+ This feature is only used if the core is configured with the SecureIbex parameter set.
+ For all other configurations, the integrity signals can be ignored.
+diff --git a/dv/verilator/mem_ecc/Makefile b/dv/verilator/mem_ecc/Makefile
+new file mode 100644
+index 00000000..47a1ca5d
+--- /dev/null
++++ b/dv/verilator/mem_ecc/Makefile
+@@ -0,0 +1,32 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++ROOT := $(abspath ../../..)
++PRIM := $(ROOT)/vendor/lowrisc_ip/ip/prim/rtl
++PRIM_GENERIC := $(ROOT)/vendor/lowrisc_ip/ip/prim_generic/rtl
++DV_UTILS := $(ROOT)/vendor/lowrisc_ip/dv/sv/dv_utils
++BUILD := $(ROOT)/build/mem_ecc
++VERILATOR ?= verilator
++
++.PHONY: test
++test:
++
++# Exercise both pipeline depths with memory integrity checking enabled and disabled.
++define configuration
++.PHONY: test-$(1)-$(2)
++test: test-$(1)-$(2)
++test-$(1)-$(2):
++	mkdir -p $(BUILD)/ecc$(1)-wb$(2)
++	$(VERILATOR) --cc --exe --top-module tb_mem_ecc -DSYNTHESIS \
++	  -I$(ROOT)/rtl -I$(PRIM) -I$(DV_UTILS) \
++	  -y $(ROOT)/rtl -y $(PRIM) -y $(PRIM_GENERIC) \
++	  -GMemECC="1'b$(1)" -GWritebackStage="1'b$(2)" \
++	  --Mdir $(BUILD)/ecc$(1)-wb$(2) -CFLAGS '-std=c++14' \
++	  $(PRIM)/prim_cipher_pkg.sv $(ROOT)/rtl/ibex_pkg.sv \
++	  $(CURDIR)/tb_mem_ecc.sv $(CURDIR)/mem_ecc_test.cc
++	$$(MAKE) -C $(BUILD)/ecc$(1)-wb$(2) -f Vtb_mem_ecc.mk
++	$(BUILD)/ecc$(1)-wb$(2)/Vtb_mem_ecc $(1)
++endef
++
++$(foreach ecc,0 1,$(foreach wb,0 1,$(eval $(call configuration,$(ecc),$(wb)))))
+diff --git a/dv/verilator/mem_ecc/README.md b/dv/verilator/mem_ecc/README.md
+new file mode 100644
+index 00000000..59d0dd06
+--- /dev/null
++++ b/dv/verilator/mem_ecc/README.md
+@@ -0,0 +1,12 @@
++# Memory integrity interrupt regression
++
++Run `make -C dv/verilator/mem_ecc test` from the repository root. This standalone
++test uses the local Verilator and C++ toolchain; FuseSoC is not required.
++
++The test runs Ibex with a register file and instruction/data bus models, using
++the RTL SECDED encoder to supply valid memory responses before injecting errors.
++It checks the actual instruction fetch address and NMI cause with `mstatus.MIE`
++and `mie` left at their reset values. Cases cover single and double bit errors,
++both responses of split loads, delayed grants, debug entry, WFI, NMI acknowledgement
++and return, external NMI, and ordinary load/store bus faults. Every case runs
++with and without the writeback stage and with MemECC enabled and disabled.
+diff --git a/dv/verilator/mem_ecc/mem_ecc_test.cc b/dv/verilator/mem_ecc/mem_ecc_test.cc
+new file mode 100644
+index 00000000..bb2932d4
+--- /dev/null
++++ b/dv/verilator/mem_ecc/mem_ecc_test.cc
+@@ -0,0 +1,181 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <deque>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++
++#include "Vtb_mem_ecc.h"
++#include "verilated.h"
++
++struct Test {
++  const char *name;
++  uint64_t corruption = 0;
++  bool split = false;
++  unsigned bad_beat = 0;
++  bool bus_error = false;
++  bool store = false;
++  bool delay_second_grant = false;
++  bool debug = false;
++  bool external_nmi = false;
++  bool wfi = false;
++};
++
++struct Response {
++  unsigned due;
++  uint32_t address;
++  unsigned beat;
++};
++
++void Check(bool condition, const Test &test, const char *message) {
++  if (!condition) throw std::runtime_error(std::string(test.name) + ": " + message);
++}
++
++uint32_t Instruction(uint32_t address, const Test &test) {
++  switch (address) {
++    case 0x1080: return 0x40000093;  // addi x1, x0, 0x400
++    case 0x1084:
++      if (test.store) return 0x0020a023;  // sw x2, 0(x1)
++      return test.split ? 0x0010a103 : 0x0000a103;  // lw x2, 1/0(x1)
++    case 0x1088: return test.wfi ? 0x10500073 : 0x00000013;  // wfi / nop
++    case 0x107c: return 0x30200073;  // mret from NMI
++    case 0x1a110810: return 0x7b200073;  // dret
++    default:
++      if (address >= 0x1a110800 && address < 0x1a110810) return 0x00000013;
++      return 0x0000006f;  // jal x0, 0
++  }
++}
++
++void Run(const Test &test, bool ecc) {
++  Vtb_mem_ecc dut;
++  std::deque<Response> instructions, data;
++  dut.rst_ni = 0;
++  dut.instr_gnt_i = 0;
++  dut.instr_rvalid_i = 0;
++  dut.instr_rdata_i = 0;
++  dut.data_gnt_i = 0;
++  dut.data_rvalid_i = 0;
++  dut.data_rdata_i = 0;
++  dut.data_corrupt_i = 0;
++  dut.data_err_i = 0;
++  dut.debug_req_i = 0;
++  dut.irq_nm_i = 0;
++  for (int i = 0; i < 4; ++i) {
++    dut.clk_i = 0;
++    dut.eval();
++    dut.clk_i = 1;
++    dut.eval();
++  }
++  dut.rst_ni = 1;
++
++  unsigned requests = 0, responses = 0, integrity_errors = 0;
++  unsigned bus_errors = 0, writes = 0, nmi_entries = 0;
++  bool nmi_vector = false, exception_vector = false, debug_seen = false;
++  bool nmi_previous = false;
++  for (unsigned cycle = 0; cycle < 160; ++cycle) {
++    dut.clk_i = 0;
++    dut.instr_rvalid_i = !instructions.empty() && instructions.front().due <= cycle;
++    if (dut.instr_rvalid_i) {
++      dut.instr_rdata_i = Instruction(instructions.front().address, test);
++      instructions.pop_front();
++    }
++    dut.data_rvalid_i = !data.empty() && data.front().due <= cycle;
++    // Invalid bus data must not trigger an integrity interrupt.
++    dut.data_corrupt_i = 1;
++    dut.data_err_i = 0;
++    if (dut.data_rvalid_i) {
++      bool bad = data.front().beat == test.bad_beat;
++      dut.data_rdata_i = 0x12345678;
++      dut.data_corrupt_i = bad ? test.corruption : 0;
++      dut.data_err_i = bad && test.bus_error;
++      data.pop_front();
++      ++responses;
++    }
++    dut.debug_req_i = test.debug && requests != 0 && !debug_seen;
++    dut.irq_nm_i = test.external_nmi && requests != 0 && nmi_entries == 0;
++    dut.instr_gnt_i = 0;
++    dut.data_gnt_i = 0;
++    dut.eval();
++    dut.instr_gnt_i = dut.instr_req_o;
++    dut.data_gnt_i = dut.data_req_o &&
++        !(test.delay_second_grant && requests == 1 && responses == 0);
++    dut.eval();
++
++    integrity_errors += dut.load_intg_err_o;
++    bus_errors += dut.load_err_o || dut.store_err_o;
++    writes += dut.load_write_o;
++    Check(dut.alert_major_bus_o == dut.load_intg_err_o, test, "integrity alert lost");
++    Check(!dut.nmi_mode_o || !dut.debug_mode_o, test, "NMI entered in debug mode");
++    if (dut.load_err_o || dut.store_err_o) {
++      Check(test.bus_error, test, "integrity failure raised an access fault");
++      Check(bool(dut.store_err_o) == test.store, test, "incorrect access-fault type");
++    }
++    if (dut.instr_req_o && dut.instr_gnt_i) {
++      nmi_vector |= dut.instr_addr_o == 0x107c;
++      exception_vector |= dut.instr_addr_o == 0x1000;
++      instructions.push_back({cycle + 1, dut.instr_addr_o, 0});
++    }
++    if (dut.data_req_o && dut.data_gnt_i) {
++      Check(dut.data_addr_o == 0x400 + 4 * requests, test, "unexpected data request");
++      data.push_back({cycle + 5, dut.data_addr_o, requests++});
++    }
++    dut.clk_i = 1;
++    dut.eval();
++    debug_seen |= dut.debug_mode_o;
++    if (dut.nmi_mode_o && !nmi_previous) {
++      ++nmi_entries;
++      Check(dut.mcause_o == 0x3f, test, "NMI cause was not interrupt 31");
++      Check(responses == (test.split ? 2u : 1u), test, "NMI preceded load completion");
++    }
++    nmi_previous = dut.nmi_mode_o;
++  }
++  bool integrity_failure = ecc && test.corruption != 0;
++  bool expect_nmi = integrity_failure || test.external_nmi;
++  Check(requests == (test.split ? 2u : 1u) && responses == requests,
++        test, "load/store did not complete");
++  Check(integrity_errors == unsigned(integrity_failure), test, "incorrect integrity indication");
++  Check(bus_errors == unsigned(test.bus_error), test, "incorrect access-fault indication");
++  Check(nmi_vector == expect_nmi && nmi_entries == unsigned(expect_nmi),
++        test, "NMI vector missing or NMI retriggered after mret");
++  Check(exception_vector == test.bus_error, test, "incorrect synchronous exception vector");
++  Check(writes == unsigned(!test.store && !test.bus_error && !integrity_failure),
++        test, "incorrect load writeback");
++  Check(!test.debug || debug_seen, test, "debug mode was not exercised");
++  dut.final();
++  std::cout << "PASS " << test.name << '\n';
++}
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  bool ecc = argc > 1 && std::string(argv[1]) == "1";
++  const Test tests[] = {
++      {"valid load"},
++      {"valid store", 0, false, 0, false, true},
++      {"single data-bit error", 1},
++      {"single check-bit error", 1ULL << 32},
++      {"double-bit error", 3},
++      {"split load, first response corrupt", 1, true},
++      {"split load, second response corrupt", 1, true, 1},
++      {"split load, delayed second grant", 1, true, 0, false, false, true},
++      {"load bus error", 0, false, 0, true},
++      {"split load, first bus error", 0, true, 0, true},
++      {"split load, second bus error", 0, true, 1, true},
++      {"store bus error", 0, false, 0, true, true},
++      {"simultaneous integrity and bus errors", 1, false, 0, true},
++      {"integrity error deferred during debug", 1, false, 0, false, false, false, true},
++      {"external NMI", 0, false, 0, false, false, false, false, true},
++      {"simultaneous integrity error and external NMI", 1, false, 0, false, false,
++       false, false, true},
++      {"integrity error pending across wfi", 1, false, 0, false, false, false,
++       false, false, true},
++  };
++  try {
++    for (const auto &test : tests) Run(test, ecc);
++  } catch (const std::exception &error) {
++    std::cerr << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/dv/verilator/mem_ecc/tb_mem_ecc.sv b/dv/verilator/mem_ecc/tb_mem_ecc.sv
+new file mode 100644
+index 00000000..47736a12
+--- /dev/null
++++ b/dv/verilator/mem_ecc/tb_mem_ecc.sv
+@@ -0,0 +1,140 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module tb_mem_ecc import ibex_pkg::*; #(
++  parameter bit MemECC = 1'b1,
++  parameter bit WritebackStage = 1'b0
++) (
++  input logic clk_i,
++  input logic rst_ni,
++  output logic instr_req_o,
++  output logic [31:0] instr_addr_o,
++  input logic instr_gnt_i,
++  input logic instr_rvalid_i,
++  input logic [31:0] instr_rdata_i,
++  output logic data_req_o,
++  output logic data_we_o,
++  output logic [31:0] data_addr_o,
++  input logic data_gnt_i,
++  input logic data_rvalid_i,
++  input logic [31:0] data_rdata_i,
++  input logic [38:0] data_corrupt_i,
++  input logic data_err_i,
++  input logic debug_req_i,
++  input logic irq_nm_i,
++  output logic debug_mode_o,
++  output logic nmi_mode_o,
++  output logic load_err_o,
++  output logic store_err_o,
++  output logic load_intg_err_o,
++  output logic load_write_o,
++  output logic alert_major_bus_o,
++  output logic [5:0] mcause_o
++);
++  localparam int unsigned MemDataWidth = MemECC ? 39 : 32;
++  logic [38:0] instr_codeword, data_codeword;
++  logic [4:0] raddr_a, raddr_b, waddr;
++  logic [31:0] rdata_a, rdata_b, wdata;
++  logic rf_we;
++
++  prim_secded_inv_39_32_enc instr_encoder (
++    .data_i(instr_rdata_i),
++    .data_o(instr_codeword)
++  );
++  prim_secded_inv_39_32_enc data_encoder (
++    .data_i(data_rdata_i),
++    .data_o(data_codeword)
++  );
++
++  ibex_register_file_ff register_file (
++    .clk_i,
++    .rst_ni,
++    .test_en_i(1'b0),
++    .dummy_instr_id_i(1'b0),
++    .raddr_a_i(raddr_a),
++    .rdata_a_o(rdata_a),
++    .raddr_b_i(raddr_b),
++    .rdata_b_o(rdata_b),
++    .waddr_a_i(waddr),
++    .wdata_a_i(wdata),
++    .we_a_i(rf_we)
++  );
++
++  ibex_core #(
++    .MemECC(MemECC),
++    .WritebackStage(WritebackStage)
++  ) dut (
++    .clk_i,
++    .rst_ni,
++    .hart_id_i(32'b0),
++    .boot_addr_i(32'h1000),
++    .instr_req_o,
++    .instr_gnt_i,
++    .instr_rvalid_i,
++    .instr_addr_o,
++    .instr_rdata_i(MemDataWidth'(instr_codeword)),
++    .instr_err_i(1'b0),
++    .data_req_o,
++    .data_gnt_i,
++    .data_rvalid_i,
++    .data_we_o,
++    .data_be_o(),
++    .data_addr_o,
++    .data_wdata_o(),
++    .data_rdata_i(MemDataWidth'(data_codeword ^ data_corrupt_i)),
++    .data_err_i,
++    .dummy_instr_id_o(),
++    .rf_raddr_a_o(raddr_a),
++    .rf_raddr_b_o(raddr_b),
++    .rf_waddr_wb_o(waddr),
++    .rf_we_wb_o(rf_we),
++    .rf_wdata_wb_ecc_o(wdata),
++    .rf_rdata_a_ecc_i(rdata_a),
++    .rf_rdata_b_ecc_i(rdata_b),
++    .ic_tag_req_o(),
++    .ic_tag_write_o(),
++    .ic_tag_addr_o(),
++    .ic_tag_wdata_o(),
++    .ic_tag_rdata_i('{default: '0}),
++    .ic_data_req_o(),
++    .ic_data_write_o(),
++    .ic_data_addr_o(),
++    .ic_data_wdata_o(),
++    .ic_data_rdata_i('{default: '0}),
++    .ic_scr_key_valid_i(1'b0),
++    .irq_software_i(1'b0),
++    .irq_timer_i(1'b0),
++    .irq_external_i(1'b0),
++    .irq_fast_i(15'b0),
++    .irq_nm_i,
++    .irq_pending_o(),
++    .debug_req_i,
++    .crash_dump_o(),
++    .double_fault_seen_o(),
++    .fetch_enable_i(FetchEnableOn),
++    .alert_minor_o(),
++    .alert_major_internal_o(),
++    .alert_major_bus_o,
++    .icache_inval_o(),
++    .core_busy_o()
++  );
++
++  assign debug_mode_o = dut.debug_mode;
++  assign nmi_mode_o = dut.nmi_mode;
++  assign load_err_o = dut.lsu_load_err;
++  assign store_err_o = dut.lsu_store_err;
++  assign load_intg_err_o = dut.lsu_load_intg_err;
++  assign load_write_o = dut.rf_we_lsu;
++  assign mcause_o = dut.cs_registers_i.mcause_q;
++endmodule
++
++// Select the generic buffer implementation for this standalone Verilator build.
++module prim_buf #(
++  parameter int Width = 1
++) (
++  input logic [Width-1:0] in_i,
++  output logic [Width-1:0] out_o
++);
++  prim_generic_buf #(.Width(Width)) impl (.in_i, .out_o);
++endmodule
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index ebf78bf2..86fc645b 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -58,6 +58,7 @@ module ibex_controller #(
+   input  logic [31:0]           lsu_addr_last_i,         // for mtval
+   input  logic                  load_err_i,
+   input  logic                  store_err_i,
++  input  logic                  load_intg_err_i,
+   output logic                  wb_exception_o,          // Instruction in WB taking an exception
+   output logic                  id_exception_o,          // Instruction in ID taking an exception
+ 
+@@ -111,6 +112,8 @@ module ibex_controller #(
+   ctrl_fsm_e ctrl_fsm_cs, ctrl_fsm_ns;
+ 
+   logic nmi_mode_q, nmi_mode_d;
++  logic irq_nm_int_q, irq_nm_int_d;
++  logic irq_nm;
+   logic debug_mode_q, debug_mode_d;
+   logic load_err_q, load_err_d;
+   logic store_err_q, store_err_d;
+@@ -327,8 +330,9 @@ module ibex_controller #(
+   // - while in debug mode [Debug Spec v0.13.2, p.39],
+   // - while in NMI mode (nested NMIs are not supported, NMI has highest priority and
+   //   cannot be interrupted by regular interrupts).
++  assign irq_nm = irq_nm_i | irq_nm_int_q;
+   assign handle_irq = ~debug_mode_q & ~nmi_mode_q &
+-      (irq_nm_i | (irq_pending_i & csr_mstatus_mie_i));
++      (irq_nm | (irq_pending_i & csr_mstatus_mie_i));
+ 
+   // generate ID of fast interrupts, highest priority to lowest ID
+   always_comb begin : gen_mfip_id
+@@ -382,6 +386,9 @@ module ibex_controller #(
+     debug_cause_o          = DBG_CAUSE_EBREAK;
+     debug_mode_d           = debug_mode_q;
+     nmi_mode_d             = nmi_mode_q;
++    // Integrity failures are pulses. Keep them pending until the NMI is taken, including while
++    // waiting for outstanding instructions or while interrupts are blocked by debug/NMI mode.
++    irq_nm_int_d           = irq_nm_int_q | load_intg_err_i;
+ 
+     perf_tbranch_o         = 1'b0;
+     perf_jump_o            = 1'b0;
+@@ -422,7 +429,7 @@ module ibex_controller #(
+ 
+         // normal execution flow
+         // in debug mode or single step mode we leave immediately (wfi=nop)
+-        if (irq_nm_i || irq_pending_i || debug_req_i || debug_mode_q || debug_single_step_i) begin
++        if (irq_nm || irq_pending_i || debug_req_i || debug_mode_q || debug_single_step_i) begin
+           ctrl_fsm_ns = FIRST_FETCH;
+         end else begin
+           // Make sure clock remains disabled.
+@@ -542,9 +549,11 @@ module ibex_controller #(
+           csr_save_cause_o = 1'b1;
+ 
+           // interrupt priorities according to Privileged Spec v1.11 p.31
+-          if (irq_nm_i && !nmi_mode_q) begin
++          if (irq_nm && !nmi_mode_q) begin
+             exc_cause_o = EXC_CAUSE_IRQ_NM;
+             nmi_mode_d  = 1'b1; // enter NMI mode
++            // Acknowledge the pending internal NMI, preserving any newly arriving error.
++            irq_nm_int_d = load_intg_err_i;
+           end else if (irqs_i.irq_fast != 15'b0) begin
+             // generate exception cause ID from fast interrupt ID:
+             // - first bit distinguishes interrupts from exceptions,
+@@ -781,6 +790,7 @@ module ibex_controller #(
+     if (!rst_ni) begin
+       ctrl_fsm_cs             <= RESET;
+       nmi_mode_q              <= 1'b0;
++      irq_nm_int_q            <= 1'b0;
+       do_single_step_q        <= 1'b0;
+       debug_mode_q            <= 1'b0;
+       enter_debug_mode_prio_q <= 1'b0;
+@@ -791,6 +801,7 @@ module ibex_controller #(
+     end else begin
+       ctrl_fsm_cs             <= ctrl_fsm_ns;
+       nmi_mode_q              <= nmi_mode_d;
++      irq_nm_int_q            <= irq_nm_int_d;
+       do_single_step_q        <= do_single_step_d;
+       debug_mode_q            <= debug_mode_d;
+       enter_debug_mode_prio_q <= enter_debug_mode_prio_d;
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 35528b3b..a4ccaa91 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -588,8 +588,9 @@ module ibex_core import ibex_pkg::*; #(
+     .lsu_addr_incr_req_i(lsu_addr_incr_req),
+     .lsu_addr_last_i    (lsu_addr_last),
+ 
+-    .lsu_load_err_i (lsu_load_err),
+-    .lsu_store_err_i(lsu_store_err),
++    .lsu_load_err_i     (lsu_load_err),
++    .lsu_store_err_i    (lsu_store_err),
++    .lsu_load_intg_err_i(lsu_load_intg_err),
+ 
+     // Interrupt Signals
+     .csr_mstatus_mie_i(csr_mstatus_mie),
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index 722789fc..2b9c32af 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -130,6 +130,7 @@ module ibex_id_stage #(
+ 
+   input  logic                      lsu_load_err_i,
+   input  logic                      lsu_store_err_i,
++  input  logic                      lsu_load_intg_err_i,
+ 
+   // Debug Signal
+   output logic                      debug_mode_o,
+@@ -585,6 +586,7 @@ module ibex_id_stage #(
+     .lsu_addr_last_i(lsu_addr_last_i),
+     .load_err_i     (lsu_load_err_i),
+     .store_err_i    (lsu_store_err_i),
++    .load_intg_err_i(lsu_load_intg_err_i),
+     .wb_exception_o (wb_exception),
+     .id_exception_o (id_exception),
+ 
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index 72b563d5..c59d72df 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -98,7 +98,8 @@ module ibex_load_store_unit #(
+                                                           // part of a misaligned access
+   logic         pmp_err_q, pmp_err_d;
+   logic         lsu_err_q, lsu_err_d;
+-  logic         data_err, data_intg_err, data_or_pmp_err;
++  logic         lsu_intg_err_q, lsu_intg_err_d;
++  logic         data_intg_err, data_or_pmp_err;
+ 
+   typedef enum logic [2:0]  {
+     IDLE, WAIT_GNT_MIS, WAIT_RVALID_MIS, WAIT_GNT,
+@@ -353,8 +354,6 @@ module ibex_load_store_unit #(
+     assign data_intg_err = 1'b0;
+   end
+ 
+-  assign data_err = data_intg_err | data_bus_err_i;
+-
+   /////////////
+   // LSU FSM //
+   /////////////
+@@ -373,6 +372,7 @@ module ibex_load_store_unit #(
+     handle_misaligned_d = handle_misaligned_q;
+     pmp_err_d           = pmp_err_q;
+     lsu_err_d           = lsu_err_q;
++    lsu_intg_err_d      = lsu_intg_err_q;
+ 
+     addr_update         = 1'b0;
+     ctrl_update         = 1'b0;
+@@ -386,11 +386,12 @@ module ibex_load_store_unit #(
+       IDLE: begin
+         pmp_err_d = 1'b0;
+         if (lsu_req_i) begin
+-          data_req_o   = 1'b1;
+-          pmp_err_d    = data_pmp_err_i;
+-          lsu_err_d    = 1'b0;
+-          perf_load_o  = ~lsu_we_i;
+-          perf_store_o = lsu_we_i;
++          data_req_o     = 1'b1;
++          pmp_err_d      = data_pmp_err_i;
++          lsu_err_d      = 1'b0;
++          lsu_intg_err_d = 1'b0;
++          perf_load_o    = ~lsu_we_i;
++          perf_store_o   = lsu_we_i;
+ 
+           if (data_gnt_i) begin
+             ctrl_update         = 1'b1;
+@@ -428,13 +429,14 @@ module ibex_load_store_unit #(
+           // Update the PMP error for the second part
+           pmp_err_d = data_pmp_err_i;
+           // Record the error status of the first part
+-          lsu_err_d = data_err | pmp_err_q;
++          lsu_err_d      = data_bus_err_i | pmp_err_q;
++          lsu_intg_err_d = data_intg_err & data_rvalid_i;
+           // Capture the first rdata for loads
+           rdata_update = ~data_we_q;
+           // If already granted, wait for second rvalid
+           ls_fsm_ns = data_gnt_i ? IDLE : WAIT_GNT;
+           // Update the address for the second part, if no error
+-          addr_update = data_gnt_i & ~(data_err | pmp_err_q);
++          addr_update = data_gnt_i & ~(data_bus_err_i | pmp_err_q);
+           // clear handle_misaligned if second request is granted
+           handle_misaligned_d = ~data_gnt_i;
+         end else begin
+@@ -469,9 +471,10 @@ module ibex_load_store_unit #(
+           // Update the pmp error for the second part
+           pmp_err_d = data_pmp_err_i;
+           // The first part cannot see a PMP error in this state
+-          lsu_err_d = data_err;
++          lsu_err_d      = data_bus_err_i;
++          lsu_intg_err_d = data_intg_err;
+           // Now we can update the address for the second part if no error
+-          addr_update = ~data_err;
++          addr_update = ~data_bus_err_i;
+           // Capture the first rdata for loads
+           rdata_update = ~data_we_q;
+           // Wait for second rvalid
+@@ -494,11 +497,13 @@ module ibex_load_store_unit #(
+       handle_misaligned_q <= '0;
+       pmp_err_q           <= '0;
+       lsu_err_q           <= '0;
++      lsu_intg_err_q      <= '0;
+     end else begin
+       ls_fsm_cs           <= ls_fsm_ns;
+       handle_misaligned_q <= handle_misaligned_d;
+       pmp_err_q           <= pmp_err_d;
+       lsu_err_q           <= lsu_err_d;
++      lsu_intg_err_q      <= lsu_intg_err_d;
+     end
+   end
+ 
+@@ -506,9 +511,12 @@ module ibex_load_store_unit #(
+   // Outputs //
+   /////////////
+ 
+-  assign data_or_pmp_err    = lsu_err_q | data_err | pmp_err_q;
++  // Integrity errors raise an internal NMI rather than a synchronous bus exception.
++  assign data_or_pmp_err    = lsu_err_q | data_bus_err_i | pmp_err_q;
+   assign lsu_resp_valid_o   = (data_rvalid_i | pmp_err_q) & (ls_fsm_cs == IDLE);
+-  assign lsu_rdata_valid_o  = (ls_fsm_cs == IDLE) & data_rvalid_i & ~data_or_pmp_err & ~data_we_q;
++  // Do not write corrupt data, including when the first half of a split load failed integrity.
++  assign lsu_rdata_valid_o  = (ls_fsm_cs == IDLE) & data_rvalid_i & ~data_or_pmp_err & ~data_we_q &
++                              ~data_intg_err & ~lsu_intg_err_q;
+ 
+   // output to register file
+   assign lsu_rdata_o = data_rdata_ext;

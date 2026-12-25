@@ -1,0 +1,187 @@
+diff --git a/core/csr_regfile.sv b/core/csr_regfile.sv
+index 8dbfe038..8ad6518f 100644
+--- a/core/csr_regfile.sv
++++ b/core/csr_regfile.sv
+@@ -2206,8 +2206,8 @@ module csr_regfile
+         end
+       end
+     endcase
+-    // if we are violating our privilges do not update the architectural state
+-    if (privilege_violation) begin
++    // if we are violating our privileges do not update the architectural state
++    if (privilege_violation || (CVA6Cfg.RVH && virtual_privilege_violation)) begin
+       csr_we   = 1'b0;
+       csr_read = 1'b0;
+     end
+@@ -2247,9 +2247,26 @@ module csr_regfile
+       // precedence over interrupts
+       if (csr_op_i inside {CSR_WRITE, CSR_SET, CSR_CLEAR, CSR_READ}) begin
+         if (access_priv < csr_addr.csr_decode.priv_lvl) begin
+-          if (v_q && csr_addr.csr_decode.priv_lvl == riscv::PRIV_LVL_HS)
++          if (v_q && csr_addr.csr_decode.priv_lvl == riscv::PRIV_LVL_HS) begin
+             virtual_privilege_violation = 1'b1;
+-          else privilege_violation = 1'b1;
++          end else if (v_q && priv_lvl_o == riscv::PRIV_LVL_U &&
++                       csr_addr.csr_decode.priv_lvl == riscv::PRIV_LVL_S) begin
++            // A VU access to an implemented supervisor CSR traps virtually if
++            // the same operation would be available to HS mode (assuming TVM=0).
++            unique case (csr_addr.address)
++              riscv::CSR_SSTATUS, riscv::CSR_SIE, riscv::CSR_STVEC,
++              riscv::CSR_SCOUNTEREN, riscv::CSR_SSCRATCH, riscv::CSR_SEPC,
++              riscv::CSR_SCAUSE, riscv::CSR_SIP, riscv::CSR_SATP:
++                virtual_privilege_violation = CVA6Cfg.RVS;
++              riscv::CSR_STVAL:
++                virtual_privilege_violation = CVA6Cfg.RVS &&
++                    (csr_op_i == CSR_READ || CVA6Cfg.TvalEn);
++              riscv::CSR_SENVCFG:
++                virtual_privilege_violation = (csr_op_i == CSR_READ) ? CVA6Cfg.RVS : CVA6Cfg.RVU;
++              default: ;
++            endcase
++          end
++          privilege_violation = !virtual_privilege_violation;
+         end
+         // check access to debug mode only CSRs
+         if ((!CVA6Cfg.DebugEn && csr_addr_i[11:4] == 8'h7b) || (CVA6Cfg.DebugEn && csr_addr_i[11:4] == 8'h7b && !debug_mode_q)) begin
+diff --git a/verif/tb/tb_csr_regfile_vu.sv b/verif/tb/tb_csr_regfile_vu.sv
+new file mode 100644
+index 00000000..86bc3686
+--- /dev/null
++++ b/verif/tb/tb_csr_regfile_vu.sv
+@@ -0,0 +1,137 @@
++// CSR exception regression for accesses from virtual user mode.
++`include "rvfi_types.svh"
++
++module tb_csr_regfile_vu;
++  import ariane_pkg::*;
++
++  localparam config_pkg::cva6_cfg_t Cfg = build_config_pkg::build_config(
++      cva6_config_pkg::cva6_cfg
++  );
++
++  typedef struct packed {
++    logic [Cfg.XLEN-1:0] cause, tval;
++    logic [Cfg.GPLEN-1:0] tval2;
++    logic [31:0] tinst;
++    logic gva, valid;
++  } exception_t;
++  typedef struct packed {
++    fu_t fu;
++    logic [Cfg.VLEN-1:0] pc;
++    struct packed {
++      logic [Cfg.VLEN-1:0] predict_address;
++    } bp;
++    logic is_compressed;
++  } scoreboard_entry_t;
++  typedef struct packed {
++    logic [Cfg.XLEN-1:0] mie, mip, mideleg, hideleg;
++    logic sie, global_enable;
++  } irq_ctrl_t;
++  typedef `RVFI_PROBES_CSR_T(Cfg) rvfi_probes_csr_t;
++
++  logic clk, rst_n;
++  fu_op csr_op;
++  logic [11:0] csr_addr;
++  exception_t csr_exception;
++  riscv::mstatus_rv_t vsstatus_before;
++
++  csr_regfile #(
++      .CVA6Cfg(Cfg),
++      .exception_t(exception_t),
++      .irq_ctrl_t(irq_ctrl_t),
++      .scoreboard_entry_t(scoreboard_entry_t),
++      .rvfi_probes_csr_t(rvfi_probes_csr_t)
++  ) dut (
++      .clk_i(clk),
++      .rst_ni(rst_n),
++      .time_irq_i(1'b0),
++      .commit_instr_i('0),
++      .commit_ack_i('0),
++      .boot_addr_i('0),
++      .hart_id_i('0),
++      .ex_i('0),
++      .csr_op_i(csr_op),
++      .csr_addr_i(csr_addr),
++      .csr_wdata_i('1),
++      .dirty_fp_state_i(1'b0),
++      .csr_write_fflags_i(1'b0),
++      .dirty_v_state_i(1'b0),
++      .pc_i('0),
++      .csr_exception_o(csr_exception),
++      .acc_fflags_ex_i('0),
++      .acc_fflags_ex_valid_i(1'b0),
++      .csr_hs_ld_st_inst_i(1'b0),
++      .irq_i('0),
++      .ipi_i(1'b0),
++      .debug_req_i(1'b0),
++      .perf_data_i('0)
++  );
++
++  task automatic check_access(input riscv::priv_lvl_t priv, input logic virtual_mode,
++                              input logic [11:0] addr, input fu_op op,
++                              input logic expected_valid,
++                              input logic [Cfg.XLEN-1:0] expected_cause);
++    dut.priv_lvl_q = priv;
++    dut.v_q = virtual_mode;
++    csr_addr = addr;
++    csr_op = op;
++    #1;
++    if (csr_exception.valid !== expected_valid ||
++        (expected_valid && csr_exception.cause !== expected_cause)) begin
++      $fatal(1, "priv=%0d v=%0d csr=%03h op=%0d: valid=%0d cause=%0d",
++             priv, virtual_mode, addr, op, csr_exception.valid, csr_exception.cause);
++    end
++    if (expected_valid && op inside {CSR_WRITE, CSR_SET, CSR_CLEAR} &&
++        dut.csr_we !== 1'b0)
++      $fatal(1, "CSR write was enabled despite exception for %03h", addr);
++  endtask
++
++  initial begin
++    clk = 1'b0;
++    rst_n = 1'b0;
++    csr_op = ADD;
++    csr_addr = '0;
++    #1 clk = 1'b1;
++    #1 clk = 1'b0;
++    rst_n = 1'b1;
++    #1 clk = 1'b1;
++    #1 clk = 1'b0;
++
++    check_access(riscv::PRIV_LVL_U, 1'b1, riscv::CSR_SSTATUS, CSR_READ,
++                 1'b1, riscv::VIRTUAL_INSTRUCTION);
++    check_access(riscv::PRIV_LVL_U, 1'b1, riscv::CSR_SSTATUS, CSR_WRITE,
++                 1'b1, riscv::VIRTUAL_INSTRUCTION);
++    vsstatus_before = dut.vsstatus_q;
++    #1 clk = 1'b1;
++    #1;
++    if (dut.vsstatus_q !== vsstatus_before)
++      $fatal(1, "VU sstatus write changed vsstatus despite exception");
++    clk = 1'b0;
++    check_access(riscv::PRIV_LVL_U, 1'b1, riscv::CSR_SSTATUS, CSR_SET,
++                 1'b1, riscv::VIRTUAL_INSTRUCTION);
++    check_access(riscv::PRIV_LVL_U, 1'b1, riscv::CSR_SSTATUS, CSR_CLEAR,
++                 1'b1, riscv::VIRTUAL_INSTRUCTION);
++    check_access(riscv::PRIV_LVL_U, 1'b1, riscv::CSR_SSCRATCH, CSR_WRITE,
++                 1'b1, riscv::VIRTUAL_INSTRUCTION);
++    check_access(riscv::PRIV_LVL_U, 1'b1, riscv::CSR_SCOUNTEREN, CSR_READ,
++                 1'b1, riscv::VIRTUAL_INSTRUCTION);
++    check_access(riscv::PRIV_LVL_U, 1'b1, riscv::CSR_SENVCFG, CSR_READ,
++                 1'b1, riscv::VIRTUAL_INSTRUCTION);
++    check_access(riscv::PRIV_LVL_U, 1'b1, 12'h107, CSR_READ,
++                 1'b1, riscv::ILLEGAL_INSTR);
++    check_access(riscv::PRIV_LVL_U, 1'b1, riscv::CSR_MSTATUS, CSR_READ,
++                 1'b1, riscv::ILLEGAL_INSTR);
++    check_access(riscv::PRIV_LVL_U, 1'b0, riscv::CSR_SSTATUS, CSR_READ,
++                 1'b1, riscv::ILLEGAL_INSTR);
++    check_access(riscv::PRIV_LVL_S, 1'b1, riscv::CSR_SSTATUS, CSR_READ,
++                 1'b0, '0);
++    check_access(riscv::PRIV_LVL_S, 1'b0, riscv::CSR_SSTATUS, CSR_READ,
++                 1'b0, '0);
++    check_access(riscv::PRIV_LVL_U, 1'b1, riscv::CSR_HSTATUS, CSR_READ,
++                 1'b1, riscv::VIRTUAL_INSTRUCTION);
++    check_access(riscv::PRIV_LVL_S, 1'b1, riscv::CSR_HSTATUS, CSR_WRITE,
++                 1'b1, riscv::VIRTUAL_INSTRUCTION);
++
++    $display("tb_csr_regfile_vu: PASS");
++    $finish;
++  end
++endmodule

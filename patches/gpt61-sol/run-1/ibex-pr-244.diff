@@ -1,0 +1,279 @@
+diff --git a/dv/verilator/csr_interrupt/Makefile b/dv/verilator/csr_interrupt/Makefile
+new file mode 100644
+index 0000000..ae48f3a
+--- /dev/null
++++ b/dv/verilator/csr_interrupt/Makefile
+@@ -0,0 +1,19 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++ROOT := $(abspath ../../..)
++BUILD_DIR ?= $(ROOT)/build/csr_interrupt
++VERILATOR ?= verilator
++RTL := $(addprefix $(ROOT)/rtl/,$(shell cat $(ROOT)/rtl/ibex_core.f))
++TEST_SRC := $(ROOT)/dv/verilator/csr_interrupt/csr_interrupt_test.cc
++
++.PHONY: test
++test: $(BUILD_DIR)/Vibex_core
++	$<
++
++$(BUILD_DIR)/Vibex_core: $(RTL) $(ROOT)/dv/uvm/tb/prim_clock_gating.sv $(TEST_SRC) Makefile
++	mkdir -p $(BUILD_DIR)
++	cd $(ROOT)/rtl && $(VERILATOR) --cc --exe --build --top-module ibex_core \
++	  -DSYNTHESIS -DRVFI -Wno-fatal --Mdir $(BUILD_DIR) -f ibex_core.f \
++	  $(ROOT)/dv/uvm/tb/prim_clock_gating.sv $(TEST_SRC)
+diff --git a/dv/verilator/csr_interrupt/csr_interrupt_test.cc b/dv/verilator/csr_interrupt/csr_interrupt_test.cc
+new file mode 100644
+index 0000000..dc4ed0b
+--- /dev/null
++++ b/dv/verilator/csr_interrupt/csr_interrupt_test.cc
+@@ -0,0 +1,219 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Run with: make -C dv/verilator/csr_interrupt
++// Execute real CSR instructions and observe retirement through RVFI, including
++// the handler's reads of mepc, mcause and mstatus. No RISC-V toolchain is needed.
++
++#include <array>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++
++#include "Vibex_core.h"
++#include "verilated.h"
++
++double sc_time_stamp() { return 0; }
++
++namespace {
++constexpr uint32_t kMstatus = 0x300;
++constexpr uint32_t kMie = 0x304;
++constexpr uint32_t kMepc = 0x341;
++constexpr uint32_t kMcause = 0x342;
++constexpr uint32_t kGlobalEnable = 1 << 3;
++constexpr uint32_t kBootPc = 0x80;
++
++uint32_t Csr(uint32_t address, uint32_t funct3, uint32_t operand,
++             uint32_t rd = 0) {
++  return (address << 20) | (operand << 15) | (funct3 << 12) | (rd << 7) | 0x73;
++}
++
++uint32_t Addi(uint32_t rd, uint32_t rs1, uint32_t immediate) {
++  return ((immediate & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13;
++}
++
++void Check(bool condition, const char *message) {
++  if (!condition) throw std::runtime_error(message);
++}
++
++void RunTest(unsigned irq_id, unsigned operation, bool mie_first,
++             bool clear_source, bool pending = true, bool source_enabled = true,
++             bool global_enabled = true) {
++  Vibex_core core;
++  std::array<uint32_t, 256> memory;
++  memory.fill(0x0000006f);  // jal x0, 0: unexpected execution times out.
++
++  uint32_t pc = kBootPc;
++  auto emit = [&](uint32_t instruction) {
++    memory.at(pc / 4) = instruction;
++    pc += 4;
++  };
++  const uint32_t mask = source_enabled ? 1u << irq_id : 0;
++  emit((((mask + 0x800) >> 12) << 12) | (1 << 7) | 0x37);  // lui x1, upper
++  emit(Addi(1, 1, mask));
++  emit(Addi(2, 0, global_enabled ? kGlobalEnable : 0));
++
++  // Test CSRRW/CSRRS and their immediate forms. Only the software interrupt's
++  // source mask fits in the five-bit immediate, so other sources use x1.
++  const bool immediate_source = operation >= 5 && irq_id == 3;
++  const uint32_t enable_source = Csr(
++      kMie, immediate_source ? operation : operation & 3,
++      immediate_source ? mask : 1);
++  const uint32_t enable_global = Csr(
++      kMstatus, operation,
++      operation >= 5 ? (global_enabled ? kGlobalEnable : 0) : 2);
++  emit(mie_first ? enable_source : enable_global);
++  emit(mie_first ? enable_global : enable_source);
++  const uint32_t disable_pc = pc;
++  emit(clear_source ? Csr(kMie, 3, 1) : Csr(kMstatus, 7, kGlobalEnable));
++  const uint32_t marker_pc = pc;
++  emit(Addi(14, 0, 1));
++  const uint32_t status_pc = pc;
++  emit(Csr(kMstatus, 2, 0, 15));
++  const uint32_t source_pc = pc;
++  emit(Csr(kMie, 2, 0, 16));
++
++  const uint32_t handler_pc = irq_id * 4;
++  memory.at(handler_pc / 4) = Csr(kMepc, 2, 0, 10);
++  memory.at(handler_pc / 4 + 1) = Csr(kMcause, 2, 0, 11);
++  memory.at(handler_pc / 4 + 2) = Csr(kMstatus, 2, 0, 12);
++  memory.at(handler_pc / 4 + 3) = 0x30200073;  // mret
++
++  core.clk_i = 0;
++  core.rst_ni = 0;
++  core.test_en_i = 1;
++  core.core_id_i = 0;
++  core.cluster_id_i = 0;
++  core.boot_addr_i = 0;
++  core.fetch_enable_i = 0;
++  core.instr_gnt_i = 1;
++  core.instr_rvalid_i = 0;
++  core.instr_rdata_i = 0;
++  core.instr_err_i = 0;
++  core.data_gnt_i = 1;
++  core.data_rvalid_i = 0;
++  core.data_rdata_i = 0;
++  core.data_err_i = 0;
++  core.irq_software_i = pending && irq_id == 3;
++  core.irq_timer_i = pending && irq_id == 7;
++  core.irq_external_i = pending && irq_id == 11;
++  core.irq_fast_i = 0;
++  core.irq_nm_i = 0;
++  core.debug_req_i = 0;
++
++  for (int cycle = 0; cycle < 5; ++cycle) {
++    core.clk_i = 0;
++    core.eval();
++    core.clk_i = 1;
++    core.eval();
++  }
++  core.rst_ni = 1;
++  core.fetch_enable_i = 1;
++
++  const bool expect_irq = pending && source_enabled && global_enabled;
++  bool response_valid = false;
++  uint32_t response_address = 0;
++  unsigned handler_reads = 0;
++  bool disabled = false;
++  bool marker_retired = false;
++  bool status_read = false;
++
++  for (int cycle = 0; cycle < 200; ++cycle) {
++    core.clk_i = 0;
++    core.instr_rvalid_i = response_valid;
++    core.instr_rdata_i = memory.at(response_address / 4);
++    core.eval();
++    response_valid = core.instr_req_o && core.instr_gnt_i;
++    response_address = core.instr_addr_o;
++    core.clk_i = 1;
++    core.eval();
++
++    Check(!core.data_req_o, "unexpected data access");
++    if (!core.rvfi_valid) continue;
++    Check(!core.rvfi_trap, "unexpected synchronous exception");
++    const uint32_t retired_pc = core.rvfi_pc_rdata;
++    if (retired_pc == handler_pc) {
++      Check(expect_irq && handler_reads == 0, "unexpected interrupt entry");
++      Check(core.rvfi_intr, "handler entry missing RVFI interrupt indication");
++      Check(!disabled && !marker_retired, "normal execution preceded interrupt entry");
++      Check(core.rvfi_rd_addr == 10 && core.rvfi_rd_wdata == disable_pc,
++            "mepc does not point to the instruction after the enabling CSR");
++      ++handler_reads;
++      // The handler acknowledges this level-sensitive interrupt.
++      core.irq_software_i = 0;
++      core.irq_timer_i = 0;
++      core.irq_external_i = 0;
++    } else if (retired_pc == handler_pc + 4) {
++      Check(handler_reads == 1 && core.rvfi_rd_addr == 11 &&
++                core.rvfi_rd_wdata == (0x80000000u | irq_id),
++            "incorrect interrupt cause");
++      ++handler_reads;
++    } else if (retired_pc == handler_pc + 8) {
++      Check(handler_reads == 2 && core.rvfi_rd_addr == 12 &&
++                (core.rvfi_rd_wdata & 0x88) == 0x80,
++            "interrupt entry did not save and clear mstatus.MIE");
++      ++handler_reads;
++    } else if (retired_pc == disable_pc) {
++      Check(!expect_irq || handler_reads == 3,
++            "interrupt-disabling CSR retired before the pending interrupt");
++      disabled = true;
++    } else if (retired_pc == marker_pc) {
++      Check(disabled && (!expect_irq || handler_reads == 3),
++            "normal instruction retired before the pending interrupt");
++      Check(core.rvfi_rd_addr == 14 && core.rvfi_rd_wdata == 1,
++            "normal execution did not resume correctly");
++      marker_retired = true;
++    } else if (retired_pc == status_pc) {
++      Check(marker_retired && core.rvfi_rd_addr == 15 &&
++                bool(core.rvfi_rd_wdata & kGlobalEnable) ==
++                    (clear_source && global_enabled),
++            "incorrect global interrupt enable after resuming");
++      status_read = true;
++    } else if (retired_pc == source_pc) {
++      Check(status_read && core.rvfi_rd_addr == 16 &&
++                core.rvfi_rd_wdata == (clear_source ? 0 : mask),
++            "incorrect source interrupt enable after resuming");
++      core.final();
++      return;
++    }
++  }
++  throw std::runtime_error("test timed out");
++}
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  unsigned tests = 0;
++  std::string name;
++  try {
++    for (unsigned irq_id : {3u, 7u, 11u}) {
++      for (bool mie_first : {true, false}) {
++        for (unsigned operation : {1u, 2u, 5u, 6u}) {
++          for (bool clear_source : {false, true}) {
++            name = "irq=" + std::to_string(irq_id) +
++                   " op=" + std::to_string(operation) +
++                   (mie_first ? " mie-first" : " mstatus-first") +
++                   (clear_source ? " clear-mie" : " clear-mstatus");
++            RunTest(irq_id, operation, mie_first, clear_source);
++            ++tests;
++          }
++        }
++        for (unsigned control = 0; control < 3; ++control) {
++          name = "irq=" + std::to_string(irq_id) +
++                 (mie_first ? " mie-first" : " mstatus-first") +
++                 " masked/no-pending control=" + std::to_string(control);
++          RunTest(irq_id, 2, mie_first, false, control != 0, control != 1,
++                  control != 2);
++          ++tests;
++        }
++      }
++    }
++  } catch (const std::exception &error) {
++    std::cerr << "FAIL " << name << ": " << error.what() << '\n';
++    return 1;
++  }
++  std::cout << "PASS: " << tests << " CSR interrupt tests\n";
++  return 0;
++}
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index 1e03adf..1522bf9 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -526,6 +526,9 @@ module ibex_controller (
+             debug_mode_d          = 1'b0;
+           end else if (wfi_insn_i) begin
+             ctrl_fsm_ns           = WAIT_SLEEP;
++          end else if (csr_status_i && handle_irq) begin
++            // Check the updated interrupt enables before executing another instruction.
++            ctrl_fsm_ns           = IRQ_TAKEN;
+           end
+         end // exc_req
+ 
+diff --git a/rtl/ibex_decoder.sv b/rtl/ibex_decoder.sv
+index d472c50..bafef9e 100644
+--- a/rtl/ibex_decoder.sv
++++ b/rtl/ibex_decoder.sv
+@@ -556,8 +556,9 @@ module ibex_decoder #(
+           endcase
+ 
+           if (!csr_illegal) begin
+-            // flush pipeline on access to mstatus or debug CSRs
++            // flush pipeline on access to interrupt enable or debug CSRs
+             if (csr_num_e'(instr[31:20]) == CSR_MSTATUS   ||
++                csr_num_e'(instr[31:20]) == CSR_MIE       ||
+                 csr_num_e'(instr[31:20]) == CSR_DCSR      ||
+                 csr_num_e'(instr[31:20]) == CSR_DPC       ||
+                 csr_num_e'(instr[31:20]) == CSR_DSCRATCH0 ||

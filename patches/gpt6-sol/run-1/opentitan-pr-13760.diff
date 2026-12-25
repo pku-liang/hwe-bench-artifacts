@@ -1,0 +1,147 @@
+diff --git a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_alert_vseq.sv b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_alert_vseq.sv
+index 8ff3dca25..acca30622 100644
+--- a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_alert_vseq.sv
++++ b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_alert_vseq.sv
+@@ -15,6 +15,81 @@ class entropy_src_alert_vseq extends entropy_src_base_vseq;
+ 
+   bit [31:0] exp_recov_alert_sts;
+ 
++  task test_mubi_field_alert_pulses();
++    virtual alert_esc_if alert_vif;
++    int alert_count = 0;
++    bit alert_active = 0;
++    bit current_alert;
++    bit stop_monitor = 0;
++
++    alert_vif = cfg.m_alert_agent_cfg["recov_alert"].vif;
++    alert_vif.wait_ack_complete();
++    fork
++      begin
++        while (!stop_monitor) begin
++          @(alert_vif.monitor_cb);
++          if (stop_monitor) break;
++          current_alert = alert_vif.get_alert();
++          if (current_alert && !alert_active) alert_count++;
++          alert_active = current_alert;
++        end
++      end
++      begin
++        // Hold FIPS_ENABLE invalid beyond the first handshake. The status stays set, but the
++        // receiver must see only one alert for this bad programmed state.
++        ral.conf.fips_enable.set(4'h0);
++        csr_update(.csr(ral.conf));
++        cfg.clk_rst_vif.wait_clks(200);
++        csr_rd_check(.ptr(ral.recov_alert_sts.fips_enable_field_alert), .compare_value(1'b1));
++        `DV_CHECK_EQ(alert_count, 1, "FIPS_ENABLE should cause one recoverable alert")
++
++        // A second field becoming invalid is a separate event, even while FIPS_ENABLE is bad.
++        ral.conf.threshold_scope.set(4'h0);
++        csr_update(.csr(ral.conf));
++        cfg.clk_rst_vif.wait_clks(200);
++        csr_rd_check(.ptr(ral.recov_alert_sts.threshold_scope_field_alert),
++                     .compare_value(1'b1));
++        `DV_CHECK_EQ(alert_count, 2, "THRESHOLD_SCOPE should cause a second alert")
++
++        ral.conf.fips_enable.set(prim_mubi_pkg::MuBi4True);
++        ral.conf.threshold_scope.set(prim_mubi_pkg::MuBi4False);
++        csr_update(.csr(ral.conf));
++        cfg.clk_rst_vif.wait_clks(200);
++        `DV_CHECK_EQ(alert_count, 2, "Correcting the fields should not cause an alert")
++        csr_rd_check(.ptr(ral.recov_alert_sts.fips_enable_field_alert), .compare_value(1'b1));
++        csr_rd_check(.ptr(ral.recov_alert_sts.threshold_scope_field_alert),
++                     .compare_value(1'b1));
++
++        // A new invalid FIPS_ENABLE value must alert again, even though its status bit is still set.
++        ral.conf.fips_enable.set(4'h0);
++        csr_update(.csr(ral.conf));
++        cfg.clk_rst_vif.wait_clks(200);
++        `DV_CHECK_EQ(alert_count, 3, "A new invalid FIPS_ENABLE state should alert again")
++        ral.conf.fips_enable.set(prim_mubi_pkg::MuBi4True);
++        csr_update(.csr(ral.conf));
++        cfg.clk_rst_vif.wait_clks(200);
++        `DV_CHECK_EQ(alert_count, 3, "Correcting FIPS_ENABLE should not cause an alert")
++
++        csr_wr(.ptr(ral.recov_alert_sts), .value(0));
++        csr_rd_check(.ptr(ral.recov_alert_sts), .compare_value(0));
++
++        // This field has its own status bit and must also reach the shared alert output.
++        csr_wr(.ptr(ral.fw_ov_sha3_start), .value(4'h0));
++        cfg.clk_rst_vif.wait_clks(200);
++        csr_rd_check(.ptr(ral.recov_alert_sts.fw_ov_sha3_start_field_alert),
++                     .compare_value(1'b1));
++        `DV_CHECK_EQ(alert_count, 4, "FW_OV_SHA3_START should cause one alert")
++        csr_wr(.ptr(ral.fw_ov_sha3_start), .value(prim_mubi_pkg::MuBi4False));
++        cfg.clk_rst_vif.wait_clks(200);
++        `DV_CHECK_EQ(alert_count, 4, "FW_OV_SHA3_START should not retrigger")
++        csr_wr(.ptr(ral.recov_alert_sts), .value(0));
++        csr_rd_check(.ptr(ral.recov_alert_sts), .compare_value(0));
++        stop_monitor = 1;
++      end
++    join
++    `DV_CHECK_EQ(alert_count, 4, "Field alert count changed after status clear")
++  endtask : test_mubi_field_alert_pulses
++
+   task test_es_thresh_cfg_alert();
+     bit [15:0] alert_thresh;
+     bit [15:0] alert_thresh_inv;
+@@ -231,6 +306,8 @@ class entropy_src_alert_vseq extends entropy_src_base_vseq;
+     cfg.clk_rst_vif.wait_clks(100);
+     csr_rd_check(.ptr(ral.recov_alert_sts), .compare_value(0));
+ 
++    test_mubi_field_alert_pulses();
++
+     // Test es_bus_cmp alert
+     test_es_bus_cmp_alert();
+ 
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 5f7350695..0b8f1bd26 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -378,6 +378,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                     es_main_sm_alert;
+   logic                     es_bus_cmp_alert;
+   logic                     es_thresh_cfg_alert;
++  logic [9:0]               mubi_field_alerts;
++  logic [9:0]               mubi_field_alerts_q;
+   logic                     es_main_sm_idle;
+   logic [8:0]               es_main_sm_state;
+   logic                     fifo_write_err_sum;
+@@ -1962,16 +1964,29 @@ module entropy_src_core import entropy_src_pkg::*; #(
+          ((any_fail_count >= ~alert_threshold_inv) && (~alert_threshold_inv != '0)) ||
+          (any_fail_count >= alert_threshold) && (alert_threshold != '0);
+ 
++  // The status bits record invalid fields for software, but each transition into an invalid
++  // encoding should request only one alert handshake. Track the fields separately so another
++  // field can still request an alert while an earlier one remains invalid.
++  assign mubi_field_alerts = {
++    es_type_pfa,
++    es_route_pfa,
++    fw_ov_entropy_insert_pfa,
++    fw_ov_mode_pfa,
++    fw_ov_sha3_start_pfa,
++    rng_bit_enable_pfa,
++    threshold_scope_pfa,
++    entropy_data_reg_en_pfa,
++    fips_enable_pfa,
++    es_enable_pfa
++  };
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) mubi_field_alerts_q <= '0;
++    else         mubi_field_alerts_q <= mubi_field_alerts;
++  end
++
+   assign recov_alert_o =
+-         es_enable_pfa ||
+-         fips_enable_pfa ||
+-         entropy_data_reg_en_pfa ||
+-         threshold_scope_pfa ||
+-         rng_bit_enable_pfa ||
+-         fw_ov_mode_pfa ||
+-         fw_ov_entropy_insert_pfa ||
+-         es_route_pfa ||
+-         es_type_pfa ||
++         (|(mubi_field_alerts & ~mubi_field_alerts_q)) ||
+          es_main_sm_alert ||
+          es_bus_cmp_alert ||
+          es_thresh_cfg_alert;

@@ -1,0 +1,230 @@
+diff --git a/hw/ip/spi_device/rtl/spi_cmdparse.sv b/hw/ip/spi_device/rtl/spi_cmdparse.sv
+index 3b62d081e..317b0bea2 100644
+--- a/hw/ip/spi_device/rtl/spi_cmdparse.sv
++++ b/hw/ip/spi_device/rtl/spi_cmdparse.sv
+@@ -22,6 +22,9 @@ module spi_cmdparse
+   // Configurations
+   input spi_mode_e spi_mode_i,
+ 
++  // Command info for internal flash-mode commands
++  input cmd_info_t [spi_device_reg_pkg::NumCmdInfo-1:0] cmd_info_i,
++
+   // 256b indicator determines which commands to be uploaded
+   // If 1 and the command does not fall into other modules
+   // (SFDP/JEDEC/Read/etc), Command Processor triggers upload module.
+@@ -95,6 +98,37 @@ module spi_cmdparse
+     OpReadQuadIO  = 'h EB
+   } spi_flash_cmd_e;
+ 
++  // Returns 1 if the opcode matches a command programmed in one of the
++  // reserved cmd_info slots in the given range.
++  function automatic logic match_cmd_info_opcode(
++    input spi_byte_t opcode,
++    input int unsigned first,
++    input int unsigned last
++  );
++    match_cmd_info_opcode = 1'b 0;
++
++    for (int unsigned i = first; i <= last; i++) begin
++      if (cmd_info_i[i].opcode == opcode) begin
++        return 1'b 1;
++      end
++    end
++
++    return 1'b 0;
++  endfunction
++
++  // Returns 1 if the opcode is one of the pre-defined read commands or matches
++  // a flash-mode read command programmed in cmd_info.
++  function automatic logic is_read_opcode(input spi_byte_t opcode);
++    if (opcode inside {OpReadNormal, OpReadFast, OpReadDual, OpReadQuad,
++                       OpReadDualIO, OpReadQuadIO}) begin
++      return 1'b 1;
++    end
++
++    return match_cmd_info_opcode(opcode,
++                                 CmdInfoReadCmdStart,
++                                 CmdInfoReadCmdEnd);
++  endfunction
++
+   ////////////
+   // Signal //
+   ////////////
+@@ -105,6 +139,18 @@ module spi_cmdparse
+   logic module_active;
+   logic in_flashmode, in_passthrough;
+ 
++  // Any opcode programmed in a reserved cmd_info slot is owned by an internal
++  // datapath and must not be picked up as an upload command.
++  logic [255:0] cmd_info_route_mask;
++  always_comb begin
++    cmd_info_route_mask = '0;
++    for (int unsigned i = 0; i <= CmdInfoReadCmdEnd; i++) begin
++      if (cmd_info_i[i].opcode != 8'h00) begin
++        cmd_info_route_mask[cmd_info_i[i].opcode] = 1'b 1;
++      end
++    end
++  end
++
+   // Opcode out
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -140,6 +186,24 @@ module spi_cmdparse
+       StIdle: begin
+         if (module_active && data_valid_i) begin
+           // 8th bit is valid here
++          // A software-programmed opcode in a reserved cmd_info entry takes
++          // precedence over the legacy opcodes below, when in FlashMode.
++          if (in_flashmode &&
++              match_cmd_info_opcode(data_i, CmdInfoReadStatus1,
++                                    CmdInfoReadStatus3)) begin
++            st_d = StStatus;
++          end else if (in_flashmode &&
++                       match_cmd_info_opcode(data_i, CmdInfoReadJedecId,
++                                             CmdInfoReadJedecId)) begin
++            st_d = StJedec;
++          end else if (in_flashmode &&
++                       match_cmd_info_opcode(data_i, CmdInfoReadSfdp,
++                                             CmdInfoReadSfdp)) begin
++            st_d = StSfdp;
++          end else if (in_flashmode && is_read_opcode(data_i)) begin
++            st_d = StReadCmd;
++          end
++
+           unique case (data_i) inside
+             OpReadStatus1, OpReadStatus2, OpReadStatus3: begin
+               // Always handled by internal Status
+@@ -182,7 +246,8 @@ module spi_cmdparse
+             default: begin
+               // If Command Config in DPSRAM, need to change as below
+               // if (upload_mask_i[data_i[2:0]]) begin
+-              if (upload_mask_i[data_i]) begin
++              if (upload_mask_i[data_i] &&
++                  !cmd_info_route_mask[data_i]) begin
+                 st_d = StUpload;
+ 
+                 // Reason to select dp here is for Opcode-only commands such as
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index a36421257..b4bdd411c 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -777,6 +777,7 @@ module spi_device (
+     .data_i       (s2p_data),
+ 
+     .spi_mode_i   (spi_mode),
++    .cmd_info_i   (cmd_info),
+ 
+     .upload_mask_i (cfg_upload_mask),
+ 
+@@ -821,6 +822,7 @@ module spi_device (
+     .p2s_sent_i    (sub_p2s_sent  [IoModeReadCmd]),
+ 
+     .spi_mode_i       (spi_mode),
++    .cmd_info_i       (cmd_info),
+     // TODO: connect to reg intf
+     .fastread_dummy_i (3'h 7),
+     .dualread_dummy_i (3'h 3),
+diff --git a/hw/ip/spi_device/rtl/spi_readcmd.sv b/hw/ip/spi_device/rtl/spi_readcmd.sv
+index 4bf0e8e59..4d142989a 100644
+--- a/hw/ip/spi_device/rtl/spi_readcmd.sv
++++ b/hw/ip/spi_device/rtl/spi_readcmd.sv
+@@ -156,7 +156,10 @@ module spi_readcmd
+ 
+   // Read watermark event occurs when current address exceeds the threshold cfg
+   // value for the first time after hit the current read buffer (1kB granularity).
+-  output read_watermark_o
++  output read_watermark_o,
++
++  // Command info for internal flash-mode commands
++  input cmd_info_t [spi_device_reg_pkg::NumCmdInfo-1:0] cmd_info_i
+ 
+ );
+ 
+@@ -248,6 +251,20 @@ module spi_readcmd
+   logic [2:0] dummycnt;
+ 
+   // IO Mode selection
++  int unsigned read_cmd_info_idx;
++
++  // Find the cmd_info entry matching the current opcode. The slot having the
++  // lowest index is preferred, as documented in cmd_info_t.
++  always_comb begin
++    read_cmd_info_idx = spi_device_reg_pkg::NumCmdInfo;
++
++    for (int unsigned i = 0; i < spi_device_reg_pkg::NumCmdInfo; i++) begin
++      if (cmd_info_i[i].opcode == opcode_i) begin
++        read_cmd_info_idx = i;
++        break;
++      end
++    end
++  end
+ 
+   // SRAM signals
+   // Compare addr_d[SramAw-1:2] and mailbox_addr_i with mailbox_mask_i. If the
+@@ -350,9 +367,11 @@ module spi_readcmd
+       dummycnt <= '0;
+     end else if (load_dummycnt) begin
+       // load quad_io
+-      if (opcode_i == CmdReadQuadIO) begin
++      if (opcode_i == CmdReadQuadIO ||
++          read_cmd_info_idx == CmdInfoReadCmdEnd) begin
+         dummycnt <= quadread_dummy_i;
+-      end else if (opcode_i == CmdReadDualIO) begin
++      end else if (opcode_i == CmdReadDualIO ||
++                   read_cmd_info_idx == CmdInfoReadCmdStart + 4) begin
+         dummycnt <= dualread_dummy_i;
+       end else begin
+         // Using normal fastread dummy cycle
+@@ -552,14 +571,29 @@ module spi_readcmd
+               main_st_d = MainMByte;
+             end
+ 
++            // A custom opcode is placed in one of the read command slots.
++            // The slot index determines the read command type: normal, fast,
++            // dual, quad, dual I/O, or quad I/O.
+             default: begin
+-              // Error if opcode does not match
+-              main_st_d = MainError;
+-
+-              // TODO: Error push?
+-              // TODO: Define Error handling in Programmer's Guide
++              if (read_cmd_info_idx == CmdInfoReadCmdStart) begin
++                main_st_d = MainOutput;
++              end else if (read_cmd_info_idx inside {
++                (CmdInfoReadCmdStart + 1),
++                (CmdInfoReadCmdStart + 2),
++                (CmdInfoReadCmdStart + 3)
++              }) begin
++                main_st_d = MainDummy;
++                load_dummycnt = 1'b 1;
++              end else if (read_cmd_info_idx inside {
++                (CmdInfoReadCmdStart + 4),
++                (CmdInfoReadCmdStart + 5)
++              }) begin
++                main_st_d = MainMByte;
++              end else begin
++                // Error if opcode does not match
++                main_st_d = MainError;
++              end
+             end
+-
+           endcase
+         end
+       end
+@@ -592,7 +626,15 @@ module spi_readcmd
+           CmdReadData, CmdReadFast:   io_mode_o = SingleIO;
+           CmdReadDual, CmdReadDualIO: io_mode_o = DualIO;
+           CmdReadQuad, CmdReadQuadIO: io_mode_o = QuadIO;
+-          default: io_mode_o = SingleIO;
++          default:
++            if (read_cmd_info_idx == CmdInfoReadCmdStart + 4) begin
++              io_mode_o = DualIO;
++            end else if (read_cmd_info_idx == CmdInfoReadCmdStart + 3 ||
++                         read_cmd_info_idx == CmdInfoReadCmdEnd) begin
++              io_mode_o = QuadIO;
++            end else begin
++              io_mode_o = SingleIO;
++            end
+         endcase
+ 
+         // if 2 bits left, increase the address

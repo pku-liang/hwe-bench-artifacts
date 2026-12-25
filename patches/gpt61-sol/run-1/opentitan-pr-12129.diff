@@ -1,0 +1,377 @@
+diff --git a/hw/ip/pwrmgr/data/pwrmgr.hjson.tpl b/hw/ip/pwrmgr/data/pwrmgr.hjson.tpl
+index 3d9125a69..798e2784f 100644
+--- a/hw/ip/pwrmgr/data/pwrmgr.hjson.tpl
++++ b/hw/ip/pwrmgr/data/pwrmgr.hjson.tpl
+@@ -17,7 +17,8 @@
+   alert_list: [
+     { name: "fatal_fault",
+       desc: '''
+-      This fatal alert is triggered when a fatal TL-UL bus integrity fault is detected.
++      This fatal alert is triggered when a TL-UL bus integrity fault, an escalation
++      clock / reset timeout, or a main power domain glitch is detected.
+       '''
+     }
+   ],
+@@ -640,6 +641,14 @@
+             When 1, an escalation clock / reset timeout has occurred.
+           ''',
+         },
++
++        { bits: "2",
++          name: "MAIN_PD_GLITCH",
++          desc: '''
++            When 1, a main power domain glitch has occurred and triggered reset preparation.
++            This bit remains set until the power manager is reset.
++          ''',
++        },
+       ]
+     },
+   ]
+diff --git a/hw/ip/pwrmgr/data/pwrmgr_testplan.hjson b/hw/ip/pwrmgr/data/pwrmgr_testplan.hjson
+index 1d4d9c4af..900b7c614 100644
+--- a/hw/ip/pwrmgr/data/pwrmgr_testplan.hjson
++++ b/hw/ip/pwrmgr/data/pwrmgr_testplan.hjson
+@@ -175,9 +175,12 @@
+             - Checks `ip_clk_en` output has a low transition.
+             - Checks the output `pwr_rst_req.reset_cause` matches HwReq.
+             - Checks the output `pwr_rst_req.rstreqs` matches power glitch.
++            - Checks that a fatal alert is raised.
++            - Checks that `FAULT_STATUS.MAIN_PD_GLITCH` is set and remains set across
++              main domain reset and software writes, until the power manager is reset.
+             '''
+       milestone: V2
+-      tests: ["pwrmgr_reset"]
++      tests: ["pwrmgr_reset", "pwrmgr_glitch"]
+     }
+     {
+       name: reset_wakeup_race
+diff --git a/hw/ip/pwrmgr/doc/_index.md b/hw/ip/pwrmgr/doc/_index.md
+index c5a1b202d..344a72c1b 100644
+--- a/hw/ip/pwrmgr/doc/_index.md
++++ b/hw/ip/pwrmgr/doc/_index.md
+@@ -221,6 +221,9 @@ When this happens, the power manager creates a local escalation request that beh
+ If the main power ever becomes unstable (the power okay indication is low even though it is powered on), the power manager requests an internal reset.
+ 
+ This reset behaves similarly to the escalation reset and transitions directly into reset handling.
++On entering reset preparation for this request, the power manager raises a fatal alert and sets
++`FAULT_STATUS.MAIN_PD_GLITCH` (bit 2).
++This read-only fault bit remains set until the power manager is reset.
+ 
+ 
+ ### Reset Requests Received During Other States
+diff --git a/hw/ip/pwrmgr/dv/env/pwrmgr_scoreboard.sv b/hw/ip/pwrmgr/dv/env/pwrmgr_scoreboard.sv
+index 840eeced4..5ed77aac8 100644
+--- a/hw/ip/pwrmgr/dv/env/pwrmgr_scoreboard.sv
++++ b/hw/ip/pwrmgr/dv/env/pwrmgr_scoreboard.sv
+@@ -34,9 +34,23 @@ class pwrmgr_scoreboard extends cip_base_scoreboard #(
+       low_power_coverage_collector();
+       reset_coverage_collector();
+       proc_exp_alert_q();
++      main_pd_glitch_checker();
+     join_none
+   endtask
+ 
++  task main_pd_glitch_checker();
++    forever begin
++      @(cfg.clk_rst_vif.cb);
++      if (!cfg.under_reset &&
++          cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateResetPrep &&
++          cfg.pwrmgr_vif.pwr_rst_req.rstreqs[pwrmgr_pkg::ResetMainPwrIdx] &&
++          !ral.fault_status.main_pd_glitch.get_mirrored_value()) begin
++        set_exp_alert("fatal_fault", 1);
++        void'(ral.fault_status.main_pd_glitch.predict(1'b1));
++      end
++    end
++  endtask
++
+   task proc_exp_alert_q();
+     bit exp_alert;
+     forever begin
+@@ -250,6 +264,8 @@ class pwrmgr_scoreboard extends cip_base_scoreboard #(
+         // rw1c: write 1 clears, write 0 is no-op.
+         do_read_check = 1'b0;
+       end
++      "fault_status": begin
++      end
+       default: begin
+         `uvm_fatal(`gfn, $sformatf("invalid csr: %0s", csr.get_full_name()))
+       end
+diff --git a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
+index 359d25bba..962fe282e 100644
+--- a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
++++ b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
+@@ -148,6 +148,7 @@ class pwrmgr_base_vseq extends cip_base_vseq #(
+   endtask
+ 
+   task post_start();
++    if (ral.fault_status.main_pd_glitch.get_mirrored_value()) expect_fatal_alerts = 1;
+     super.post_start();
+     --sequence_depth;
+     if (sequence_depth == 0) begin
+diff --git a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_glitch_vseq.sv b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_glitch_vseq.sv
+index 8c97156ed..93d85ac60 100644
+--- a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_glitch_vseq.sv
++++ b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_glitch_vseq.sv
+@@ -2,8 +2,7 @@
+ // Licensed under the Apache License, Version 2.0, see LICENSE for details.
+ // SPDX-License-Identifier: Apache-2.0
+ // Description:
+-// This test asserts glitch to power_reset and see
+-// dut can recover gracefully.
++// Check that a main power glitch causes reset preparation, a fatal alert, and a sticky fault.
+ class pwrmgr_glitch_vseq extends pwrmgr_base_vseq;
+   `uvm_object_utils(pwrmgr_glitch_vseq)
+ 
+@@ -15,6 +14,7 @@ class pwrmgr_glitch_vseq extends pwrmgr_base_vseq;
+   virtual task body();
+     for (int i = 0; i < num_trans; ++i) begin
+       wait_for_fast_fsm_active();
++      csr_rd_check(.ptr(ral.fault_status), .check(1), .compare_value(0));
+ 
+       fork
+         cfg.pwrmgr_vif.glitch_power_reset();
+@@ -26,12 +26,21 @@ class pwrmgr_glitch_vseq extends pwrmgr_base_vseq;
+       join
+       cfg.clk_rst_vif.wait_clks(cycles_before_reset);
+       `DV_SPINWAIT(wait(cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateResetPrep &&
+-                        cfg.pwrmgr_vif.pwr_rst_req.rstreqs[2] == 1);,
++                        cfg.pwrmgr_vif.pwr_rst_req.rstreqs[pwrmgr_pkg::ResetMainPwrIdx] == 1);,
+                    $sformatf("checker timeout : fast_state %s, pwr_rst_req 0x%x",
+                              cfg.pwrmgr_vif.fast_state.name,
+                              cfg.pwrmgr_vif.pwr_rst_req.rstreqs),
+                    10000)
++      cfg.clk_rst_vif.wait_clks(2);
++      csr_rd_check(.ptr(ral.fault_status), .check(1), .compare_value(32'h4));
++
++      // The main domain reset and software writes must not clear the fault.
++      wait_for_fast_fsm_active();
++      csr_rd_check(.ptr(ral.fault_status), .check(1), .compare_value(32'h4));
++      csr_wr(.ptr(ral.fault_status), .value(32'h4));
++      csr_rd_check(.ptr(ral.fault_status), .check(1), .compare_value(32'h4));
+       dut_init();
++      csr_rd_check(.ptr(ral.fault_status), .check(1), .compare_value(0));
+     end
+   endtask : body
+ endclass
+diff --git a/hw/ip/pwrmgr/rtl/pwrmgr.sv b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+index c19c5bcfa..8e6abc9a8 100644
+--- a/hw/ip/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+@@ -228,6 +228,7 @@ module pwrmgr
+   logic wkup;
+   logic clr_cfg_lock;
+   logic reg_intg_err;
++  logic main_pd_glitch;
+ 
+   // SEC_CM: BUS.INTEGRITY
+   // SEC_CM: CTRL.CONFIG.REGWEN, WAKEUP.CONFIG.REGWEN, RESET.CONFIG.REGWEN
+@@ -262,6 +263,8 @@ module pwrmgr
+   assign hw2reg.fault_status.reg_intg_err.d  = 1'b1;
+   assign hw2reg.fault_status.esc_timeout.de  = esc_timeout;
+   assign hw2reg.fault_status.esc_timeout.d   = 1'b1;
++  assign hw2reg.fault_status.main_pd_glitch.de = main_pd_glitch;
++  assign hw2reg.fault_status.main_pd_glitch.d  = 1'b1;
+ 
+ 
+   ////////////////////////////
+@@ -278,7 +281,8 @@ module pwrmgr
+   };
+ 
+   assign alerts[0] = reg2hw.fault_status.reg_intg_err.q |
+-                     reg2hw.fault_status.esc_timeout.q;
++                     reg2hw.fault_status.esc_timeout.q |
++                     reg2hw.fault_status.main_pd_glitch.q;
+ 
+   for (genvar i = 0; i < NumAlerts; i++) begin : gen_alert_tx
+     prim_alert_sender #(
+@@ -489,6 +493,7 @@ module pwrmgr
+     .fall_through_o    (low_power_fall_through),
+     .abort_o           (low_power_abort),
+     .clr_hint_o        (clr_hint),
++    .main_pd_glitch_o  (main_pd_glitch),
+ 
+     // rstmgr
+     .pwr_rst_o         (pwr_rst_o),
+diff --git a/hw/ip/pwrmgr/rtl/pwrmgr_fsm.sv b/hw/ip/pwrmgr/rtl/pwrmgr_fsm.sv
+index 9c3f59656..0ae94dfed 100644
+--- a/hw/ip/pwrmgr/rtl/pwrmgr_fsm.sv
++++ b/hw/ip/pwrmgr/rtl/pwrmgr_fsm.sv
+@@ -34,6 +34,7 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   output logic abort_o,
+   output logic clr_hint_o,
+   output logic clr_cfg_lock_o,
++  output logic main_pd_glitch_o,
+ 
+   // rstmgr
+   output pwr_rst_req_t pwr_rst_o,
+@@ -244,6 +245,7 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+     abort_o = 1'b0;
+     clr_hint_o = 1'b0;
+     clr_cfg_lock_o = 1'b0;
++    main_pd_glitch_o = 1'b0;
+     strap_o = 1'b0;
+     clr_slow_req_o = 1'b0;
+ 
+@@ -419,6 +421,8 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+       end
+ 
+       FastPwrStateResetPrep: begin
++        // Report main power glitches when handling the corresponding reset request.
++        main_pd_glitch_o = reset_reqs_i[ResetMainPwrIdx];
+         reset_cause_d = HwReq;
+         rst_lc_req_d = {PowerDomains{1'b1}};
+         rst_sys_req_d = {PowerDomains{1'b1}};
+diff --git a/hw/top_earlgrey/ip/pwrmgr/data/autogen/pwrmgr.hjson b/hw/top_earlgrey/ip/pwrmgr/data/autogen/pwrmgr.hjson
+index e18f4660a..e26b33c1b 100644
+--- a/hw/top_earlgrey/ip/pwrmgr/data/autogen/pwrmgr.hjson
++++ b/hw/top_earlgrey/ip/pwrmgr/data/autogen/pwrmgr.hjson
+@@ -23,7 +23,8 @@
+   alert_list: [
+     { name: "fatal_fault",
+       desc: '''
+-      This fatal alert is triggered when a fatal TL-UL bus integrity fault is detected.
++      This fatal alert is triggered when a TL-UL bus integrity fault, an escalation
++      clock / reset timeout, or a main power domain glitch is detected.
+       '''
+     }
+   ],
+@@ -679,6 +680,14 @@
+             When 1, an escalation clock / reset timeout has occurred.
+           ''',
+         },
++
++        { bits: "2",
++          name: "MAIN_PD_GLITCH",
++          desc: '''
++            When 1, a main power domain glitch has occurred and triggered reset preparation.
++            This bit remains set until the power manager is reset.
++          ''',
++        },
+       ]
+     },
+   ]
+diff --git a/hw/top_earlgrey/ip/pwrmgr/rtl/autogen/pwrmgr_reg_pkg.sv b/hw/top_earlgrey/ip/pwrmgr/rtl/autogen/pwrmgr_reg_pkg.sv
+index 2b6f75767..35a4df596 100644
+--- a/hw/top_earlgrey/ip/pwrmgr/rtl/autogen/pwrmgr_reg_pkg.sv
++++ b/hw/top_earlgrey/ip/pwrmgr/rtl/autogen/pwrmgr_reg_pkg.sv
+@@ -102,6 +102,9 @@ package pwrmgr_reg_pkg;
+     struct packed {
+       logic        q;
+     } esc_timeout;
++    struct packed {
++      logic        q;
++    } main_pd_glitch;
+   } pwrmgr_reg2hw_fault_status_reg_t;
+ 
+   typedef struct packed {
+@@ -161,34 +164,38 @@ package pwrmgr_reg_pkg;
+       logic        d;
+       logic        de;
+     } esc_timeout;
++    struct packed {
++      logic        d;
++      logic        de;
++    } main_pd_glitch;
+   } pwrmgr_hw2reg_fault_status_reg_t;
+ 
+   // Register -> HW type
+   typedef struct packed {
+-    pwrmgr_reg2hw_intr_state_reg_t intr_state; // [35:35]
+-    pwrmgr_reg2hw_intr_enable_reg_t intr_enable; // [34:34]
+-    pwrmgr_reg2hw_intr_test_reg_t intr_test; // [33:32]
+-    pwrmgr_reg2hw_alert_test_reg_t alert_test; // [31:30]
+-    pwrmgr_reg2hw_control_reg_t control; // [29:24]
+-    pwrmgr_reg2hw_cfg_cdc_sync_reg_t cfg_cdc_sync; // [23:22]
+-    pwrmgr_reg2hw_wakeup_en_mreg_t [5:0] wakeup_en; // [21:16]
+-    pwrmgr_reg2hw_reset_en_mreg_t [1:0] reset_en; // [15:14]
+-    pwrmgr_reg2hw_wake_info_capture_dis_reg_t wake_info_capture_dis; // [13:13]
+-    pwrmgr_reg2hw_wake_info_reg_t wake_info; // [12:2]
+-    pwrmgr_reg2hw_fault_status_reg_t fault_status; // [1:0]
++    pwrmgr_reg2hw_intr_state_reg_t intr_state; // [36:36]
++    pwrmgr_reg2hw_intr_enable_reg_t intr_enable; // [35:35]
++    pwrmgr_reg2hw_intr_test_reg_t intr_test; // [34:33]
++    pwrmgr_reg2hw_alert_test_reg_t alert_test; // [32:31]
++    pwrmgr_reg2hw_control_reg_t control; // [30:25]
++    pwrmgr_reg2hw_cfg_cdc_sync_reg_t cfg_cdc_sync; // [24:23]
++    pwrmgr_reg2hw_wakeup_en_mreg_t [5:0] wakeup_en; // [22:17]
++    pwrmgr_reg2hw_reset_en_mreg_t [1:0] reset_en; // [16:15]
++    pwrmgr_reg2hw_wake_info_capture_dis_reg_t wake_info_capture_dis; // [14:14]
++    pwrmgr_reg2hw_wake_info_reg_t wake_info; // [13:3]
++    pwrmgr_reg2hw_fault_status_reg_t fault_status; // [2:0]
+   } pwrmgr_reg2hw_t;
+ 
+   // HW -> register type
+   typedef struct packed {
+-    pwrmgr_hw2reg_intr_state_reg_t intr_state; // [36:35]
+-    pwrmgr_hw2reg_ctrl_cfg_regwen_reg_t ctrl_cfg_regwen; // [34:34]
+-    pwrmgr_hw2reg_control_reg_t control; // [33:32]
+-    pwrmgr_hw2reg_cfg_cdc_sync_reg_t cfg_cdc_sync; // [31:30]
+-    pwrmgr_hw2reg_wake_status_mreg_t [5:0] wake_status; // [29:18]
+-    pwrmgr_hw2reg_reset_status_mreg_t [1:0] reset_status; // [17:14]
+-    pwrmgr_hw2reg_escalate_reset_status_reg_t escalate_reset_status; // [13:12]
+-    pwrmgr_hw2reg_wake_info_reg_t wake_info; // [11:4]
+-    pwrmgr_hw2reg_fault_status_reg_t fault_status; // [3:0]
++    pwrmgr_hw2reg_intr_state_reg_t intr_state; // [38:37]
++    pwrmgr_hw2reg_ctrl_cfg_regwen_reg_t ctrl_cfg_regwen; // [36:36]
++    pwrmgr_hw2reg_control_reg_t control; // [35:34]
++    pwrmgr_hw2reg_cfg_cdc_sync_reg_t cfg_cdc_sync; // [33:32]
++    pwrmgr_hw2reg_wake_status_mreg_t [5:0] wake_status; // [31:20]
++    pwrmgr_hw2reg_reset_status_mreg_t [1:0] reset_status; // [19:16]
++    pwrmgr_hw2reg_escalate_reset_status_reg_t escalate_reset_status; // [15:14]
++    pwrmgr_hw2reg_wake_info_reg_t wake_info; // [13:6]
++    pwrmgr_hw2reg_fault_status_reg_t fault_status; // [5:0]
+   } pwrmgr_hw2reg_t;
+ 
+   // Register offsets
+diff --git a/hw/top_earlgrey/ip/pwrmgr/rtl/autogen/pwrmgr_reg_top.sv b/hw/top_earlgrey/ip/pwrmgr/rtl/autogen/pwrmgr_reg_top.sv
+index d418e6b49..b162f295d 100644
+--- a/hw/top_earlgrey/ip/pwrmgr/rtl/autogen/pwrmgr_reg_top.sv
++++ b/hw/top_earlgrey/ip/pwrmgr/rtl/autogen/pwrmgr_reg_top.sv
+@@ -182,6 +182,7 @@ module pwrmgr_reg_top (
+   logic wake_info_abort_wd;
+   logic fault_status_reg_intg_err_qs;
+   logic fault_status_esc_timeout_qs;
++  logic fault_status_main_pd_glitch_qs;
+ 
+   // Register instances
+   // R[intr_state]: V(False)
+@@ -1096,6 +1097,31 @@ module pwrmgr_reg_top (
+     .qs     (fault_status_esc_timeout_qs)
+   );
+ 
++  //   F[main_pd_glitch]: 2:2
++  prim_subreg #(
++    .DW      (1),
++    .SwAccess(prim_subreg_pkg::SwAccessRO),
++    .RESVAL  (1'h0)
++  ) u_fault_status_main_pd_glitch (
++    .clk_i   (clk_i),
++    .rst_ni  (rst_ni),
++
++    // from register interface
++    .we     (1'b0),
++    .wd     ('0),
++
++    // from internal hardware
++    .de     (hw2reg.fault_status.main_pd_glitch.de),
++    .d      (hw2reg.fault_status.main_pd_glitch.d),
++
++    // to internal hardware
++    .qe     (),
++    .q      (reg2hw.fault_status.main_pd_glitch.q),
++
++    // to register interface (read)
++    .qs     (fault_status_main_pd_glitch_qs)
++  );
++
+ 
+ 
+   logic [16:0] addr_hit;
+@@ -1298,6 +1324,7 @@ module pwrmgr_reg_top (
+       addr_hit[16]: begin
+         reg_rdata_next[0] = fault_status_reg_intg_err_qs;
+         reg_rdata_next[1] = fault_status_esc_timeout_qs;
++        reg_rdata_next[2] = fault_status_main_pd_glitch_qs;
+       end
+ 
+       default: begin

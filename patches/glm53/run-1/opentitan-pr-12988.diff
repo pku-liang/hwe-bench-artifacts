@@ -1,0 +1,194 @@
+diff --git a/hw/ip/pwrmgr/doc/_index.md b/hw/ip/pwrmgr/doc/_index.md
+index aa37f3d69..392986466 100644
+--- a/hw/ip/pwrmgr/doc/_index.md
++++ b/hw/ip/pwrmgr/doc/_index.md
+@@ -208,6 +208,10 @@ As a result, upon alert escalation, the power manager makes a best case effort t
+ This may not always be possible if the escalation happens while the FSM is in an invalid state.
+ In this scenario, the pwrmgr keeps everything powered off and silenced and requests escalation handling if the system ever wakes up.
+ 
++Since the escalation receiver runs on the escalation clock, an escalation request can be shorter than one slow clock cycle.
++The power manager therefore converts each escalation request into a level transition and captures it in the always-on fast clock domain before it is handed off to the slow clock domain, holding it until the reset it requests clears it.
++This ensures an observed escalation request is never lost while it crosses into the slow clock domain.
++
+ #### Escalation Clock Timeout
+ 
+ Under normal behavior, the power manager can receive escalation requests from the system and handle them [appropriately](#escalation-reset-request).
+diff --git a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
+index 83b4461a6..4c5cdfadd 100644
+--- a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
++++ b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
+@@ -631,9 +631,12 @@ class pwrmgr_base_vseq extends cip_base_vseq #(
+ 
+   // Drive rom_ctrl at post reset stage
+   virtual task init_rom_response();
+-    if (cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateActive ||
+-        cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateAckPwrUp ||
+-        cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateRomCheck) begin
++    // The fast fsm may already be past the states the waits below trigger on,
++    // so cover all states at or past AckPwrUp.
++    if (cfg.pwrmgr_vif.fast_state inside {pwrmgr_pkg::FastPwrStateActive,
++                                           pwrmgr_pkg::FastPwrStateStrap,
++                                           pwrmgr_pkg::FastPwrStateAckPwrUp,
++                                           pwrmgr_pkg::FastPwrStateRomCheck}) begin
+       cfg.pwrmgr_vif.rom_ctrl.done = prim_mubi_pkg::MuBi4True;
+       cfg.pwrmgr_vif.rom_ctrl.good = prim_mubi_pkg::MuBi4True;
+     end else begin
+diff --git a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv
+index 83f954545..c2dcb93ba 100644
+--- a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv
++++ b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv
+@@ -10,36 +10,33 @@ class pwrmgr_global_esc_vseq extends pwrmgr_base_vseq;
+ 
+   `uvm_object_new
+ 
+-  int trans_cnt = 0;
+   constraint num_trans_c {num_trans inside {[1 : 5]};}
+ 
+   virtual task body();
+-    fork
++    for (int i = 0; i < num_trans; ++i) begin
++      wait_for_fast_fsm_active();
+       send_esc();
+       check_rst_req();
+-    join
++      dut_init();
++    end
+   endtask : body
+ 
++  // Send an escalation request shorter than one slow clock cycle, so that it
++  // can only reach the slow clock domain if it is captured and held when it
++  // crosses clock domains.
+   task send_esc();
+     int cycle;
+-    for (int i = 0; i < num_trans; ++i) begin
+-      wait_for_fast_fsm_active();
+-      cycle = $urandom_range(50, 300);
+-      send_escalation_reset();
+-      repeat(cycle) @(cfg.clk_rst_vif.cb);
+-      clear_escalation_reset();
+-    end
++    cycle = $urandom_range(4, 10);
++    `uvm_info(`gfn, $sformatf("Sending %0d cycle escalation reset", cycle), UVM_MEDIUM)
++    send_escalation_reset();
++    repeat(cycle) @(cfg.clk_rst_vif.cb);
++    clear_escalation_reset();
+   endtask // send_esc
+ 
+   task check_rst_req();
+-    while(trans_cnt < num_trans) begin
+-      @(cfg.clk_rst_vif.cb);
+-      wait(cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateResetPrep &&
+-           cfg.pwrmgr_vif.pwr_rst_req.rstreqs == 4'h8);
+-
+-      trans_cnt++;
+-      dut_init();
+-    end
+-  endtask // check_rst_req
++    `DV_SPINWAIT(wait(cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateResetPrep &&
++                      cfg.pwrmgr_vif.pwr_rst_req.rstreqs == 4'h8);,
++                 "timeout waiting for escalation reset request", 20_000)
++  endtask
+ 
+ endclass
+diff --git a/hw/ip/pwrmgr/rtl/pwrmgr.sv b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+index e0506a474..5576accf4 100644
+--- a/hw/ip/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+@@ -133,6 +133,80 @@ module pwrmgr
+     .timeout_o(esc_timeout)
+   );
+ 
++  ////////////////////////////
++  ///  escalation reset request capture
++  ////////////////////////////
++
++  // Reset and wakeup requests are captured into the slow clock domain before
++  // they are fanned out to the other domains (see "Wakup and reset capture"
++  // below). The escalation receiver output, however, can be a pulse shorter
++  // than one slow clock cycle: a request that begins and ends between
++  // consecutive slow clock sampling edges would be lost and the escalation
++  // reset dropped.
++  //
++  // To capture requests of any duration, convert each escalation request
++  // into a toggle in the escalation clock domain and detect toggle changes in
++  // the fast clock domain, which is always on and runs whenever the
++  // escalation clock does. The captured request is then held until the reset
++  // it requests clears it: the fast FSM asserts clr_slow_req while preparing
++  // a reset, wiping the request once that reset is being processed. The
++  // request cannot be held in the escalation clock domain because the
++  // escalation clock may be gated off while the reset is prepared.
++  logic esc_rst_req_q;
++  logic esc_rst_req_tgl;
++  logic esc_rst_req_tgl_sync;
++  logic esc_rst_req_tgl_sync_q;
++  logic esc_rst_req_chg;
++  logic esc_rst_req_latched;
++  // Fast FSM reset request clear, driven by u_fsm below.
++  logic clr_slow_req;
++
++  // Toggle on each new escalation request. The toggle crosses into the fast
++  // clock domain as a level, so short requests are captured regardless of
++  // their duration.
++  always_ff @(posedge clk_esc or negedge rst_esc_n) begin
++    if (!rst_esc_n) begin
++      esc_rst_req_q   <= 1'b0;
++      esc_rst_req_tgl <= 1'b0;
++    end else begin
++      esc_rst_req_q <= esc_rst_req;
++      if (esc_rst_req & ~esc_rst_req_q) begin
++        esc_rst_req_tgl <= ~esc_rst_req_tgl;
++      end
++    end
++  end
++
++  prim_flop_2sync #(
++    .Width(1)
++  ) u_esc_req_tgl_sync (
++    .clk_i,
++    .rst_ni,
++    .d_i (esc_rst_req_tgl),
++    .q_o (esc_rst_req_tgl_sync)
++  );
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      esc_rst_req_tgl_sync_q <= 1'b0;
++    end else begin
++      esc_rst_req_tgl_sync_q <= esc_rst_req_tgl_sync;
++    end
++  end
++
++  assign esc_rst_req_chg = esc_rst_req_tgl_sync ^ esc_rst_req_tgl_sync_q;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni || clr_slow_req) begin
++      esc_rst_req_latched <= 1'b0;
++    end else begin
++      esc_rst_req_latched <= esc_rst_req_latched | esc_rst_req_chg;
++    end
++  end
++
++  // A captured escalation request can only be dropped by the reset request
++  // clear handshake or by reset.
++  `ASSERT(EscRstReqClr_A, $fell(esc_rst_req_latched) |-> $past(clr_slow_req), clk_i, !rst_ni)
++
+ 
+   ////////////////////////////
+   ///  async declarations
+@@ -144,7 +218,7 @@ module pwrmgr
+   assign peri_reqs_raw.rstreqs[NumRstReqs-1:0] = rstreqs_i;
+   assign peri_reqs_raw.rstreqs[ResetMainPwrIdx] = slow_rst_req;
+   // SEC_CM: ESC_RX.CLK.LOCAL_ESC, CTRL_FLOW.GLOBAL_ESC
+-  assign peri_reqs_raw.rstreqs[ResetEscIdx] = esc_rst_req | esc_timeout;
++  assign peri_reqs_raw.rstreqs[ResetEscIdx] = esc_rst_req_latched | esc_timeout;
+ 
+   ////////////////////////////
+   ///  Software reset request
+@@ -172,7 +246,6 @@ module pwrmgr
+   logic req_pwrdn;
+   logic ack_pwrdn;
+   logic fsm_invalid;
+-  logic clr_slow_req;
+   logic clr_slow_ack;
+   logic usb_ip_clk_en;
+   logic usb_ip_clk_status;

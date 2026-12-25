@@ -1,0 +1,143 @@
+diff --git a/src/main/scala/xiangshan/mem/prefetch/FDP.scala b/src/main/scala/xiangshan/mem/prefetch/FDP.scala
+index 6cad0b035..7ea90fd9b 100644
+--- a/src/main/scala/xiangshan/mem/prefetch/FDP.scala
++++ b/src/main/scala/xiangshan/mem/prefetch/FDP.scala
+@@ -59,9 +59,6 @@ class CounterFilterQueryBundle(implicit p: Parameters) extends DCacheBundle {
+ // they think they all prefetch hit, increment useful prefetch counter 3 times
+ // so when load arrives at s3, save it's set&way to an FIFO, all loads will search this FIFO to avoid this case
+ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+-  private val LduCnt = backendParams.LduCnt
+-  private val HyuCnt = backendParams.HyuCnt
+-
+   val io = IO(new Bundle() {
+     // input, only from load for now
+     val ld_in = Flipped(Vec(LoadPipelineWidth, ValidIO(new CounterFilterDataBundle())))
+@@ -69,7 +66,9 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+   })
+ 
+   val LduStages = 4
+-  val SIZE = (LduStages) * LduCnt
++  // Entries retire after four cycles. Leave room for the next cycle's requests
++  // because retiring entries are not free until the end of that cycle.
++  val SIZE = (LduStages + 1) * LoadPipelineWidth
+   class Ptr(implicit p: Parameters) extends CircularQueuePtr[Ptr]( p => SIZE ){}
+   object Ptr {
+     def apply(f: Bool, v: UInt)(implicit p: Parameters): Ptr = {
+@@ -84,8 +83,8 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+   val valids = RegInit(VecInit(Seq.fill(SIZE){ (false.B) }))
+ 
+   // enq
+-  val enqLen = LduCnt
+-  val deqLen = LduCnt
++  val enqLen = LoadPipelineWidth
++  val deqLen = LoadPipelineWidth
+   val enqPtrExt = RegInit(VecInit((0 until enqLen).map(_.U.asTypeOf(new Ptr))))
+   val deqPtrExt = RegInit(VecInit((0 until deqLen).map(_.U.asTypeOf(new Ptr))))
+ 
+@@ -95,7 +94,8 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+   val reqs_vl = io.ld_in.map(_.valid)
+   val needAlloc = Wire(Vec(enqLen, Bool()))
+   val canAlloc = Wire(Vec(enqLen, Bool()))
+-  val last3CycleAlloc = RegInit(0.U(log2Ceil(LduCnt + 1).W))
++  val zeroAlloc = 0.U(log2Ceil(enqLen + 1).W)
++  val retiringAlloc = RegInit(zeroAlloc)
+ 
+   for(i <- (0 until enqLen)) {
+     val req = reqs_l(i)
+@@ -111,7 +111,7 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+       entries(allocPtr.value) := req
+     }
+ 
+-    assert(!needAlloc(i) || canAlloc(i), s"port${i} can not accept CounterFilter enq request, check if SIZE >= (Ldu stages - 2) * LduCnt")
++    assert(!needAlloc(i) || canAlloc(i), s"CounterFilter cannot accept load port ${i} request")
+   }
+   val allocNum = PopCount(canAlloc)
+ 
+@@ -120,21 +120,22 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+       x := x + allocNum
+     }
+   }
+-  last3CycleAlloc := RegNext(RegNext(RegNext(allocNum)))
++  // Three pipeline registers plus retiringAlloc delay each count by four cycles.
++  retiringAlloc := RegNext(RegNext(RegNext(allocNum, zeroAlloc), zeroAlloc), zeroAlloc)
+ 
+   // deq
+   for(i <- (0 until deqLen)) {
+-    when(i.U < last3CycleAlloc) {
++    when(i.U < retiringAlloc) {
+       valids(deqPtrExt(i).value) := false.B
+     }
+   }
+ 
+-  deqPtrExt.foreach{case x => x := x + last3CycleAlloc}
++  deqPtrExt.foreach{case x => x := x + retiringAlloc}
+ 
+   // query
+   val querys_l = io.query.map(_.req.bits)
+   val querys_vl = io.query.map(_.req.valid)
+-  for(i <- (0 until LduCnt + HyuCnt)) {
++  for(i <- (0 until LoadPipelineWidth)) {
+     val q = querys_l(i)
+     val q_v = querys_vl(i)
+ 
+@@ -300,4 +301,4 @@ class FDPrefetcherMonitor()(implicit p: Parameters) extends XSModule {
+   XSPerfAccumulate("late_prefetch_en", io.timely.late_prefetch)
+   XSPerfAccumulate("demand_miss_en", PopCount(io.pollution.demand_miss))
+   XSPerfAccumulate("cache_pollution_en", PopCount(io.pollution.cache_pollution))
+-}
+\ No newline at end of file
++}
+diff --git a/src/test/scala/xiangshan/CounterFilterTest.scala b/src/test/scala/xiangshan/CounterFilterTest.scala
+new file mode 100644
+index 000000000..40201aea4
+--- /dev/null
++++ b/src/test/scala/xiangshan/CounterFilterTest.scala
+@@ -0,0 +1,48 @@
++package xiangshan.mem.prefetch
++
++import chisel3._
++import chiseltest._
++import xiangshan.XSTester
++
++class CounterFilterTest extends XSTester {
++  behavior of "CounterFilter"
++
++  it should "accept consecutive allocations from every load pipeline port" in {
++    test(new CounterFilter) { dut =>
++      val ports = dut.io.ld_in.length
++      val cycles = 18
++
++      for (cycle <- 0 until cycles) {
++        for (port <- 0 until ports) {
++          dut.io.ld_in(port).valid.poke(true.B)
++          dut.io.ld_in(port).bits.idx.poke((cycle * ports + port + 1).U)
++          dut.io.ld_in(port).bits.way.poke(0.U)
++        }
++
++        for (port <- 0 until ports) {
++          val expired = port == 0 && cycle >= 5
++          val queryCycle = if (expired) cycle - 5 else cycle - 1
++          val queryIdx = if (queryCycle >= 0) queryCycle * ports + port + 1 else 0
++          dut.io.query(port).req.valid.poke((queryCycle >= 0).B)
++          dut.io.query(port).req.bits.idx.poke(queryIdx.U)
++          dut.io.query(port).req.bits.way.poke(0.U)
++          dut.io.query(port).resp.expect((queryCycle >= 0 && !expired).B)
++        }
++
++        dut.clock.step()
++      }
++
++      for (port <- 0 until ports) {
++        dut.io.ld_in(port).valid.poke(false.B)
++        dut.io.query(port).req.bits.idx.poke(((cycles - 1) * ports + port + 1).U)
++        dut.io.query(port).req.valid.poke(true.B)
++        dut.io.query(port).resp.expect(true.B)
++      }
++
++      dut.clock.step(4)
++      for (port <- 0 until ports) {
++        dut.io.query(port).resp.expect(false.B)
++      }
++    }
++  }
++}

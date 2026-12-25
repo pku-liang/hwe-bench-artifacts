@@ -1,0 +1,334 @@
+diff --git a/azure-pipelines.yml b/azure-pipelines.yml
+index c0510216..ccf99ad8 100644
+--- a/azure-pipelines.yml
++++ b/azure-pipelines.yml
+@@ -92,6 +92,7 @@ jobs:
+       # Build CoreMark without performance counter dump for co-simulation testing
+       make -C ./examples/sw/benchmarks/coremark SUPPRESS_PCOUNT_DUMP=1
+       make -C ./examples/sw/simple_system/pmp_smoke_test
++      make -C ./examples/sw/simple_system/pmp_exception_test
+     displayName: Build tests for verilator co-simulation
+ 
+   # Run Ibex RTL CI per supported configuration
+diff --git a/doc/03_reference/pmp.rst b/doc/03_reference/pmp.rst
+index 86766ff8..335ca798 100644
+--- a/doc/03_reference/pmp.rst
++++ b/doc/03_reference/pmp.rst
+@@ -24,6 +24,7 @@ PMP Integration
+ Addresses from the instruction fetch unit and load-store unit are passed to the PMP module for checking, and the output of the PMP check is used to gate the external request.
+ To maintain consistency with external errors, the instruction fetch unit and load-store unit progress with their request as if it was granted externally.
+ The PMP error is registered and consumed by the core when the data would have been consumed.
++Instruction fetches are checked as the instruction enters the ID stage, which means a write to a PMP CSR takes effect on the very next instruction fetch: if that instruction is no longer executable the core raises an instruction access fault at its address.
+ 
+ PMP Granularity
+ ---------------
+diff --git a/examples/sw/simple_system/pmp_exception_test/Makefile b/examples/sw/simple_system/pmp_exception_test/Makefile
+new file mode 100644
+index 00000000..9aa7989d
+--- /dev/null
++++ b/examples/sw/simple_system/pmp_exception_test/Makefile
+@@ -0,0 +1,14 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Generate a baremetal application
++
++# Name of the program $(PROGRAM).c will be added as a source file
++PROGRAM = pmp_exception_test
++PROGRAM_DIR := $(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))
++# Any extra source files to include in the build. Use the upper case .S
++# extension for assembly files
++EXTRA_SRCS :=
++
++include ${PROGRAM_DIR}/../common/common.mk
+diff --git a/examples/sw/simple_system/pmp_exception_test/pmp_exception_test.c b/examples/sw/simple_system/pmp_exception_test/pmp_exception_test.c
+new file mode 100644
+index 00000000..09e1a01e
+--- /dev/null
++++ b/examples/sw/simple_system/pmp_exception_test/pmp_exception_test.c
+@@ -0,0 +1,233 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include "simple_system_common.h"
++
++// pmpcfg register byte layout (each pmpcfg CSR holds the configuration of 4 consecutive regions):
++// L (bit 7), A (bits 4:3), X (bit 2), W (bit 1), R (bit 0)
++#define PMPCFG_L_NA4_NOX    0x90u  // L = 1, NA4,   X = 0
++#define PMPCFG_NA4_X        0x14u  // L = 0, NA4,   X = 1
++#define PMPCFG_L_NAPOT_NOX  0x98u  // L = 1, NAPOT, X = 0
++
++// Configuration byte for region n within the composed pmpcfg register value
++#define REGION_CFG(cfg, n)  ((unsigned)(cfg) << (8 * ((n) % 4)))
++
++#define MSECCFG_RLB         0x4u   // mseccfg.RLB (rule locking bypass)
++#define MCAUSE_INSTR_FAULT  1u     // instruction access fault
++
++// Regions used by the tests, one region per test so no region needs reconfiguring. All of them
++// live in pmpcfg0 (regions 0-3).
++#define TEST1_REGION 0             // pmpcfg write blocks the next instruction
++#define TEST2_REGION 2             // pmpaddr write blocks the next instruction
++#define TEST3_BLOCK_REGION 3       // blocks the target instruction before test 3
++#define TEST3_PERMIT_REGION 1      // higher priority region permitting it again
++
++// pmpcfg0 content as the tests progress, regions are added as the tests configure them
++#define PMPCFG0_T1 REGION_CFG(PMPCFG_L_NA4_NOX, TEST1_REGION)
++#define PMPCFG0_T2 (PMPCFG0_T1 | REGION_CFG(PMPCFG_L_NAPOT_NOX, TEST2_REGION))
++#define PMPCFG0_T3_BLOCK (PMPCFG0_T2 | REGION_CFG(PMPCFG_L_NA4_NOX, TEST3_BLOCK_REGION))
++#define PMPCFG0_T3_PERMIT (PMPCFG0_T3_BLOCK | REGION_CFG(PMPCFG_NA4_X, TEST3_PERMIT_REGION))
++
++volatile uint32_t trap_seen;
++volatile uint32_t trap_mcause;
++volatile uint32_t trap_mepc;
++volatile uint32_t trap_mtval;
++volatile uint32_t recover_addr;
++volatile uint32_t exec_fail;
++
++// Addresses of the instructions the tests attempt to make non-executable. They live inside the
++// assembly stubs below.
++extern uint8_t pmp_cfg_blocked[];
++extern uint8_t pmp_addr_blocked[];
++extern uint8_t pmp_unblock_target[];
++
++// Reached by jumping from the blocked instructions. The jump only executes if the core failed to
++// apply the updated PMP permissions to the immediately following instruction fetch. The return
++// address still points into the test driver (the jump originates from a naked assembly stub that
++// preserves it) so simply returning reports the failure and continues with the remaining tests.
++void pmp_fail_reached(void) {
++  puts("FAIL: instruction fetch from a newly blocked region executed\n");
++  exec_fail = 1;
++}
++
++// Exception handler for the expected instruction access faults. Captures the trap details, then
++// resumes execution at the address the triggering stub placed in recover_addr.
++// mtvec is always treated as vectored by Ibex and its base must be 256 byte aligned, all
++// exceptions are taken at the base itself.
++__attribute__((naked, aligned(256)))
++static void pmp_exc_handler(void) {
++  __asm__ volatile(
++      "csrr  t0, mcause\n"
++      "la    t1, trap_mcause\n"
++      "sw    t0, 0(t1)\n"
++      "csrr  t0, mepc\n"
++      "la    t1, trap_mepc\n"
++      "sw    t0, 0(t1)\n"
++      "csrr  t0, mtval\n"
++      "la    t1, trap_mtval\n"
++      "sw    t0, 0(t1)\n"
++      "li    t0, 1\n"
++      "la    t1, trap_seen\n"
++      "sw    t0, 0(t1)\n"
++      "la    t0, recover_addr\n"
++      "lw    t1, 0(t0)\n"
++      "csrw  mepc, t1\n"
++      "mret\n");
++}
++
++// Writes pmpaddr0 then pmpcfg0 so the instruction following the pmpcfg0 write (label
++// pmp_cfg_blocked) lies in a locked NA4 region without execute permission. That instruction must
++// raise an instruction access fault instead of executing.
++// The whole stub uses uncompressed instructions and is 4 byte aligned so the blocked instruction
++// is 4 byte aligned and lies within a single NA4 granule.
++__attribute__((naked, aligned(4)))
++static void pmp_cfg_trigger(unsigned cfg, unsigned addr) {
++  __asm__ volatile(
++      ".option push\n"
++      ".option norvc\n"
++      "la    t0, recover_addr\n"
++      "la    t1, pmp_cfg_recover\n"
++      "sw    t1, 0(t0)\n"
++      "csrw  pmpaddr0, a1\n"       /* region 0 address, region 0 is still OFF so no effect */
++      "csrw  pmpcfg0, a0\n"        /* the write that makes the next instruction blocked */
++      ".globl pmp_cfg_blocked\n"
++      "pmp_cfg_blocked:\n"         /* this instruction must not execute */
++      "j     pmp_fail_reached\n"
++      ".globl pmp_cfg_recover\n"
++      "pmp_cfg_recover:\n"         /* execution resumes here after the exception */
++      ".option pop\n"
++      "ret\n"
++      ::);
++}
++
++// Writes pmpcfg0 (activating region 2 as a NAPOT region without execute permission at its
++// current address of 0, which is harmless) then pmpaddr2 so the region moves to cover the
++// instruction following the pmpaddr2 write (label pmp_addr_blocked). That instruction must raise
++// an instruction access fault instead of executing. Region 0 was locked by test 1 so the rule
++// locking bypass (mseccfg.RLB, enabled below) is required for the pmpcfg0 write to take effect.
++// The NAPOT region is 16 bytes and is positioned at runtime (its base must be 16 byte aligned)
++// so it always covers the blocked instruction. The three nops after the blocked instruction
++// ensure the recovery point lies outside the region.
++__attribute__((naked, aligned(4)))
++static void pmp_addr_trigger(unsigned cfg, unsigned addr) {
++  __asm__ volatile(
++      ".option push\n"
++      ".option norvc\n"
++      "la    t0, recover_addr\n"
++      "la    t1, pmp_addr_recover\n"
++      "sw    t1, 0(t0)\n"
++      "csrw  pmpcfg0, a0\n"        /* region 2 := NAPOT without execute permission */
++      "csrw  pmpaddr2, a1\n"       /* the write that makes the next instruction blocked */
++      ".globl pmp_addr_blocked\n"
++      "pmp_addr_blocked:\n"        /* this instruction must not execute */
++      "j     pmp_fail_reached\n"
++      "nop\n"
++      "nop\n"
++      "nop\n"
++      ".globl pmp_addr_recover\n"
++      "pmp_addr_recover:\n"        /* execution resumes here after the exception */
++      ".option pop\n"
++      "ret\n"
++      ::);
++}
++
++// Regions 1 and 3 are set up (elsewhere) to both match the instruction at pmp_unblock_target:
++// region 3 is locked without execute permission and blocks it, region 1 is unlocked (and so does
++// not apply to machine mode) but not yet active. Writes pmpcfg0 to activate region 1, which has
++// priority over region 3 and permits execution in machine mode. The instruction following the
++// write (label pmp_unblock_target) must now execute normally.
++__attribute__((naked, aligned(4)))
++static void pmp_unblock_trigger(unsigned cfg) {
++  __asm__ volatile(
++      ".option push\n"
++      ".option norvc\n"
++      "la    t0, recover_addr\n"
++      "la    t1, pmp_unblock_target\n"
++      "sw    t1, 0(t0)\n"
++      "csrw  pmpcfg0, a0\n"        /* the write that makes the next instruction executable */
++      ".globl pmp_unblock_target\n"
++      "pmp_unblock_target:\n"      /* this instruction must execute */
++      "nop\n"
++      ".option pop\n"
++      "ret\n"
++      ::);
++}
++
++static void report_test(unsigned test_no, const char *name, int ok) {
++  puts("TEST ");
++  putchar('0' + test_no);
++  puts(": ");
++  puts(name);
++  puts(ok ? " PASSED\n" : " FAILED\n");
++  if (!ok) {
++    puts("  TRAP SEEN: ");
++    puthex(trap_seen);
++    puts("\n  MCAUSE:    ");
++    puthex(trap_mcause);
++    puts("\n  MEPC:      ");
++    puthex(trap_mepc);
++    puts("\n  MTVAL:     ");
++    puthex(trap_mtval);
++    puts("\n");
++  }
++}
++
++int main(int argc, char **argv) {
++  unsigned fail = 0;
++  int ok;
++
++  // Take traps in a dedicated handler rather than the default one (which halts the simulation).
++  asm volatile("csrw mtvec, %0" ::"r"((unsigned)pmp_exc_handler));
++
++  // Enable the rule locking bypass so the tests can modify the regions locked by earlier tests.
++  asm volatile("csrw 0x747, %0" ::"r"(MSECCFG_RLB));
++
++  puts("\nPMP exception test\n\n");
++
++  // Test 1: a pmpcfg write that makes the immediately following instruction non-executable must
++  // cause an instruction access fault at that instruction.
++  trap_seen = 0;
++  exec_fail = 0;
++  pmp_cfg_trigger(PMPCFG0_T1, (unsigned)pmp_cfg_blocked >> 2);
++  ok = !exec_fail && trap_seen == 1 &&
++       trap_mcause == MCAUSE_INSTR_FAULT &&
++       trap_mepc == (unsigned)pmp_cfg_blocked &&
++       trap_mtval == (unsigned)pmp_cfg_blocked;
++  report_test(1, "pmpcfg write blocks next instruction", ok);
++  fail |= !ok;
++
++  // Test 2: a pmpaddr write that makes the immediately following instruction non-executable must
++  // cause an instruction access fault at that instruction. Region 2 is configured as a NAPOT
++  // region and moved over the blocked instruction.
++  trap_seen = 0;
++  exec_fail = 0;
++  pmp_addr_trigger(PMPCFG0_T2,
++                   (((unsigned)pmp_addr_blocked & ~15u) >> 2) | 1u);
++  ok = !exec_fail && trap_seen == 1 &&
++       trap_mcause == MCAUSE_INSTR_FAULT &&
++       trap_mepc == (unsigned)pmp_addr_blocked &&
++       trap_mtval == (unsigned)pmp_addr_blocked;
++  report_test(2, "pmpaddr write blocks next instruction", ok);
++  fail |= !ok;
++
++  // Test 3: a pmpcfg write that makes the immediately following instruction executable again must
++  // let that instruction execute. Region 3 blocks the instruction at pmp_unblock_target, region 1
++  // matches the same address and is activated by the write with a higher priority.
++  trap_seen = 0;
++  exec_fail = 0;
++  asm volatile("csrw pmpaddr1, %0" ::"r"((unsigned)pmp_unblock_target >> 2));
++  asm volatile("csrw pmpaddr3, %0" ::"r"((unsigned)pmp_unblock_target >> 2));
++  asm volatile("csrw pmpcfg0, %0" ::"r"(PMPCFG0_T3_BLOCK));
++  pmp_unblock_trigger(PMPCFG0_T3_PERMIT);
++  ok = !exec_fail && trap_seen == 0;
++  report_test(3, "pmpcfg write permits next instruction", ok);
++  fail |= !ok;
++
++  puts("\nPMP EXCEPTION TEST ");
++  puts(fail ? "FAILED\n\n" : "PASSED\n\n");
++
++  sim_halt();
++
++  return 0;
++}
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index db4a92aa..bb45ad7e 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -284,6 +284,8 @@ module ibex_core import ibex_pkg::*; #(
+ 
+   // stall control
+   logic        id_in_ready;
++  logic        id_in_ready_if;
++  logic        csr_pmp_write;
+   logic        ex_valid;
+ 
+   logic        lsu_resp_valid;
+@@ -457,7 +459,7 @@ module ibex_core import ibex_pkg::*; #(
+     .csr_mtvec_init_o(csr_mtvec_init),
+ 
+     // pipeline stalls
+-    .id_in_ready_i(id_in_ready),
++    .id_in_ready_i(id_in_ready_if),
+ 
+     .pc_mismatch_alert_o(pc_mismatch_alert),
+     .if_busy_o          (if_busy)
+@@ -467,6 +469,28 @@ module ibex_core import ibex_pkg::*; #(
+   // available
+   assign perf_iside_wait = id_in_ready & ~instr_valid_id;
+ 
++  // PMP CSRs are written from the ID stage with the write landing in the registers at the end of
++  // that cycle. The PMP permission check for an instruction fetch is performed combinationally on
++  // the instruction sitting at the output of the IF stage in the cycle it enters the ID stage.
++  // That instruction is the one immediately following the CSR write and it enters the ID stage in
++  // the same cycle the write completes, so without anything further it would be checked against
++  // the pre-write PMP state and the new permissions would only take effect from the instruction
++  // after that. Hold the IF stage for the cycle of the write so the following instruction is
++  // checked once the updated PMP state is visible.
++  localparam logic [11:0] PmpCfgCsrMax  = CSR_OFF_PMP_CFG  + 12'((PMPNumRegions - 1) >> 2);
++  localparam logic [11:0] PmpAddrCsrMax = CSR_OFF_PMP_ADDR + 12'(PMPNumRegions - 1);
++
++  logic [11:0] csr_addr_bits;
++  assign csr_addr_bits = 12'(csr_addr);
++
++  assign csr_pmp_write = PMPEnable & csr_op_en &
++      (csr_op inside {CSR_OP_WRITE, CSR_OP_SET, CSR_OP_CLEAR}) &
++      (((csr_addr_bits >= CSR_OFF_PMP_CFG)  & (csr_addr_bits <= PmpCfgCsrMax)) |
++       ((csr_addr_bits >= CSR_OFF_PMP_ADDR) & (csr_addr_bits <= PmpAddrCsrMax)) |
++       (csr_addr == CSR_MSECCFG));
++
++  assign id_in_ready_if = id_in_ready & ~csr_pmp_write;
++
+   // Multi-bit fetch enable used when SecureIbex == 1. When SecureIbex == 0 only use the bottom-bit
+   // of fetch_enable_i. Ensure the multi-bit encoding has the bottom bit set for on and unset for
+   // off so FetchEnableOn/FetchEnableOff can be used without needing to know the value of

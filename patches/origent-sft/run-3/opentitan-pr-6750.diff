@@ -1,0 +1,119 @@
+diff --git a/hw/ip/alert_handler/dv/env/alert_handler_env_pkg.sv b/hw/ip/alert_handler/dv/env/alert_handler_env_pkg.sv
+index f3f56bbe5..436e8851a 100644
+--- a/hw/ip/alert_handler/dv/env/alert_handler_env_pkg.sv
++++ b/hw/ip/alert_handler/dv/env/alert_handler_env_pkg.sv
+@@ -58,6 +58,7 @@ package alert_handler_env_pkg;
+   typedef enum {
+     EscStateIdle     = 'b000,
+     EscStateTimeout  = 'b001,
++    EscStateFsmError = 'b010,
+     EscStateTerminal = 'b011,
+     EscStatePhase0   = 'b100,
+     EscStatePhase1   = 'b101,
+diff --git a/hw/ip/alert_handler/fpv/vip/alert_handler_esc_timer_assert_fpv.sv b/hw/ip/alert_handler/fpv/vip/alert_handler_esc_timer_assert_fpv.sv
+index ccedf2193..895fb38f8 100644
+--- a/hw/ip/alert_handler/fpv/vip/alert_handler_esc_timer_assert_fpv.sv
++++ b/hw/ip/alert_handler/fpv/vip/alert_handler_esc_timer_assert_fpv.sv
+@@ -88,17 +88,20 @@ module alert_handler_esc_timer_assert_fpv import alert_pkg::*; (
+       esc_en_i[esc_sel] |-> esc_sig_en_o[esc_sel])
+ 
+   // check terminal state is reached eventually if triggered and not cleared
+-  `ASSERT(TerminalState_A, esc_trig_o |-> strong(##[1:$] esc_state_o == Terminal),
++  `ASSERT(TerminalState_A, esc_trig_o |-> strong(##[1:$] esc_state_o inside {Terminal, FsmError}),
+       clk_i, !rst_ni || clr_i)
+ 
+   /////////////////////////
+   // Backward Assertions //
+   /////////////////////////
+ 
+-  // escalation can only be triggered when in Idle or Timeout state. Trigger mechanisms are either
+-  // the accumulation trigger or a timeout trigger
+-  `ASSERT(EscTrigBkwd_A, esc_trig_o |-> esc_state_o inside {Idle, Timeout} && accum_trig_i ||
+-      esc_state_o  == Timeout && esc_cnt_o >= timeout_cyc_i)
++  // escalation can only be triggered when in Idle, Timeout or FsmError state. Trigger
++  // mechanisms are either the accumulation trigger, a timeout trigger or an illegal FSM
++  // state that is held, with all escalation signals asserted, until reset.
++  `ASSERT(EscTrigBkwd_A,
++      (esc_trig_o |-> (esc_state_o inside {Idle, Timeout}) && accum_trig_i) ||
++      (esc_trig_o |-> esc_state_o == Timeout && esc_cnt_o >= timeout_cyc_i) ||
++      esc_state_o == FsmError)
+   `ASSERT(NoEscTrigBkwd_A, !esc_trig_o |-> !(esc_state_o inside {Idle, Timeout}) ||
+       (!en_i || !accum_trig_i || !timeout_en_i))
+ 
+diff --git a/hw/ip/alert_handler/rtl/alert_handler_esc_timer.sv b/hw/ip/alert_handler/rtl/alert_handler_esc_timer.sv
+index e63389251..71e4be0c3 100644
+--- a/hw/ip/alert_handler/rtl/alert_handler_esc_timer.sv
++++ b/hw/ip/alert_handler/rtl/alert_handler_esc_timer.sv
+@@ -35,8 +35,10 @@ module alert_handler_esc_timer import alert_pkg::*; (
+   output logic [EscCntDw-1:0]  esc_cnt_o,      // current timeout / escalation count
+   output logic [N_ESC_SEV-1:0] esc_sig_req_o,  // escalation signal outputs
+   // current state output
+-  // 000: idle, 001: irq timeout counting 100: phase0, 101: phase1, 110: phase2, 111: phase3
+-  output cstate_e              esc_state_o
++  // 000: idle, 001: irq timeout counting, 010: fsm error, 011: terminal,
++  // 100: phase0, 101: phase1, 110: phase2, 111: phase3
++  output cstate_e              esc_state_o,
++  output logic                 fsm_err_o      // indicates an illegal FSM state
+ );
+ 
+   /////////////
+@@ -55,6 +57,10 @@ module alert_handler_esc_timer import alert_pkg::*; (
+   assign esc_state_o = state_q;
+   assign esc_cnt_o   = cnt_q;
+ 
++  // indicates that the FSM has entered an illegal state encoding
++  logic fsm_err;
++  assign fsm_err_o = fsm_err;
++
+   // threshold test, the thresholds are muxed further below
+   // depending on the current state
+   logic [EscCntDw-1:0] thresh;
+@@ -73,6 +79,7 @@ module alert_handler_esc_timer import alert_pkg::*; (
+     cnt_clr    = 1'b0;
+     esc_trig_o = 1'b0;
+     phase_oh   = '0;
++    fsm_err    = 1'b0;
+     thresh     = timeout_cyc_i;
+ 
+     unique case (state_q)
+@@ -182,7 +189,22 @@ module alert_handler_esc_timer import alert_pkg::*; (
+           state_d = Idle;
+         end
+       end
+-      default: state_d = Idle;
++      // illegal FSM state. Keep triggering all escalation actions
++      // and stay in this state until a system reset clears it.
++      FsmError: begin
++        state_d    = FsmError;
++        phase_oh   = '1;
++        cnt_clr    = 1'b1;
++        cnt_en     = 1'b0;
++        esc_trig_o = 1'b1;
++        fsm_err    = 1'b1;
++      end
++      default: begin
++        state_d    = FsmError;
++        phase_oh   = '1;
++        esc_trig_o = 1'b1;
++        fsm_err    = 1'b1;
++      end
+     endcase
+   end
+ 
+diff --git a/hw/ip/alert_handler/rtl/alert_pkg.sv b/hw/ip/alert_handler/rtl/alert_pkg.sv
+index b474e3d79..0f00af273 100644
+--- a/hw/ip/alert_handler/rtl/alert_pkg.sv
++++ b/hw/ip/alert_handler/rtl/alert_pkg.sv
+@@ -23,9 +23,9 @@ package alert_pkg;
+   localparam int unsigned CLASS_DW    = alert_handler_reg_pkg::CLASS_DW;
+ 
+   // do not change the phase encoding
+-  typedef enum logic [2:0] {Idle = 3'b000, Timeout = 3'b001, Terminal = 3'b011,
+-                            Phase0 = 3'b100, Phase1 = 3'b101, Phase2 = 3'b110,
+-                            Phase3 = 3'b111} cstate_e;
++  typedef enum logic [2:0] {Idle = 3'b000, Timeout = 3'b001, FsmError = 3'b010,
++                            Terminal = 3'b011, Phase0 = 3'b100, Phase1 = 3'b101,
++                            Phase2 = 3'b110, Phase3 = 3'b111} cstate_e;
+ 
+   // These LFSR parameters have been generated with
+   // $ util/design/gen-lfsr-seed.py --width 32 --seed 2700182644

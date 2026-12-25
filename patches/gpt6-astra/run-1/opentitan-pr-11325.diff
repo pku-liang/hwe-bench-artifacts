@@ -1,0 +1,476 @@
+diff --git a/hw/ip/rv_dm/dv/env/rv_dm_env_cfg.sv b/hw/ip/rv_dm/dv/env/rv_dm_env_cfg.sv
+index 20b4da13f..715b91207 100644
+--- a/hw/ip/rv_dm/dv/env/rv_dm_env_cfg.sv
++++ b/hw/ip/rv_dm/dv/env/rv_dm_env_cfg.sv
+@@ -64,10 +64,10 @@ class rv_dm_env_cfg extends cip_base_env_cfg #(.RAL_T(rv_dm_regs_reg_block));
+     jtag_dmi_ral.abstractcs.datacount.set_reset(dm::DataCount);
+     jtag_dmi_ral.abstractcs.progbufsize.set_reset(dm::ProgBufSize);
+     jtag_dmi_ral.dmstatus.authenticated.set_reset(1);  // No authentication performed.
++    jtag_dmi_ral.sbcs.sbaccess8.set_reset(1);
++    jtag_dmi_ral.sbcs.sbaccess16.set_reset(1);
+     jtag_dmi_ral.sbcs.sbaccess32.set_reset(1);
+     jtag_dmi_ral.sbcs.sbasize.set_reset(32);
+-    // TODO(#11095): Sub-word accesses are not implemented.
+-    void'(jtag_dmi_ral.sbcs.sbaccess.set_access("RO"));
+     apply_jtag_dmi_ral_csr_excl();
+   endfunction
+ 
+@@ -148,10 +148,6 @@ class rv_dm_env_cfg extends cip_base_env_cfg #(.RAL_T(rv_dm_regs_reg_block));
+     csr_excl.add_excl(jtag_dmi_ral.sbdata0.get_full_name(),
+         CsrExclWrite, CsrNonInitTests);
+ 
+-    // TODO: This should be an access policy change.
+-    csr_excl.add_excl(jtag_dmi_ral.sbcs.sbaccess.get_full_name(),
+-        CsrExclWriteCheck, CsrNonInitTests);
+-
+     // These SBA registers are not implemented, or unsupported due to 32-bit system.
+     csr_excl.add_excl(jtag_dmi_ral.sbaddress1.get_full_name(),
+         CsrExclWriteCheck, CsrNonInitTests);
+diff --git a/hw/ip/rv_dm/dv/env/seq_lib/rv_dm_sba_tl_access_vseq.sv b/hw/ip/rv_dm/dv/env/seq_lib/rv_dm_sba_tl_access_vseq.sv
+index 7cb34dee4..fda7cbb03 100644
+--- a/hw/ip/rv_dm/dv/env/seq_lib/rv_dm_sba_tl_access_vseq.sv
++++ b/hw/ip/rv_dm/dv/env/seq_lib/rv_dm_sba_tl_access_vseq.sv
+@@ -25,6 +25,7 @@ class rv_dm_sba_tl_access_vseq extends rv_dm_base_vseq;
+   rand bit read_addr_after_write;
+   bus_op_e bus_op_prev;
+   bit [BUS_AW-1:0] addr_prev;
++  bit [2:0] size_prev;
+ 
+   constraint min_rsp_delay_c {
+     cfg.zero_delays -> min_rsp_delay == 0;
+@@ -59,9 +60,12 @@ class rv_dm_sba_tl_access_vseq extends rv_dm_base_vseq;
+     unavailable == 0;
+   }
+ 
+-  // TODO: The design only supports 32b accesses at the moment.
+   constraint size_c {
+-    size == 2;
++    size inside {[0:2]};
++  }
++
++  constraint addr_c {
++    addr % (1 << size) == 0;
+   }
+ 
+   // TODO: Save for later.
+@@ -85,9 +89,11 @@ class rv_dm_sba_tl_access_vseq extends rv_dm_base_vseq;
+     if (read_addr_after_write && bus_op_prev == BusOpWrite) begin
+       bus_op = BusOpRead;
+       addr = addr_prev;
++      size = size_prev;
+     end
+     bus_op_prev = bus_op;
+     addr_prev = addr;
++    size_prev = size;
+   endfunction
+ 
+   task body();
+diff --git a/hw/ip/rv_dm/dv/rv_dm_sba_tb.sv b/hw/ip/rv_dm/dv/rv_dm_sba_tb.sv
+new file mode 100644
+index 000000000..13773e4d5
+--- /dev/null
++++ b/hw/ip/rv_dm/dv/rv_dm_sba_tb.sv
+@@ -0,0 +1,219 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Exercise the CSR-to-SBA path directly through DMI, without a hart or JTAG transport.
++module rv_dm_sba_tb #(
++  parameter int unsigned BusWidth = 32
++);
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  localparam int unsigned BusBytes = BusWidth / 8;
++  localparam logic [2:0] DefaultAccess = (BusWidth == 64) ? 3'd3 : 3'd2;
++
++  bit clk = 0;
++  bit rst_n = 0;
++  always #5 clk = ~clk;
++
++  dm::dmi_req_t dmi_req;
++  dm::dmi_resp_t dmi_resp;
++  logic dmi_req_valid, dmi_req_ready, dmi_resp_valid, dmactive;
++  logic [BusWidth-1:0] sbaddress, sbaddress_next, sbdata_write, sbdata_read;
++  logic sbaddress_write_valid, sbreadonaddr, sbautoincrement, sbreadondata;
++  logic sbdata_read_valid, sbdata_write_valid, sbdata_valid, sbbusy, sberror_valid;
++  logic [2:0] sbaccess, sberror;
++  logic master_req, master_we, master_gnt, master_r_valid;
++  logic [BusWidth-1:0] master_addr, master_wdata, master_rdata;
++  logic [BusBytes-1:0] master_be;
++
++  dm_csrs #(.BusWidth(BusWidth)) u_csrs (
++    .clk_i(clk), .rst_ni(rst_n), .testmode_i(1'b0), .dmi_rst_ni(rst_n),
++    .dmi_req_valid_i(dmi_req_valid), .dmi_req_ready_o(dmi_req_ready), .dmi_req_i(dmi_req),
++    .dmi_resp_valid_o(dmi_resp_valid), .dmi_resp_ready_i(1'b1), .dmi_resp_o(dmi_resp),
++    .ndmreset_o(), .dmactive_o(dmactive),
++    .hartinfo_i('0), .halted_i('0), .unavailable_i('0), .resumeack_i('0),
++    .hartsel_o(), .haltreq_o(), .resumereq_o(), .clear_resumeack_o(),
++    .cmd_valid_o(), .cmd_o(), .cmderror_valid_i(1'b0), .cmderror_i(dm::CmdErrNone),
++    .cmdbusy_i(1'b0), .progbuf_o(), .data_o(), .data_i('0), .data_valid_i(1'b0),
++    .sbaddress_o(sbaddress), .sbaddress_i(sbaddress_next),
++    .sbaddress_write_valid_o(sbaddress_write_valid), .sbreadonaddr_o(sbreadonaddr),
++    .sbautoincrement_o(sbautoincrement), .sbaccess_o(sbaccess), .sbreadondata_o(sbreadondata),
++    .sbdata_o(sbdata_write), .sbdata_read_valid_o(sbdata_read_valid),
++    .sbdata_write_valid_o(sbdata_write_valid), .sbdata_i(sbdata_read),
++    .sbdata_valid_i(sbdata_valid), .sbbusy_i(sbbusy),
++    .sberror_valid_i(sberror_valid), .sberror_i(sberror)
++  );
++
++  dm_sba #(.BusWidth(BusWidth)) u_sba (
++    .clk_i(clk), .rst_ni(rst_n), .dmactive_i(dmactive),
++    .master_req_o(master_req), .master_add_o(master_addr), .master_we_o(master_we),
++    .master_wdata_o(master_wdata), .master_be_o(master_be), .master_gnt_i(master_gnt),
++    .master_r_valid_i(master_r_valid), .master_r_rdata_i(master_rdata),
++    .sbaddress_i(sbaddress), .sbaddress_write_valid_i(sbaddress_write_valid),
++    .sbreadonaddr_i(sbreadonaddr), .sbaddress_o(sbaddress_next),
++    .sbautoincrement_i(sbautoincrement), .sbaccess_i(sbaccess),
++    .sbreadondata_i(sbreadondata), .sbdata_i(sbdata_write),
++    .sbdata_read_valid_i(sbdata_read_valid), .sbdata_write_valid_i(sbdata_write_valid),
++    .sbdata_o(sbdata_read), .sbdata_valid_o(sbdata_valid), .sbbusy_o(sbbusy),
++    .sberror_valid_o(sberror_valid), .sberror_o(sberror)
++  );
++
++  task automatic dmi_access(dm::dtm_op_e op, dm::dm_csr_e addr,
++                            logic [31:0] wdata, output logic [31:0] rdata);
++    @(negedge clk);
++    dmi_req = '{addr: 7'(addr), op: op, data: wdata};
++    dmi_req_valid = 1;
++    do @(posedge clk); while (!dmi_req_ready);
++    @(negedge clk);
++    dmi_req_valid = 0;
++    while (!dmi_resp_valid) @(negedge clk);
++    if (dmi_resp.resp !== dm::DTM_SUCCESS) $fatal(1, "DMI access failed");
++    rdata = dmi_resp.data;
++  endtask
++
++  task automatic dmi_write(dm::dm_csr_e addr, logic [31:0] data);
++    logic [31:0] unused_data;
++    dmi_access(dm::DTM_WRITE, addr, data, unused_data);
++  endtask
++
++  task automatic dmi_read(dm::dm_csr_e addr, output logic [31:0] data);
++    dmi_access(dm::DTM_READ, addr, '0, data);
++  endtask
++
++  task automatic check_access(logic [2:0] expected);
++    logic [31:0] data;
++    dm::sbcs_t sbcs;
++    dmi_read(dm::SBCS, data);
++    sbcs = dm::sbcs_t'(data);
++    if (sbcs.sbaccess !== expected) begin
++      $fatal(1, "SBACCESS: expected %0d, got %0d", expected, sbcs.sbaccess);
++    end
++  endtask
++
++  task automatic configure(logic [2:0] size, bit readonaddr = 0, bit increment = 0);
++    dm::sbcs_t sbcs;
++    sbcs = '0;
++    sbcs.sbaccess = size;
++    sbcs.sbreadonaddr = readonaddr;
++    sbcs.sbautoincrement = increment;
++    dmi_write(dm::SBCS, sbcs);
++    repeat (3) @(negedge clk);
++    check_access(size);
++  endtask
++
++  task automatic complete_bus_access(bit write, int unsigned addr, int unsigned size,
++                                     logic [BusWidth-1:0] data);
++    logic [BusBytes-1:0] expected_be;
++    int unsigned lane;
++    lane = addr % BusBytes;
++    expected_be = '0;
++    for (int i = 0; i < (1 << size); i++) expected_be[lane + i] = 1'b1;
++
++    // Hold off grant to check that the request remains stable under backpressure.
++    repeat (3) begin
++      @(negedge clk);
++      if (master_req !== 1'b1 || master_we !== write || master_addr !== BusWidth'(addr) ||
++          master_be !== expected_be || sbbusy !== 1'b1 || sberror_valid !== 1'b0) begin
++        $fatal(1, "Bad SBA request: write=%0b addr=%h be=%h (expected %h)",
++               master_we, master_addr, master_be, expected_be);
++      end
++      if (write) begin
++        for (int i = 0; i < (1 << size); i++) begin
++          if (master_wdata[8*(lane+i) +: 8] !== data[8*i +: 8]) begin
++            $fatal(1, "Bad write data at lane %0d: got %h, input %h", lane+i, master_wdata,
++                   data);
++          end
++        end
++      end
++    end
++    master_gnt = 1;
++    @(negedge clk);
++    master_gnt = 0;
++    repeat (2) @(negedge clk);
++    master_rdata = data;
++    master_r_valid = 1;
++    @(negedge clk);
++    master_r_valid = 0;
++    if (sbbusy !== 1'b0) $fatal(1, "SBA remained busy after response");
++  endtask
++
++  initial begin : test
++    logic [31:0] rdata;
++    logic [BusWidth-1:0] data;
++    dm::sbcs_t sbcs;
++    dmi_req = '0;
++    dmi_req_valid = 0;
++    master_gnt = 0;
++    master_r_valid = 0;
++    master_rdata = '0;
++    repeat (3) @(negedge clk);
++    rst_n = 1;
++    dmi_write(dm::DMControl, 32'h1);
++    check_access(DefaultAccess);
++
++    // Reproduce the reported byte write at address 0x1.
++    configure(3'd0);
++    dmi_write(dm::SBAddress0, 32'h1);
++    dmi_write(dm::SBData0, 32'ha5);
++    complete_bus_access(1, 1, 0, BusWidth'('ha5));
++
++    // Check every naturally aligned lane for each supported access size.
++    for (int size = 0; size <= DefaultAccess; size++) begin
++      configure(3'(size));
++      for (int addr = 0; addr < BusBytes; addr += (1 << size)) begin
++        data = BusWidth'(64'h88776655443322a5);
++        dmi_write(dm::SBAddress0, 32'(addr));
++        if (BusWidth == 64) dmi_write(dm::SBData1, 32'(data >> 32));
++        dmi_write(dm::SBData0, data[31:0]);
++        complete_bus_access(1, addr, size, data);
++      end
++    end
++
++    // Byte reads must return the addressed lane in SBDATA0's low byte. Auto-increment
++    // must use the access size, including when it crosses a system-bus word boundary.
++    configure(3'd0, 1, 1);
++    for (int addr = 0; addr < BusBytes; addr++) begin
++      data = BusWidth'(64'h88776655443322a5);
++      dmi_write(dm::SBAddress0, 32'(addr));
++      complete_bus_access(0, addr, 0, data);
++      dmi_read(dm::SBData0, rdata);
++      if (rdata[7:0] !== data[8*addr +: 8]) $fatal(1, "Bad byte read at address %0d", addr);
++      dmi_read(dm::SBAddress0, rdata);
++      if (rdata !== 32'(addr + 1)) $fatal(1, "Bad byte address increment");
++    end
++
++    configure(3'd0, 0, 1);
++    dmi_write(dm::SBAddress0, 32'(BusBytes - 1));
++    dmi_write(dm::SBData0, 32'h5a);
++    complete_bus_access(1, BusBytes - 1, 0, BusWidth'('h5a));
++    dmi_read(dm::SBAddress0, rdata);
++    if (rdata !== 32'(BusBytes)) $fatal(1, "Bad byte write address increment");
++
++    // Deactivating the debug module and hardware reset both restore the default width.
++    dmi_write(dm::DMControl, 32'h0);
++    dmi_write(dm::DMControl, 32'h1);
++    check_access(DefaultAccess);
++    configure(3'd0);
++    @(negedge clk);
++    rst_n = 0;
++    repeat (3) @(negedge clk);
++    rst_n = 1;
++    dmi_write(dm::DMControl, 32'h1);
++    check_access(DefaultAccess);
++
++    dmi_read(dm::SBCS, rdata);
++    sbcs = dm::sbcs_t'(rdata);
++    if ({sbcs.sbaccess128, sbcs.sbaccess64, sbcs.sbaccess32,
++         sbcs.sbaccess16, sbcs.sbaccess8} !== ((BusWidth == 64) ? 5'b01111 : 5'b00111)) begin
++      $fatal(1, "Incorrect supported SBA access sizes");
++    end
++    $display("PASS: DMI SBA access sizes and byte lanes on a %0d-bit bus", BusWidth);
++    $finish;
++  end
++
++  initial begin
++    #100us;
++    $fatal(1, "Timed out waiting for DMI/SBA completion");
++  end
++endmodule
+diff --git a/hw/ip/rv_dm/dv/rv_dm_sba_test.core b/hw/ip/rv_dm/dv/rv_dm_sba_test.core
+new file mode 100644
+index 000000000..49441de74
+--- /dev/null
++++ b/hw/ip/rv_dm/dv/rv_dm_sba_test.core
+@@ -0,0 +1,34 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:rv_dm_sba_test:0.1"
++description: "Directed DMI-to-SBA access size and byte lane regression"
++
++filesets:
++  files_dv:
++    depend:
++      - pulp-platform:riscv-dbg:0.1
++    files:
++      - rv_dm_sba_tb.sv
++    file_type: systemVerilogSource
++
++parameters:
++  BusWidth:
++    datatype: int
++    paramtype: vlogparam
++    default: 32
++    description: System bus width (32 or 64 bits)
++
++targets:
++  sim:
++    default_tool: vcs
++    toplevel: rv_dm_sba_tb
++    filesets:
++      - files_dv
++    parameters:
++      - BusWidth
++    tools:
++      vcs:
++        vcs_options:
++          - "-timescale=1ns/1ps"
+diff --git a/hw/vendor/patches/pulp_riscv_dbg/0002-Fix-SBA-sub-word-accesses.patch b/hw/vendor/patches/pulp_riscv_dbg/0002-Fix-SBA-sub-word-accesses.patch
+new file mode 100644
+index 000000000..628f1df30
+--- /dev/null
++++ b/hw/vendor/patches/pulp_riscv_dbg/0002-Fix-SBA-sub-word-accesses.patch
+@@ -0,0 +1,72 @@
++Subject: [PATCH] Preserve SBA access sizes and align sub-word data
++
++Keep the reset access size in reset logic so DMI writes to SBCS can select
++smaller transfers. Advertise the supported sizes and align bus data with
++the address byte offset in both directions.
++
++diff --git a/src/dm_csrs.sv b/src/dm_csrs.sv
++index 64366d5bb..f8fe87f2f 100644
++--- a/src/dm_csrs.sv
+++++ b/src/dm_csrs.sv
++@@ -165,6 +165,11 @@ module dm_csrs #(
++   logic               cmd_valid_d, cmd_valid_q;
++   dm::abstractauto_t  abstractauto_d, abstractauto_q;
++   dm::sbcs_t          sbcs_d, sbcs_q;
+++  // The access size is programmable; only reset it to the system bus width.
+++  localparam dm::sbcs_t SbcsResetValue = '{
+++    sbaccess: (BusWidth == 32'd64) ? 3'd3 : 3'd2,
+++    default: '0
+++  };
++   logic [63:0]        sbaddr_d, sbaddr_q;
++   logic [63:0]        sbdata_d, sbdata_q;
++ 
++@@ -521,10 +526,9 @@ module dm_csrs #(
++     sbcs_d.sbasize              = $bits(sbcs_d.sbasize)'(BusWidth);
++     sbcs_d.sbaccess128          = 1'b0;
++     sbcs_d.sbaccess64           = logic'(BusWidth == 32'd64);
++-    sbcs_d.sbaccess32           = logic'(BusWidth == 32'd32);
++-    sbcs_d.sbaccess16           = 1'b0;
++-    sbcs_d.sbaccess8            = 1'b0;
++-    sbcs_d.sbaccess             = (BusWidth == 32'd64) ? 3'd3 : 3'd2;
+++    sbcs_d.sbaccess32           = 1'b1;
+++    sbcs_d.sbaccess16           = 1'b1;
+++    sbcs_d.sbaccess8            = 1'b1;
++   end
++ 
++   // output multiplexer
++@@ -580,7 +584,7 @@ module dm_csrs #(
++       abstractauto_q <= '0;
++       progbuf_q      <= '0;
++       data_q         <= '0;
++-      sbcs_q         <= '0;
+++      sbcs_q         <= SbcsResetValue;
++       sbaddr_q       <= '0;
++       sbdata_q       <= '0;
++       havereset_q    <= '1;
++@@ -608,7 +612,7 @@ module dm_csrs #(
++         abstractauto_q               <= '0;
++         progbuf_q                    <= '0;
++         data_q                       <= '0;
++-        sbcs_q                       <= '0;
+++        sbcs_q                       <= SbcsResetValue;
++         sbaddr_q                     <= '0;
++         sbdata_q                     <= '0;
++       end else begin
++diff --git a/src/dm_sba.sv b/src/dm_sba.sv
++index 98c586c6b..39572718d 100644
++--- a/src/dm_sba.sv
+++++ b/src/dm_sba.sv
++@@ -161,10 +161,11 @@ module dm_sba #(
++   assign master_req_o    = req;
++   assign master_add_o    = address[BusWidth-1:0];
++   assign master_we_o     = we;
++-  assign master_wdata_o  = sbdata_i[BusWidth-1:0];
+++  // DMI data is right-aligned; the system bus places each byte in its addressed lane.
+++  assign master_wdata_o  = sbdata_i << (8 * be_idx);
++   assign master_be_o     = be[BusWidth/8-1:0];
++   assign gnt             = master_gnt_i;
++   assign sbdata_valid_o  = master_r_valid_i;
++-  assign sbdata_o        = master_r_rdata_i[BusWidth-1:0];
+++  assign sbdata_o        = master_r_rdata_i >> (8 * be_idx);
++ 
++ endmodule : dm_sba
+diff --git a/hw/vendor/pulp_riscv_dbg/src/dm_csrs.sv b/hw/vendor/pulp_riscv_dbg/src/dm_csrs.sv
+index 64366d5bb..f8fe87f2f 100644
+--- a/hw/vendor/pulp_riscv_dbg/src/dm_csrs.sv
++++ b/hw/vendor/pulp_riscv_dbg/src/dm_csrs.sv
+@@ -165,6 +165,11 @@ module dm_csrs #(
+   logic               cmd_valid_d, cmd_valid_q;
+   dm::abstractauto_t  abstractauto_d, abstractauto_q;
+   dm::sbcs_t          sbcs_d, sbcs_q;
++  // The access size is programmable; only reset it to the system bus width.
++  localparam dm::sbcs_t SbcsResetValue = '{
++    sbaccess: (BusWidth == 32'd64) ? 3'd3 : 3'd2,
++    default: '0
++  };
+   logic [63:0]        sbaddr_d, sbaddr_q;
+   logic [63:0]        sbdata_d, sbdata_q;
+ 
+@@ -521,10 +526,9 @@ module dm_csrs #(
+     sbcs_d.sbasize              = $bits(sbcs_d.sbasize)'(BusWidth);
+     sbcs_d.sbaccess128          = 1'b0;
+     sbcs_d.sbaccess64           = logic'(BusWidth == 32'd64);
+-    sbcs_d.sbaccess32           = logic'(BusWidth == 32'd32);
+-    sbcs_d.sbaccess16           = 1'b0;
+-    sbcs_d.sbaccess8            = 1'b0;
+-    sbcs_d.sbaccess             = (BusWidth == 32'd64) ? 3'd3 : 3'd2;
++    sbcs_d.sbaccess32           = 1'b1;
++    sbcs_d.sbaccess16           = 1'b1;
++    sbcs_d.sbaccess8            = 1'b1;
+   end
+ 
+   // output multiplexer
+@@ -580,7 +584,7 @@ module dm_csrs #(
+       abstractauto_q <= '0;
+       progbuf_q      <= '0;
+       data_q         <= '0;
+-      sbcs_q         <= '0;
++      sbcs_q         <= SbcsResetValue;
+       sbaddr_q       <= '0;
+       sbdata_q       <= '0;
+       havereset_q    <= '1;
+@@ -608,7 +612,7 @@ module dm_csrs #(
+         abstractauto_q               <= '0;
+         progbuf_q                    <= '0;
+         data_q                       <= '0;
+-        sbcs_q                       <= '0;
++        sbcs_q                       <= SbcsResetValue;
+         sbaddr_q                     <= '0;
+         sbdata_q                     <= '0;
+       end else begin
+diff --git a/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv b/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv
+index 98c586c6b..39572718d 100644
+--- a/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv
++++ b/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv
+@@ -161,10 +161,11 @@ module dm_sba #(
+   assign master_req_o    = req;
+   assign master_add_o    = address[BusWidth-1:0];
+   assign master_we_o     = we;
+-  assign master_wdata_o  = sbdata_i[BusWidth-1:0];
++  // DMI data is right-aligned; the system bus places each byte in its addressed lane.
++  assign master_wdata_o  = sbdata_i << (8 * be_idx);
+   assign master_be_o     = be[BusWidth/8-1:0];
+   assign gnt             = master_gnt_i;
+   assign sbdata_valid_o  = master_r_valid_i;
+-  assign sbdata_o        = master_r_rdata_i[BusWidth-1:0];
++  assign sbdata_o        = master_r_rdata_i >> (8 * be_idx);
+ 
+ endmodule : dm_sba

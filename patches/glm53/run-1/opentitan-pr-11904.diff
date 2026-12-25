@@ -1,0 +1,142 @@
+diff --git a/hw/ip/adc_ctrl/dv/env/seq_lib/adc_ctrl_clock_gating_vseq.sv b/hw/ip/adc_ctrl/dv/env/seq_lib/adc_ctrl_clock_gating_vseq.sv
+index 5da1ace59..53a2bda5f 100644
+--- a/hw/ip/adc_ctrl/dv/env/seq_lib/adc_ctrl_clock_gating_vseq.sv
++++ b/hw/ip/adc_ctrl/dv/env/seq_lib/adc_ctrl_clock_gating_vseq.sv
+@@ -41,10 +41,6 @@ class adc_ctrl_clock_gating_vseq extends adc_ctrl_filters_polled_vseq;
+     `DV_CHECK_STD_RANDOMIZE_FATAL(adc_intr_ctl)
+     `DV_CHECK_STD_RANDOMIZE_FATAL(adc_wakeup_ctl)
+ 
+-    // Disable interrupts for now
+-    // TODO: properly model Interrupt Clock domain crossing
+-    adc_intr_ctl = 0;
+-
+     cfg.testmode = testmode;
+     cfg.adc_intr_ctl = adc_intr_ctl;
+     cfg.adc_wakeup_ctl = adc_wakeup_ctl;
+diff --git a/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv b/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv
+index f573585a2..503f3c88d 100644
+--- a/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv
++++ b/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv
+@@ -25,16 +25,115 @@ module adc_ctrl_intr import adc_ctrl_reg_pkg::*; (
+ );
+ 
+   // synchronize status into appropriate interrupts
++  //
++  // The filter match events are generated in the always-on clock domain,
++  // whereas the interrupt status and the interrupt state registers are
++  // maintained in the main clock domain. The main clock domain can be gated
++  // off for long periods of time (for example while the system is in a low
++  // power state and only the always-on ADC logic keeps running), which means
++  // a plain pulse synchronizer is not sufficient here: pulses that are
++  // triggered while the main clock is stopped are not observed by the main
++  // clock domain, and an even number of source toggles is lost entirely.
++  //
++  // Instead, a request/acknowledge handshake is employed:
++  // 1. A filter match event sets the request bit `aon_req_q` in the
++  //    always-on domain. The request is a level signal, so it remains
++  //    asserted for as long as the main clock domain is gated.
++  // 2. The request is synchronized into the main clock domain. A rising edge
++  //    on the synchronized request generates the filter match event and
++  //    asserts the acknowledgement `ack_q`.
++  // 3. The acknowledgement is synchronized back into the always-on domain,
++  //    where it clears the request.
++  // 4. The main clock domain releases the acknowledgement once it has
++  //    observed the request falling. Only then does the always-on domain
++  //    issue a further request.
++  //
++  // Events that arrive while a handshake is in progress are latched in the
++  // hold bit `aon_hold_q` and issued once the handshake has completed, so
++  // repeated events are safely coalesced. This way no enabled filter match
++  // event can be lost, no matter for how long the main clock is gated.
+   logic [NumAdcFilter-1:0] filter_match_event;
+   for (genvar i = 0; i < NumAdcFilter; i++) begin : gen_filter_status_sync
+-    prim_pulse_sync u_sync (
+-      .clk_src_i(clk_aon_i),
+-      .rst_src_ni(rst_aon_ni),
+-      .src_pulse_i(aon_filter_match_i[i]),
+-      .clk_dst_i(clk_i),
+-      .rst_dst_ni(rst_ni),
+-      .dst_pulse_o(filter_match_event[i])
++    // Request and hold bits in the always-on domain.
++    logic aon_req_q;
++    logic aon_hold_q;
++    // Acknowledgement level synchronized into the always-on domain.
++    logic aon_ack_sync;
++    // Request level synchronized into the main clock domain.
++    logic req_sync;
++    // Delayed copy of the synchronized request for the edge detection.
++    logic req_sync_q;
++    // Acknowledgement level in the main clock domain.
++    logic ack_q;
++
++    // Synchronize the acknowledgement back into the always-on domain.
++    prim_flop_2sync #(
++      .Width     (1),
++      .ResetValue(1'b0)
++    ) u_ack_sync (
++      .clk_i (clk_aon_i),
++      .rst_ni(rst_aon_ni),
++      .d_i   (ack_q),
++      .q_o   (aon_ack_sync)
++    );
++
++    // Synchronize the request into the main clock domain.
++    prim_flop_2sync #(
++      .Width     (1),
++      .ResetValue(1'b0)
++    ) u_req_sync (
++      .clk_i (clk_i),
++      .rst_ni(rst_ni),
++      .d_i   (aon_req_q),
++      .q_o   (req_sync)
+     );
++
++    // The event is the rising edge of the synchronized request. While the
++    // main clock is gated, the request simply stays asserted.
++    assign filter_match_event[i] = req_sync & ~req_sync_q;
++
++    always_ff @(posedge clk_aon_i or negedge rst_aon_ni) begin
++      if (!rst_aon_ni) begin
++        aon_req_q  <= 1'b0;
++        aon_hold_q <= 1'b0;
++      end else begin
++        // Drop the request once it has been acknowledged by the main clock
++        // domain.
++        if (aon_ack_sync) begin
++          aon_req_q <= 1'b0;
++        end
++        // Re-issue a held event once the handshake has fully closed. The
++        // acknowledgement is only released after the main clock domain has
++        // observed the request falling, so a new request is never issued
++        // while the main clock domain still sees the previous one asserted.
++        if (!aon_ack_sync && aon_hold_q && !aon_req_q) begin
++          aon_req_q  <= 1'b1;
++          aon_hold_q <= 1'b0;
++        end
++        // Latch a new filter match event. If a handshake is in progress, the
++        // event is held and issued once the handshake has completed.
++        if (aon_filter_match_i[i]) begin
++          if (!aon_req_q && !aon_ack_sync) begin
++            aon_req_q <= 1'b1;
++          end else begin
++            aon_hold_q <= 1'b1;
++          end
++        end
++      end
++    end
++
++    always_ff @(posedge clk_i or negedge rst_ni) begin
++      if (!rst_ni) begin
++        req_sync_q <= 1'b0;
++        ack_q      <= 1'b0;
++      end else begin
++        req_sync_q <= req_sync;
++        // Acknowledge the request until it has been observed falling. The
++        // always-on domain waits for the acknowledgement to be released
++        // before issuing the next request.
++        ack_q <= (ack_q | filter_match_event[i]) & req_sync;
++      end
++    end
+   end
+ 
+   //To write into interrupt status register

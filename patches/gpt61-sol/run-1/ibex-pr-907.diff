@@ -1,0 +1,195 @@
+diff --git a/dv/verilator/prefetch_buffer/Makefile b/dv/verilator/prefetch_buffer/Makefile
+new file mode 100644
+index 0000000..4c6c6e2
+--- /dev/null
++++ b/dv/verilator/prefetch_buffer/Makefile
+@@ -0,0 +1,21 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++ROOT_DIR := $(abspath ../../..)
++BUILD_DIR := $(ROOT_DIR)/build/prefetch_buffer
++VERILATOR ?= verilator
++
++RTL := $(ROOT_DIR)/rtl/ibex_prefetch_buffer.sv $(ROOT_DIR)/rtl/ibex_fetch_fifo.sv
++TEST := $(abspath ibex_prefetch_buffer_test.cc)
++ASSERT_INCLUDE := $(ROOT_DIR)/vendor/lowrisc_ip/prim/rtl
++SIM := $(BUILD_DIR)/Vibex_prefetch_buffer
++
++.PHONY: test
++test: $(SIM)
++	$(SIM)
++
++$(SIM): $(RTL) $(TEST) $(ASSERT_INCLUDE)/prim_assert.sv
++	mkdir -p $(BUILD_DIR)
++	$(VERILATOR) -Wall --cc --exe --build -I$(ASSERT_INCLUDE) \
++		--top-module ibex_prefetch_buffer --Mdir $(BUILD_DIR) $(RTL) $(TEST)
+diff --git a/dv/verilator/prefetch_buffer/ibex_prefetch_buffer_test.cc b/dv/verilator/prefetch_buffer/ibex_prefetch_buffer_test.cc
+new file mode 100644
+index 0000000..992b0a2
+--- /dev/null
++++ b/dv/verilator/prefetch_buffer/ibex_prefetch_buffer_test.cc
+@@ -0,0 +1,91 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <deque>
++#include <iostream>
++
++#include "Vibex_prefetch_buffer.h"
++#include "verilated.h"
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  Vibex_prefetch_buffer dut;
++  dut.clk_i = 0;
++  dut.rst_ni = 0;
++  dut.req_i = 0;
++  dut.branch_i = 0;
++  dut.branch_spec_i = 0;
++  dut.addr_i = 0;
++  dut.ready_i = 0;
++  dut.instr_gnt_i = 1;
++  dut.instr_rvalid_i = 0;
++  dut.instr_rdata_i = 0;
++  dut.instr_err_i = 0;
++  dut.instr_pmp_err_i = 0;
++  dut.eval();
++  dut.clk_i = 1;
++  dut.eval();
++  dut.clk_i = 0;
++  dut.rst_ni = 1;
++
++  // Fill the FIFO, then consume two aligned 32-bit instructions and a compressed
++  // instruction. The following 32-bit instruction spans the third and fourth words.
++  const uint32_t words[] = {0x00100093, 0x00200113, 0x01930001,
++                            0x00010030, 0x00400213, 0x00500293};
++  const uint32_t expected_addr[] = {0, 4, 8, 10};
++  const uint32_t expected_data[] = {0x00100093, 0x00200113, 0x0001, 0x00300193};
++  struct Response {
++    unsigned cycle;
++    uint32_t addr;
++  };
++  std::deque<Response> responses;
++  bool passed = true;
++  auto check = [&passed](bool condition, unsigned cycle, const char *message) {
++    if (!condition) {
++      std::cerr << "Cycle " << cycle << ": " << message << '\n';
++      passed = false;
++    }
++  };
++
++  for (unsigned cycle = 0; cycle < 10; ++cycle) {
++    dut.req_i = 1;
++    dut.branch_i = (cycle == 0);
++    dut.branch_spec_i = (cycle == 0);
++    dut.ready_i = (cycle >= 6);
++    dut.instr_rvalid_i = !responses.empty() && responses.front().cycle == cycle;
++    if (dut.instr_rvalid_i) {
++      dut.instr_rdata_i = words[responses.front().addr / 4];
++      responses.pop_front();
++    }
++    dut.eval();
++
++    if (cycle == 6) {
++      check(!dut.instr_req_o, cycle, "request issued with no FIFO capacity");
++    }
++    if (cycle == 7) {
++      check(dut.instr_req_o && dut.instr_addr_o == 12, cycle,
++            "next word must be requested while the compressed/spanning pair is buffered");
++    }
++    if (cycle >= 6) {
++      unsigned index = cycle - 6;
++      uint32_t mask = (index == 2) ? 0xffff : 0xffffffff;
++      check(dut.valid_o, cycle, "instruction-fetch bubble while draining FIFO");
++      check(dut.addr_o == expected_addr[index], cycle, "incorrect instruction address");
++      check((dut.rdata_o & mask) == expected_data[index], cycle, "incorrect instruction data");
++      check(!dut.err_o && !dut.err_plus2_o, cycle, "unexpected instruction-fetch error");
++    }
++
++    // Every granted request returns exactly two cycles later.
++    if (dut.instr_req_o) responses.push_back({cycle + 2, dut.instr_addr_o});
++    dut.clk_i = 1;
++    dut.eval();
++    dut.clk_i = 0;
++    dut.eval();
++  }
++
++  dut.final();
++  if (passed) std::cout << "Prefetch buffer spanning-instruction regression passed\n";
++  return passed ? 0 : 1;
++}
+diff --git a/rtl/ibex_fetch_fifo.sv b/rtl/ibex_fetch_fifo.sv
+index 3a3865b..f4339df 100644
+--- a/rtl/ibex_fetch_fifo.sv
++++ b/rtl/ibex_fetch_fifo.sv
+@@ -23,7 +23,7 @@ module ibex_fetch_fifo #(
+ 
+     // input port
+     input  logic        in_valid_i,
+-    output logic        in_ready_o,
++    output logic [NUM_REQS-1:0] in_ready_o,
+     input  logic [31:0] in_addr_i,
+     input  logic [31:0] in_rdata_i,
+     input  logic        in_err_i,
+@@ -37,8 +37,7 @@ module ibex_fetch_fifo #(
+     output logic        out_err_plus2_o
+ );
+ 
+-  // To gain extra performance DEPTH should be increased, this is due to some inefficiencies in the
+-  // way the fetch fifo operates see issue #574 for more details
++  // Reserve room for the maximum number of outstanding requests and one buffered word.
+   localparam int unsigned DEPTH = NUM_REQS+1;
+ 
+   // index 0 is used for output
+@@ -163,10 +162,11 @@ module ibex_fetch_fifo #(
+   // input port //
+   ////////////////
+ 
+-  // Accept data as long as our FIFO has space to accept the maximum number of outstanding
+-  // requests. Note that the prefetch buffer does not count how many requests are actually
+-  // outstanding, so space must be reserved for the maximum number.
+-  assign in_ready_o = ~valid_q[DEPTH-NUM_REQS];
++  // Bit i indicates space for i+1 responses. The prefetch buffer selects the readiness level
++  // according to the number of requests actually outstanding, including the new request.
++  for (genvar i = 0; i < NUM_REQS; i++) begin : g_ready
++    assign in_ready_o[i] = ~valid_q[DEPTH-1-i];
++  end
+ 
+   /////////////////////
+   // FIFO management //
+diff --git a/rtl/ibex_prefetch_buffer.sv b/rtl/ibex_prefetch_buffer.sv
+index 067867e..b3c28d4 100644
+--- a/rtl/ibex_prefetch_buffer.sv
++++ b/rtl/ibex_prefetch_buffer.sv
+@@ -61,6 +61,7 @@ module ibex_prefetch_buffer (
+ 
+   logic                fifo_valid;
+   logic                fifo_ready;
++  logic [NUM_REQS-1:0] fifo_ready_vec;
+   logic                fifo_clear;
+ 
+   ////////////////////////////
+@@ -94,7 +95,7 @@ module ibex_prefetch_buffer (
+       .in_addr_i             ( addr_i            ),
+       .in_rdata_i            ( instr_rdata_i     ),
+       .in_err_i              ( instr_or_pmp_err  ),
+-      .in_ready_o            ( fifo_ready        ),
++      .in_ready_o            ( fifo_ready_vec    ),
+ 
+ 
+       .out_valid_o           ( valid_o           ),
+@@ -112,6 +113,10 @@ module ibex_prefetch_buffer (
+   // Suppress a new request on a not-taken branch (as the external address will be incorrect)
+   assign branch_suppress = branch_spec_i & ~branch_i;
+ 
++  // Readiness bit i reserves space for i outstanding requests plus a new request. The
++  // outstanding request vector is a thermometer code, so only reserve slots actually in use.
++  assign fifo_ready = |(fifo_ready_vec & ~rdata_outstanding_q);
++
+   // Make a new request any time there is space in the FIFO, and space in the request queue
+   assign valid_new_req = ~branch_suppress & req_i & (fifo_ready | branch_i) &
+                          ~rdata_outstanding_q[NUM_REQS-1];

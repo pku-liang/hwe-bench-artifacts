@@ -1,0 +1,163 @@
+diff --git a/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala b/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
+index addac90f2..d3a8b9de5 100644
+--- a/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
++++ b/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
+@@ -29,6 +29,8 @@ import utility._
+ class MulToAddIO(val ftypes: Seq[FPU.FType])(implicit val p: Parameters) extends Bundle {
+   val mul_out = MixedVec(ftypes.map(t => new FMULToFADD(t.expWidth, t.precision)))
+   val addend = UInt(ftypes.map(_.len).max.W)
++  // Keep the issue-time mode with the product until the add stage consumes it.
++  val rm = UInt(3.W)
+   val uop = new MicroOp
+ 
+   def getFloat = mul_out.head
+@@ -89,6 +91,7 @@ class FMUL_pipe(val mulLat: Int = 2)(implicit p: Parameters)
+   val outSel = S2Reg(S1Reg(typeSel))
+ 
+   toAdd.addend := S2Reg(S1Reg(io.in.bits.src(2)))
++  toAdd.rm := S2Reg(S1Reg(rm))
+   toAdd.mul_out.zip(s3.map(_.io.to_fadd)).foreach(x => x._1 := x._2)
+   toAdd.uop := uopVec.last
+   io.out.bits.data := Mux1H(outSel, s3.zip(FPU.ftypes).map{
+@@ -135,7 +138,7 @@ class FADD_pipe(val addLat: Int = 2)(implicit p: Parameters) extends FPUPipeline
+         mulProd(i).inter_flags,
+         0.U.asTypeOf(s1.io.b_inter_flags)
+       )
+-      s1.io.rm := S1Reg(rm)
++      s1.io.rm := S1Reg(Mux(isFMA, mulToAdd.rm, rm))
+       s2.io.in := S2Reg(s1.io.out)
+       (s1, s2)
+   }
+@@ -150,6 +153,8 @@ class FADD_pipe(val addLat: Int = 2)(implicit p: Parameters) extends FPUPipeline
+ }
+ 
+ class FMAMidResult extends FMULToFADD(FPU.ftypes.last.expWidth, FPU.ftypes.last.precision) {
++  // The reservation station may hold this product while the addend is pending.
++  val rm = UInt(3.W)
+ 
+   def toFloat: FMULToFADD = {
+     val floatMidResult = Wire(new FMULToFADD(FPU.ftypes.head.expWidth, FPU.ftypes.head.precision))
+@@ -202,14 +207,18 @@ class FMA(implicit p: Parameters) extends FPUSubModule {
+ 
+   add_pipe.mulToAdd <> mul_pipe.toAdd
+   midResult.out.valid := RegNext(mul_pipe.io.out.valid && waitAddOperand && !mulFlushed)
+-  midResult.out.bits := mul_pipe.toAdd.getDouble
++  midResult.out.bits.fp_prod := mul_pipe.toAdd.getDouble.fp_prod
++  midResult.out.bits.inter_flags := mul_pipe.toAdd.getDouble.inter_flags
++  midResult.out.bits.rm := mul_pipe.toAdd.rm
+   when (RegNext(mul_pipe.io.out.bits.uop.ctrl.fpu.typeTagIn === FPU.S)) {
+     midResult.out.bits.fromFloat(mul_pipe.toAdd.getFloat)
+   }
+   when (midResult.in.valid && !isFMAReg) {
+-    add_pipe.mulToAdd.getDouble := midResult.in.bits
++    add_pipe.mulToAdd.getDouble.fp_prod := midResult.in.bits.fp_prod
++    add_pipe.mulToAdd.getDouble.inter_flags := midResult.in.bits.inter_flags
+     add_pipe.mulToAdd.getFloat := midResult.in.bits.toFloat
+     add_pipe.mulToAdd.addend := io.in.bits.src(2)
++    add_pipe.mulToAdd.rm := midResult.in.bits.rm
+     add_pipe.mulToAdd.uop := io.in.bits.uop
+   }
+ 
+diff --git a/src/test/scala/xiangshan/FMARoundingModeTest.scala b/src/test/scala/xiangshan/FMARoundingModeTest.scala
+new file mode 100644
+index 000000000..6db00eed3
+--- /dev/null
++++ b/src/test/scala/xiangshan/FMARoundingModeTest.scala
+@@ -0,0 +1,97 @@
++package xiangshan
++
++import chisel3._
++import chiseltest._
++import xiangshan.backend.fu.fpu.FMA
++
++class FMARoundingModeTest extends XSTester {
++  behavior of "FMA rounding mode"
++
++  it should "retain the issue rounding mode across direct and delayed add stages" in {
++    test(new FMA()(config)) { dut =>
++      // 1 * 1 + 2^-24 is halfway between two single-precision values.
++      // RUP produces the next value; RNE produces exactly 1.
++      val one = BigInt("ffffffff3f800000", 16)
++      val halfUlp = BigInt("ffffffff33800000", 16)
++      val roundedUp = BigInt("ffffffff3f800001", 16)
++
++      dut.io.in.valid.poke(false.B)
++      dut.io.out.ready.poke(true.B)
++      dut.io.redirectIn.valid.poke(false.B)
++      dut.midResult.in.valid.poke(false.B)
++      dut.midResult.waitForAdd.poke(false.B)
++      dut.io.in.bits.uop.ctrl.fpu.isAddSub.poke(false.B)
++      dut.io.in.bits.uop.ctrl.fpu.ren3.poke(true.B)
++      dut.io.in.bits.uop.ctrl.fpu.typeTagIn.poke(0.U)
++      dut.io.in.bits.uop.ctrl.fpu.fmaCmd.poke(0.U)
++      dut.io.in.bits.src(0).poke(one.U)
++      dut.io.in.bits.src(1).poke(one.U)
++      dut.io.in.bits.src(2).poke(halfUlp.U)
++      dut.rm.poke(0.U)
++      dut.clock.step()
++
++      def waitFor(valid: Bool): Unit = {
++        var cycles = 0
++        while (!valid.peek().litToBoolean && cycles < 12) {
++          dut.clock.step()
++          cycles += 1
++        }
++        assert(valid.peek().litToBoolean, "FMA pipeline did not produce a result")
++      }
++
++      def expectRoundedUp(): Unit = {
++        waitFor(dut.io.out.valid)
++        // FMA registers the selected data one cycle after the valid signal.
++        dut.clock.step()
++        dut.io.out.bits.data.expect(roundedUp.U)
++      }
++
++      // Direct handoff from the multiplier to the adder.
++      dut.rm.poke(3.U)
++      dut.io.in.ready.expect(true.B)
++      dut.io.in.valid.poke(true.B)
++      dut.clock.step()
++      dut.io.in.valid.poke(false.B)
++      dut.rm.poke(0.U)
++      expectRoundedUp()
++
++      // The addend is delayed, so the intermediate product is stored and
++      // later returned through midResult.in under a different external rm.
++      dut.midResult.waitForAdd.poke(true.B)
++      dut.rm.poke(3.U)
++      dut.io.in.ready.expect(true.B)
++      dut.io.in.valid.poke(true.B)
++      dut.clock.step()
++      dut.io.in.valid.poke(false.B)
++      dut.rm.poke(0.U)
++      waitFor(dut.midResult.out.valid)
++      dut.midResult.out.bits.rm.expect(3.U)
++
++      val prodSign = dut.midResult.out.bits.fp_prod.sign.peek().litToBoolean
++      val prodExp = dut.midResult.out.bits.fp_prod.exp.peek().litValue
++      val prodSig = dut.midResult.out.bits.fp_prod.sig.peek().litValue
++      val isNaN = dut.midResult.out.bits.inter_flags.isNaN.peek().litToBoolean
++      val isInf = dut.midResult.out.bits.inter_flags.isInf.peek().litToBoolean
++      val isInv = dut.midResult.out.bits.inter_flags.isInv.peek().litToBoolean
++      val overflow = dut.midResult.out.bits.inter_flags.overflow.peek().litToBoolean
++
++      dut.midResult.waitForAdd.poke(false.B)
++      dut.clock.step()
++      dut.midResult.in.bits.fp_prod.sign.poke(prodSign.B)
++      dut.midResult.in.bits.fp_prod.exp.poke(prodExp.U)
++      dut.midResult.in.bits.fp_prod.sig.poke(prodSig.U)
++      dut.midResult.in.bits.inter_flags.isNaN.poke(isNaN.B)
++      dut.midResult.in.bits.inter_flags.isInf.poke(isInf.B)
++      dut.midResult.in.bits.inter_flags.isInv.poke(isInv.B)
++      dut.midResult.in.bits.inter_flags.overflow.poke(overflow.B)
++      dut.midResult.in.bits.rm.poke(3.U)
++      dut.midResult.in.valid.poke(true.B)
++      dut.io.in.ready.expect(true.B)
++      dut.io.in.valid.poke(true.B)
++      dut.clock.step()
++      dut.io.in.valid.poke(false.B)
++      dut.midResult.in.valid.poke(false.B)
++      expectRoundedUp()
++    }
++  }
++}

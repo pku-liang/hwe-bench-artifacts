@@ -1,0 +1,270 @@
+diff --git a/hw/ip/spi_device/doc/_index.md b/hw/ip/spi_device/doc/_index.md
+index c1bdb2d71..94fdf7ec2 100644
+--- a/hw/ip/spi_device/doc/_index.md
++++ b/hw/ip/spi_device/doc/_index.md
+@@ -522,8 +522,16 @@ The HW logic creates the default **CMD_INFO** structures for the two commands.
+ The command parser module uses the generated structures to process and trigger the 4B management module.
+ 
+ When the HW receives one of the commands, the HW changes the broadcast signal *cfg_addr_4b_en*.
++The new value is used from the next SPI transaction, regardless of how short the CSb inactive time between the transactions is.
+ Also the HW updates {{<regref "CFG.addr_4b_en">}} after passing through CDC.
+-It takes at most three SYS_CLK cycles to update the value in the *CFG* register after the completion of the SPI transaction (CSb de-assertion).
++It takes about three SYS_CLK cycles to update the value in the *CFG* register after the HW receives the command byte.
++The update does not wait for the completion of the SPI transaction (CSb de-assertion).
++
++SW may also update {{<regref "CFG.addr_4b_en">}}.
++The HW applies the SW-written value to *cfg_addr_4b_en* at the beginning of the next SPI transaction (CSb assertion).
++Until then, the *CFG* register keeps the value SW has written.
++If SW updates the field while the host system issues EN4B/ EX4B, the resulting value is either the SW-written value or the result of the command.
++In both cases, the *CFG* register reports the value the HW uses after the CDC completes.
+ 
+ _Note: The HW changes the broadcasting signal and the CSR even though the SPI host system sends more than 8 beats of the SPI S[0].
+ After the logic matches the received command byte with EN4B/ EX4B, the logic ignores the rest of the SPI data._
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_cfg_cmd_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_cfg_cmd_vseq.sv
+index c6b25ee64..0ee4b1bcd 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_cfg_cmd_vseq.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_cfg_cmd_vseq.sv
+@@ -18,10 +18,17 @@ class spi_device_cfg_cmd_vseq extends spi_device_intercept_vseq;
+     super.pre_start();
+   endtask
+ 
+-  // randomly set flash_status for every spi transaction
++  // check 4B address mode after every spi transaction
+   virtual task spi_host_xfer_flash_item(bit [7:0] op, uint payload_size,
+                                         bit [31:0] addr, bit wait_on_busy = 1);
+     super.spi_host_xfer_flash_item(op, payload_size, addr, wait_on_busy);
++    // The next command may follow EN4B/EX4B with a very short CSB inactive time. Randomly send a
++    // read status command right away (skip the flash_status access in the intercept vseq), which
++    // must not undo the address mode change.
++    if (op inside {EN4B, EX4B} && $urandom_range(0, 1)) begin
++      spi_device_pass_base_vseq::spi_host_xfer_flash_item(.op(READ_STATUS_1), .payload_size(1),
++                                                          .addr(0));
++    end
+     read_and_check_4b_en();
+   endtask
+ endclass : spi_device_cfg_cmd_vseq
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
+index 70c8d4f94..52c1b44b9 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
+@@ -302,8 +302,11 @@ class spi_device_pass_base_vseq extends spi_device_base_vseq;
+     spi_device_init();
+     `uvm_info(`gfn, "Initialize flash/passthrough mode", UVM_MEDIUM)
+ 
+-    // TODO, #14940. EN4B/EX4B may fail if the next item comes very shortly
+-    cfg.spi_host_agent_cfg.min_idle_ns_after_csb_drop = 500;
++    // CSB inactive time only needs to be long enough for the SYS clock domain to detect the CSB
++    // de-assertion (e.g. to latch flash_status, upload status and last_read_addr). It is still
++    // short enough for the next command to follow EN4B/EX4B before CFG.addr_4b_en is updated.
++    cfg.spi_host_agent_cfg.min_idle_ns_after_csb_drop =
++        cfg.clk_rst_vif.clk_period_ps * 2 / 1000 + 1;
+ 
+     // TODO, fixed config for now
+     cfg.spi_host_agent_cfg.sck_polarity[0] = 0;
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index bda516ad7..5ec4f716f 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -1718,7 +1718,6 @@ module spi_device
+     .spi_clk_i  (clk_spi_in_buf),
+ 
+     .spi_csb_asserted_pulse_i  (sck_csb_asserted_pulse  ),
+-    .sys_csb_deasserted_pulse_i(sys_csb_deasserted_pulse),
+ 
+     // Assume CFG.addr_4b_en is not external register.
+     // And has the permissions as below:
+diff --git a/hw/ip/spi_device/rtl/spid_addr_4b.sv b/hw/ip/spi_device/rtl/spid_addr_4b.sv
+index b0b51ff35..589b97f37 100644
+--- a/hw/ip/spi_device/rtl/spid_addr_4b.sv
++++ b/hw/ip/spi_device/rtl/spid_addr_4b.sv
+@@ -9,14 +9,28 @@
+ // size. As the commands are self-complete (cmd byte only) and no BUSY status
+ // follows, HW processes those commands.
+ //
++// The SPI clock domain value (`spi_cfg_addr_4b_en_o`) is the source of truth.
++// EN4B/ EX4B commands update it right away. The value is then mirrored into
++// !!CFG.addr_4b_en after passing through a CDC so that SW can read it.
++//
+ // SW may change the value by updating !!CFG CSR. The update is applied to SPI
+ // clock domain when the SPI transaction begins. As first 8 beats of the
+ // transaction are the opcode (1 byte), the update has enough time to go
+ // through a CDC.
+ //
+-// The module needs /CS edge (puse) signals from outside. The assertion event
+-// (1 -> 0) signal should be in SPI clock domain. The deassertion event (0 ->
+-// 1) should be in SYS clock domain.
++// Only the CSR changes made by SW are sent to the SPI clock domain. The SYS
++// logic detects a SW update and raises a request (toggle) to the SPI clock
++// domain. The SPI logic applies the CSR value at the beginning of the next
++// transaction and returns the toggle as an acknowledgement. If an EN4B/ EX4B
++// command is received after the SPI logic sees the request, the command wins
++// and the request is dropped. Without the request, the CSR value is never
++// applied to the SPI clock domain. So, a CSR value that is not yet updated
++// with the latest EN4B/ EX4B command cannot overwrite the command even if the
++// next transaction begins right after the command (short or no CSb inactive
++// time).
++//
++// The module needs /CS assertion event (pulse) signal from outside. The
++// assertion event (1 -> 0) signal should be in SPI clock domain.
+ 
+ `include "prim_assert.sv"
+ 
+@@ -27,7 +41,6 @@ module spid_addr_4b (
+   input spi_clk_i,
+ 
+   input spi_csb_asserted_pulse_i,
+-  input sys_csb_deasserted_pulse_i,
+ 
+   // Assume CFG.addr_4b_en is not external register.
+   // And has the permissions as below:
+@@ -45,9 +58,58 @@ module spid_addr_4b (
+ 
+   import spi_device_pkg::*;
+ 
++  // SW update request (toggle) from SYS and its acknowledgement from SPI.
++  logic sys_sw_req, spi_sw_req;
++  logic sys_sw_ack, spi_sw_ack;
++
+   ////////////////
+   // SYS -> SPI //
+   ////////////////
++  // Detect the CSR change made by SW. The CSR value also changes when HW
++  // mirrors the SPI value (`hw2reg_cfg_addr_4b_en_de_o`). Those changes are
++  // not SW updates.
++  //
++  // SW write has higher priority than the HW update in the CSR. If both
++  // happen at the same cycle, SW either writes the same value as HW, or keeps
++  // the previous value which the HW update retries right after. In both
++  // cases, the CSR value does not need to be sent to the SPI clock domain.
++  logic sys_reg_cfg_addr_4b_en_q; // CSR value in the previous cycle
++  logic sys_hw_update_q;          // CSR was updated by HW in the previous cycle
++  logic sys_sw_update;
++
++  always_ff @(posedge sys_clk_i or negedge sys_rst_ni) begin
++    if (!sys_rst_ni) begin
++      sys_reg_cfg_addr_4b_en_q <= 1'b 0; // CSR reset value
++      sys_hw_update_q          <= 1'b 0;
++    end else begin
++      sys_reg_cfg_addr_4b_en_q <= reg2hw_cfg_addr_4b_en_q_i;
++      sys_hw_update_q          <= hw2reg_cfg_addr_4b_en_de_o;
++    end
++  end
++
++  assign sys_sw_update = !sys_hw_update_q
++                      && (reg2hw_cfg_addr_4b_en_q_i != sys_reg_cfg_addr_4b_en_q);
++
++  // The request toggles one cycle after the CSR value changes. So, the CSR
++  // value is stable when the SPI clock domain sees the request.
++  always_ff @(posedge sys_clk_i or negedge sys_rst_ni) begin
++    if (!sys_rst_ni) begin
++      sys_sw_req <= 1'b 0;
++    end else if (sys_sw_update) begin
++      sys_sw_req <= ~sys_sw_req;
++    end
++  end
++
++  prim_flop_2sync #(
++    .Width      (1),
++    .ResetValue (1'b 0)
++  ) u_sys2spi_req_sync (
++    .clk_i  (spi_clk_i ),
++    .rst_ni (sys_rst_ni),
++    .d_i    (sys_sw_req),
++    .q_o    (spi_sw_req)
++  );
++
+   // The logic below converts SYS CSR output into SPI cfg_addr_4b_en value.
+   logic spi_reg_cfg_addr_4b_en_sync;
+   prim_flop_2sync #(
+@@ -63,9 +125,13 @@ module spid_addr_4b (
+   ////////////////
+   // SPI -> SYS //
+   ////////////////
+-  // When a transaction is completed, check if the cfg_addr_4b value changed.
+-  // If changed, create an event to update cfg_addr_4b in SYS clock domain so
+-  // that SW can read.
++  // Mirror the SPI value into the CSR so that SW can read it. The CSR keeps
++  // the SW value while the SW update is pending.
++  //
++  // The SPI logic updates the value and the acknowledgement at the same SPI
++  // clock edge, but the two synchronizers may resolve at different SYS clock
++  // cycles. The acknowledgement is delayed one more cycle so that the
++  // mirroring resumes with the up-to-date SPI value.
+ 
+   logic sys_cfg_addr_4b_en_sync;
+   prim_flop_2sync #(
+@@ -78,28 +144,48 @@ module spid_addr_4b (
+     .q_o    (sys_cfg_addr_4b_en_sync)
+   );
+ 
+-  // Compare if sys_ and  sys_cfg input are different
++  prim_flop_2sync #(
++    .Width      (1),
++    .ResetValue (1'b 0)
++  ) u_spi2sys_ack_sync (
++    .clk_i  (sys_clk_i ),
++    .rst_ni (sys_rst_ni),
++    .d_i    (spi_sw_ack),
++    .q_o    (sys_sw_ack)
++  );
++
++  logic sys_sw_ack_q;
+   always_ff @(posedge sys_clk_i or negedge sys_rst_ni) begin
+-    if (!sys_rst_ni) begin
+-      hw2reg_cfg_addr_4b_en_de_o <= 1'b 0;
+-      hw2reg_cfg_addr_4b_en_d_o  <= 1'b 0;
+-    end else if (sys_csb_deasserted_pulse_i
+-      && (sys_cfg_addr_4b_en_sync != reg2hw_cfg_addr_4b_en_q_i)) begin
+-      // update!
+-      hw2reg_cfg_addr_4b_en_de_o <= 1'b 1;
+-      hw2reg_cfg_addr_4b_en_d_o  <= sys_cfg_addr_4b_en_sync;
+-    end else begin
+-      // Keep value 0 otherwise
+-      hw2reg_cfg_addr_4b_en_de_o <= 1'b 0;
+-      hw2reg_cfg_addr_4b_en_d_o  <= 1'b 0;
+-    end
++    if (!sys_rst_ni) sys_sw_ack_q <= 1'b 0;
++    else             sys_sw_ack_q <= sys_sw_ack;
+   end
+ 
++  logic sys_sw_pending;
++  assign sys_sw_pending = sys_sw_update || (sys_sw_req != sys_sw_ack_q);
++
++  // Update the CSR if the SPI value differs and no SW update is pending
++  assign hw2reg_cfg_addr_4b_en_de_o = !sys_sw_pending
++                                   && (sys_cfg_addr_4b_en_sync != reg2hw_cfg_addr_4b_en_q_i);
++  assign hw2reg_cfg_addr_4b_en_d_o  = sys_cfg_addr_4b_en_sync;
++
+   ////////////////
+   // SPI domain //
+   ////////////////
+   // Generates spi_cfg_addr_4b_en to broadcast to other submodules
+ 
++  logic spi_sw_pending;
++  assign spi_sw_pending = spi_sw_req != spi_sw_ack;
++
++  // The SW update request is consumed at the beginning of a transaction
++  // (applied) or by EN4B/ EX4B command (dropped).
++  always_ff @(posedge spi_clk_i or negedge sys_rst_ni) begin
++    if (!sys_rst_ni) begin
++      spi_sw_ack <= 1'b 0;
++    end else if (spi_csb_asserted_pulse_i || spi_addr_4b_set_i || spi_addr_4b_clr_i) begin
++      spi_sw_ack <= spi_sw_req;
++    end
++  end
++
+   always_ff @(posedge spi_clk_i or negedge sys_rst_ni) begin
+     if (!sys_rst_ni) begin
+       spi_cfg_addr_4b_en_o <= 1'b 0;
+@@ -109,9 +195,8 @@ module spid_addr_4b (
+     end else if (spi_addr_4b_clr_i) begin
+       // EX4B command raises the clear event
+       spi_cfg_addr_4b_en_o <= 1'b 0;
+-    end else if (spi_csb_asserted_pulse_i
+-      && (spi_cfg_addr_4b_en_o != spi_reg_cfg_addr_4b_en_sync)) begin
+-      // Update
++    end else if (spi_csb_asserted_pulse_i && spi_sw_pending) begin
++      // Apply SW update
+       spi_cfg_addr_4b_en_o <= spi_reg_cfg_addr_4b_en_sync;
+     end
+   end

@@ -1,0 +1,122 @@
+diff --git a/src/main/scala/junctions/hasti.scala b/src/main/scala/junctions/hasti.scala
+index 15eda989..9b4ded7f 100644
+--- a/src/main/scala/junctions/hasti.scala
++++ b/src/main/scala/junctions/hasti.scala
+@@ -277,23 +277,44 @@ class HastiXbar(nMasters: Int, addressMap: Seq[UInt=>Bool])(implicit p: Paramete
+   addressPhaseGrantSM := Vec((holdS zip (priorAddressPhaseGrantSM zip selectedRequestSM))
+                              map { case (h, (p, r)) => Mux(h, p, r) })
+ 
++  // A master can lose its next address phase while its previous transfer is
++  // still in the slave's data phase. Save that response when the slave is ready
++  // so the master can remain stalled until its address request is granted.
++  val deniedRequestM = Vec.tabulate(nMasters) { m =>
++    NSeq(m) && !nowhereM(m) &&
++      !addressPhaseGrantSM.map(_(m)).reduce(_ || _)
++  }
++  val savedResponseValidM = Reg(init = Vec.fill(nMasters)(Bool(false)))
++  val savedResponseDataM = Reg(Vec(nMasters, Bits(width = hastiDataBits)))
++  val savedResponseRespM = Reg(Vec(nMasters, UInt(width = SZ_HRESP)))
++
+   for (m <- 0 until nMasters) {
+     // If the master is connected to a slave, the slave determines hready.
+     // However, if no slave is connected, for progress report ready anyway, if:
+     //   bad address (swallow request) OR idle (permit stupid masters to move FSM)
+     val autoready = nowhereM(m) || masters(m).isIdle()
+-    val hready = Mux1H(unionGrantMS(m), slaves.map(_.hready ^ autoready)) ^ autoready
++    val hready = (Mux1H(unionGrantMS(m), slaves.map(_.hready ^ autoready)) ^ autoready) &&
++      !deniedRequestM(m)
+     masters(m).hready := hready
+     // If we diverted a master, we need to absorb his address phase to replay later
+     diversions(m).io.divert := (bubbleM(m) || blockedM(m)) && NSeq(m) && hready
++
++    val dataGrantS = dataPhaseGrantSM.map(_(m))
++    val dataReady = Mux1H(dataGrantS, slaves.map(_.hready))
++    when (deniedRequestM(m) && dataReady) {
++      savedResponseValidM(m) := Bool(true)
++      savedResponseDataM(m) := Mux1H(dataGrantS, slaves.map(_.hrdata))
++      savedResponseRespM(m) := Mux1H(dataGrantS, slaves.map(_.hresp))
++    } .elsewhen (hready) {
++      savedResponseValidM(m) := Bool(false)
++    }
++
++    masters(m).hrdata := Mux(savedResponseValidM(m), savedResponseDataM(m),
++      Mux1H(unionGrantMS(m), slaves.map(_.hrdata)))
++    masters(m).hresp := Mux(savedResponseValidM(m), savedResponseRespM(m),
++      Mux1H(unionGrantMS(m), slaves.map(_.hresp)))
+   }
+   
+-  // Master muxes (address and data phase are the same)
+-  (masters zip unionGrantMS) foreach { case (m, g) => {
+-    m.hrdata := Mux1H(g, slaves.map(_.hrdata))
+-    m.hresp  := Mux1H(g, slaves.map(_.hresp))
+-  } }
+-  
+   // Slave address phase muxes
+   (slaves zip addressPhaseGrantSM) foreach { case (s, g) => {
+     s.htrans    := Mux1H(g, masters.map(_.htrans))
+diff --git a/src/test/scala/junctions/HastiXbarContentionTest.scala b/src/test/scala/junctions/HastiXbarContentionTest.scala
+new file mode 100644
+index 00000000..cec278a0
+--- /dev/null
++++ b/src/test/scala/junctions/HastiXbarContentionTest.scala
+@@ -0,0 +1,60 @@
++// See LICENSE.SiFive for license details.
++
++package junctions
++
++import Chisel._
++import chisel3.testers.{BasicTester, TesterDriver}
++import config._
++import HastiConstants._
++
++class HastiXbarContentionTester extends BasicTester {
++  implicit val p: Parameters = Parameters.empty.alterPartial {
++    case HastiId => "test"
++    case HastiKey("test") => HastiParameters(32, 32)
++  }
++
++  val xbar = Module(new HastiXbar(2, Seq((_: UInt) => Bool(true))))
++  val cycle = Reg(init = UInt(0, 3))
++  cycle := cycle + UInt(1)
++
++  for (m <- 0 until 2) {
++    xbar.io.masters(m).hmastlock := Bool(false)
++    xbar.io.masters(m).hwrite := Bool(false)
++    xbar.io.masters(m).hburst := HBURST_SINGLE
++    xbar.io.masters(m).hsize := UInt(2)
++    xbar.io.masters(m).hprot := UInt(0)
++    xbar.io.masters(m).hwdata := UInt(0)
++  }
++  xbar.io.masters(0).htrans := Mux(cycle === UInt(1), HTRANS_NONSEQ, HTRANS_IDLE)
++  xbar.io.masters(0).haddr := UInt(0x20)
++  xbar.io.masters(1).htrans := Mux(cycle <= UInt(2), HTRANS_NONSEQ, HTRANS_IDLE)
++  xbar.io.masters(1).haddr := Mux(cycle === UInt(0), UInt(0x10), UInt(0x14))
++
++  xbar.io.slaves(0).hready := Bool(true)
++  xbar.io.slaves(0).hrdata := Mux(cycle === UInt(1), UInt(0x55), UInt(0xaa))
++  xbar.io.slaves(0).hresp := Mux(cycle === UInt(1), HRESP_ERROR, HRESP_OKAY)
++
++  when (cycle === UInt(0)) {
++    assert(xbar.io.slaves(0).hsel && xbar.io.slaves(0).haddr === UInt(0x10))
++    assert(xbar.io.masters(1).hready)
++  }
++  when (cycle === UInt(1)) {
++    assert(xbar.io.slaves(0).hsel && xbar.io.slaves(0).haddr === UInt(0x20))
++    assert(xbar.io.masters(0).hready && !xbar.io.masters(1).hready)
++  }
++  when (cycle === UInt(2)) {
++    assert(xbar.io.slaves(0).hsel && xbar.io.slaves(0).haddr === UInt(0x14))
++    assert(xbar.io.masters(1).hready)
++    assert(xbar.io.masters(1).hrdata === UInt(0x55))
++    assert(xbar.io.masters(1).hresp === HRESP_ERROR)
++  }
++  when (cycle === UInt(3)) {
++    assert(xbar.io.masters(1).hready)
++    assert(xbar.io.masters(1).hrdata === UInt(0xaa))
++    stop()
++  }
++}
++
++object HastiXbarContentionTest extends App {
++  require(TesterDriver.execute(() => new HastiXbarContentionTester))
++}

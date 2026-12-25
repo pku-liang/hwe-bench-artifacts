@@ -1,0 +1,176 @@
+diff --git a/hw/ip/pwrmgr/data/pwrmgr_sec_cm_testplan.hjson b/hw/ip/pwrmgr/data/pwrmgr_sec_cm_testplan.hjson
+index 0688c2fbf..ef398ccbf 100644
+--- a/hw/ip/pwrmgr/data/pwrmgr_sec_cm_testplan.hjson
++++ b/hw/ip/pwrmgr/data/pwrmgr_sec_cm_testplan.hjson
+@@ -148,11 +148,14 @@
+       desc: '''Verify the countermeasure(s) CTRL_FLOW.GLOBAL_ESC.
+ 
+             **Stimulus**:
+-            - Send escalation request to esc_rst_tx_i.
++            - Send sustained and brief escalation requests to esc_rst_tx_i,
++              including one that begins and ends between slow clock edges.
+ 
+             **Check**:
+-            - Check fast state transition to FastPwrStateResetPrep
+-              and get pwr_rst_req.
++            - Check fast state transition to FastPwrStateResetPrep,
++              the escalation bit of pwr_rst_o.rstreqs, and rst_lc_req.
++            - Check the escalation bit stays set after the input pulse ends
++              and clears on reset.
+             '''
+       milestone: V2S
+       tests: ["pwrmgr_global_esc"]
+diff --git a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv
+index 83f954545..4a4e54deb 100644
+--- a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv
++++ b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv
+@@ -2,44 +2,45 @@
+ // Licensed under the Apache License, Version 2.0, see LICENSE for details.
+ // SPDX-License-Identifier: Apache-2.0
+ // Description:
+-// This test asserts global escalation reset to dut
+-// and check glocal escalation request is handled by
+-// dut properly.
++// This test asserts global escalation reset to the DUT and checks that both
++// brief and sustained requests reach the reset outputs.
+ class pwrmgr_global_esc_vseq extends pwrmgr_base_vseq;
+   `uvm_object_utils(pwrmgr_global_esc_vseq)
+ 
+   `uvm_object_new
+ 
+-  int trans_cnt = 0;
+   constraint num_trans_c {num_trans inside {[1 : 5]};}
+ 
+   virtual task body();
+-    fork
+-      send_esc();
+-      check_rst_req();
+-    join
+-  endtask : body
+-
+-  task send_esc();
+     int cycle;
++
++    // Four cycles of the slowest fast clock fit between 4 MHz slow edges.
++    cfg.slow_clk_rst_vif.set_freq_mhz(4);
+     for (int i = 0; i < num_trans; ++i) begin
+       wait_for_fast_fsm_active();
+-      cycle = $urandom_range(50, 300);
+-      send_escalation_reset();
+-      repeat(cycle) @(cfg.clk_rst_vif.cb);
++      if (i == 0) begin
++        // Drive and release the request between consecutive slow clock edges.
++        @(cfg.pwrmgr_vif.slow_cb);
++        @(cfg.m_esc_agent_cfg.vif.sender_cb);
++        send_escalation_reset();
++        repeat (4) @(cfg.m_esc_agent_cfg.vif.sender_cb);
++      end else begin
++        cycle = $urandom_range(50, 300);
++        send_escalation_reset();
++        repeat (cycle) @(cfg.clk_rst_vif.cb);
++      end
+       clear_escalation_reset();
+-    end
+-  endtask // send_esc
+ 
+-  task check_rst_req();
+-    while(trans_cnt < num_trans) begin
+-      @(cfg.clk_rst_vif.cb);
+-      wait(cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateResetPrep &&
+-           cfg.pwrmgr_vif.pwr_rst_req.rstreqs == 4'h8);
++      `DV_SPINWAIT(wait(cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateResetPrep &&
++                        cfg.pwrmgr_vif.pwr_rst_req.rstreqs[pwrmgr_pkg::ResetEscIdx] &&
++                        &cfg.pwrmgr_vif.pwr_rst_req.rst_lc_req);,
++                   "escalation request did not reach the reset outputs", 20_000)
++      cfg.slow_clk_rst_vif.wait_clks(1);
++      `DV_CHECK_EQ(cfg.pwrmgr_vif.pwr_rst_req.rstreqs[pwrmgr_pkg::ResetEscIdx], 1'b1)
+ 
+-      trans_cnt++;
+       dut_init();
++      `DV_CHECK_EQ(cfg.pwrmgr_vif.pwr_rst_req.rstreqs[pwrmgr_pkg::ResetEscIdx], 1'b0)
+     end
+-  endtask // check_rst_req
++  endtask : body
+ 
+ endclass
+diff --git a/hw/ip/pwrmgr/dv/sva/pwrmgr_rstmgr_bind.sv b/hw/ip/pwrmgr/dv/sva/pwrmgr_rstmgr_bind.sv
+index a8182430b..05b6d6c27 100644
+--- a/hw/ip/pwrmgr/dv/sva/pwrmgr_rstmgr_bind.sv
++++ b/hw/ip/pwrmgr/dv/sva/pwrmgr_rstmgr_bind.sv
+@@ -17,7 +17,7 @@ module pwrmgr_rstmgr_bind;
+     .reset_en(reg2hw.reset_en),
+     .sw_rst_req_i(prim_mubi_pkg::mubi4_test_true_strict(sw_rst_req_i)),
+     .main_rst_req_i(!rst_main_ni),
+-    .esc_rst_req_i(esc_rst_req),
++    .esc_rst_req_i(esc_rst_req_q),
+     // The outputs from pwrmgr.
+     .rst_lc_req(pwr_rst_o.rst_lc_req),
+     .rst_sys_req(pwr_rst_o.rst_sys_req),
+diff --git a/hw/ip/pwrmgr/rtl/pwrmgr.sv b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+index e0506a474..84d75d0e5 100644
+--- a/hw/ip/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+@@ -105,6 +105,7 @@ module pwrmgr
+   );
+ 
+   logic esc_rst_req;
++  logic esc_rst_req_q;
+ 
+   prim_esc_receiver #(
+     .N_ESC_SEV   (alert_handler_reg_pkg::N_ESC_SEV),
+@@ -117,6 +118,20 @@ module pwrmgr
+     .esc_tx_i(esc_rst_tx_i)
+   );
+ 
++  // The receiver can assert esc_rst_req for less than one slow clock cycle.
++  // Hold it in the escalation clock domain until reset so the slow clock
++  // synchronizer cannot miss it.
++  always_ff @(posedge clk_esc or negedge rst_esc_n) begin
++    if (!rst_esc_n) begin
++      esc_rst_req_q <= 1'b0;
++    end else if (esc_rst_req) begin
++      esc_rst_req_q <= 1'b1;
++    end
++  end
++
++  `ASSERT(EscRstReqCaptured_A, esc_rst_req |=> esc_rst_req_q, clk_esc, !rst_esc_n)
++  `ASSERT(EscRstReqSticky_A, esc_rst_req_q |=> esc_rst_req_q, clk_esc, !rst_esc_n)
++
+   localparam int EscTimeOutCnt = 128;
+   logic esc_timeout;
+   // SEC_CM: ESC_RX.CLK.BKGN_CHK, ESC_RX.CLK.LOCAL_ESC
+@@ -144,7 +159,7 @@ module pwrmgr
+   assign peri_reqs_raw.rstreqs[NumRstReqs-1:0] = rstreqs_i;
+   assign peri_reqs_raw.rstreqs[ResetMainPwrIdx] = slow_rst_req;
+   // SEC_CM: ESC_RX.CLK.LOCAL_ESC, CTRL_FLOW.GLOBAL_ESC
+-  assign peri_reqs_raw.rstreqs[ResetEscIdx] = esc_rst_req | esc_timeout;
++  assign peri_reqs_raw.rstreqs[ResetEscIdx] = esc_rst_req_q | esc_timeout;
+ 
+   ////////////////////////////
+   ///  Software reset request
+@@ -387,9 +402,10 @@ module pwrmgr
+   // clock domains see it.  This creates redundant syncing but keeps the time
+   // scale approximately the same across all domains.
+   //
+-  // This also implies that these signals must be at least 1 clk_slow pulse long
++  // All requests except the latched escalation request must be at least one
++  // clk_slow_i cycle long.
+   //
+-  // Since resets are not latched inside pwrmgr, there exists a corner case where
++  // Since other resets are not latched inside pwrmgr, there exists a corner case where
+   // non-always-on reset requests may get wiped out by a graceful low power entry
+   // It's not clear if this is really an issue at the moment, but something to keep
+   // in mind if future changes are needed.
+diff --git a/hw/top_earlgrey/dv/sva/top_earlgrey_bind.sv b/hw/top_earlgrey/dv/sva/top_earlgrey_bind.sv
+index bb1121e5d..f5f765844 100644
+--- a/hw/top_earlgrey/dv/sva/top_earlgrey_bind.sv
++++ b/hw/top_earlgrey/dv/sva/top_earlgrey_bind.sv
+@@ -16,7 +16,7 @@ module top_earlgrey_bind;
+     .reset_en(u_pwrmgr_aon.reg2hw.reset_en),
+     .sw_rst_req_i(prim_mubi_pkg::mubi4_test_true_strict(u_pwrmgr_aon.sw_rst_req_i)),
+     .main_rst_req_i(!u_pwrmgr_aon.rst_main_ni),
+-    .esc_rst_req_i(u_pwrmgr_aon.esc_rst_req),
++    .esc_rst_req_i(u_pwrmgr_aon.esc_rst_req_q),
+     // The outputs from pwrmgr.
+     .rst_lc_req(u_pwrmgr_aon.pwr_rst_o.rst_lc_req),
+     .rst_sys_req(u_pwrmgr_aon.pwr_rst_o.rst_sys_req),

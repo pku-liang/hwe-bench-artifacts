@@ -1,0 +1,250 @@
+diff --git a/hw/ip/spi_device/data/spi_device_testplan.hjson b/hw/ip/spi_device/data/spi_device_testplan.hjson
+index c88da673a..de659368c 100644
+--- a/hw/ip/spi_device/data/spi_device_testplan.hjson
++++ b/hw/ip/spi_device/data/spi_device_testplan.hjson
+@@ -259,9 +259,12 @@
+             - Check the entire command is filtered.
+             - Set filter bit back to 0.
+             - Check opcode and address are passing through again.
+-            - Invalid opcode is also filtered'''
++            - Invalid opcode is also filtered.
++            - In mode 3, check downstream SCK idles high after filtering and
++              has its first falling edge on the next forwarded transaction.'''
+       stage: V2
+-      tests: ["spi_device_pass_cmd_filtering", "spi_device_flash_all"]
++      tests: ["spi_device_pass_cmd_filtering", "spi_device_pass_cmd_filtering_mode3",
++              "spi_device_flash_all"]
+     }
+     {
+       name: pass_addr_translation
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
+index c714c0b83..4d1a3f69b 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
+@@ -306,7 +306,7 @@ class spi_device_pass_base_vseq extends spi_device_base_vseq;
+   endfunction
+ 
+   // Task for flash or pass init
+-  virtual task spi_device_flash_pass_init();
++  virtual task spi_device_flash_pass_init(bit mode3 = 0);
+     bit enable;
+     bit [1:0] sck_polarity_phase;
+ 
+@@ -316,14 +316,10 @@ class spi_device_pass_base_vseq extends spi_device_base_vseq;
+     // avoid updating these CSRs at the same time as tpm_init
+     cfg.spi_cfg_sema.get();
+ 
+-    if (`gmv(ral.tpm_cfg.en)) begin
+-      sck_polarity_phase = 0;
+-    end else begin
+-      // flash mode only supports these 2 values.
+-      `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(sck_polarity_phase,
+-          // TODO (#16339), add back 'b11 once this issue is fixed
+-          sck_polarity_phase inside {0};)
+-    end
++    // Keep mode 0 as the default. The command filtering regression also runs
++    // in mode 3 to check the downstream clock at the transaction boundary.
++    `DV_CHECK(!(mode3 && `gmv(ral.tpm_cfg.en)))
++    sck_polarity_phase = mode3 ? 2'b11 : 2'b00;
+     cfg.spi_host_agent_cfg.sck_polarity[0] = sck_polarity_phase[0];
+     cfg.spi_host_agent_cfg.sck_phase[0] = sck_polarity_phase[1];
+     cfg.spi_device_agent_cfg.sck_polarity[0] = sck_polarity_phase[0];
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_cmd_filtering_mode3_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_cmd_filtering_mode3_vseq.sv
+new file mode 100644
+index 000000000..3c23e693a
+--- /dev/null
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_cmd_filtering_mode3_vseq.sv
+@@ -0,0 +1,15 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Exercise a filtered command followed by a forwarded command in SPI mode 3.
++class spi_device_pass_cmd_filtering_mode3_vseq extends spi_device_pass_cmd_filtering_vseq;
++  `uvm_object_utils(spi_device_pass_cmd_filtering_mode3_vseq)
++  `uvm_object_new
++
++  virtual task body();
++    use_mode3 = 1'b1;
++    cfg_mailbox_en_pct = 0;
++    super.body();
++  endtask : body
++endclass : spi_device_pass_cmd_filtering_mode3_vseq
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_cmd_filtering_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_cmd_filtering_vseq.sv
+index e4f59cf0d..98c2b316d 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_cmd_filtering_vseq.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_cmd_filtering_vseq.sv
+@@ -7,21 +7,26 @@ class spi_device_pass_cmd_filtering_vseq extends spi_device_pass_base_vseq;
+   `uvm_object_utils(spi_device_pass_cmd_filtering_vseq)
+   `uvm_object_new
+ 
++  bit use_mode3;
++
+   virtual task body();
++    bit cmd_filter;
+ 
+-    allow_set_cmd_info_invalid = 1;
+-    allow_use_invalid_opcode = 1;
+-    spi_device_flash_pass_init();
++    // Keep the mode 3 run on configured opcodes so the last transfer is
++    // guaranteed to reach the downstream flash.
++    allow_set_cmd_info_invalid = !use_mode3;
++    allow_use_invalid_opcode = !use_mode3;
++    allow_dummy_trans_pct = 0;
++    spi_device_flash_pass_init(.mode3(use_mode3));
+ 
+     for (int i = 0; i < num_trans; ++i) begin
+       randomize_op_addr_size();
+       `uvm_info(`gfn, $sformatf("running iteration %0d, test op = 0x%0h", i, opcode), UVM_LOW)
+ 
+-      // test 2 cases:
+-      //  - disable cmd filter, test cmd passthrough to downstream
+-      // - enable cmd filter, test cmd is blocked
+-      for (int cmd_filter = 0; cmd_filter < 2;  cmd_filter++) begin
+-        // Make sure filter is not blocking command opcode
++      // Forward, filter, then forward the same opcode again. The last transfer
++      // checks that the clock gate recovers after the filtered transaction.
++      for (int filter_step = 0; filter_step < 3; filter_step++) begin
++        cmd_filter = (filter_step == 1);
+         `uvm_info(`gfn, $sformatf("sending op 0x%0h addr: 0x%0x with filter = %0d",
+                   opcode, read_start_addr, cmd_filter),
+                   UVM_MEDIUM)
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_vseq_list.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_vseq_list.sv
+index 79d32adfc..7dbcb9564 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_vseq_list.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_vseq_list.sv
+@@ -28,6 +28,7 @@
+ `include "spi_device_tpm_rw_vseq.sv"
+ `include "spi_device_pass_base_vseq.sv"
+ `include "spi_device_pass_cmd_filtering_vseq.sv"
++`include "spi_device_pass_cmd_filtering_mode3_vseq.sv"
+ `include "spi_device_pass_addr_payload_swap_vseq.sv"
+ `include "spi_device_intercept_vseq.sv"
+ `include "spi_device_mailbox_vseq.sv"
+diff --git a/hw/ip/spi_device/dv/spi_device_sim_cfg.hjson b/hw/ip/spi_device/dv/spi_device_sim_cfg.hjson
+index a56ee0f7c..87d601722 100644
+--- a/hw/ip/spi_device/dv/spi_device_sim_cfg.hjson
++++ b/hw/ip/spi_device/dv/spi_device_sim_cfg.hjson
+@@ -167,6 +167,11 @@
+       uvm_test_seq: spi_device_pass_cmd_filtering_vseq
+     }
+ 
++    {
++      name: spi_device_pass_cmd_filtering_mode3
++      uvm_test_seq: spi_device_pass_cmd_filtering_mode3_vseq
++    }
++
+     {
+       name: spi_device_pass_addr_payload_swap
+       uvm_test_seq: spi_device_pass_addr_payload_swap_vseq
+diff --git a/hw/ip/spi_device/dv/tb/tb.sv b/hw/ip/spi_device/dv/tb/tb.sv
+index 77d8c3bcc..5345efe01 100644
+--- a/hw/ip/spi_device/dv/tb/tb.sv
++++ b/hw/ip/spi_device/dv/tb/tb.sv
+@@ -113,6 +113,30 @@ module tb;
+   // if passthrough_en is low, set csb inactive as the whole passthrough interface is off
+   assign spi_if_pass.csb[0] = pass_out.csb ||  !pass_out.passthrough_en;
+   assign spi_if_pass.csb[1] = 1; // only 1 passthrough CSB
++
++  // In mode 3, the flash clock must be high across both sides of a CSb gap.
++  // Check after the RTL settles so the CSb and SCK outputs may update together.
++  always @(posedge pass_out.csb) begin
++    #1ps;
++    if (pass_out.passthrough_en && dut.cpol && pass_out.sck !== 1'b1) begin
++      $error("Mode 3 passthrough SCK is low when CSb is deasserted");
++    end
++  end
++
++  always @(negedge pass_out.csb) begin
++    #1ps;
++    if (pass_out.passthrough_en && dut.cpol && sck && pass_out.sck !== 1'b1) begin
++      $error("Mode 3 passthrough SCK is low at CSb assertion");
++    end
++  end
++
++  always @(negedge sck) begin
++    #1ps;
++    if (pass_out.passthrough_en && dut.cpol && !pass_out.csb && pass_out.sck !== 1'b0) begin
++      $error("Mode 3 passthrough missed a falling SCK edge");
++    end
++  end
++
+   `CONNECT_SPI_IO_PASS(spi_if_pass, pass_in.s, pass_out.s, pass_out.s_en, 0)
+   `CONNECT_SPI_IO_PASS(spi_if_pass, pass_in.s, pass_out.s, pass_out.s_en, 1)
+   `CONNECT_SPI_IO_PASS(spi_if_pass, pass_in.s, pass_out.s, pass_out.s_en, 2)
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index a83ccc431..ee9ff02b8 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -1790,6 +1790,7 @@ module spi_device
+     .cfg_payload_data_i (payload_swap_data),
+ 
+     .cfg_addr_4b_en_i (cfg_addr_4b_en),
++    .cfg_cpol_i       (cpol),
+ 
+     .cmd_info_i (cmd_info),
+ 
+diff --git a/hw/ip/spi_device/rtl/spi_passthrough.sv b/hw/ip/spi_device/rtl/spi_passthrough.sv
+index 556bc071a..827cb07f6 100644
+--- a/hw/ip/spi_device/rtl/spi_passthrough.sv
++++ b/hw/ip/spi_device/rtl/spi_passthrough.sv
+@@ -21,7 +21,8 @@
+  *
+  * The Command Filter blocks incoming commands if they are in the block list CSR
+  * that SW has configured. When it blocks, it raises CSb (to high) at the 8th
+- * SPI_CLK edge and holds SPI_CLK to low until the host system releases its CSb.
++ * SPI_CLK edge and suppresses further clock edges until the host system releases
++ * its CSb. In mode 3, the downstream clock returns high once its CSb is raised.
+  *
+  * The module uses a clock gating cell to not propagate the SPI_CLK to the
+  * attached SPI Flash device, mainly in order to not introduce glitches on the
+@@ -95,8 +96,9 @@ module spi_passthrough
+   input [31:0] cfg_payload_mask_i,
+   input [31:0] cfg_payload_data_i,
+ 
+-  // Address mode
++  // Address mode and SPI clock polarity
+   input cfg_addr_4b_en_i,
++  input cfg_cpol_i,
+ 
+   input spi_mode_e spi_mode_i,
+ 
+@@ -623,6 +625,9 @@ module spi_passthrough
+   end
+ 
+   logic pt_gated_sck;
++  logic downstream_csb;
++  logic sck_active_q;
++  logic sck_active_rst_n;
+   prim_clock_gating #(
+     .NoFpgaGate    (1'b 0),
+     .FpgaBufGlobal (1'b 1) // Going outside of chip
+@@ -633,13 +638,26 @@ module spi_passthrough
+     .clk_o     (pt_gated_sck)
+   );
+ 
+-  assign passthrough_o.sck    = pt_gated_sck;
++  // The clock gate latches its enable only while host SCK is low. In mode 3,
++  // SCK idles high, so after a filtered command the gate cannot reopen before
++  // the first falling edge of the next transaction. Reset sck_active_q when
++  // downstream CSb is deasserted. It stays low through the next CSb assertion
++  // and becomes high only on the first falling edge of host SCK. The gate then
++  // captures its enable in that low phase and forwards the following rise.
++  assign downstream_csb = host_csb_i | csb_deassert_outclk;
++  assign sck_active_rst_n = rst_ni & ~downstream_csb;
++  always_ff @(posedge clk_out_i or negedge sck_active_rst_n) begin
++    if (!sck_active_rst_n) sck_active_q <= 1'b0;
++    else                   sck_active_q <= 1'b1;
++  end
++
++  assign passthrough_o.sck    = pt_gated_sck | (cfg_cpol_i & ~sck_active_q);
+   assign passthrough_o.sck_en = 1'b 1;
+ 
+   // CSb propagation:  csb_deassert signal should be an output of FF or latch to
+   // make CSb glitch-free.
+   assign passthrough_o.csb_en = 1'b 1;
+-  assign passthrough_o.csb    = host_csb_i | csb_deassert_outclk ;
++  assign passthrough_o.csb    = downstream_csb;
+ 
+   // passthrough_en
+   assign passthrough_o.passthrough_en = is_active && !passthrough_block_i;

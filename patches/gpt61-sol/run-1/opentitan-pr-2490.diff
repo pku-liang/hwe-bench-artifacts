@@ -1,0 +1,138 @@
+diff --git a/hw/ip/prim/fpv/vip/prim_arbiter_tree_assert_fpv.sv b/hw/ip/prim/fpv/vip/prim_arbiter_tree_assert_fpv.sv
+index 70210075..32a8de71 100644
+--- a/hw/ip/prim/fpv/vip/prim_arbiter_tree_assert_fpv.sv
++++ b/hw/ip/prim/fpv/vip/prim_arbiter_tree_assert_fpv.sv
+@@ -10,7 +10,7 @@
+ module prim_arbiter_tree_assert_fpv #(
+   parameter int unsigned N = 4,
+   parameter int unsigned DW = 32,
+-  parameter bit Lock = 1'b1 
++  parameter bit Lock = 1'b1
+ ) (
+   input  clk_i,
+   input  rst_ni,
+@@ -23,26 +23,41 @@ module prim_arbiter_tree_assert_fpv #(
+   input  ready_i
+ );
+ 
+-  ///////////////////////////////
+-  // Declarations & Parameters //
+-  ///////////////////////////////
+-
+-  /////////////////
+-  // Assumptions //
+-  /////////////////
+-
+-  // `ASSUME(MyAssumption_M, ..., clk_i, !rst_ni)
+-
+-  ////////////////////////
+-  // Forward Assertions //
+-  ////////////////////////
+-
+-  // `ASSERT(MyFwdAssertion_A, ..., clk_i, !rst_ni)
+-
+-  /////////////////////////
+-  // Backward Assertions //
+-  /////////////////////////
+-
+-  // `ASSERT(MyBkwdAssertion_A, ..., clk_i, !rst_ni)
++  localparam int unsigned CountW = $clog2(N+1);
++  logic [N-1:0] req_q;
++  logic ready_q;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin : p_history
++    if (!rst_ni) begin
++      req_q <= '0;
++      ready_q <= 1'b0;
++    end else begin
++      req_q <= req_i;
++      ready_q <= ready_i;
++    end
++  end
++
++  for (genvar k = 0; k < N; k++) begin : gen_fairness
++    logic [CountW-1:0] wait_cycles_q;
++
++    // Count consecutive ready cycles without a grant while the request vector is constant.
++    // Restart the observation window when requests change or the sink is not ready.
++    always_ff @(posedge clk_i or negedge rst_ni) begin : p_wait_cycles
++      if (!rst_ni) begin
++        wait_cycles_q <= '0;
++      end else if (!ready_i || !req_i[k] || gnt_o[k]) begin
++        wait_cycles_q <= '0;
++      end else if (!ready_q || req_i != req_q) begin
++        wait_cycles_q <= CountW'(1);
++      end else if (wait_cycles_q < N) begin
++        wait_cycles_q <= wait_cycles_q + 1'b1;
++      end
++    end
++
++    // With M active requests and a ready sink, each requester must be granted in every
++    // M-cycle window. The one-hot grant checks then ensure it is granted exactly once.
++    `ASSERT(Fairness_A, ready_i && ready_q && req_i == req_q && req_i[k] |->
++        gnt_o[k] || wait_cycles_q < $countones(req_i) - 1)
++  end
+ 
+ endmodule : prim_arbiter_tree_assert_fpv
+diff --git a/hw/ip/prim/rtl/prim_arbiter_tree.sv b/hw/ip/prim/rtl/prim_arbiter_tree.sv
+index e0b42679..cfe7eb82 100644
+--- a/hw/ip/prim/rtl/prim_arbiter_tree.sv
++++ b/hw/ip/prim/rtl/prim_arbiter_tree.sv
+@@ -61,6 +61,7 @@ module prim_arbiter_tree #(
+     localparam int unsigned NumLevels = $clog2(N);
+     logic [N-1:0]                             req;
+     logic [2**(NumLevels+1)-2:0]               req_tree;
++    logic [2**(NumLevels+1)-2:0]               prio_tree;
+     logic [2**(NumLevels+1)-2:0]               gnt_tree;
+     logic [2**(NumLevels+1)-2:0][NumLevels-1:0] idx_tree;
+     logic [2**(NumLevels+1)-2:0][DW-1:0]       data_tree;
+@@ -111,6 +112,7 @@ module prim_arbiter_tree #(
+           if (offset < N) begin : gen_assign
+             // forward path
+             assign req_tree[Pa]  = req[offset];
++            assign prio_tree[Pa] = req[offset] & (offset >= int'(rr_q));
+             assign idx_tree[Pa]  = offset;
+             assign data_tree[Pa] = data_i[offset];
+             // backward (grant) path
+@@ -118,6 +120,7 @@ module prim_arbiter_tree #(
+           end else begin : gen_tie_off
+             // forward path
+             assign req_tree[Pa]  = '0;
++            assign prio_tree[Pa] = '0;
+             assign idx_tree[Pa]  = '0;
+             assign data_tree[Pa] = '0;
+           end
+@@ -138,10 +141,12 @@ module prim_arbiter_tree #(
+ 
+           // forward path
+           logic sel; // local helper variable
+-          // this performs a (local) round robin arbitration using the associated rr counter bit
+-          assign sel = ~req_tree[C0] | req_tree[C1] & rr_q[NumLevels-1-level];
++          // Requests at or above rr_q take priority. Otherwise, select the lower index,
++          // wrapping to the first active request when no requests at or above rr_q remain.
++          assign sel = ~req_tree[C0] | (~prio_tree[C0] & prio_tree[C1]);
+           // propagate requests
+           assign req_tree[Pa]  = req_tree[C0] | req_tree[C1];
++          assign prio_tree[Pa] = prio_tree[C0] | prio_tree[C1];
+           // muxes
+           assign idx_tree[Pa]  = ({NumLevels{sel}}  & idx_tree[C1]) |
+                                  ({NumLevels{~sel}}  & idx_tree[C0]);
+@@ -161,15 +166,15 @@ module prim_arbiter_tree #(
+     // propagate the grant back to the requestors
+     assign gnt_tree[0] = valid_o & ready_i;
+ 
+-    // this is the round robin counter
++    // Start the next arbitration just after the requester that was granted.
+     always_ff @(posedge clk_i or negedge rst_ni) begin : p_regs
+       if (!rst_ni) begin
+         rr_q <= '0;
+       end else begin
+-        if (gnt_tree[0] && (rr_q == N-1)) begin
++        if (gnt_tree[0] && (idx_o == N-1)) begin
+           rr_q <= '0;
+         end else if (gnt_tree[0]) begin
+-          rr_q <= rr_q + 1'b1;
++          rr_q <= idx_o + 1'b1;
+         end
+       end
+     end

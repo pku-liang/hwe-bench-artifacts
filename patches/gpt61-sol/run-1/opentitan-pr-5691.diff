@@ -1,0 +1,420 @@
+diff --git a/hw/ip/tlul/doc/_index.md b/hw/ip/tlul/doc/_index.md
+index fc5b88aa0..60de03b1d 100644
+--- a/hw/ip/tlul/doc/_index.md
++++ b/hw/ip/tlul/doc/_index.md
+@@ -619,3 +619,17 @@ TL `typedef` definitions.
+ For details of the `tlul_xbar`, please refer to the [tlgen reference manual]({{< relref "doc/rm/crossbar_tool" >}}).
+ In general, tlgen stitches together various components described in the previous sections to create a full blown fabric switch.
+ Specifically, it implements the address to `dev_sel` steering logic and ensures the right connections are made from host to device.
++
++### `tlul_adapter_sram`
++
++The SRAM adapter can pass existing word-level data integrity between TL-UL and SRAM.
++Set `EnableDataIntgPt=1`, `SramDw=32`, `ByteAccess=0`, and `EnableDataIntgGen=0` to connect a memory storing 32 data bits and 7 integrity bits per word.
++In this configuration, `wdata_o`, `wmask_o`, and `rdata_i` are 39 bits wide.
++`SramDw` specifies the payload width, excluding integrity bits, and must equal the TL-UL data width when passthrough is enabled.
++
++Writes store `{tl_i.a_user.data_intg, tl_i.a_data}` and enable all 39 mask bits for a full-word write.
++Partial writes return an error without accessing SRAM.
++Reads return the stored payload on `d_data` and the stored integrity on `d_user.data_intg`, including when the response is buffered.
++Subword reads return the entire payload so that the stored integrity remains valid.
++Response integrity generation can be enabled independently with `EnableRspIntgGen`.
++`EnableDataIntgPt` defaults to zero, preserving the existing SRAM interface widths and byte-masking behavior.
+diff --git a/hw/ip/tlul/dv/adapter_sram/tlul_adapter_sram_sim.core b/hw/ip/tlul/dv/adapter_sram/tlul_adapter_sram_sim.core
+new file mode 100644
+index 000000000..080b9fdae
+--- /dev/null
++++ b/hw/ip/tlul/dv/adapter_sram/tlul_adapter_sram_sim.core
+@@ -0,0 +1,26 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:tlul_adapter_sram_sim:0.1"
++description: "TL-UL SRAM adapter data integrity regression"
++
++filesets:
++  files_dv:
++    depend:
++      - lowrisc:tlul:adapter_sram
++      - lowrisc:tlul:trans_intg
++    files:
++      - tlul_adapter_sram_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    default_tool: vcs
++    filesets:
++      - files_dv
++    toplevel: tlul_adapter_sram_tb
++    tools:
++      vcs:
++        vcs_options:
++          - -timescale=1ns/1ps
+diff --git a/hw/ip/tlul/dv/adapter_sram/tlul_adapter_sram_tb.sv b/hw/ip/tlul/dv/adapter_sram/tlul_adapter_sram_tb.sv
+new file mode 100644
+index 000000000..72d8f7392
+--- /dev/null
++++ b/hw/ip/tlul/dv/adapter_sram/tlul_adapter_sram_tb.sv
+@@ -0,0 +1,207 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module tlul_adapter_sram_test import tlul_pkg::*; #(
++  parameter bit EnableDataIntgPt = 0,
++  parameter bit EnableDataIntgGen = 0,
++  parameter int SramDw = 32,
++  localparam int SramDwFull = SramDw + (EnableDataIntgPt ? DataIntgWidth : 0)
++) (
++  input logic clk_i,
++  input logic rst_ni,
++  output bit done_o
++);
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  tl_h2d_t tl_i;
++  tl_d2h_t tl_o;
++  logic req, gnt, we, rvalid, intg_error;
++  logic [3:0] addr;
++  logic [SramDwFull-1:0] wdata, wmask, rdata;
++  logic [1:0] rerror, next_rerror;
++  logic [SramDwFull-1:0] mem [16];
++
++  tlul_adapter_sram #(
++    .SramAw(4),
++    .SramDw(SramDw),
++    .Outstanding(2),
++    .ByteAccess(!EnableDataIntgPt),
++    .EnableRspIntgGen(1),
++    .EnableDataIntgGen(EnableDataIntgGen),
++    .EnableDataIntgPt(EnableDataIntgPt)
++  ) dut (
++    .clk_i,
++    .rst_ni,
++    .tl_i,
++    .tl_o,
++    .en_ifetch_i(InstrDis),
++    .req_o(req),
++    .gnt_i(gnt),
++    .we_o(we),
++    .addr_o(addr),
++    .wdata_o(wdata),
++    .wmask_o(wmask),
++    .intg_error_o(intg_error),
++    .rdata_i(rdata),
++    .rvalid_i(rvalid),
++    .rerror_i(rerror)
++  );
++
++  // One-cycle SRAM with a bit write mask and no read backpressure.
++  always @(posedge clk_i) begin
++    if (!rst_ni) begin
++      rvalid <= 0;
++      rdata <= '0;
++      rerror <= '0;
++      foreach (mem[i]) mem[i] <= '0;
++    end else begin
++      rvalid <= req && gnt && !we;
++      if (req && gnt) begin
++        if (we) mem[addr] <= (mem[addr] & ~wmask) | (wdata & wmask);
++        else begin
++          rdata <= mem[addr];
++          rerror <= next_rerror;
++        end
++      end
++    end
++  end
++
++  task automatic send_req(tl_a_op_e opcode, int unsigned address,
++                          logic [3:0] mask, logic [31:0] data,
++                          logic [DataIntgWidth-1:0] intg, bit error = 0,
++                          int unsigned grant_delay = 0, logic [1:0] size = 2);
++    @(negedge clk_i);
++    tl_i.a_valid = 1;
++    tl_i.a_opcode = opcode;
++    tl_i.a_address = address;
++    tl_i.a_size = size;
++    tl_i.a_mask = mask;
++    tl_i.a_data = data;
++    tl_i.a_user.data_intg = intg;
++    gnt = grant_delay == 0;
++    repeat (grant_delay) begin
++      @(posedge clk_i);
++      if (!req || tl_o.a_ready) $fatal(1, "Request did not wait for SRAM grant");
++    end
++    if (grant_delay != 0) begin
++      @(negedge clk_i);
++      gnt = 1;
++    end
++    #1;
++    if (req !== !error) $fatal(1, "Unexpected SRAM request: error=%b", error);
++    if (EnableDataIntgPt && !error && opcode == PutFullData) begin
++      if (wdata !== {intg, data} || wmask !== {SramDwFull{1'b1}} || addr !== 4'(address/4))
++        $fatal(1, "Incorrect physical SRAM write: addr=%h data=%h mask=%h", addr, wdata,
++               wmask);
++    end
++    do @(posedge clk_i); while (!tl_o.a_ready);
++    @(negedge clk_i);
++    tl_i.a_valid = 0;
++  endtask
++
++  task automatic receive_rsp(bit read, logic [31:0] data,
++                             logic [DataIntgWidth-1:0] intg, bit error = 0);
++    logic [DataIntgWidth-1:0] expected_intg;
++    logic [DataFullWidth-1:0] encoded_data;
++    logic [D2HRspFullWidth-1:0] encoded_rsp;
++    encoded_data = prim_secded_pkg::prim_secded_64_57_enc(DataMaxWidth'(data));
++    expected_intg = EnableDataIntgGen ? encoded_data[DataMaxWidth+:DataIntgWidth] : intg;
++    while (!tl_o.d_valid) @(negedge clk_i);
++    // Hold each response long enough to exercise storage of both payload and integrity.
++    repeat (3) begin
++      encoded_rsp = prim_secded_pkg::prim_secded_64_57_enc(
++          D2HRspMaxWidth'(extract_d2h_rsp_intg(tl_o)));
++      if (!tl_o.d_valid || tl_o.d_opcode !== (read ? AccessAckData : AccessAck) ||
++          tl_o.d_data !== data || tl_o.d_user.data_intg !== expected_intg ||
++          tl_o.d_error !== error ||
++          tl_o.d_user.rsp_intg !== encoded_rsp[D2HRspMaxWidth+:D2HRspIntgWidth])
++        $fatal(1, "Incorrect response: pt=%b dw=%0d data=%h intg=%h error=%b",
++               EnableDataIntgPt, SramDw, tl_o.d_data, tl_o.d_user.data_intg, tl_o.d_error);
++      @(negedge clk_i);
++    end
++    tl_i.d_ready = 1;
++    @(posedge clk_i);
++    @(negedge clk_i);
++    tl_i.d_ready = 0;
++  endtask
++
++  initial begin
++    tl_i = TL_H2D_DEFAULT;
++    tl_i.a_user = TL_A_USER_DEFAULT;
++    tl_i.d_ready = 0;
++    gnt = 1;
++    next_rerror = 0;
++    done_o = 0;
++    wait (rst_ni);
++    repeat (2) @(negedge clk_i);
++
++    // Use arbitrary integrity patterns to detect accidental regeneration or truncation.
++    send_req(PutFullData, 0, '1, 32'h89ab_cdef, 7'h53, 0, 2);
++    receive_rsp(0, '0, '0);
++    send_req(PutFullData, 4, '1, 32'h7654_3210, 7'h2c);
++    receive_rsp(0, '0, '0);
++
++    // Queue two reads while D is stalled. Integrity must remain paired with its data.
++    send_req(Get, 0, '1, '0, '0);
++    send_req(Get, 4, '1, '0, '0);
++    receive_rsp(1, 32'h89ab_cdef, EnableDataIntgPt ? 7'h53 : '0);
++    receive_rsp(1, 32'h7654_3210, EnableDataIntgPt ? 7'h2c : '0);
++
++    // Subword reads must preserve the full word in passthrough mode.
++    send_req(Get, 1, 4'b0010, '0, '0, 0, 0, 0);
++    receive_rsp(1, EnableDataIntgPt ? 32'h89ab_cdef : 32'h0000_cd00,
++                EnableDataIntgPt ? 7'h53 : '0);
++
++    send_req(PutPartialData, 0, 4'b0001, 32'h0000_005a, 7'h7f, EnableDataIntgPt);
++    receive_rsp(0, '0, '0, EnableDataIntgPt);
++    send_req(Get, 0, '1, '0, '0);
++    receive_rsp(1, EnableDataIntgPt ? 32'h89ab_cdef : 32'h89ab_cd5a,
++                EnableDataIntgPt ? 7'h53 : '0);
++
++    // SRAM error reporting remains independent of the stored integrity bits.
++    next_rerror = 2'b01;
++    send_req(Get, 4, '1, '0, '0);
++    receive_rsp(1, 32'h7654_3210, EnableDataIntgPt ? 7'h2c : '0);
++    next_rerror = 2'b10;
++    send_req(Get, 4, '1, '0, '0);
++    receive_rsp(1, 32'h7654_3210, EnableDataIntgPt ? 7'h2c : '0, 1);
++    if (intg_error) $fatal(1, "Unexpected command integrity error");
++    done_o = 1;
++  end
++endmodule
++
++module tlul_adapter_sram_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++  bit clk = 0;
++  bit rst_n = 0;
++  wire [3:0] done;
++  always #5 clk = ~clk;
++
++  tlul_adapter_sram_test #(.EnableDataIntgPt(1)) u_passthrough (
++    .clk_i(clk), .rst_ni(rst_n), .done_o(done[0])
++  );
++  tlul_adapter_sram_test u_default (
++    .clk_i(clk), .rst_ni(rst_n), .done_o(done[1])
++  );
++  tlul_adapter_sram_test #(.SramDw(64)) u_wide (
++    .clk_i(clk), .rst_ni(rst_n), .done_o(done[2])
++  );
++  tlul_adapter_sram_test #(.EnableDataIntgGen(1)) u_generate (
++    .clk_i(clk), .rst_ni(rst_n), .done_o(done[3])
++  );
++
++  initial begin
++    repeat (3) @(negedge clk);
++    rst_n = 1;
++    wait (&done);
++    $display("tlul_adapter_sram tests passed");
++    $finish;
++  end
++  initial begin
++    #10000;
++    $fatal(1, "Test timed out");
++  end
++endmodule
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index 4d6b1505d..608853f05 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -10,6 +10,9 @@
+  * - Intentionally omitted BaseAddr in case of multiple memory maps are used in a SoC,
+  *   it means that aliasing can happen if target device size in TL-UL crossbar is bigger
+  *   than SRAM size
++ * - EnableDataIntgPt passes TL-UL data integrity to and from SRAM without modification.
++ *   It requires SramDw == top_pkg::TL_DW, ByteAccess == 0 and EnableDataIntgGen == 0.
++ *   SramDw excludes integrity bits; the SRAM ports include them when passthrough is enabled.
+  */
+ module tlul_adapter_sram import tlul_pkg::*; #(
+   parameter int SramAw            = 12,
+@@ -20,7 +23,9 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   parameter bit ErrOnRead         = 0,  // 1: Reads not allowed, automatically error
+   parameter bit CmdIntgCheck      = 0,  // 1: Enable command integrity check
+   parameter bit EnableRspIntgGen  = 0,  // 1: Generate response integrity
+-  parameter bit EnableDataIntgGen = 0   // 1: Generate data integrity
++  parameter bit EnableDataIntgGen = 0,  // 1: Generate data integrity
++  parameter bit EnableDataIntgPt  = 0,  // 1: Pass through stored word-level data integrity
++  localparam int SramDwFull = SramDw + (EnableDataIntgPt ? DataIntgWidth : 0)
+ ) (
+   input   clk_i,
+   input   rst_ni,
+@@ -37,10 +42,10 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   input                     gnt_i,
+   output logic              we_o,
+   output logic [SramAw-1:0] addr_o,
+-  output logic [SramDw-1:0] wdata_o,
+-  output logic [SramDw-1:0] wmask_o,
++  output logic [SramDwFull-1:0] wdata_o,
++  output logic [SramDwFull-1:0] wmask_o,
+   output logic              intg_error_o,
+-  input        [SramDw-1:0] rdata_i,
++  input        [SramDwFull-1:0] rdata_i,
+   input                     rvalid_i,
+   input        [1:0]        rerror_i // 2 bit error [1]: Uncorrectable, [0]: Correctable
+ );
+@@ -48,6 +53,7 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   localparam int SramByte = SramDw/8;
+   localparam int DataBitWidth = prim_util_pkg::vbits(SramByte);
+   localparam int WidthMult = SramDw / top_pkg::TL_DW;
++  localparam int TlDwFull = top_pkg::TL_DW + (EnableDataIntgPt ? DataIntgWidth : 0);
+   localparam int WoffsetWidth = (SramByte == top_pkg::TL_DBW) ? 1 :
+                                 DataBitWidth - prim_util_pkg::vbits(top_pkg::TL_DBW);
+ 
+@@ -70,8 +76,8 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   } req_t ;
+ 
+   typedef struct packed {
+-    logic [top_pkg::TL_DW-1:0] data ;
+-    logic                      error ;
++    logic [TlDwFull-1:0] data ;
++    logic               error ;
+   } rsp_t ;
+ 
+   localparam int SramReqFifoWidth = $bits(sram_req_t) ;
+@@ -142,6 +148,17 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   end
+ 
+ 
++  logic read_rsp_valid;
++  assign read_rsp_valid = d_valid && rspfifo_rvalid && reqfifo_rdata.op == OpRead;
++
++  logic [DataIntgWidth-1:0] data_intg;
++  if (EnableDataIntgPt) begin : gen_read_data_intg
++    assign data_intg = read_rsp_valid ? rspfifo_rdata.data[top_pkg::TL_DW+:DataIntgWidth]
++                                      : '0;
++  end else begin : gen_no_read_data_intg
++    assign data_intg = '0;
++  end
++
+   tl_d2h_t tl_out;
+   assign tl_out = '{
+       d_valid  : d_valid ,
+@@ -150,9 +167,8 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+       d_size   : (d_valid) ? reqfifo_rdata.size : '0,
+       d_source : (d_valid) ? reqfifo_rdata.source : '0,
+       d_sink   : 1'b0,
+-      d_data   : (d_valid && rspfifo_rvalid && reqfifo_rdata.op == OpRead)
+-                 ? rspfifo_rdata.data : '0,
+-      d_user   : TL_D_USER_DEFAULT,
++      d_data   : read_rsp_valid ? rspfifo_rdata.data[top_pkg::TL_DW-1:0] : '0,
++      d_user   : '{rsp_intg: '0, data_intg: data_intg},
+       d_error  : d_valid && d_error,
+ 
+       a_ready  : (gnt_i | error_internal) & reqfifo_wready & sramreqfifo_wready
+@@ -204,8 +220,13 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+     end
+   end
+ 
+-  assign wmask_o = wmask_int;
+-  assign wdata_o = wdata_int;
++  if (EnableDataIntgPt) begin : gen_write_data_intg
++    assign wmask_o = {{DataIntgWidth{tl_i.a_valid}}, wmask_int};
++    assign wdata_o = {(tl_i.a_valid && we_o) ? tl_i.a_user.data_intg : '0, wdata_int};
++  end else begin : gen_no_write_data_intg
++    assign wmask_o = wmask_int;
++    assign wdata_o = wdata_int;
++  end
+ 
+   // Begin: Request Error Detection
+ 
+@@ -286,21 +307,25 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+ 
+   assign rspfifo_wvalid = rvalid_i & reqfifo_rvalid;
+ 
+-  // Make sure only requested bytes are forwarded
+-  logic [WidthMult-1:0][top_pkg::TL_DW-1:0] rdata;
+-  logic [WidthMult-1:0][top_pkg::TL_DW-1:0] rmask;
+-  //logic [SramDw-1:0] rmask;
+-  logic [top_pkg::TL_DW-1:0] rdata_tlword;
+-
+-  always_comb begin
+-    rmask = '0;
+-    for (int i = 0 ; i < top_pkg::TL_DW/8 ; i++) begin
+-      rmask[sramreqfifo_rdata.woffset][8*i +: 8] = {8{sramreqfifo_rdata.mask[i]}};
++  logic [TlDwFull-1:0] rdata_tlword;
++  if (EnableDataIntgPt) begin : gen_read_data_passthrough
++    // Preserve the entire word, including on subword reads, to keep its integrity valid.
++    assign rdata_tlword = rdata_i;
++  end else begin : gen_read_data_mask
++    // Make sure only requested bytes are forwarded.
++    logic [WidthMult-1:0][top_pkg::TL_DW-1:0] rdata;
++    logic [WidthMult-1:0][top_pkg::TL_DW-1:0] rmask;
++
++    always_comb begin
++      rmask = '0;
++      for (int i = 0 ; i < top_pkg::TL_DW/8 ; i++) begin
++        rmask[sramreqfifo_rdata.woffset][8*i +: 8] = {8{sramreqfifo_rdata.mask[i]}};
++      end
+     end
+-  end
+ 
+-  assign rdata = rdata_i & rmask;
+-  assign rdata_tlword = rdata[sramreqfifo_rdata.woffset];
++    assign rdata = rdata_i & rmask;
++    assign rdata_tlword = rdata[sramreqfifo_rdata.woffset];
++  end
+ 
+   assign rspfifo_wdata  = '{
+     data : rdata_tlword,
+@@ -406,6 +431,9 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+ 
+   `ASSERT_INIT(SramDwHasByteGranularity_A, SramDw % 8 == 0)
+   `ASSERT_INIT(SramDwIsMultipleOfTlUlWidth_A, SramDw % top_pkg::TL_DW == 0)
++  `ASSERT_INIT(DataIntgPtWordWidth_A, !EnableDataIntgPt || SramDw == top_pkg::TL_DW)
++  `ASSERT_INIT(DataIntgPtWordAccess_A, !EnableDataIntgPt || !ByteAccess)
++  `ASSERT_INIT(DataIntgPtNoGen_A, !EnableDataIntgPt || !EnableDataIntgGen)
+ 
+   // make sure outputs are defined
+   `ASSERT_KNOWN(TlOutKnown_A,    tl_o   )

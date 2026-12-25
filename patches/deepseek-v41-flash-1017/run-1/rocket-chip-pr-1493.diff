@@ -1,0 +1,216 @@
+diff --git a/src/main/scala/devices/tilelink/BootROM.scala b/src/main/scala/devices/tilelink/BootROM.scala
+index 83bf3b29..073b60ba 100644
+--- a/src/main/scala/devices/tilelink/BootROM.scala
++++ b/src/main/scala/devices/tilelink/BootROM.scala
+@@ -69,9 +69,13 @@ trait HasPeripheryBootROM { this: BaseSubsystem =>
+   }
+   def resetVector: BigInt = params.hang
+ 
+-  val bootrom = LazyModule(new TLROM(params.address, params.size, contents, true, pbus.beatBytes))
++  val bootrom = LazyModule(new TLROM(params.address, params.size, contents, true, cbus.beatBytes))
+ 
+-  pbus.toVariableWidthSlave(Some("bootrom")){ bootrom.node }
++  // The BootROM is used before the rest of the system is brought up, so keep
++  // it on the control bus.  Unlike the periphery bus, the control bus is
++  // normally synchronous to the sbus and therefore remains accessible even
++  // when the periphery clock is stopped.
++  cbus.toVariableWidthSlave(Some("bootrom")){ bootrom.node }
+ }
+ 
+ /** Subsystem will power-on running at 0x10040 (BootROM) */
+diff --git a/src/main/scala/subsystem/BaseSubsystem.scala b/src/main/scala/subsystem/BaseSubsystem.scala
+index ead3df6f..f32f4cff 100644
+--- a/src/main/scala/subsystem/BaseSubsystem.scala
++++ b/src/main/scala/subsystem/BaseSubsystem.scala
+@@ -33,11 +33,24 @@ abstract class BaseSubsystem(implicit p: Parameters) extends BareSubsystem {
+   // peripherals, tiles, ports, and other masters and slaves can attach themselves.
+   val ibus = new InterruptBusWrapper()
+   val sbus = LazyModule(new SystemBus(p(SystemBusKey)))
+-  val pbus = LazyModule(new PeripheryBus(p(PeripheryBusKey)))
++  private val pbusParams = p(PeripheryBusKey)
++  // The control bus is synchronous to the system bus by default.  If no
++  // ControlBusKey is supplied, preserve the old pbus crossing by making it
++  // relative to the new control bus instead of the system bus.
++  val cbus = LazyModule(new ControlBus(
++    p.lift(ControlBusKey).getOrElse(pbusParams.copy(
++      sbusCrossingType = SynchronousCrossing(),
++      cbusCrossingType = pbusParams.crossingType))))
++  val pbus = LazyModule(new PeripheryBus(pbusParams))
+   val fbus = LazyModule(new FrontBus(p(FrontBusKey)))
+ 
+-  // The sbus masters the pbus; here we convert TL-UH -> TL-UL
+-  pbus.fromSystemBus { sbus.toPeripheryBus { pbus.crossTLIn } }
++  // The cbus holds control peripherals (e.g. BootROM) and is normally
++  // synchronous to the sbus, so those peripherals remain reachable even if
++  // the periphery bus is asynchronously clocked or halted.
++  cbus.fromSystemBus { sbus.toControlBus { cbus.crossTLIn } }
++
++  // The cbus masters the pbus; the pbus may be in its own clock domain.
++  pbus.fromControlBus { cbus.toPeripheryBus { pbus.crossTLIn } }
+ 
+   // The fbus masters the sbus; both are TL-UH or TL-C
+   FlipRendering { implicit p =>
+diff --git a/src/main/scala/subsystem/Configs.scala b/src/main/scala/subsystem/Configs.scala
+index 121e51c7..5d84c650 100644
+--- a/src/main/scala/subsystem/Configs.scala
++++ b/src/main/scala/subsystem/Configs.scala
+@@ -21,6 +21,11 @@ class BaseSubsystemConfig extends Config ((site, here, up) => {
+   case BuildCore => (p: Parameters) => new Rocket()(p)
+   // Interconnect parameters
+   case SystemBusKey => SystemBusParams(beatBytes = site(XLen)/8, blockBytes = site(CacheBlockBytes))
++  case ControlBusKey =>
++    PeripheryBusParams(
++      beatBytes = site(XLen)/8,
++      blockBytes = site(CacheBlockBytes),
++      frequency = site(PeripheryBusKey).frequency)
+   case PeripheryBusKey => PeripheryBusParams(beatBytes = site(XLen)/8, blockBytes = site(CacheBlockBytes))
+   case MemoryBusKey => MemoryBusParams(beatBytes = site(XLen)/8, blockBytes = site(CacheBlockBytes))
+   case FrontBusKey => FrontBusParams(beatBytes = site(XLen)/8, blockBytes = site(CacheBlockBytes))
+@@ -253,6 +258,12 @@ class WithRationalRocketTiles extends Config((site, here, up) => {
+   }
+ })
+ 
++class WithAsynchronousPeriphery(depth: Int = 8, sync: Int = 3) extends Config((site, here, up) => {
++  case PeripheryBusKey => up(PeripheryBusKey, site).copy(
++    sbusCrossingType = AsynchronousCrossing(depth, sync),
++    cbusCrossingType = AsynchronousCrossing(depth, sync))
++})
++
+ class WithEdgeDataBits(dataBits: Int) extends Config((site, here, up) => {
+   case MemoryBusKey => up(MemoryBusKey, site).copy(beatBytes = dataBits/8)
+   case ExtIn => up(ExtIn, site).map(_.copy(beatBytes = dataBits/8))
+diff --git a/src/main/scala/subsystem/ControlBus.scala b/src/main/scala/subsystem/ControlBus.scala
+new file mode 100644
+index 00000000..5be4bae9
+--- /dev/null
++++ b/src/main/scala/subsystem/ControlBus.scala
+@@ -0,0 +1,33 @@
++// See LICENSE.SiFive for license details.
++
++package freechips.rocketchip.subsystem
++
++import Chisel._
++import freechips.rocketchip.config.{Field, Parameters}
++import freechips.rocketchip.diplomacy._
++import freechips.rocketchip.tilelink._
++import freechips.rocketchip.util._
++
++/** The control bus holds peripherals that must remain accessible even when the
++  * (possibly asynchronously clocked) periphery bus is halted.  It is normally
++  * synchronous to the system bus, and it masters the periphery bus so that
++  * control traffic does not have to traverse the periphery clock domain.
++  */
++case object ControlBusKey extends Field[PeripheryBusParams]
++
++class ControlBus(params: PeripheryBusParams)
++                (implicit p: Parameters) extends PeripheryBus(params, "control_bus") {
++
++  // Control peripherals hang off the control clock, not the periphery clock.
++  override val crossing = params.sbusCrossingType
++
++  /** The control bus masters the periphery bus. */
++  def toPeripheryBus(gen: => TLNode): TLOutwardNode = {
++    to("pbus") {
++      (gen
++        := TLFIFOFixer(TLFIFOFixer.all)
++        := TLWidthWidget(params.beatBytes)
++        := bufferTo(BufferParams.none))
++    }
++  }
++}
+diff --git a/src/main/scala/subsystem/PeripheryBus.scala b/src/main/scala/subsystem/PeripheryBus.scala
+index 3f9c5c2e..403eff92 100644
+--- a/src/main/scala/subsystem/PeripheryBus.scala
++++ b/src/main/scala/subsystem/PeripheryBus.scala
+@@ -14,16 +14,22 @@ case class PeripheryBusParams(
+   arithmeticAtomics: Boolean = true,
+   bufferAtomics: BufferParams = BufferParams.default,
+   sbusCrossingType: SubsystemClockCrossing = SynchronousCrossing(), // relative to sbus
+-  frequency: BigInt = BigInt(100000000) // 100 MHz as default bus frequency
+-) extends HasTLBusParams
++  frequency: BigInt = BigInt(100000000), // 100 MHz as default bus frequency
++  cbusCrossingType: SubsystemClockCrossing = SynchronousCrossing() // relative to cbus
++) extends HasTLBusParams {
++  // Prefer the cbus-relative crossing when it is explicitly configured;
++  // otherwise honor the original sbus-relative setting.
++  def crossingType: SubsystemClockCrossing =
++    if (cbusCrossingType != SynchronousCrossing()) cbusCrossingType else sbusCrossingType
++}
+ 
+ case object PeripheryBusKey extends Field[PeripheryBusParams]
+ 
+-class PeripheryBus(params: PeripheryBusParams)
+-                  (implicit p: Parameters) extends TLBusWrapper(params, "periphery_bus")
++class PeripheryBus(params: PeripheryBusParams, busName: String = "periphery_bus")
++                  (implicit p: Parameters) extends TLBusWrapper(params, busName)
+     with HasTLXbarPhy
+     with HasCrossing {
+-  val crossing = params.sbusCrossingType
++  val crossing = params.crossingType
+ 
+   def toSlave[D,U,E,B <: Data]
+       (name: Option[String] = None, buffer: BufferParams = BufferParams.none)
+@@ -99,6 +105,15 @@ class PeripheryBus(params: PeripheryBusParams)
+     }
+   }
+ 
++  def fromControlBus(gen: => TLOutwardNode) {
++    from("cbus") {
++      (inwardNode
++        :*= TLBuffer(params.bufferAtomics)
++        :*= TLAtomicAutomata(arithmetic = params.arithmeticAtomics)
++        :*= gen)
++    }
++  }
++
+   def fromOtherMaster[D,U,E,B <: Data]
+       (name: Option[String] = None, buffer: BufferParams = BufferParams.none)
+       (gen: => NodeHandle[D,U,E,B,TLClientPortParameters,TLManagerPortParameters,TLEdgeOut,TLBundle] =
+diff --git a/src/main/scala/subsystem/SystemBus.scala b/src/main/scala/subsystem/SystemBus.scala
+index 8cb0d1da..336b564a 100644
+--- a/src/main/scala/subsystem/SystemBus.scala
++++ b/src/main/scala/subsystem/SystemBus.scala
+@@ -11,7 +11,8 @@ import freechips.rocketchip.util._
+ case class SystemBusParams(
+   beatBytes: Int,
+   blockBytes: Int,
+-  pbusBuffer: BufferParams = BufferParams.none) extends HasTLBusParams
++  pbusBuffer: BufferParams = BufferParams.none,
++  cbusBuffer: BufferParams = BufferParams.none) extends HasTLBusParams
+ 
+ case object SystemBusKey extends Field[SystemBusParams]
+ 
+@@ -35,6 +36,15 @@ class SystemBus(params: SystemBusParams)(implicit p: Parameters) extends TLBusWr
+     }
+   }
+ 
++  def toControlBus(gen: => TLNode): TLOutwardNode = {
++    to("cbus") {
++      (gen
++        := TLFIFOFixer(TLFIFOFixer.all)
++        := TLWidthWidget(params.beatBytes)
++        := bufferTo(params.cbusBuffer))
++    }
++  }
++
+   def toMemoryBus(gen: => TLInwardNode) {
+     to("mbus") { gen := delayNode := outwardNode }
+   }
+diff --git a/src/main/scala/subsystem/package.scala b/src/main/scala/subsystem/package.scala
+new file mode 100644
+index 00000000..de9f33ee
+--- /dev/null
++++ b/src/main/scala/subsystem/package.scala
+@@ -0,0 +1,12 @@
++// See LICENSE.SiFive for license details.
++
++package freechips.rocketchip
++
++package object subsystem {
++  /** The control bus uses the same parameterization as the periphery bus, but
++    * is a distinct bus on which boot and control peripherals can be placed.
++    * Keep a named alias as well so that configs can refer to either spelling.
++    */
++  type ControlBusParams = PeripheryBusParams
++  val ControlBusParams = PeripheryBusParams
++}

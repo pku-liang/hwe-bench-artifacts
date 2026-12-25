@@ -1,0 +1,116 @@
+diff --git a/hw/ip/rv_dm/dv/env/rv_dm_env_cfg.sv b/hw/ip/rv_dm/dv/env/rv_dm_env_cfg.sv
+index 20b4da13f..8bb19ac74 100644
+--- a/hw/ip/rv_dm/dv/env/rv_dm_env_cfg.sv
++++ b/hw/ip/rv_dm/dv/env/rv_dm_env_cfg.sv
+@@ -66,8 +66,6 @@ class rv_dm_env_cfg extends cip_base_env_cfg #(.RAL_T(rv_dm_regs_reg_block));
+     jtag_dmi_ral.dmstatus.authenticated.set_reset(1);  // No authentication performed.
+     jtag_dmi_ral.sbcs.sbaccess32.set_reset(1);
+     jtag_dmi_ral.sbcs.sbasize.set_reset(32);
+-    // TODO(#11095): Sub-word accesses are not implemented.
+-    void'(jtag_dmi_ral.sbcs.sbaccess.set_access("RO"));
+     apply_jtag_dmi_ral_csr_excl();
+   endfunction
+ 
+@@ -148,10 +146,6 @@ class rv_dm_env_cfg extends cip_base_env_cfg #(.RAL_T(rv_dm_regs_reg_block));
+     csr_excl.add_excl(jtag_dmi_ral.sbdata0.get_full_name(),
+         CsrExclWrite, CsrNonInitTests);
+ 
+-    // TODO: This should be an access policy change.
+-    csr_excl.add_excl(jtag_dmi_ral.sbcs.sbaccess.get_full_name(),
+-        CsrExclWriteCheck, CsrNonInitTests);
+-
+     // These SBA registers are not implemented, or unsupported due to 32-bit system.
+     csr_excl.add_excl(jtag_dmi_ral.sbaddress1.get_full_name(),
+         CsrExclWriteCheck, CsrNonInitTests);
+diff --git a/hw/vendor/pulp_riscv_dbg/src/dm_csrs.sv b/hw/vendor/pulp_riscv_dbg/src/dm_csrs.sv
+index 64366d5bb..32c247a06 100644
+--- a/hw/vendor/pulp_riscv_dbg/src/dm_csrs.sv
++++ b/hw/vendor/pulp_riscv_dbg/src/dm_csrs.sv
+@@ -83,6 +83,8 @@ module dm_csrs #(
+   localparam int unsigned HartSelLen = (NrHarts == 1) ? 1 : $clog2(NrHarts);
+   localparam int unsigned NrHartsAligned = 2**HartSelLen;
+ 
++  localparam dm::sbcs_t SbcsRst = '{default: '0, sbaccess: (BusWidth == 32'd64) ? 3'd3 : 3'd2};
++
+   dm::dtm_op_e dtm_op;
+   assign dtm_op = dm::dtm_op_e'(dmi_req_i.op);
+ 
+@@ -524,7 +526,6 @@ module dm_csrs #(
+     sbcs_d.sbaccess32           = logic'(BusWidth == 32'd32);
+     sbcs_d.sbaccess16           = 1'b0;
+     sbcs_d.sbaccess8            = 1'b0;
+-    sbcs_d.sbaccess             = (BusWidth == 32'd64) ? 3'd3 : 3'd2;
+   end
+ 
+   // output multiplexer
+@@ -580,7 +581,7 @@ module dm_csrs #(
+       abstractauto_q <= '0;
+       progbuf_q      <= '0;
+       data_q         <= '0;
+-      sbcs_q         <= '0;
++      sbcs_q         <= SbcsRst;
+       sbaddr_q       <= '0;
+       sbdata_q       <= '0;
+       havereset_q    <= '1;
+@@ -608,7 +609,7 @@ module dm_csrs #(
+         abstractauto_q               <= '0;
+         progbuf_q                    <= '0;
+         data_q                       <= '0;
+-        sbcs_q                       <= '0;
++        sbcs_q                       <= SbcsRst;
+         sbaddr_q                     <= '0;
+         sbdata_q                     <= '0;
+       end else begin
+diff --git a/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv b/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv
+index 98c586c6b..b4ad7eaf6 100644
+--- a/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv
++++ b/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv
+@@ -62,6 +62,7 @@ module dm_sba #(
+   logic [BusWidth/8-1:0]         be;
+   logic [BusWidth/8-1:0]         be_mask;
+   logic [$clog2(BusWidth/8)-1:0] be_idx;
++  logic [$clog2(BusWidth)-1:0]   data_shift;
+ 
+   assign sbbusy_o = logic'(state_q != dm::Idle);
+ 
+@@ -85,6 +86,24 @@ module dm_sba #(
+     endcase
+   end
+ 
++  always_comb begin : p_data_shift
++    // generate the bit offset of the accessed data within the bus word, corresponding
++    // to the lowest byte lane enabled by be_mask
++    unique case (sbaccess_i)
++      3'b000: begin
++        data_shift = {be_idx, 3'b000};
++      end
++      3'b001: begin
++        data_shift = {be_idx[$high(be_idx):1], 1'b0, 3'b000};
++      end
++      3'b010: begin
++        if (BusWidth == 32'd64) data_shift = {be_idx[$high(be_idx)], {($clog2(BusWidth)-1){1'b0}}};
++        else                     data_shift = '0;
++      end
++      default: data_shift = '0;
++    endcase
++  end
++
+   always_comb begin : p_fsm
+     req     = 1'b0;
+     address = sbaddress_i;
+@@ -161,10 +180,13 @@ module dm_sba #(
+   assign master_req_o    = req;
+   assign master_add_o    = address[BusWidth-1:0];
+   assign master_we_o     = we;
+-  assign master_wdata_o  = sbdata_i[BusWidth-1:0];
++  // The data written via sbdata_i is right-justified, whereas the data on the system
++  // bus needs to be aligned with the byte lanes enabled by be. Read data is shifted
++  // back accordingly.
++  assign master_wdata_o  = sbdata_i[BusWidth-1:0] << data_shift;
+   assign master_be_o     = be[BusWidth/8-1:0];
+   assign gnt             = master_gnt_i;
+   assign sbdata_valid_o  = master_r_valid_i;
+-  assign sbdata_o        = master_r_rdata_i[BusWidth-1:0];
++  assign sbdata_o        = master_r_rdata_i[BusWidth-1:0] >> data_shift;
+ 
+ endmodule : dm_sba

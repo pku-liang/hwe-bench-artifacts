@@ -1,0 +1,138 @@
+diff --git a/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala b/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
+index addac90f2..e36751016 100644
+--- a/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
++++ b/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
+@@ -30,9 +30,19 @@ class MulToAddIO(val ftypes: Seq[FPU.FType])(implicit val p: Parameters) extends
+   val mul_out = MixedVec(ftypes.map(t => new FMULToFADD(t.expWidth, t.precision)))
+   val addend = UInt(ftypes.map(_.len).max.W)
+   val uop = new MicroOp
++  // The rounding mode is resolved from the instruction's rm field and the CSR
++  // frm when the instruction is issued.  It must travel with the multiply
++  // result so that the add stage does not observe a newer external rm.
++  val rm = UInt(3.W)
+ 
+   def getFloat = mul_out.head
+   def getDouble = mul_out.last
++
++  // Prefer the rm carried inside the fudian multiply result when the fixed
++  // dependency provides one.  Otherwise fall back to the rm captured here
++  // together with the product.
++  def getRm(i: Int): UInt =
++    mul_out(i).elements.collectFirst { case ("rm", r: UInt) => r }.getOrElse(rm)
+ }
+ 
+ class FMUL_pipe(val mulLat: Int = 2)(implicit p: Parameters)
+@@ -91,6 +101,10 @@ class FMUL_pipe(val mulLat: Int = 2)(implicit p: Parameters)
+   toAdd.addend := S2Reg(S1Reg(io.in.bits.src(2)))
+   toAdd.mul_out.zip(s3.map(_.io.to_fadd)).foreach(x => x._1 := x._2)
+   toAdd.uop := uopVec.last
++  // Capture the rounding mode at the same time as the multiply inputs and
++  // carry it with the product.  The add stage must use this value rather than
++  // the external rm, which may change while the FMA is in flight.
++  toAdd.rm := S2Reg(S1Reg(rm))
+   io.out.bits.data := Mux1H(outSel, s3.zip(FPU.ftypes).map{
+     case (mod, t) => FPU.box(mod.io.result, t)
+   })
+@@ -115,6 +129,9 @@ class FADD_pipe(val addLat: Int = 2)(implicit p: Parameters) extends FPUPipeline
+ 
+   val fma = S1Reg(isFMA)
+   val mulProd = S1Reg(mulToAdd.mul_out)
++  // For an FMA, use the rounding mode captured with the multiply result.  A
++  // plain FADD/FSUB still uses the rm present when it enters the add pipe.
++  val rmReg = S1Reg(Mux(isFMA, mulToAdd.getRm(0), rm))
+ 
+   val stages = FPU.ftypes.zipWithIndex.map{
+     case (t, i) =>
+@@ -135,7 +152,7 @@ class FADD_pipe(val addLat: Int = 2)(implicit p: Parameters) extends FPUPipeline
+         mulProd(i).inter_flags,
+         0.U.asTypeOf(s1.io.b_inter_flags)
+       )
+-      s1.io.rm := S1Reg(rm)
++      s1.io.rm := rmReg
+       s2.io.in := S2Reg(s1.io.out)
+       (s1, s2)
+   }
+@@ -151,20 +168,61 @@ class FADD_pipe(val addLat: Int = 2)(implicit p: Parameters) extends FPUPipeline
+ 
+ class FMAMidResult extends FMULToFADD(FPU.ftypes.last.expWidth, FPU.ftypes.last.precision) {
+ 
++  // Keep the rounding mode captured at issue time together with the product.
++  // The mid result may be stored in the reservation station and re-issued much
++  // later, when the external rm is no longer the one of this instruction.
++  // Use a separate name so that this also works if the underlying fudian
++  // FMULToFADD bundle happens to carry its own rm field.
++  val fmaRm = UInt(3.W)
++
++  private def copyRmTo(dst: Bundle): Unit = {
++    (dst.elements.get("rm"), elements.get("rm")) match {
++      case (Some(d), Some(s)) => d := s
++      case _ =>
++    }
++  }
++
++  def toDouble: FMULToFADD = {
++    val doubleMidResult = Wire(new FMULToFADD(FPU.ftypes.last.expWidth, FPU.ftypes.last.precision))
++    doubleMidResult.fp_prod.sign := fp_prod.sign
++    doubleMidResult.fp_prod.exp := fp_prod.exp
++    doubleMidResult.fp_prod.sig := fp_prod.sig
++    doubleMidResult.inter_flags := inter_flags
++    copyRmTo(doubleMidResult)
++    doubleMidResult
++  }
++
+   def toFloat: FMULToFADD = {
+     val floatMidResult = Wire(new FMULToFADD(FPU.ftypes.head.expWidth, FPU.ftypes.head.precision))
+     floatMidResult.fp_prod.sign := fp_prod.sign
+     floatMidResult.fp_prod.exp := fp_prod.exp
+     floatMidResult.fp_prod.sig := fp_prod.sig
+     floatMidResult.inter_flags := inter_flags
++    copyRmTo(floatMidResult)
+     floatMidResult
+   }
+ 
++  def fromDouble(double: FMULToFADD): FMAMidResult = {
++    fp_prod.sign := double.fp_prod.sign
++    fp_prod.exp := double.fp_prod.exp
++    fp_prod.sig := double.fp_prod.sig
++    inter_flags := double.inter_flags
++    (elements.get("rm"), double.elements.get("rm")) match {
++      case (Some(d), Some(s)) => d := s
++      case _ =>
++    }
++    this
++  }
++
+   def fromFloat(float: FMULToFADD): FMULToFADD = {
+     fp_prod.sign := float.fp_prod.sign
+     fp_prod.exp := float.fp_prod.exp
+     fp_prod.sig := float.fp_prod.sig
+     inter_flags := float.inter_flags
++    (elements.get("rm"), float.elements.get("rm")) match {
++      case (Some(d), Some(s)) => d := s
++      case _ =>
++    }
+     this
+   }
+ }
+@@ -202,15 +260,19 @@ class FMA(implicit p: Parameters) extends FPUSubModule {
+ 
+   add_pipe.mulToAdd <> mul_pipe.toAdd
+   midResult.out.valid := RegNext(mul_pipe.io.out.valid && waitAddOperand && !mulFlushed)
+-  midResult.out.bits := mul_pipe.toAdd.getDouble
++  midResult.out.bits.fromDouble(mul_pipe.toAdd.getDouble)
+   when (RegNext(mul_pipe.io.out.bits.uop.ctrl.fpu.typeTagIn === FPU.S)) {
+     midResult.out.bits.fromFloat(mul_pipe.toAdd.getFloat)
+   }
++  // Preserve the rounding mode captured by the multiply stage together with
++  // the intermediate result that is stored in the reservation station.
++  midResult.out.bits.fmaRm := mul_pipe.toAdd.rm
+   when (midResult.in.valid && !isFMAReg) {
+-    add_pipe.mulToAdd.getDouble := midResult.in.bits
++    add_pipe.mulToAdd.getDouble := midResult.in.bits.toDouble
+     add_pipe.mulToAdd.getFloat := midResult.in.bits.toFloat
+     add_pipe.mulToAdd.addend := io.in.bits.src(2)
+     add_pipe.mulToAdd.uop := io.in.bits.uop
++    add_pipe.mulToAdd.rm := midResult.in.bits.fmaRm
+   }
+ 
+   // For FADD, it accepts instructions from io.in and FMUL.

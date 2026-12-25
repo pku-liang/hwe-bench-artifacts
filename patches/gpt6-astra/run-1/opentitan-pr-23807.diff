@@ -1,0 +1,75 @@
+diff --git a/hw/ip/usbdev/data/usbdev_testplan.hjson b/hw/ip/usbdev/data/usbdev_testplan.hjson
+index c46073bae4..ea968063b2 100644
+--- a/hw/ip/usbdev/data/usbdev_testplan.hjson
++++ b/hw/ip/usbdev/data/usbdev_testplan.hjson
+@@ -307,6 +307,10 @@
+             - Set the 'out_stall' register's bit to 1 for a particular endpoint, then host issues an OUT token packet
+               followed by data packet for that endpoint.
+             - Verify that the device responds with the PID STALL Handshake.
++            - Follow each stalled OUT transaction immediately with a SETUP transaction and verify
++              that it is ACKed, with the correct length in the RX FIFO and payload in the buffer.
++            - Check that the stalled OUT does not consume an available buffer or an RX FIFO entry,
++              including zero-length and 61-64 byte OUT packets on EP0.
+             '''
+       stage: V2
+       tests: ["usbdev_out_stall"]
+diff --git a/hw/ip/usbdev/dv/env/seq_lib/usbdev_out_stall_vseq.sv b/hw/ip/usbdev/dv/env/seq_lib/usbdev_out_stall_vseq.sv
+index dbef46710b..a36f7d3df2 100644
+--- a/hw/ip/usbdev/dv/env/seq_lib/usbdev_out_stall_vseq.sv
++++ b/hw/ip/usbdev/dv/env/seq_lib/usbdev_out_stall_vseq.sv
+@@ -9,13 +9,36 @@ class usbdev_out_stall_vseq extends usbdev_base_vseq;
+   `uvm_object_new
+ 
+   task body();
+-    // Configure out transaction
+-    configure_out_trans(ep_default);
+-    // Set out_stall endpoint
+-    ral.out_stall[0].endpoint[ep_default].set(1'b1);
+-    csr_update(ral.out_stall[0]);
+-    // Out token packet followed by a data packet
+-    send_prnd_out_packet(ep_default, PidTypeData0, .randomize_length(1'b1), .num_of_bytes(0));
++    configure_out_all();
++    // Rejected OUT packets must leave this buffer available for the next transaction.
++    csr_wr(.ptr(ral.avoutbuffer.buffer), .value(out_buffer_id));
++
++    check_stall_recovery(ep_default, .randomize_length(1'b1));
++    check_stall_recovery(0, .num_of_bytes(0));
++    // Exercise EP0 around the point where the payload and CRC fill the packet buffer.
++    for (int unsigned len = MaxPktSizeByte - 3; len <= MaxPktSizeByte; len++) begin
++      check_stall_recovery(0, .num_of_bytes(7'(len)));
++    end
++  endtask
++
++  task check_stall_recovery(bit [3:0] ep, bit randomize_length = 1'b0,
++                           bit [6:0] num_of_bytes = 0);
++    uvm_reg_data_t usbstat;
++
++    configure_setup_trans(ep);
++    csr_wr(.ptr(ral.out_stall[0].endpoint[ep]), .value(1'b1));
++    send_prnd_out_packet(ep, PidTypeData0, randomize_length, num_of_bytes);
+     check_response_matches(PidTypeStall);
++
++    // The very next transaction must succeed even though the preceding OUT was rejected.
++    send_prnd_setup_packet(ep);
++    check_response_matches(PidTypeAck);
++
++    // Only the SETUP packet may consume a buffer and create an RX FIFO entry.
++    csr_rd(.ptr(ral.usbstat), .value(usbstat));
++    `DV_CHECK_EQ(get_field_val(ral.usbstat.av_out_depth, usbstat), 1)
++    `DV_CHECK_EQ(get_field_val(ral.usbstat.av_setup_depth, usbstat), 0)
++    `DV_CHECK_EQ(get_field_val(ral.usbstat.rx_depth, usbstat), 1)
++    check_pkt_received(ep, 1'b1, setup_buffer_id, m_data_pkt.data);
+   endtask
+ endclass
+diff --git a/hw/ip/usbdev/rtl/usb_fs_nb_out_pe.sv b/hw/ip/usbdev/rtl/usb_fs_nb_out_pe.sv
+index 6e11682020..cca3a5966c 100644
+--- a/hw/ip/usbdev/rtl/usb_fs_nb_out_pe.sv
++++ b/hw/ip/usbdev/rtl/usb_fs_nb_out_pe.sv
+@@ -288,6 +288,7 @@ module usb_fs_nb_out_pe #(
+           // Non-isochronous OUT transactions end here
+           if (out_ep_stall_i[out_ep_index]) begin
+             tx_pid_o = {UsbPidStall}; // STALL
++            rollback_data = 1'b1;
+           end else if (nak_out_transaction | out_ep_full_i[out_ep_index]) begin
+             tx_pid_o = {UsbPidNak}; // NAK -- the endpoint could not accept the data at the moment
+             rollback_data = 1'b1;

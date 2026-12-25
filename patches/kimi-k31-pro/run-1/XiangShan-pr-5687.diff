@@ -1,0 +1,228 @@
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index 0f1ea78fd..7f3c06804 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -645,7 +645,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+   val f3_mmio_data     = Reg(Vec(2, UInt(16.W)))
+   val mmio_exception   = RegInit(0.U(ExceptionType.width.W))
+   val mmio_is_RVC      = RegInit(false.B)
+-  val mmio_has_resend  = RegInit(false.B)
++  val mmio_cross_page  = RegInit(false.B)
+   val mmio_resend_addr = RegInit(0.U(PAddrBits.W))
+   // NOTE: we dont use GPAddrBits here, refer to ICacheMainPipe.scala L43-48 and PR#3795
+   val mmio_resend_gpaddr            = RegInit(0.U(PAddrBitsMax.W))
+@@ -658,12 +658,12 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     Enum(12)
+   val mmio_state = RegInit(m_idle)
+ 
+-  // do mmio fetch only when pmp/pbmt shows it is a uncacheable address and no exception occurs
++  // do mmio fetch only when pmp/pbmt shows it is a uncacheable address and no exception occurs in the first line
+   /* FIXME: we do not distinguish pbmt is NC or IO now
+    *        but we actually can do speculative execution if pbmt is NC, maybe fix this later for performance
+    */
+   val f3_req_is_mmio =
+-    f3_valid && (f3_pmp_mmio || Pbmt.isUncache(f3_itlb_pbmt)) && !ExceptionType.hasException(f3_exception)
++    f3_valid && (f3_pmp_mmio || Pbmt.isUncache(f3_itlb_pbmt)) && !ExceptionType.hasException(f3_exception(0))
+   val mmio_commit = VecInit(io.rob_commits.map { commit =>
+     commit.valid && commit.bits.ftqIdx === f3_ftq_req.ftqIdx && commit.bits.ftqOffset === 0.U
+   }).asUInt.orR
+@@ -748,15 +748,20 @@ class NewIFU(implicit p: Parameters) extends XSModule
+ 
+     is(m_waitResp) {
+       when(fromUncache.fire) {
+-        val isRVC      = fromUncache.bits.data(1, 0) =/= 3.U
+-        val exception  = ExceptionType.fromTilelink(fromUncache.bits.corrupt)
+-        val needResend = !isRVC && f3_paddrs(0)(2, 1) === 3.U && !ExceptionType.hasException(exception)
+-        mmio_state      := Mux(needResend, m_sendTLB, m_waitCommit)
+-        mmio_exception  := exception
+-        mmio_is_RVC     := isRVC
+-        mmio_has_resend := needResend
+-        f3_mmio_data(0) := fromUncache.bits.data(15, 0)
+-        f3_mmio_data(1) := fromUncache.bits.data(31, 16)
++        val isRVC           = fromUncache.bits.data(1, 0) =/= 3.U
++        val exception       = ExceptionType.fromTilelink(fromUncache.bits.corrupt)
++        val crossPage       = !isRVC && f3_paddrs(0)(2, 1) === 3.U
++        val secondException = Mux(crossPage, f3_exception(1), ExceptionType.none)
++        val needResend = crossPage && !ExceptionType.hasException(exception) &&
++          !ExceptionType.hasException(secondException)
++        mmio_state                       := Mux(needResend, m_sendTLB, m_waitCommit)
++        mmio_exception                   := ExceptionType.merge(exception, secondException)
++        mmio_is_RVC                      := isRVC
++        mmio_cross_page                  := crossPage && !ExceptionType.hasException(exception)
++        mmio_resend_gpaddr               := f3_gpaddr
++        mmio_resend_isForVSnonLeafPTE    := f3_isForVSnonLeafPTE
++        f3_mmio_data(0)                  := fromUncache.bits.data(15, 0)
++        f3_mmio_data(1)                  := fromUncache.bits.data(31, 16)
+       }
+     }
+ 
+@@ -828,7 +833,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+       mmio_state                    := m_idle
+       mmio_exception                := ExceptionType.none
+       mmio_is_RVC                   := false.B
+-      mmio_has_resend               := false.B
++      mmio_cross_page               := false.B
+       mmio_resend_addr              := 0.U
+       mmio_resend_gpaddr            := 0.U
+       mmio_resend_isForVSnonLeafPTE := false.B
+@@ -841,7 +846,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     mmio_state                    := m_idle
+     mmio_exception                := ExceptionType.none
+     mmio_is_RVC                   := false.B
+-    mmio_has_resend               := false.B
++    mmio_cross_page               := false.B
+     mmio_resend_addr              := 0.U
+     mmio_resend_gpaddr            := 0.U
+     mmio_resend_isForVSnonLeafPTE := false.B
+@@ -1055,8 +1060,8 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     io.toIbuffer.bits.pd(0).isRet  := isRet
+ 
+     io.toIbuffer.bits.exceptionType(0) := mmio_exception
+-    // exception can happens in next page only when resend
+-    io.toIbuffer.bits.crossPageIPFFix(0) := mmio_has_resend && ExceptionType.hasException(mmio_exception)
++    // exception can happen in the next page only for a crossing instruction
++    io.toIbuffer.bits.crossPageIPFFix(0) := mmio_cross_page && ExceptionType.hasException(mmio_exception)
+     io.toIbuffer.bits.illegalInstr(0)    := mmioRVCExpander.io.ill
+ 
+     io.toIbuffer.bits.enqEnable := f3_mmio_range.asUInt
+diff --git a/src/test/scala/xiangshan/frontend/IFUUncacheTest.scala b/src/test/scala/xiangshan/frontend/IFUUncacheTest.scala
+new file mode 100644
+index 000000000..acb084534
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/IFUUncacheTest.scala
+@@ -0,0 +1,135 @@
++package xiangshan.frontend
++
++import chisel3._
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import org.scalatest.matchers.must.Matchers
++import top.DefaultConfig
++import utility._
++import xiangshan.cache.mmu.Pbmt
++import xiangshan.{DebugOptionsKey, XSCoreParameters, XSCoreParamsKey}
++
++class IFUUncacheTest extends AnyFlatSpec with ChiselScalatestTester with Matchers {
++  val defaultConfig = new DefaultConfig().alterPartial {
++    case XSCoreParamsKey => XSCoreParameters()
++  }.alter((site, here, up) => {
++    case LogUtilsOptionsKey => LogUtilsOptions(
++      here(DebugOptionsKey).EnableDebug,
++      here(DebugOptionsKey).EnablePerfDebug,
++      here(DebugOptionsKey).FPGAPlatform,
++      here(DebugOptionsKey).EnableXMR
++    )
++    case PerfCounterOptionsKey => PerfCounterOptions(
++      enablePerfPrint = false,
++      enablePerfDB = false,
++      perfLevel = XSPerfLevel.VERBOSE,
++      perfDBHartID = 0
++    )
++  })
++
++  behavior of "IFU uncached fetch"
++
++  it should "fetch the first half before reporting a second-page access fault" in {
++    Constantin.init(false)
++    ChiselDB.init(false)
++    test(new NewIFU()(defaultConfig)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
++      val fromFtq     = dut.io.ftqInter.fromFtq
++      val fromICache  = dut.io.icacheInter.resp
++      val toUncache   = dut.io.uncacheInter.toUncache
++      val fromUncache = dut.io.uncacheInter.fromUncache
++
++      fromFtq.req.valid.poke(false.B)
++      fromFtq.redirect.valid.poke(false.B)
++      fromFtq.topdown_redirect.valid.poke(false.B)
++      fromFtq.flushFromBpu.s2.valid.poke(false.B)
++      fromFtq.flushFromBpu.s3.valid.poke(false.B)
++
++      dut.io.icacheInter.icacheReady.poke(true.B)
++      dut.io.icacheInter.topdownIcacheMiss.poke(false.B)
++      dut.io.icacheInter.topdownItlbMiss.poke(false.B)
++      fromICache.valid.poke(false.B)
++
++      toUncache.ready.poke(true.B)
++      fromUncache.valid.poke(false.B)
++      dut.io.toIbuffer.ready.poke(false.B)
++      dut.io.iTLBInter.req.ready.poke(false.B)
++      dut.io.iTLBInter.resp.valid.poke(false.B)
++      dut.io.pmp.resp.instr.poke(false.B)
++      dut.io.pmp.resp.mmio.poke(true.B)
++      dut.io.mmioCommitRead.mmioLastCommit.poke(false.B)
++      dut.io.rob_commits.foreach(_.valid.poke(false.B))
++
++      dut.io.frontendTrigger.tUpdate.valid.poke(false.B)
++      dut.io.frontendTrigger.tEnableVec.foreach(_.poke(false.B))
++      dut.io.frontendTrigger.debugMode.poke(false.B)
++      dut.io.frontendTrigger.triggerCanRaiseBpExp.poke(false.B)
++      dut.io.csr_fsIsOff.poke(false.B)
++
++      dut.reset.poke(true.B)
++      dut.clock.step(2)
++      dut.reset.poke(false.B)
++      dut.clock.step()
++
++      fromFtq.req.bits.startAddr.poke("hffe".U)
++      fromFtq.req.bits.nextlineStart.poke("h1000".U)
++      fromFtq.req.bits.nextStartAddr.poke("h1002".U)
++      fromFtq.req.bits.ftqIdx.flag.poke(false.B)
++      fromFtq.req.bits.ftqIdx.value.poke(0.U)
++      fromFtq.req.bits.ftqOffset.valid.poke(false.B)
++      fromFtq.req.bits.ftqOffset.bits.poke(0.U)
++      fromFtq.req.bits.topdown_info.reasons.foreach(_.poke(false.B))
++      fromFtq.req.bits.topdown_info.stallWidth.poke(0.U)
++      fromFtq.req.valid.poke(true.B)
++      fromFtq.req.ready.expect(true.B)
++      dut.clock.step()
++      fromFtq.req.valid.poke(false.B)
++      dut.clock.step()
++
++      fromICache.bits.doubleline.poke(true.B)
++      fromICache.bits.vaddr(0).poke("hffe".U)
++      fromICache.bits.vaddr(1).poke("h1000".U)
++      fromICache.bits.paddr(0).poke("hffe".U)
++      fromICache.bits.paddr(1).poke("h1000".U)
++      fromICache.bits.exception(0).poke(ExceptionType.none)
++      fromICache.bits.exception(1).poke(ExceptionType.af)
++      fromICache.bits.pmp_mmio(0).poke(true.B)
++      fromICache.bits.pmp_mmio(1).poke(true.B)
++      fromICache.bits.itlb_pbmt(0).poke(Pbmt.io)
++      fromICache.bits.itlb_pbmt(1).poke(Pbmt.io)
++      fromICache.bits.backendException.poke(false.B)
++      fromICache.bits.gpaddr.poke(0.U)
++      fromICache.bits.isForVSnonLeafPTE.poke(false.B)
++      fromICache.valid.poke(true.B)
++      dut.clock.step()
++      fromICache.valid.poke(false.B)
++
++      var uncacheRequests = 0
++      var cycles          = 0
++      while (uncacheRequests == 0 && cycles < 10) {
++        if (toUncache.valid.peek().litToBoolean) {
++          toUncache.bits.addr.expect("hffe".U)
++          uncacheRequests += 1
++        }
++        dut.clock.step()
++        cycles += 1
++      }
++      assert(uncacheRequests == 1, "IFU did not issue the initial uncached fetch")
++
++      fromUncache.bits.data.poke(3.U)
++      fromUncache.bits.corrupt.poke(false.B)
++      fromUncache.valid.poke(true.B)
++      dut.clock.step()
++      fromUncache.valid.poke(false.B)
++
++      for (_ <- 0 until 5) {
++        toUncache.valid.expect(false.B)
++        dut.io.iTLBInter.req.valid.expect(false.B)
++        dut.io.toIbuffer.valid.expect(true.B)
++        dut.io.toIbuffer.bits.exceptionType(0).expect(ExceptionType.af)
++        dut.io.toIbuffer.bits.crossPageIPFFix(0).expect(true.B)
++        dut.clock.step()
++      }
++      assert(uncacheRequests == 1, "IFU attempted to fetch the faulting second page")
++    }
++  }
++}

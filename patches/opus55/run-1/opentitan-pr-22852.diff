@@ -1,0 +1,191 @@
+diff --git a/hw/ip/hmac/data/hmac.hjson b/hw/ip/hmac/data/hmac.hjson
+index 994286342c..dcf2b1f21d 100644
+--- a/hw/ip/hmac/data/hmac.hjson
++++ b/hw/ip/hmac/data/hmac.hjson
+@@ -386,9 +386,9 @@
+       desc: '''Clear internal secret registers.
+ 
+             If CPU writes value into the register, the value is used to clear the internal variables such as secret key, internal state machine, or hash value.
+-            The clear secret operation uses XORs with the provided value as one of the operands.
++            The clear secret operation overwrites the internal variables with the provided 32-bit value.
++            For SHA-2 384/512 that work with 64-bit words, the 32-bit value is duplicated and concatenated to generate the 64-bit value.
+             It is recommended to use a value extracted from an entropy source.
+-            A value equal to 0 will leave all internal values unchanged.
+             ''',
+       swaccess: "wo",
+       hwaccess: "hro",
+diff --git a/hw/ip/hmac/data/hmac_testplan.hjson b/hw/ip/hmac/data/hmac_testplan.hjson
+index b44469d4ea..87bd051e8c 100644
+--- a/hw/ip/hmac/data/hmac_testplan.hjson
++++ b/hw/ip/hmac/data/hmac_testplan.hjson
+@@ -90,6 +90,8 @@
+               This scenario represents wiping secrets when HMAC is hashing messages and keys.
+             **Checks**:
+             The scoreboard will check if digest data are corrupted.
++            If no hash is ongoing, the scoreboard will check that the digest is overwritten with the
++            wipe_secret value.
+             '''
+       stage: V2
+       tests: ["hmac_wipe_secret"]
+diff --git a/hw/ip/hmac/doc/registers.md b/hw/ip/hmac/doc/registers.md
+index 0a6f602066..8ff3a079e9 100644
+--- a/hw/ip/hmac/doc/registers.md
++++ b/hw/ip/hmac/doc/registers.md
+@@ -312,9 +312,9 @@ HMAC Error Code
+ Clear internal secret registers.
+ 
+ If CPU writes value into the register, the value is used to clear the internal variables such as secret key, internal state machine, or hash value.
+-The clear secret operation uses XORs with the provided value as one of the operands.
++The clear secret operation overwrites the internal variables with the provided 32-bit value.
++For SHA-2 384/512 that work with 64-bit words, the 32-bit value is duplicated and concatenated to generate the 64-bit value.
+ It is recommended to use a value extracted from an entropy source.
+-A value equal to 0 will leave all internal values unchanged.
+ - Offset: `0x20`
+ - Reset default: `0x0`
+ - Reset mask: `0xffffffff`
+diff --git a/hw/ip/hmac/dv/env/hmac_scoreboard.sv b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+index 02c24ba0bb..ebfc22f08e 100644
+--- a/hw/ip/hmac/dv/env/hmac_scoreboard.sv
++++ b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+@@ -14,6 +14,9 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+   int             hmac_wr_cnt, hmac_rd_cnt;
+   bit [TL_DW-1:0] key[NUM_KEYS];
+   bit [TL_DW-1:0] exp_digest[NUM_DIGESTS];
++  // Set if the last wipe_secret happened while no hash was ongoing, so `exp_digest` holds the wipe
++  // value until a hash is started or continued.
++  bit             exp_digest_wiped;
+   bit [3:0]       digest_size, previous_digest_size, expected_digest_size;
+   bit             previous_digest_swap, expected_digest_swap;
+   bit [5:0]       key_length;
+@@ -78,6 +81,8 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+         bit do_predict = 1'b1;
+         case (csr_name)
+           "cmd": begin
++            // Starting or continuing a hash updates the digest.
++            if (item.a_data[HashStart] || item.a_data[HashContinue]) exp_digest_wiped = 0;
+             if (sha_en && !(hmac_start && item.a_data[HashStart])) begin
+               if (item.a_data[HashProcess] && hmac_start) begin
+                 {hmac_process, hmac_start} = item.a_data[1:0];
+@@ -144,7 +149,16 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+ 
+             key[key_idx] = item.a_data;
+           end
+-          "wipe_secret", "intr_enable", "intr_state", "alert_test": begin
++          "wipe_secret": begin
++            // The wipe overwrites the digest with the written value. This can only be predicted if
++            // no hash is ongoing, as the hash would otherwise further update the digest.
++            exp_digest_wiped = !hmac_start && !hmac_process;
++            if (exp_digest_wiped) begin
++              // The digest is compared with its byte order reversed, see the digest read check.
++              foreach (exp_digest[i]) exp_digest[i] = {<<8{item.a_data}};
++            end
++          end
++          "intr_enable", "intr_state", "alert_test": begin
+             // Do nothing
+           end
+           "digest_7", "digest_8", "digest_9", "digest_10", "digest_11", "digest_12", "digest_13",
+@@ -269,12 +283,17 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                        previous_digest_size, ral.cfg.digest_size.get_mirrored_value(),
+                        expected_digest_size), UVM_HIGH)
+ 
+-          // If wipe_secret is triggered, ensure the predicted value does not match the readout
++          // If wipe_secret is triggered while no hash is ongoing, ensure the readout digest matches
++          // the wipe value. Otherwise, ensure the predicted value does not match the readout
+           // digest.
+           if (cfg.wipe_secret_triggered) begin
+             if (expected_digest_size == SHA2_256) begin
+               if (digest_idx < 8) begin
+-                `DV_CHECK_NE(real_digest_val, exp_digest[digest_idx]);
++                if (exp_digest_wiped) begin
++                  `DV_CHECK_EQ(real_digest_val, exp_digest[digest_idx]);
++                end else begin
++                  `DV_CHECK_NE(real_digest_val, exp_digest[digest_idx]);
++                end
+                 // Update new digest data to the exp_digest variable.
+                  exp_digest[digest_idx] = real_digest_val;
+                 `uvm_info(`gfn, $sformatf("Updating digest to read value after wiping 0x%0h",
+@@ -362,6 +381,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     exp_digest      = '{default:0};
+     msg_q.delete();
+     cfg.wipe_secret_triggered = 0;
++    exp_digest_wiped          = 0;
+   endfunction
+ 
+   // clear variables after hmac_done
+diff --git a/hw/ip/prim/rtl/prim_sha2.sv b/hw/ip/prim/rtl/prim_sha2.sv
+index 1b12304e48..df974af717 100644
+--- a/hw/ip/prim/rtl/prim_sha2.sv
++++ b/hw/ip/prim/rtl/prim_sha2.sv
+@@ -87,7 +87,7 @@ module prim_sha2 import prim_sha2_pkg::*;
+     always_comb begin : compute_w_multimode
+       w_d = w_q;
+       if (wipe_secret_i) begin
+-        w_d = w_q ^ {16{wipe_v_i[63:0]}};
++        w_d = {16{wipe_v_i[63:0]}};
+       end else if (!sha_en_i || hash_go) begin
+         w_d = '0;
+       end else if (!run_hash && update_w_from_fifo) begin
+@@ -119,7 +119,7 @@ module prim_sha2 import prim_sha2_pkg::*;
+       hash_d = hash_q;
+       if (wipe_secret_i) begin
+         for (int i = 0; i < 8; i++) begin
+-          hash_d[i] = hash_q[i] ^ wipe_v_i;
++          hash_d[i] = wipe_v_i;
+         end
+       end else if (init_hash) begin
+         hash_d = digest_q;
+@@ -144,7 +144,7 @@ module prim_sha2 import prim_sha2_pkg::*;
+       digest_d = digest_q;
+       if (wipe_secret_i) begin
+         for (int i = 0 ; i < 8 ; i++) begin
+-          digest_d[i] = digest_q[i] ^ wipe_v_i;
++          digest_d[i] = wipe_v_i;
+         end
+       end else if (hash_start_i) begin
+         for (int i = 0 ; i < 8 ; i++) begin
+@@ -202,7 +202,7 @@ module prim_sha2 import prim_sha2_pkg::*;
+       // ~MultimodeEn
+       w256_d = w256_q;
+       if (wipe_secret_i) begin
+-        w256_d = w256_q ^ {16{wipe_v_i[31:0]}};
++        w256_d = {16{wipe_v_i[31:0]}};
+       end else if (!sha_en_i || hash_go) begin
+         w256_d = '0;
+       end else if (!run_hash && update_w_from_fifo) begin
+@@ -229,7 +229,7 @@ module prim_sha2 import prim_sha2_pkg::*;
+       hash256_d = hash256_q;
+       if (wipe_secret_i) begin
+         for (int i = 0; i < 8; i++) begin
+-          hash256_d[i] = hash256_q[i] ^ wipe_v_i[31:0];
++          hash256_d[i] = wipe_v_i[31:0];
+         end
+       end else if (init_hash) begin
+         hash256_d = digest256_q;
+@@ -249,7 +249,7 @@ module prim_sha2 import prim_sha2_pkg::*;
+       digest256_d = digest256_q;
+       if (wipe_secret_i) begin
+         for (int i = 0 ; i < 8 ; i++) begin
+-          digest256_d[i] = digest256_q[i] ^ wipe_v_i[31:0];
++          digest256_d[i] = wipe_v_i[31:0];
+         end
+       end else if (hash_start_i) begin
+         for (int i = 0 ; i < 8 ; i++) begin
+diff --git a/sw/device/tests/hmac_secure_wipe_test.c b/sw/device/tests/hmac_secure_wipe_test.c
+index 5f1f4e000b..1dc68154de 100644
+--- a/sw/device/tests/hmac_secure_wipe_test.c
++++ b/sw/device/tests/hmac_secure_wipe_test.c
+@@ -81,11 +81,10 @@ bool test_main(void) {
+   const uint32_t kSecureWipeValue = UINT32_MAX;
+   CHECK_DIF_OK(dif_hmac_wipe_secret(&hmac, kSecureWipeValue, &digest));
+ 
+-  // Secure wipe is just an XOR of kSecureWipeValue with the digest words.
++  // Secure wipe overwrites the digest words with kSecureWipeValue.
+   for (size_t i = 0; i < ARRAYSIZE(digest.digest); ++i) {
+-    uint32_t expected_value = kSecureWipeValue ^ kExpectedHmacDigest.digest[i];
+-    CHECK(digest.digest[i] == expected_value,
+-          "Expected digest[%d] = %x, actual = %x", i, expected_value,
++    CHECK(digest.digest[i] == kSecureWipeValue,
++          "Expected digest[%d] = %x, actual = %x", i, kSecureWipeValue,
+           digest.digest[i]);
+   }
+ 

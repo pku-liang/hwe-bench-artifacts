@@ -1,0 +1,127 @@
+diff --git a/hw/ip/rv_plic/fpv/vip/rv_plic_assert.sv b/hw/ip/rv_plic/fpv/vip/rv_plic_assert.sv
+index 59c0153..c8d3f32 100644
+--- a/hw/ip/rv_plic/fpv/vip/rv_plic_assert.sv
++++ b/hw/ip/rv_plic/fpv/vip/rv_plic_assert.sv
+@@ -60,14 +60,29 @@ module rv_plic_assert  #( //TODO: randomize the parameters
+   end
+ 
+   always_comb begin
+-    automatic logic [31:0] max_prio = rv_plic.threshold[i_tgt];
+-    for (int i = 0; i < N_SOURCE; i++) begin
+-      if (rv_plic.ip[i] && rv_plic.ie[i_tgt][i] && rv_plic.prio[i] > max_prio) begin
++    // i_high_prio holds the ID of the highest-priority pending and enabled
++    // interrupt (lowest ID if multiple interrupts have the same priority).
++    // It is the ID that must be reported through the claim/complete register
++    // regardless of the threshold. The threshold only gates irq.
++    automatic logic [31:0] max_prio = '0;
++    i_high_prio = '0; // No interrupt
++    for (int i = N_SOURCE-1; i >= 0; i--) begin
++      if (rv_plic.ip[i] && rv_plic.ie[i_tgt][i] && rv_plic.prio[i] >= max_prio) begin
+         max_prio = rv_plic.prio[i];
+-        i_high_prio = i; // i is the smallest id if have IPs with the same priority
++        i_high_prio = SRCW'(i + 1);
+       end
+     end
+-    if (max_prio > rv_plic.threshold[i_tgt]) irq = 1'b1;
++    irq = (max_prio > rv_plic.threshold[i_tgt]);
++  end
++
++  // Registered version of i_high_prio, matching the ID output register
++  logic [SRCW-1:0] i_high_prio_d;
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      i_high_prio_d <= '0;
++    end else begin
++      i_high_prio_d <= i_high_prio;
++    end
+   end
+ 
+   // when IP is set, previous cycle should follow edge or level triggered criteria
+@@ -99,9 +114,18 @@ module rv_plic_assert  #( //TODO: randomize the parameters
+           |=> irq_o[i_tgt] && irq_id_o[i_tgt] == SRCW'(i_src + 1), clk_i, !rst_ni)
+ 
+   `ASSERT(TriggerIrqBackwardCheck_A, $rose(irq_o[i_tgt]) |->
+-          $past(irq) && (irq_id_o[i_tgt] - 1) == $past(i_high_prio), clk_i, !rst_ni)
++          $past(irq) && irq_id_o[i_tgt] == $past(i_high_prio), clk_i, !rst_ni)
++
++  // The ID reported through the claim/complete register is the highest-priority
++  // pending and enabled interrupt (lowest ID on ties) for the target, regardless
++  // of the threshold. Only the absence of a pending and enabled interrupt reports 0.
++  `ASSERT(ClaimIdCheck_A, irq_id_o[i_tgt] == i_high_prio_d, clk_i, !rst_ni)
++
++  // The threshold only gates the interrupt notification: irq_o is asserted only
++  // when the highest pending and enabled priority is strictly greater than the
++  // threshold, while the claim/complete ID is still reported.
++  `ASSERT(IrqThresholdCheck_A, irq_o[i_tgt] == $past(irq), clk_i, !rst_ni)
+ 
+-  // when irq ID changed, but not to ID=0, irq_o should be high
+-  `ASSERT(IdChangeWithIrq_A, !$stable(irq_id_o[i_tgt]) && irq_id_o[i_tgt] != 0 |->
+-          irq_o[i_tgt], clk_i, !rst_ni)
++  // when irq_o is asserted, a valid interrupt ID must be reported
++  `ASSERT(IdChangeWithIrq_A, irq_o[i_tgt] |-> irq_id_o[i_tgt] != 0, clk_i, !rst_ni)
+ endmodule
+diff --git a/hw/ip/rv_plic/rtl/rv_plic_target.sv b/hw/ip/rv_plic/rtl/rv_plic_target.sv
+index 9902a6b..5407372 100644
+--- a/hw/ip/rv_plic/rtl/rv_plic_target.sv
++++ b/hw/ip/rv_plic/rtl/rv_plic_target.sv
+@@ -6,6 +6,10 @@
+ //
+ // This module basically doing IE & IP based on priority and threshold.
+ // Keep in mind that increasing MAX_PRIO affects logic size a lot.
++//
++// The threshold only gates the interrupt notification (irq). The ID of the
++// highest-priority pending and enabled interrupt (irq_id) is reported to the
++// target through the claim/complete register regardless of the threshold.
+ 
+ module rv_plic_target #(
+   parameter int N_SOURCE = 32,
+@@ -43,16 +47,18 @@ module rv_plic_target #(
+     logic irq_next;
+     logic [SRCW-1:0] irq_id_next;
+     always_comb begin
+-      max_prio = threshold + 1'b1; // Priority strictly greater than threshold
++      max_prio = '0; // Max priority among pending and enabled interrupts
+       irq_id_next = '0; // default: No Interrupt
+       irq_next = 1'b0;
+       for (int i = N_SOURCE-1 ; i >= 0 ; i--) begin
+         if ((ip[i] & ie[i]) == 1'b1 && prio[i] >= max_prio) begin
+           max_prio = MAX_PRIOW'(prio[i]);
+           irq_id_next = SRCW'(i+1);
+-          irq_next = 1'b1;
+         end
+       end // for i
++      // The threshold only gates the interrupt notification (irq), not the ID
++      // reported to the target through the claim/complete register (irq_id).
++      irq_next = (max_prio > MAX_PRIOW'(threshold));
+     end
+ 
+     always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -79,13 +85,12 @@ module rv_plic_target #(
+ 
+     assign is = ip & ie;
+     always_comb begin
+-      merged_row[N_SOURCE-1] = is[N_SOURCE-1] & (prio[N_SOURCE-1] > threshold);
++      merged_row[N_SOURCE-1] = is[N_SOURCE-1];
+       for (int i = 0 ; i < N_SOURCE-1 ; i++) begin
+         merged_row[i] = 1'b1;
+         for (int j = i+1 ; j < N_SOURCE ; j++) begin
+-          mat[i][j] = (prio[i] <= threshold) ? 1'b0 :         // No compare if less than TH
+-                      (is[i] & is[j]) ? prio[i] >= prio[j] :
+-                      (is[i]) ? 1'b 1 : 1'b 0 ;
++          mat[i][j] = (is[i] & is[j]) ? prio[i] >= prio[j] :
++                      (is[i]) ? 1'b1 : 1'b0 ;
+           merged_row[i] = merged_row[i] & mat[i][j]; // all should be 1
+         end // for j
+       end // for i
+@@ -103,8 +108,10 @@ module rv_plic_target #(
+         // so, safely run for loop
+         for (int i = N_SOURCE-1 ; i >= 0 ; i--) begin
+           if (lod[i] == 1'b1) begin
+-            irq <= 1'b 1;
+             irq_id <= SRCW'(i + 1);
++            // The threshold only gates the interrupt notification (irq), not the
++            // ID reported to the target through the claim/complete register.
++            irq <= (prio[i] > threshold);
+           end
+         end // for
+       end else begin

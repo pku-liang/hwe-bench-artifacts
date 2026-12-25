@@ -1,0 +1,255 @@
+diff --git a/src/main/scala/devices/tilelink/BootROM.scala b/src/main/scala/devices/tilelink/BootROM.scala
+index dd4d88fb..5762bc6a 100644
+--- a/src/main/scala/devices/tilelink/BootROM.scala
++++ b/src/main/scala/devices/tilelink/BootROM.scala
+@@ -4,7 +4,7 @@ package freechips.rocketchip.devices.tilelink
+ 
+ import Chisel._
+ import freechips.rocketchip.config.{Field, Parameters}
+-import freechips.rocketchip.subsystem.{BaseSubsystem, HierarchicalLocation, HasTiles, TLBusWrapperLocation, CBUS}
++import freechips.rocketchip.subsystem.{BaseSubsystem, HierarchicalLocation, HasTiles, TLBusWrapperLocation, CBUS, SubsystemExternalResetVectorKey}
+ import freechips.rocketchip.diplomacy._
+ import freechips.rocketchip.tilelink._
+ import freechips.rocketchip.util._
+@@ -67,7 +67,8 @@ object BootROM {
+   def attach(params: BootROMParams, subsystem: BaseSubsystem with HasTiles, where: TLBusWrapperLocation)
+             (implicit p: Parameters): TLROM = {
+     val cbus = subsystem.locateTLBusWrapper(where)
+-    val bootROMResetVectorSourceNode = BundleBridgeSource[UInt]()
++    val bootROMResetVectorSourceNode =
++      if (p(SubsystemExternalResetVectorKey)) None else Some(BundleBridgeSource[UInt]())
+     lazy val contents = {
+       val romdata = Files.readAllBytes(Paths.get(params.contentFileName))
+       val rom = ByteBuffer.wrap(romdata)
+@@ -80,12 +81,14 @@ object BootROM {
+ 
+     bootrom.node := cbus.coupleTo("bootrom"){ TLFragmenter(cbus) := _ }
+     // Drive the `subsystem` reset vector to the `hang` address of this Boot ROM.
+-    subsystem.tileResetVectorNexusNode := bootROMResetVectorSourceNode
+-    InModuleBody {
+-      val reset_vector_source = bootROMResetVectorSourceNode.bundle
+-      require(reset_vector_source.getWidth >= params.hang.bitLength,
+-        s"BootROM defined with a reset vector (${params.hang})too large for physical address space (${reset_vector_source.getWidth})")
+-      bootROMResetVectorSourceNode.bundle := params.hang.U
++    bootROMResetVectorSourceNode.foreach { bootROMResetVectorSource =>
++      subsystem.tileResetVectorNexusNode := bootROMResetVectorSource
++      InModuleBody {
++        val reset_vector_source = bootROMResetVectorSource.bundle
++        require(reset_vector_source.getWidth >= params.hang.bitLength,
++          s"BootROM defined with a reset vector (${params.hang})too large for physical address space (${reset_vector_source.getWidth})")
++        bootROMResetVectorSource.bundle := params.hang.U
++      }
+     }
+     bootrom
+   }
+diff --git a/src/main/scala/rocket/Frontend.scala b/src/main/scala/rocket/Frontend.scala
+index ae5653a6..c0036ce0 100644
+--- a/src/main/scala/rocket/Frontend.scala
++++ b/src/main/scala/rocket/Frontend.scala
+@@ -64,7 +64,23 @@ class Frontend(val icacheParams: ICacheParams, staticIdForMetadataUseOnly: Int)(
+   val icache = LazyModule(new ICache(icacheParams, staticIdForMetadataUseOnly))
+   val masterNode = icache.masterNode
+   val slaveNode = icache.slaveNode
+-  val resetVectorSinkNode = BundleBridgeSink[UInt](Some(() => UInt(masterNode.edges.out.head.bundle.addressBits.W)))
++  private def configuredWidth(value: Any): Option[Int] = value match {
++    case Some(w: Int) => Some(w)
++    case w: Int       => Some(w)
++    case None         => None
++    case _            => None
++  }
++
++  val resetVectorSinkNode = BundleBridgeSink[UInt](Some(() => {
++    val configured = Seq(
++      p(SubsystemExternalResetVectorWidthKey),
++      p(SubsystemResetVectorWidthKey),
++      p(ResetVectorWidthKey),
++      p(MaxResetVectorBits)
++    ).flatten.foldLeft(0)(_ max _)
++    val width = configured max masterNode.edges.out.head.bundle.addressBits
++    UInt(width.W)
++  }))
+ }
+ 
+ class FrontendBundle(val outer: Frontend) extends CoreBundle()(outer.p) {
+diff --git a/src/main/scala/subsystem/HasTiles.scala b/src/main/scala/subsystem/HasTiles.scala
+index 752cbc45..068442a0 100644
+--- a/src/main/scala/subsystem/HasTiles.scala
++++ b/src/main/scala/subsystem/HasTiles.scala
+@@ -33,10 +33,17 @@ case object SubsystemExternalHartIdWidthKey extends Field[Option[Int]](None)
+ /** Whether per-tile reset vectors are going to be driven as inputs into the subsystem.
+   *
+   * Unlike the hart ids, the reset vector width is determined by the sinks within the tiles,
+-  * based on the size of the address map visible to the tiles.
++  * based on the size of the address map visible to the tiles.  If an explicit reset vector
++  * width is configured, it is used instead of the tile-visible width.
+   */
+ case object SubsystemExternalResetVectorKey extends Field[Boolean](true)
+ 
++case object SubsystemExternalResetVectorWidthKey extends Field[Option[Int]](None)
++case object SubsystemResetVectorWidthKey extends Field[Option[Int]](None)
++case object ResetVectorWidthKey extends Field[Option[Int]](None)
++
++case object MaxResetVectorBits extends Field[Option[Int]](None)
++
+ /** An interface for describing the parameteization of how Tiles are connected to interconnects */
+ trait TileCrossingParamsLike {
+   /** The type of clock crossing that should be inserted at the tile boundary. */
+@@ -150,30 +157,67 @@ trait HasTileInputConstants extends InstantiatesTiles { this: BaseSubsystem =>
+     inputRequiresOutput = true // guard against this being driven but ignored in tileResetVectorIONodes below
+   )
+ 
++  private def configuredWidth(value: Any): Option[Int] = value match {
++    case Some(w: Int) => Some(w)
++    case w: Int       => Some(w)
++    case None         => None
++    case _            => None
++  }
++
++  private def resetVectorSourceWidth: Option[Int] = {
++    val width = Seq(
++      p(SubsystemExternalResetVectorWidthKey),
++      p(SubsystemResetVectorWidthKey),
++      p(MaxResetVectorBits)
++    ).flatMap(configuredWidth).foldLeft(0)(_ max _)
++    if (width == 0) None else Some(width)
++  }
++
+   /** tileHartIdIONodes may generate subsystem IOs, one per tile, allowing the parent to assign unique hart ids.
+     *
+     *   Or, if such IOs are not configured to exist, tileHartIdNexusNode is used to supply an id to each tile.
+     */
+-  val tileHartIdIONodes: Seq[BundleBridgeSource[UInt]] = p(SubsystemExternalHartIdWidthKey) match {
+-    case Some(w) => Seq.fill(tiles.size) {
+-      val hartIdSource = BundleBridgeSource(() => UInt(w.W))
+-      tileHartIdNode := hartIdSource
+-      hartIdSource
++  val tileHartIdIONodes: Seq[BundleBridgeSource[UInt]] = {
++    val hartIdWidth = p(MaxHartIdBits) max configuredWidth(p(SubsystemExternalHartIdWidthKey)).getOrElse(0)
++    p(SubsystemExternalHartIdWidthKey) match {
++      case Some(w) => Seq.fill(tiles.size) {
++        val hartIdSource = BundleBridgeSource(() => UInt(hartIdWidth.W))
++        tileHartIdNode := hartIdSource
++        hartIdSource
++      }
++      case None => { tileHartIdNode :*= tileHartIdNexusNode; Nil }
+     }
+-    case None => { tileHartIdNode :*= tileHartIdNexusNode; Nil }
+   }
+ 
+   /** tileResetVectorIONodes may generate subsystem IOs, one per tile, allowing the parent to assign unique reset vectors.
+     *
+     *   Or, if such IOs are not configured to exist, tileResetVectorNexusNode is used to supply a single reset vector to every tile.
+     */
+-  val tileResetVectorIONodes: Seq[BundleBridgeSource[UInt]] = p(SubsystemExternalResetVectorKey) match {
+-    case true => Seq.fill(tiles.size) {
+-      val resetVectorSource = BundleBridgeSource[UInt]()
+-      tileResetVectorNode := resetVectorSource
+-      resetVectorSource
+-    }
+-    case false => { tileResetVectorNode :*= tileResetVectorNexusNode; Nil }
++  val tileResetVectorIONodes: Seq[BundleBridgeSource[UInt]] = {
++    val ev = p(SubsystemExternalResetVectorKey)
++    if (ev) {
++      val sources: Seq[BundleBridgeSource[UInt]] = resetVectorSourceWidth match {
++        case Some(fullResetVectorWidth) =>
++          tiles.foreach(_.setResetVectorWidth(fullResetVectorWidth))
++          Seq.fill(tiles.size) {
++            val resetVectorSource = BundleBridgeSource(() => UInt(fullResetVectorWidth.W))
++            tileResetVectorNode := resetVectorSource
++            resetVectorSource
++          }
++        case None =>
++          Seq.fill(tiles.size) {
++            val resetVectorSource = BundleBridgeSource[UInt]()
++            tileResetVectorNode := resetVectorSource
++            resetVectorSource
++          }
++      }
++      sources
++    } else resetVectorFallback()
++  }
++
++  private def resetVectorFallback(): Seq[BundleBridgeSource[UInt]] = {
++    tileResetVectorNode :*= tileResetVectorNexusNode
++    Nil
+   }
+ }
+ 
+diff --git a/src/main/scala/tile/BaseTile.scala b/src/main/scala/tile/BaseTile.scala
+index 874f7c84..b3436d32 100644
+--- a/src/main/scala/tile/BaseTile.scala
++++ b/src/main/scala/tile/BaseTile.scala
+@@ -198,7 +198,13 @@ abstract class BaseTile private (val crossing: ClockCrossingType, q: Parameters)
+ 
+   private val reset_vector = BundleBridgeIdentityNode[UInt]()
+   val resetVectorNode: BundleBridgeNode[UInt] = BundleBroadcast[UInt]() := reset_vector
+-  val resetVectorSinkNode = BundleBridgeSink[UInt](Some(() => UInt(visiblePhysAddrBits.W)))
++  var resetVectorWidth: Int = 0
++  def resetVectorBits: Int = visiblePhysAddrBits
++  def setResetVectorWidth(width: Int): Unit = { require(width > 0); resetVectorWidth = width }
++  val resetVectorSinkNode = BundleBridgeSink[UInt](Some(() => {
++    val width = (visiblePhysAddrBits max resetVectorWidth) max 1
++    UInt(width.W)
++  }))
+   resetVectorSinkNode := resetVectorNode
+ 
+   // Node for legacy instruction trace from core
+diff --git a/src/main/scala/tile/Core.scala b/src/main/scala/tile/Core.scala
+index 114443ea..643fe4cc 100644
+--- a/src/main/scala/tile/Core.scala
++++ b/src/main/scala/tile/Core.scala
+@@ -6,6 +6,7 @@ import Chisel._
+ 
+ import freechips.rocketchip.config._
+ import freechips.rocketchip.rocket._
++import freechips.rocketchip.subsystem.{MaxResetVectorBits, ResetVectorWidthKey, SubsystemExternalHartIdWidthKey, SubsystemExternalResetVectorWidthKey, SubsystemResetVectorWidthKey}
+ import freechips.rocketchip.util._
+ 
+ case object XLen extends Field[Int]
+@@ -104,12 +105,30 @@ trait HasCoreParameters extends HasTileParameters {
+     require(vMemDataBits >= eLen && vLen % vMemDataBits == 0, s"vMemDataBits ($vMemDataBits) must divide vLen ($vLen) and be no less than eLen ($eLen)")
+   }
+ 
+-  lazy val hartIdLen: Int = p(MaxHartIdBits)
++  private def configuredWidth(value: Any): Option[Int] = value match {
++    case Some(w: Int) => Some(w)
++    case w: Int       => Some(w)
++    case None         => None
++    case _            => None
++  }
++
++  lazy val hartIdLen: Int = {
++    val externalLen = configuredWidth(p(SubsystemExternalHartIdWidthKey)).getOrElse(0)
++    p(MaxHartIdBits) max externalLen
++  }
++
+   lazy val resetVectorLen: Int = {
+-    val externalLen = paddrBits
+-    require(externalLen <= xLen, s"External reset vector length ($externalLen) must be <= XLEN ($xLen)")
+-    require(externalLen <= vaddrBitsExtended, s"External reset vector length ($externalLen) must be <= virtual address bit width ($vaddrBitsExtended)")
+-    externalLen
++    val configured = Seq(
++      p(SubsystemExternalResetVectorWidthKey),
++      p(SubsystemResetVectorWidthKey),
++      p(ResetVectorWidthKey),
++      p(MaxResetVectorBits)
++    ).flatMap(configuredWidth)
++    val configuredMax = configured.foldLeft(0)(_ max _)
++    val totalWidth = configuredMax max paddrBits
++    require(totalWidth <= xLen, s"External reset vector length ($totalWidth) must be <= XLEN ($xLen)")
++    require(totalWidth <= vaddrBitsExtended, s"External reset vector length ($totalWidth) must be <= virtual address bit width ($vaddrBitsExtended)")
++    totalWidth
+   }
+ 
+   // Print out log of committed instructions and their writeback values.
+@@ -131,8 +150,8 @@ class CoreInterrupts(implicit p: Parameters) extends TileInterrupts()(p) {
+ trait HasCoreIO extends HasTileParameters {
+   implicit val p: Parameters
+   val io = new CoreBundle()(p) {
+-    val hartid = UInt(hartIdLen).asInput
+-    val reset_vector = UInt(resetVectorLen).asInput
++    val hartid = UInt(hartIdLen.W).asInput
++    val reset_vector = UInt(resetVectorLen.W).asInput
+     val interrupts = new CoreInterrupts().asInput
+     val imem  = new FrontendIO
+     val dmem = new HellaCacheIO

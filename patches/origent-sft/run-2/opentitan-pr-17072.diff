@@ -1,0 +1,184 @@
+diff --git a/hw/ip/sram_ctrl/rtl/sram_ctrl.sv b/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
+index 1e7fa6014..3451207ae 100644
+--- a/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
++++ b/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
+@@ -446,7 +446,8 @@ module sram_ctrl
+     .intg_error_o(bus_integ_error[1]),
+     .rdata_i     (sram_rdata),
+     .rvalid_i    (sram_rvalid),
+-    .rerror_i    ('0)
++    .rerror_i    ('0),
++    .lc_escalate_en_i(local_esc_reg)
+   );
+ 
+   // Interposing mux logic for initialization with pseudo random data.
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index ec764cbef..60935bc0d 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -59,7 +59,11 @@ module tlul_adapter_sram
+   output logic                intg_error_o,
+   input        [DataOutW-1:0] rdata_i,
+   input                       rvalid_i,
+-  input        [1:0]          rerror_i // 2 bit error [1]: Uncorrectable, [0]: Correctable
++  input        [1:0]          rerror_i, // 2 bit error [1]: Uncorrectable, [0]: Correctable
++
++  // When asserted, abort any read-modify-write operation in flight and return
++  // an error response instead of waiting for the SRAM interface.
++  input lc_escalate_en_i = 1'b0
+ );
+ 
+   localparam int SramByte = SramDw/8;
+@@ -170,7 +174,8 @@ module tlul_adapter_sram
+     .tl_sram_o(tl_i_int),
+     .tl_sram_i(tl_o_int),
+     .error_i(error_det),
+-    .error_o(error_internal)
++    .error_o(error_internal),
++    .lc_escalate_en_i(lc_escalate_en_i)
+   );
+ 
+   typedef struct packed {
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index c2db20cf0..0ada31bf7 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -33,7 +33,12 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   // feedthrough and allow the system to directly error back.
+   // The error indication is also fed through
+   input error_i,
+-  output logic error_o
++  output logic error_o,
++
++  // When asserted, abort any in-flight read-modify-write operation. The
++  // transaction is already accepted upstream, so return a completion response
++  // instead of waiting for the SRAM interface to complete.
++  input lc_escalate_en_i = 1'b0
+ );
+ 
+   if (EnableIntg) begin : gen_integ_handling
+@@ -42,7 +47,8 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     typedef enum logic [1:0] {
+       StPassThru,
+       StWaitRd,
+-      StWriteCmd
++      StWriteCmd,
++      StAbort
+     } state_e;
+ 
+     // state and selection
+@@ -92,7 +98,7 @@ module tlul_sram_byte import tlul_pkg::*; #(
+           if (byte_wr_txn) begin
+             rd_phase = 1'b1;
+             if (byte_req_ack) begin
+-              state_d = StWaitRd;
++              state_d = (lc_escalate_en_i) ? StAbort : StWaitRd;
+             end
+           end
+         end
+@@ -103,7 +109,9 @@ module tlul_sram_byte import tlul_pkg::*; #(
+         StWaitRd: begin
+           rd_phase = 1'b1;
+           stall_host = 1'b1;
+-          if (pending_txn_cnt == $bits(pending_txn_cnt)'(1)) begin
++          if (lc_escalate_en_i) begin
++            state_d = StAbort;
++          end else if (pending_txn_cnt == $bits(pending_txn_cnt)'(1)) begin
+             rd_wait = 1'b1;
+             if (sram_d_ack) begin
+               state_d = StWriteCmd;
+@@ -115,7 +123,20 @@ module tlul_sram_byte import tlul_pkg::*; #(
+           stall_host = 1'b1;
+           wr_phase = 1'b1;
+ 
+-          if (sram_a_ack) begin
++          if (lc_escalate_en_i) begin
++            state_d = StAbort;
++          end else if (sram_a_ack) begin
++            state_d = StPassThru;
++          end
++        end
++
++        StAbort: begin
++          stall_host = 1'b1;
++
++          // The transaction was accepted before the escalation became effective, so
++          // return a completion response. The internal read-modify-write was aborted,
++          // which is why this is returned as an error.
++          if (d_ack) begin
+             state_d = StPassThru;
+           end
+         end
+@@ -140,8 +161,11 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     tl_txn_data_t txn_data;
+     tl_txn_data_t held_data;
+     logic fifo_rdy;
++    logic fifo_clr;
+     localparam int TxnDataWidth = $bits(tl_txn_data_t);
+ 
++    assign fifo_clr = lc_escalate_en_i;
++
+     assign txn_data = '{
+       a_param: tl_i.a_param,
+       a_size: tl_i.a_size,
+@@ -160,12 +184,12 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     ) u_sync_fifo (
+       .clk_i,
+       .rst_ni,
+-      .clr_i(1'b0),
++      .clr_i(fifo_clr),
+       .wvalid_i(byte_req_ack),
+       .wready_o(fifo_rdy),
+       .wdata_i(txn_data),
+       .rvalid_o(),
+-      .rready_i(sram_a_ack),
++      .rready_i(sram_a_ack | d_ack),
+       .rdata_o(held_data),
+       .full_o(),
+       .depth_o(),
+@@ -288,6 +312,7 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     );
+ 
+     always_comb begin
++      // Pass through default if we are not aborting a read-modify-write operation.
+       tl_o = tl_sram_i;
+ 
+       // pass a_ready through directly if we are not stalling
+@@ -301,6 +326,17 @@ module tlul_sram_byte import tlul_pkg::*; #(
+       // transaction size in cases where a read modify write operation is
+       // performed. Hence, we always return the registered size here.
+       tl_o.d_size  = a_size;
++
++      if (state_q == StAbort) begin
++        // Hold the host stalled until its error response is acknowledged.
++        // The internal read-modify-write has been abandoned.
++        tl_o = '0;
++        tl_o.d_valid = 1'b1;
++        tl_o.d_opcode = AccessAck;
++        tl_o.d_error = 1'b1;
++        tl_o.d_data = DataWhenError;
++        tl_o.d_size = a_size;
++      end
+     end // always_comb
+ 
+     // unused info from tl_sram_i
+@@ -308,12 +344,14 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     logic unused_tl;
+     assign unused_tl = |tl_sram_i.d_size;
+ 
+-    // when byte access detected, go to wait read
+-    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask & ~error_i |=>
+-      state_q inside {StWaitRd})
+-    // when in wait for read, a successful response should move to write phase
++    // when byte access detected, go to wait read, unless an escalation aborts it
++    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask & ~error_i &
++      ~lc_escalate_en_i |=> state_q inside {StWaitRd, StAbort})
++    // when in wait for read, a successful response should move to write phase,
++    // unless an escalation aborts it
+     `ASSERT(ReadCompleteStateChange_A,
+-        (state_q == StWaitRd) && (pending_txn_cnt == 1) && sram_d_ack |=> state_q == StWriteCmd)
++        (state_q == StWaitRd) && ~lc_escalate_en_i &&
++        (pending_txn_cnt == 1) && sram_d_ack |=> state_q inside {StWriteCmd, StAbort})
+ 
+   end else begin : gen_no_integ_handling
+     // In this case we pass everything just through.

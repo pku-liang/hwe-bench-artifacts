@@ -1,0 +1,119 @@
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+index e341e27b..1104d50a 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+@@ -240,9 +240,10 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+             DaiDigest: cal_digest_val(part_idx);
+             DaiRead: begin
+               // SW partitions write read_lock_csr can lock read access
+-              // Secret partitions cal digest can also lock read access
++              // Secret partitions cal digest can also lock read access, except to the digest itself.
+               if ((part_idx inside {CreatorSwCfgIdx, OwnerSwCfgIdx} && sw_read_lock[part_idx]) ||
+-                  (is_secret(dai_addr) && digests[part_idx] != 0)) begin
++                  (is_secret(dai_addr) && digests[part_idx] != 0 &&
++                   dai_addr < PartInfo[part_idx].offset + PartInfo[part_idx].size - DIGEST_SIZE)) begin
+                 predict_status_err(.dai_err(1));
+                 dai_read_valid = 0;
+               end else begin
+@@ -388,6 +389,7 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+     bit [SCRAMBLE_DATA_SIZE-1:0]                 init_vec = RndCnstDigestIVDefault[0];
+     bit [TL_DW-1:0] mem_q[$];
+     int             array_size;
++    int digest_addr = (PartInfo[part_idx].offset + PartInfo[part_idx].size - DIGEST_SIZE) / (TL_DW / 8);
+     real            key_factor  = SCRAMBLE_KEY_SIZE / TL_DW;
+ 
+     if (digests[part_idx] != 0 ||
+@@ -446,6 +448,10 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+                                                    enc_array);
+     // XOR the previous state into the digest result according to the Davies-Meyer scheme.
+     digests[part_idx] ^= enc_array[NUM_ROUND-1];
++
++    // Hardware digests are stored in plain form and can be read through the DAI.
++    otp_a[digest_addr] = digests[part_idx][TL_DW-1:0];
++    otp_a[digest_addr + 1] = digests[part_idx][SCRAMBLE_DATA_SIZE-1:TL_DW];
+   endfunction
+ 
+   // when secret data write into otp_array, it will be scrambled
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv
+index cecc018d..08ffbd60 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv
+@@ -136,12 +136,20 @@ class otp_ctrl_base_vseq extends cip_base_vseq #(
+     csr_rd(.ptr(ral.creator_sw_cfg_digest_1), .value(val));
+     csr_rd(.ptr(ral.hw_cfg_digest_0),         .value(val));
+     csr_rd(.ptr(ral.hw_cfg_digest_1),         .value(val));
+-    csr_rd(.ptr(ral.secret0_digest_0),        .value(val));
+-    csr_rd(.ptr(ral.secret0_digest_1),        .value(val));
+-    csr_rd(.ptr(ral.secret1_digest_0),        .value(val));
+-    csr_rd(.ptr(ral.secret1_digest_1),        .value(val));
+-    csr_rd(.ptr(ral.secret2_digest_0),        .value(val));
+-    csr_rd(.ptr(ral.secret2_digest_1),        .value(val));
++    check_secret_digest(Secret0DigestOffset, ral.secret0_digest_0, ral.secret0_digest_1);
++    check_secret_digest(Secret1DigestOffset, ral.secret1_digest_0, ral.secret1_digest_1);
++    check_secret_digest(Secret2DigestOffset, ral.secret2_digest_0, ral.secret2_digest_1);
++  endtask
++
++  // Call after re-sensing OTP so that the digest CSRs reflect the stored values.
++  virtual task check_secret_digest(bit [TL_AW-1:0] addr, uvm_reg digest0, uvm_reg digest1);
++    bit [TL_DW-1:0] csr_data0, csr_data1, dai_data0, dai_data1;
++    csr_rd(.ptr(digest0), .value(csr_data0));
++    csr_rd(.ptr(digest1), .value(csr_data1));
++    dai_rd(addr, dai_data0, dai_data1);
++    `DV_CHECK_EQ(dai_data0, csr_data0, $sformatf("Digest low word at addr %0h", addr))
++    `DV_CHECK_EQ(dai_data1, csr_data1, $sformatf("Digest high word at addr %0h", addr))
++    csr_rd_check(.ptr(ral.status), .compare_value(OtpDaiIdle));
+   endtask
+ 
+   virtual task req_sram_key(int index);
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv
+index 44aa9c27..1e882610 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv
+@@ -74,6 +74,9 @@ class otp_ctrl_smoke_vseq extends otp_ctrl_base_vseq;
+       end
+       do_otp_ctrl_init = 0;
+ 
++      // Check blank digests as well as digests retained across resets in the lock sequence.
++      check_digests();
++
+       // get otbn keys
+       req_otbn_key();
+ 
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv
+index 3788be21..87f65172 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv
+@@ -276,9 +276,11 @@ module otp_ctrl_dai
+       // Each time we request a block of data from OTP, we re-check
+       // whether read access has been locked for this partition. If
+       // that is the case, we immediately bail out. Otherwise, we
+-      // request a block of data from OTP.
++      // request a block of data from OTP. Hardware digests remain
++      // readable even when the partition is locked.
+       ReadSt: begin
+-        if (part_access_i[part_idx].read_lock == Unlocked) begin
++        if (part_access_i[part_idx].read_lock == Unlocked ||
++            (PartInfo[part_idx].hw_digest && otp_addr_o == digest_addr_lut[part_idx])) begin
+           otp_req_o = 1'b1;
+           otp_cmd_o = prim_otp_pkg::Read;
+           if (otp_gnt_i) begin
+@@ -297,7 +299,8 @@ module otp_ctrl_dai
+       // terminal error state.
+       ReadWaitSt: begin
+         // Continuously check read access and bail out if this is not consistent.
+-        if (part_access_i[part_idx].read_lock == Unlocked) begin
++        if (part_access_i[part_idx].read_lock == Unlocked ||
++            (PartInfo[part_idx].hw_digest && otp_addr_o == digest_addr_lut[part_idx])) begin
+           if (otp_rvalid_i) begin
+             // Check OTP return code.
+             if ((!(otp_err_e'(otp_err_i) inside {NoError, MacroEccCorrError}))) begin
+@@ -305,7 +308,8 @@ module otp_ctrl_dai
+               error_d = otp_err_e'(otp_err_i);
+             end else begin
+               data_en = 1'b1;
+-              if (PartInfo[part_idx].secret) begin
++              // Hardware digests are stored in plain form, including in secret partitions.
++              if (PartInfo[part_idx].secret && otp_addr_o != digest_addr_lut[part_idx]) begin
+                 state_d = DescrSt;
+               end else begin
+                 state_d = IdleSt;

@@ -1,0 +1,408 @@
+diff --git a/hw/ip/csrng/csrng_cmd_stage_sim.core b/hw/ip/csrng/csrng_cmd_stage_sim.core
+new file mode 100644
+index 0000000000..c8ba949c0d
+--- /dev/null
++++ b/hw/ip/csrng/csrng_cmd_stage_sim.core
+@@ -0,0 +1,37 @@
++CAPI=2:
++# Copyright lowRISC contributors (OpenTitan project).
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:csrng_cmd_stage_sim:0.1"
++description: "CSRNG command-stage rejected-packet regression"
++
++filesets:
++  files_rtl:
++    depend:
++      - lowrisc:prim:count
++      - lowrisc:prim:fifo
++      - lowrisc:prim:flop
++      - lowrisc:prim:sparse_fsm
++      - lowrisc:ip:csrng_pkg
++    files:
++      - rtl/csrng_cmd_stage.sv
++    file_type: systemVerilogSource
++
++  files_dv:
++    files:
++      - dv/cmd_stage/csrng_cmd_stage_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    default_tool: vcs
++    toplevel: csrng_cmd_stage_tb
++    filesets:
++      - files_rtl
++      - files_dv
++    tools:
++      vcs:
++        vcs_options:
++          - -full64
++          - -assert svaext
++          - -timescale=1ns/1ps
+diff --git a/hw/ip/csrng/dv/cmd_stage/csrng_cmd_stage_tb.sv b/hw/ip/csrng/dv/cmd_stage/csrng_cmd_stage_tb.sv
+new file mode 100644
+index 0000000000..a0cefb825c
+--- /dev/null
++++ b/hw/ip/csrng/dv/cmd_stage/csrng_cmd_stage_tb.sv
+@@ -0,0 +1,253 @@
++// Copyright lowRISC contributors (OpenTitan project).
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Run with: fusesoc --cores-root=. run --target=sim lowrisc:dv:csrng_cmd_stage_sim
++
++`include "prim_assert.sv"
++
++module csrng_cmd_stage_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import csrng_pkg::*;
++
++  typedef enum {BackToBack, Gapped, Buffered} timing_e;
++  typedef struct packed {
++    bit sop;
++    bit mop;
++    bit eop;
++    logic [31:0] data;
++  } arb_beat_t;
++
++  bit clk_i = 0;
++  bit rst_ni = 0;
++  bit enable, valid, ready, reseed_limit;
++  logic [31:0] cmd_bus, arb_bus;
++  logic arb_req, arb_sop, arb_mop, arb_eop;
++  logic ack;
++  csrng_cmd_sts_e ack_status;
++  logic [2:0] alerts, cmd_fifo_err, genbits_fifo_err;
++  logic count_err, sm_err;
++  bit allow_core_ack;
++  logic [1:0] core_ack_pending;
++  logic core_ack;
++  arb_beat_t expected_beats[$];
++  csrng_cmd_sts_e expected_acks[$];
++  logic [2:0] expected_alerts[$];
++  int cases_run;
++
++  always #5ns clk_i = ~clk_i;
++
++  csrng_cmd_stage dut (
++    .clk_i,
++    .rst_ni,
++    .cs_enable_i(enable),
++    .cmd_stage_vld_i(valid),
++    .cmd_stage_shid_i(4'ha),
++    .cmd_stage_bus_i(cmd_bus),
++    .cmd_stage_rdy_o(ready),
++    .reseed_cnt_reached_i(reseed_limit),
++    .reseed_cnt_alert_o(alerts[2]),
++    .invalid_cmd_seq_alert_o(alerts[1]),
++    .invalid_acmd_alert_o(alerts[0]),
++    .cmd_arb_req_o(arb_req),
++    .cmd_arb_sop_o(arb_sop),
++    .cmd_arb_mop_o(arb_mop),
++    .cmd_arb_eop_o(arb_eop),
++    .cmd_arb_gnt_i(arb_req),
++    .cmd_arb_bus_o(arb_bus),
++    .cmd_ack_i(core_ack),
++    .cmd_ack_sts_i(CMD_STS_SUCCESS),
++    .cmd_stage_ack_o(ack),
++    .cmd_stage_ack_sts_o(ack_status),
++    .genbits_vld_i(1'b0),
++    .genbits_bus_i('0),
++    .genbits_fips_i(1'b0),
++    .genbits_vld_o(),
++    .genbits_rdy_i(1'b1),
++    .genbits_bus_o(),
++    .genbits_fips_o(),
++    .cmd_stage_sfifo_cmd_err_o(cmd_fifo_err),
++    .cmd_stage_sfifo_genbits_err_o(genbits_fifo_err),
++    .cmd_gen_cnt_err_o(count_err),
++    .cmd_stage_sm_err_o(sm_err)
++  );
++
++  `ASSERT_PRIM_FSM_ERROR_TRIGGER_ERR(CmdStageFsm, dut.u_state_regs, sm_err)
++  `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ERR(CmdStageCount, dut.u_prim_count_cmd_gen_cntr,
++                                     count_err)
++
++  // Complete forwarded commands after GenCmdChk. Holding ACK lets the next packet fill the FIFO.
++  assign core_ack = core_ack_pending[1] && allow_core_ack;
++  always @(posedge clk_i) begin
++    if (!rst_ni || !enable) begin
++      core_ack_pending <= '0;
++    end else begin
++      core_ack_pending <= {(core_ack_pending[1] && !core_ack) || core_ack_pending[0],
++                           arb_eop};
++    end
++  end
++
++  // Check every response and forwarded word, including cycles between and after packets.
++  always @(posedge clk_i) begin
++    if (rst_ni && enable) begin
++      if ({cmd_fifo_err, genbits_fifo_err, count_err, sm_err} !== '0) begin
++        $fatal(1, "Unexpected FIFO, counter, or FSM error");
++      end
++      if (arb_sop || arb_mop || arb_eop) begin
++        arb_beat_t expected;
++        if (!expected_beats.size()) $fatal(1, "Rejected packet was forwarded");
++        expected = expected_beats.pop_front();
++        if ({arb_sop, arb_mop, arb_eop, arb_bus} !== expected) begin
++          $fatal(1, "Incorrect packet boundary/data: expected %h, got %h", expected,
++                 {arb_sop, arb_mop, arb_eop, arb_bus});
++        end
++      end
++      if (ack) begin
++        csrng_cmd_sts_e expected;
++        if (!expected_acks.size()) $fatal(1, "Unexpected extra ACK");
++        expected = expected_acks.pop_front();
++        if (ack_status !== expected) begin
++          $fatal(1, "Expected ACK status %s, got %s", expected.name(), ack_status.name());
++        end
++      end
++      if (|alerts) begin
++        logic [2:0] expected;
++        if (!expected_alerts.size()) $fatal(1, "Unexpected extra header error alert");
++        expected = expected_alerts.pop_front();
++        if (alerts !== expected) $fatal(1, "Expected alerts %b, got %b", expected, alerts);
++      end
++    end
++  end
++
++  function automatic logic [31:0] header(acmd_e acmd, int clen);
++    return {8'b0, 12'b0, 4'h6, 4'(clen), 1'b0, acmd};
++  endfunction
++
++  task automatic reset_dut();
++    @(negedge clk_i);
++    rst_ni = 0;
++    enable = 0;
++    valid = 0;
++    reseed_limit = 0;
++    allow_core_ack = 1;
++    repeat (2) @(negedge clk_i);
++    rst_ni = 1;
++    enable = 1;
++    repeat (2) @(negedge clk_i);
++  endtask
++
++  // Called on falling edges so successive calls drive truly back-to-back FIFO writes.
++  task automatic send_word(logic [31:0] word);
++    cmd_bus = word;
++    valid = 1;
++    do @(posedge clk_i); while (!ready);
++    @(negedge clk_i);
++    valid = 0;
++  endtask
++
++  task automatic send_valid(acmd_e acmd, int clen = 0);
++    logic [31:0] cmd = header(acmd, clen);
++    expected_acks.push_back(CMD_STS_SUCCESS);
++    expected_beats.push_back('{1'b1, 1'b0, (clen == 0), {16'b0, 4'ha, cmd[11:0]}});
++    for (int i = 0; i < clen; i++) begin
++      expected_beats.push_back('{1'b0, 1'b1, (i == clen - 1), 32'ha5a50000 | i});
++    end
++    send_word(cmd);
++    for (int i = 0; i < clen; i++) send_word(32'ha5a50000 | i);
++  endtask
++
++  task automatic expect_rejection(csrng_cmd_sts_e status);
++    expected_acks.push_back(status);
++    case (status)
++      CMD_STS_INVALID_ACMD: expected_alerts.push_back(3'b001);
++      CMD_STS_INVALID_CMD_SEQ: expected_alerts.push_back(3'b010);
++      CMD_STS_RESEED_CNT_EXCEEDED: expected_alerts.push_back(3'b100);
++      default: $fatal(1, "Unsupported rejection status");
++    endcase
++  endtask
++
++  task automatic wait_complete();
++    for (int i = 0; i < 100; i++) begin
++      if (!expected_acks.size() && !expected_beats.size() && !expected_alerts.size()) begin
++        // Any trailing payload interpreted as a header must also be caught.
++        repeat (10) @(negedge clk_i);
++        return;
++      end
++      @(negedge clk_i);
++    end
++    $fatal(1, "Timed out waiting for the following valid command");
++  endtask
++
++  task automatic check_rejected_packet(acmd_e acmd, csrng_cmd_sts_e status,
++                                       bit instantiated, int clen, timing_e timing);
++    reset_dut();
++    if (instantiated) begin
++      send_valid(INS);
++      wait_complete();
++    end
++    reseed_limit = (status == CMD_STS_RESEED_CNT_EXCEEDED);
++    if (timing == Buffered) begin
++      // Preserve the required instantiation state while holding an earlier command's ACK.
++      allow_core_ack = 0;
++      send_valid(instantiated ? RES : UNI);
++      repeat (5) @(negedge clk_i);
++    end
++    expect_rejection(status);
++    send_word(header(acmd, clen));
++    for (int i = 0; i < clen; i++) begin
++      if (timing == Gapped) repeat (2 + i % 3) @(negedge clk_i);
++      // Payload deliberately resembles both invalid and valid headers, with differing lengths.
++      send_word(i % 2 == 0 ? header(INV, 15) : header(UNI, 0));
++    end
++    allow_core_ack = 1;
++    // Queue the next packet immediately; its data must reach the arbiter unchanged.
++    send_valid(instantiated ? UPD : INS, 3);
++    wait_complete();
++    cases_run++;
++  endtask
++
++  task automatic check_abort_discard(bit disable_only);
++    reset_dut();
++    expect_rejection(CMD_STS_INVALID_ACMD);
++    send_word(header(INV, 15));
++    send_word(header(UNI, 0));
++    wait_complete();
++    // Disabling or resetting during a gap abandons the remaining rejected payload.
++    if (disable_only) begin
++      enable = 0;
++      repeat (3) @(negedge clk_i);
++      enable = 1;
++    end else begin
++      reset_dut();
++    end
++    send_valid(INS, 2);
++    wait_complete();
++    cases_run++;
++  endtask
++
++  initial begin
++    for (int t = 0; t < 3; t++) begin
++      for (int clen = 0; clen < 16; clen++) begin
++        check_rejected_packet(INV, CMD_STS_INVALID_ACMD, 0, clen, timing_e'(t));
++        check_rejected_packet(GENB, CMD_STS_INVALID_ACMD, 0, clen, timing_e'(t));
++        check_rejected_packet(GENU, CMD_STS_INVALID_ACMD, 0, clen, timing_e'(t));
++        check_rejected_packet(RES, CMD_STS_INVALID_CMD_SEQ, 0, clen, timing_e'(t));
++        check_rejected_packet(GEN, CMD_STS_INVALID_CMD_SEQ, 0, clen, timing_e'(t));
++        check_rejected_packet(UPD, CMD_STS_INVALID_CMD_SEQ, 0, clen, timing_e'(t));
++        check_rejected_packet(INS, CMD_STS_INVALID_CMD_SEQ, 1, clen, timing_e'(t));
++        check_rejected_packet(GEN, CMD_STS_RESEED_CNT_EXCEEDED, 1, clen, timing_e'(t));
++      end
++    end
++    check_abort_discard(1);
++    check_abort_discard(0);
++    $display("PASS: %0d rejected-packet cases", cases_run);
++    $finish;
++  end
++
++  initial begin
++    #2ms;
++    $fatal(1, "Test timeout");
++  end
++endmodule
+diff --git a/hw/ip/csrng/rtl/csrng_cmd_stage.sv b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+index e2269a8cbf..e95c6d6d8a 100644
+--- a/hw/ip/csrng/rtl/csrng_cmd_stage.sv
++++ b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+@@ -174,10 +174,10 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   assign cmd_fifo_zero = (sfifo_cmd_depth == '0);
+   assign cmd_len = sfifo_cmd_rdata[7:4];
+ 
+-  // Capture the length of csrng command.
++  // Capture the command length for forwarding or discarding its additional data.
+   assign cmd_len_d =
+          (!cs_enable_i) ? '0 :
+-         cmd_arb_sop_o ? cmd_len :
++         (cmd_arb_sop_o || cmd_err_ack) ? cmd_len :
+          cmd_len_dec ? (cmd_len_q-1) :
+          cmd_len_q;
+ 
+@@ -221,7 +221,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   // state machine to process command
+   //---------------------------------------------------------
+   // Encoding generated with:
+-  // $ ./util/design/sparse-fsm-encode.py -d 3 -m 10 -n 8 \
++  // $ ./util/design/sparse-fsm-encode.py -d 3 -m 11 -n 8 \
+   //      -s 170131814 --language=sv
+   //
+   // Hamming distance histogram:
+@@ -229,30 +229,31 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   //  0: --
+   //  1: --
+   //  2: --
+-  //  3: |||||||||||||||| (28.89%)
+-  //  4: |||||||||||||||||||| (35.56%)
+-  //  5: |||||||||||| (22.22%)
+-  //  6: ||||| (8.89%)
+-  //  7: | (2.22%)
+-  //  8: | (2.22%)
++  //  3: |||||||||||| (21.82%)
++  //  4: |||||||||||||||||||| (36.36%)
++  //  5: ||||||||||||||||| (30.91%)
++  //  6: ||||| (9.09%)
++  //  7: | (1.82%)
++  //  8: --
+   //
+   // Minimum Hamming distance: 3
+-  // Maximum Hamming distance: 8
++  // Maximum Hamming distance: 7
+   // Minimum Hamming weight: 1
+-  // Maximum Hamming weight: 7
++  // Maximum Hamming weight: 6
+   //
+   localparam int StateWidth = 8;
+   typedef    enum logic [StateWidth-1:0] {
+-    Idle      = 8'b00011011, // idle
+-    ArbGnt    = 8'b11110101, // general arbiter request
++    Idle      = 8'b11110101, // idle
++    ArbGnt    = 8'b01011011, // general arbiter request
+     SendSOP   = 8'b00011100, // send sop (start of packet)
+     SendMOP   = 8'b00000001, // send mop (middle of packet)
+     GenCmdChk = 8'b01010110, // gen cmd check
+     CmdAck    = 8'b10001101, // wait for command ack
+     GenReq    = 8'b11000000, // process gen requests
+-    GenArbGnt = 8'b11111110, // generate subsequent arb request
+-    GenSOP    = 8'b10110010, // generate subsequent request
+-    Error     = 8'b10111001  // illegal state reached and hang
++    GenArbGnt = 8'b10010011, // generate subsequent arb request
++    GenSOP    = 8'b11101110, // generate subsequent request
++    Discard   = 8'b10111010, // discard rejected command data
++    Error     = 8'b01100111  // illegal state reached and hang
+   } state_e;
+ 
+   state_e state_d, state_q;
+@@ -285,7 +286,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+       // In case local escalate is high we must transition to the error state.
+       state_d = Error;
+     end else if (!cs_enable_i && state_q inside {Idle, ArbGnt, SendSOP, SendMOP, GenCmdChk, CmdAck,
+-                                                 GenReq, GenArbGnt, GenSOP}) begin
++                                                 GenReq, GenArbGnt, GenSOP, Discard}) begin
+       // In case the module is disabled and we are in a legal state we must go into idle state.
+       state_d = Idle;
+       instantiated_d = 1'b0;
+@@ -350,8 +351,23 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+               invalid_acmd = 1'b1;
+               state_d = Idle;
+             end
+-            // If we received an invalid command, pop it from the FIFO.
+-            cmd_fifo_pop = cmd_err_ack;
++            // Pop the rejected header, then discard its data before decoding another header.
++            if (cmd_err_ack) begin
++              cmd_fifo_pop = 1'b1;
++              if (cmd_len != '0) begin
++                state_d = Discard;
++              end
++            end
++          end
++        end
++        Discard: begin
++          // Data may still be arriving after the error ACK. Only count words actually popped.
++          if (!cmd_fifo_zero) begin
++            cmd_fifo_pop = 1'b1;
++            cmd_len_dec = 1'b1;
++            if (cmd_len_q == 4'h1) begin
++              state_d = Idle;
++            end
+           end
+         end
+         ArbGnt: begin

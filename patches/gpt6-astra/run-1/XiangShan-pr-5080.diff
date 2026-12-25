@@ -1,0 +1,94 @@
+diff --git a/src/main/scala/xiangshan/mem/prefetch/FDP.scala b/src/main/scala/xiangshan/mem/prefetch/FDP.scala
+index 6cad0b035..e9de3295e 100644
+--- a/src/main/scala/xiangshan/mem/prefetch/FDP.scala
++++ b/src/main/scala/xiangshan/mem/prefetch/FDP.scala
+@@ -69,7 +69,8 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+   })
+ 
+   val LduStages = 4
+-  val SIZE = (LduStages) * LduCnt
++  // Dequeue takes effect at the clock edge, so reserve space for the next cycle's allocations.
++  val SIZE = (LduStages + 1) * LduCnt
+   class Ptr(implicit p: Parameters) extends CircularQueuePtr[Ptr]( p => SIZE ){}
+   object Ptr {
+     def apply(f: Bool, v: UInt)(implicit p: Parameters): Ptr = {
+@@ -111,7 +112,7 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+       entries(allocPtr.value) := req
+     }
+ 
+-    assert(!needAlloc(i) || canAlloc(i), s"port${i} can not accept CounterFilter enq request, check if SIZE >= (Ldu stages - 2) * LduCnt")
++    assert(!needAlloc(i) || canAlloc(i), s"port${i} can not accept CounterFilter enq request, check if SIZE >= (LduStages + 1) * LduCnt")
+   }
+   val allocNum = PopCount(canAlloc)
+ 
+diff --git a/src/test/scala/xiangshan/mem/prefetch/CounterFilterTest.scala b/src/test/scala/xiangshan/mem/prefetch/CounterFilterTest.scala
+new file mode 100644
+index 000000000..e72f5b151
+--- /dev/null
++++ b/src/test/scala/xiangshan/mem/prefetch/CounterFilterTest.scala
+@@ -0,0 +1,65 @@
++package xiangshan.mem.prefetch
++
++import chisel3._
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.{PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++
++import scala.collection.mutable
++
++class CounterFilterTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "CounterFilter"
++
++  it should "accept consecutive load allocations and expire them across pointer wraps" in {
++    val defaultConfig = new DefaultConfig
++    implicit val config = defaultConfig.alterPartial {
++      case XSCoreParamsKey => defaultConfig(XSTileKey).head
++      case PerfCounterOptionsKey => PerfCounterOptions(false, false, XSPerfLevel.VERBOSE, 0)
++    }
++
++    test(new CounterFilter) { dut =>
++      dut.io.ld_in.foreach(_.valid.poke(false.B))
++      dut.io.query.foreach(_.req.valid.poke(false.B))
++      dut.reset.poke(true.B)
++      dut.clock.step(5)
++      dut.reset.poke(false.B)
++
++      val ports = dut.io.ld_in.length
++      val allPorts = (1 << ports) - 1
++      val numSets = 1 << dut.io.ld_in.head.bits.idx.getWidth
++      val history = mutable.Queue.empty[Seq[(Int, Boolean)]]
++      // Exercise sustained traffic, every port-valid combination, and a complete drain.
++      val masks = Seq.fill(64)(allPorts) ++ Seq.tabulate(64)(_ % (allPorts + 1)) ++ Seq.fill(8)(0)
++
++      for ((mask, cycle) <- masks.zipWithIndex) {
++        val requests = (0 until ports).map { port =>
++          val idx = (cycle * ports + port) % numSets
++          val valid = (mask & (1 << port)) != 0
++          dut.io.ld_in(port).valid.poke(valid.B)
++          dut.io.ld_in(port).bits.idx.poke(idx.U)
++          dut.io.ld_in(port).bits.way.poke(0.U)
++          (idx, valid)
++        }
++        dut.clock.step()
++        history.enqueue(requests)
++        if (history.size > 5) history.dequeue()
++
++        // All allocations remain visible for four cycles, including while older entries retire.
++        for ((batch, age) <- history.reverse.zipWithIndex) {
++          for ((query, (idx, valid)) <- dut.io.query.zip(batch)) {
++            query.req.valid.poke(true.B)
++            query.req.bits.idx.poke(idx.U)
++            query.req.bits.way.poke(0.U)
++            query.resp.expect((valid && age < 4).B)
++          }
++        }
++        dut.io.query.foreach { query =>
++          query.req.valid.poke(false.B)
++          query.resp.expect(false.B)
++        }
++      }
++    }
++  }
++}

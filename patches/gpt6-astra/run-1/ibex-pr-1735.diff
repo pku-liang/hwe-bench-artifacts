@@ -1,0 +1,265 @@
+diff --git a/examples/sw/simple_system/pmp_ifetch_test/Makefile b/examples/sw/simple_system/pmp_ifetch_test/Makefile
+new file mode 100644
+index 00000000..76a6553b
+--- /dev/null
++++ b/examples/sw/simple_system/pmp_ifetch_test/Makefile
+@@ -0,0 +1,9 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++PROGRAM = pmp_ifetch_test
++PROGRAM_DIR := $(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))
++EXTRA_SRCS := pmp_ifetch.S
++
++include ${PROGRAM_DIR}/../common/common.mk
+diff --git a/examples/sw/simple_system/pmp_ifetch_test/README.md b/examples/sw/simple_system/pmp_ifetch_test/README.md
+new file mode 100644
+index 00000000..d946f4db
+--- /dev/null
++++ b/examples/sw/simple_system/pmp_ifetch_test/README.md
+@@ -0,0 +1,26 @@
++# PMP instruction fetch regression
++
++This test checks that writes to PMP CSRs affect the immediately following
++instruction. It requires `PMPEnable=1`, `PMPNumRegions=16`,
++`PMPGranularity=0`, and the M extension. It enables the instruction cache when
++present and works with either pipeline depth.
++
++From the repository root:
++
++```sh
++fusesoc --cores-root=. run --target=sim --setup --build \
++  lowrisc:ibex:ibex_simple_system --PMPEnable=1 --PMPNumRegions=16
++make -C examples/sw/simple_system/pmp_ifetch_test pmp_ifetch_test.elf
++build/lowrisc_ibex_ibex_simple_system_0/sim-verilator/Vibex_simple_system \
++  --meminit=ram,examples/sw/simple_system/pmp_ifetch_test/pmp_ifetch_test.elf
++```
++
++The test covers all 16 address registers and all configuration bytes using
++`csrw`, `csrs`, and `csrc`, with both compressed and 32-bit successor
++instructions. It also checks `mseccfg.MMWP`. Each of the 193 cases verifies
++that the first blocked instruction has no register side effect and raises an
++instruction access fault with `mepc` and `mtval` equal to its address.
++
++Check `ibex_simple_system.log` for `PASS: PMP instruction fetch updates`.
++Failures report the test number. The test leaves a permissive PMP entry in
++place because `mseccfg.MMWP` cannot be cleared without a reset.
+diff --git a/examples/sw/simple_system/pmp_ifetch_test/pmp_ifetch.S b/examples/sw/simple_system/pmp_ifetch_test/pmp_ifetch.S
+new file mode 100644
+index 00000000..3e61d959
+--- /dev/null
++++ b/examples/sw/simple_system/pmp_ifetch_test/pmp_ifetch.S
+@@ -0,0 +1,162 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++.section .text
++.option norvc
++.option norelax
++
++// a0: side effect of a forbidden instruction (must remain zero).
++// a1: expected fault PC, a2: recovery PC, a3: test number, a4: trap seen.
++// t5 and t6 save the original mseccfg and mtvec.
++// Use RLB so that locked entries can be changed between tests.
++.global pmp_ifetch_test
++pmp_ifetch_test:
++  csrr t5, 0x747
++  csrr t6, mtvec
++  la t0, pmp_ifetch_trap
++  csrw mtvec, t0
++  csrsi 0x747, 4
++  li a3, 0
++
++// Each test blocks an eight-byte NAPOT region beginning immediately after
++// the CSR write. A divide fills the prefetch buffer before the write, so the
++// next instruction is available even with a single-cycle instruction memory.
++.macro check_pmp region, operation, address=0, compressed=0
++  addi a3, a3, 1
++  li a0, 0
++  li a4, 0
++  la a1, blocked\@
++  la a2, resume\@
++  srli t2, a1, 2
++
++  .if \address
++    .set update_csr\@, 0x3b0 + \region
++    .ifc \operation, csrc
++      // Move an existing non-executable region down from above the code.
++      li t3, 0x20000000
++      or t2, t2, t3
++      csrw (0x3b0 + \region), t2
++    .else
++      csrw (0x3b0 + \region), zero
++      mv t3, t2
++    .endif
++    li t2, (0x98 << (8 * (\region % 4)))
++    csrw (0x3a0 + (\region / 4)), t2
++  .else
++    .set update_csr\@, 0x3a0 + (\region / 4)
++    csrw (0x3b0 + \region), t2
++    .ifc \operation, csrs
++      // Setting L makes an existing non-executable region apply to M-mode.
++      li t2, (0x18 << (8 * (\region % 4)))
++      li t3, (0x80 << (8 * (\region % 4)))
++    .else
++      // Writing the config or clearing X removes execute permission.
++      li t2, (0x9c << (8 * (\region % 4)))
++      .ifc \operation, csrc
++        li t3, (0x04 << (8 * (\region % 4)))
++      .else
++        li t3, (0x98 << (8 * (\region % 4)))
++      .endif
++    .endif
++    csrw (0x3a0 + (\region / 4)), t2
++  .endif
++
++  li t0, -1
++  li t1, 3
++  .balign 8
++  divu t0, t0, t1
++  \operation update_csr\@, t3
++blocked\@:
++  .if \compressed
++    .option rvc
++    .rept 4
++      c.addi a0, 1
++    .endr
++    .option norvc
++  .else
++    addi a0, a0, 1
++    addi a0, a0, 1
++  .endif
++resume\@:
++  bnez a0, failed
++  beqz a4, failed
++  csrw (0x3a0 + (\region / 4)), zero
++.endm
++
++// Exercise every address CSR and every configuration byte, with each CSR
++// operation and both instruction lengths immediately following the write.
++.irp region, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
++  .irp operation, csrw, csrs, csrc
++    check_pmp \region, \operation
++    check_pmp \region, \operation, 0, 1
++    check_pmp \region, \operation, 1
++    check_pmp \region, \operation, 1, 1
++  .endr
++.endr
++
++// MSECCFG also changes fetch permissions. Leave only the next eight bytes
++// unmatched, then enable MMWP (default deny) immediately before those bytes.
++  addi a3, a3, 1
++  li a0, 0
++  li a4, 0
++  la a1, mmwp_blocked
++  la a2, mmwp_resume
++  srli t0, a1, 2
++  csrw pmpaddr0, t0
++  addi t0, t0, 2
++  csrw pmpaddr1, t0
++  li t0, -1
++  csrw pmpaddr2, t0
++  li t0, 0x8f008f
++  csrw pmpcfg0, t0
++  li t0, -1
++  li t1, 3
++  .balign 8
++  divu t0, t0, t1
++  csrsi 0x747, 2
++mmwp_blocked:
++  addi a0, a0, 1
++  addi a0, a0, 1
++mmwp_resume:
++  bnez a0, failed
++  beqz a4, failed
++  li a0, 0
++  j finish
++
++failed:
++  mv a0, a3
++finish:
++  // MMWP is sticky, so leave a permissive entry covering all addresses.
++  // First allow execution in entry zero without removing entry two's TOR
++  // mapping, which keeps the cleanup code executable after the MMWP test.
++  li t0, 0x8f009f
++  csrw pmpcfg0, t0
++  li t0, -1
++  csrw pmpaddr0, t0
++  li t0, 0x0f
++  csrw pmpcfg0, t0
++  csrw 0x747, t5
++  csrw mtvec, t6
++  ret
++
++// Ibex requires a 256-byte-aligned trap vector. Check the architectural
++// exception state and the absence of any effect from the blocked instruction.
++.balign 256
++pmp_ifetch_trap:
++  csrr t0, mcause
++  li t1, 1
++  bne t0, t1, unexpected_trap
++  csrr t0, mepc
++  bne t0, a1, unexpected_trap
++  csrr t0, mtval
++  bne t0, a1, unexpected_trap
++  bnez a0, unexpected_trap
++  li a4, 1
++  csrw mepc, a2
++  mret
++
++unexpected_trap:
++  la t0, failed
++  csrw mepc, t0
++  mret
+diff --git a/examples/sw/simple_system/pmp_ifetch_test/pmp_ifetch_test.c b/examples/sw/simple_system/pmp_ifetch_test/pmp_ifetch_test.c
+new file mode 100644
+index 00000000..bb1695a7
+--- /dev/null
++++ b/examples/sw/simple_system/pmp_ifetch_test/pmp_ifetch_test.c
+@@ -0,0 +1,24 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include "simple_system_common.h"
++
++// Requires PMPEnable=1, PMPNumRegions=16 and PMPGranularity=0.
++extern unsigned int pmp_ifetch_test(void);
++
++int main(int argc, char **argv) {
++  // Exercise the instruction cache when it is present (otherwise this is WARL zero).
++  __asm__ volatile("csrsi 0x7c0, 1");
++  unsigned int failed_test = pmp_ifetch_test();
++
++  if (failed_test) {
++    puts("FAIL: PMP instruction fetch test ");
++    puthex(failed_test);
++    putchar('\n');
++    return 1;
++  }
++
++  puts("PASS: PMP instruction fetch updates\n");
++  return 0;
++}
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index a1c9c0f8..ef6e2741 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -525,6 +525,15 @@ module ibex_id_stage #(
+         csr_pipe_flush = 1'b1;
+       end
+     end
++
++    // PMP permissions are checked in IF using the current CSR values. Hold the next
++    // instruction in IF until a PMP CSR write has taken effect, so it cannot enter ID
++    // with a permission check based on the old configuration.
++    if (csr_op_en_o && csr_op_o != CSR_OP_READ &&
++        (instr_rdata_i[31:20] inside {[CSR_PMPCFG0:CSR_PMPCFG3],
++                                     [CSR_PMPADDR0:CSR_PMPADDR15], CSR_MSECCFG})) begin
++      csr_pipe_flush = 1'b1;
++    end
+   end
+ 
+   ////////////////

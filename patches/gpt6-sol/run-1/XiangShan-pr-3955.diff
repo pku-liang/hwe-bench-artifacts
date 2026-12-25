@@ -1,0 +1,205 @@
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/MachineLevel.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/MachineLevel.scala
+index ba3b430bb..ed5a203da 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/MachineLevel.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/MachineLevel.scala
+@@ -476,7 +476,8 @@ class MstatusModule(implicit override val p: Parameters) extends CSRModule("MSta
+   val wAliasSstatus = IO(Input(new CSRAddrWriteBundle(new SstatusBundle)))
+   for ((name, field) <- wAliasSstatus.wdataFields.elements) {
+     reg.elements(name).asInstanceOf[CSREnumType].addOtherUpdate(
+-      wAliasSstatus.wen && field.asInstanceOf[CSREnumType].isLegal,
++      wAliasSstatus.wen && field.asInstanceOf[CSREnumType].isLegal &&
++        (if (name == "SDT") menvcfg.DTE.asBool else true.B),
+       field.asInstanceOf[CSREnumType]
+     )
+   }
+@@ -498,12 +499,9 @@ class MstatusModule(implicit override val p: Parameters) extends CSRModule("MSta
+   when (w.wdataFields.MDT && w.wen) {
+     reg.MIE := false.B
+   }
+-  // when DTE is zero, SDT field is read-only zero(write any, read zero, side effect of write 1 is block)
+-  val writeSDT = Wire(Bool())
+-  writeSDT := Mux(this.menvcfg.DTE.asBool, (w.wdataFields.SDT && w.wen) || (wAliasSstatus.wdataFields.SDT && wAliasSstatus.wen), 0.U)
+-  when (!this.menvcfg.DTE) {
+-    regOut.SDT := false.B
+-  }
++  // DTE only controls the supervisor alias; mstatus.SDT remains writable.
++  val writeSDT = (w.wdataFields.SDT && w.wen) ||
++    (menvcfg.DTE.asBool && wAliasSstatus.wdataFields.SDT && wAliasSstatus.wen)
+   // SDT and SIE is the same as MDT and MIE
+   when (writeSDT) {
+     reg.SIE := false.B
+@@ -511,6 +509,9 @@ class MstatusModule(implicit override val p: Parameters) extends CSRModule("MSta
+   // read connection
+   mstatus :|= regOut
+   sstatus := mstatus
++  when (!menvcfg.DTE.asBool) {
++    sstatus.SDT := false.B
++  }
+   rdata := mstatus.asUInt
+   sstatusRdata := sstatus.asUInt
+ }
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
+index feeb3d5ab..15a4dcae3 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
+@@ -386,6 +386,7 @@ class NewCSR(implicit val p: Parameters) extends Module
+   trapHandleMod.io.in.trapInfo.bits.irToVS := irToVS
+   trapHandleMod.io.in.privState := privState
+   trapHandleMod.io.in.mstatus  := mstatus.regOut
++  trapHandleMod.io.in.sstatus  := mstatus.sstatus
+   trapHandleMod.io.in.vsstatus := vsstatus.regOut
+   trapHandleMod.io.in.mnstatus := mnstatus.regOut
+   trapHandleMod.io.in.mideleg  := mideleg.regOut
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/TrapHandleModule.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/TrapHandleModule.scala
+index f682af85b..ece2726c8 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/TrapHandleModule.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/TrapHandleModule.scala
+@@ -14,6 +14,7 @@ class TrapHandleModule extends Module {
+   private val trapInfo = io.in.trapInfo
+   private val privState = io.in.privState
+   private val mstatus  = io.in.mstatus
++  private val sstatus  = io.in.sstatus
+   private val vsstatus = io.in.vsstatus
+   private val mnstatus = io.in.mnstatus
+   private val mideleg = io.in.mideleg.asUInt
+@@ -96,7 +97,7 @@ class TrapHandleModule extends Module {
+ 
+   // sm/ssdbltrp
+   private val m_EX_DT  = handleTrapUnderM  && mstatus.MDT.asBool  && hasTrap
+-  private val s_EX_DT  = handleTrapUnderHS && mstatus.SDT.asBool  && hasTrap
++  private val s_EX_DT  = handleTrapUnderHS && sstatus.SDT.asBool  && hasTrap
+   private val vs_EX_DT = handleTrapUnderVS && vsstatus.SDT.asBool && hasTrap
+ 
+   private val dbltrpToMN = m_EX_DT && mnstatus.NMIE.asBool // NMI not allow double trap
+@@ -138,6 +139,7 @@ class TrapHandleIO extends Bundle {
+     })
+     val privState = new PrivState
+     val mstatus = new MstatusBundle
++    val sstatus = new SstatusBundle
+     val vsstatus = new SstatusBundle
+     val mnstatus = new MnstatusBundle
+     val mideleg = new MidelegBundle
+diff --git a/src/test/scala/xiangshan/backend/fu/NewCSR/MstatusSDTTest.scala b/src/test/scala/xiangshan/backend/fu/NewCSR/MstatusSDTTest.scala
+new file mode 100644
+index 000000000..15079d1c7
+--- /dev/null
++++ b/src/test/scala/xiangshan/backend/fu/NewCSR/MstatusSDTTest.scala
+@@ -0,0 +1,118 @@
++package xiangshan.backend.fu.NewCSR
++
++import chisel3._
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++import xiangshan.backend.fu.NewCSR.CSRDefines.{PrivMode, VirtMode}
++
++class MstatusSDTTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "SDT privilege views"
++
++  it should "gate only the supervisor alias with menvcfg.DTE" in {
++    val defaultConfig = new DefaultConfig
++    val config = defaultConfig.alterPartial {
++      case XSCoreParamsKey => defaultConfig(XSTileKey).head
++    }
++    test(new MstatusModule()(config)) { dut =>
++      val sdt = BigInt(1) << 24
++      val sie = BigInt(1) << 1
++
++      dut.w.wen.poke(false.B)
++      dut.w.wdata.poke(0.U)
++      dut.wAliasSstatus.wen.poke(false.B)
++      dut.wAliasSstatus.wdata.poke(0.U)
++      dut.trapToM.mstatus.valid.poke(false.B)
++      dut.trapToHS.mstatus.valid.poke(false.B)
++      dut.retFromD.mstatus.valid.poke(false.B)
++      dut.retFromM.mstatus.valid.poke(false.B)
++      dut.retFromMN.mstatus.valid.poke(false.B)
++      dut.retFromS.mstatus.valid.poke(false.B)
++      dut.robCommit.fsDirty.poke(false.B)
++      dut.robCommit.vsDirty.poke(false.B)
++      dut.writeFCSR.poke(false.B)
++      dut.writeVCSR.poke(false.B)
++      dut.isVirtMode.poke(false.B)
++
++      def setDTE(enabled: Boolean): Unit = {
++        dut.menvcfg.DTE.poke((if (enabled) 1.U else 0.U).asTypeOf(dut.menvcfg.DTE))
++      }
++
++      def writeM(data: BigInt): Unit = {
++        dut.w.wdata.poke(data.U)
++        dut.w.wen.poke(true.B)
++        dut.clock.step()
++        dut.w.wen.poke(false.B)
++      }
++
++      def writeS(data: BigInt): Unit = {
++        dut.wAliasSstatus.wdata.poke(data.U)
++        dut.wAliasSstatus.wen.poke(true.B)
++        dut.clock.step()
++        dut.wAliasSstatus.wen.poke(false.B)
++      }
++
++      def bit(value: UInt, index: Int): Int = ((value.peek().litValue >> index) & 1).toInt
++
++      def checkSDT(machine: Int, supervisor: Int): Unit = {
++        assert(bit(dut.rdata, 24) == machine)
++        assert(bit(dut.sstatusRdata, 24) == supervisor)
++      }
++
++      setDTE(false)
++      checkSDT(0, 0)
++
++      writeM(sdt | sie)
++      checkSDT(1, 0)
++      assert(bit(dut.rdata, 1) == 0) // Setting mstatus.SDT still clears SIE.
++
++      writeS(sie) // An alias write of SDT=0 cannot clear the machine bit.
++      checkSDT(1, 0)
++      writeS(sdt | sie)
++      checkSDT(1, 0)
++      assert(bit(dut.rdata, 1) == 1) // Disabled alias SDT has no SIE side effect.
++
++      writeM(0)
++      checkSDT(0, 0)
++      writeS(sdt | sie) // An alias write of SDT=1 cannot set the machine bit.
++      checkSDT(0, 0)
++      assert(bit(dut.rdata, 1) == 1)
++
++      writeM(sdt)
++      checkSDT(1, 0)
++      setDTE(true)
++      checkSDT(1, 1) // Enabling DTE exposes the stored machine bit.
++      writeS(sie)
++      checkSDT(0, 0)
++      writeS(sdt | sie)
++      checkSDT(1, 1)
++      assert(bit(dut.rdata, 1) == 0)
++      setDTE(false)
++      checkSDT(1, 0)
++    }
++  }
++
++  it should "use the supervisor SDT view for HS double traps" in {
++    test(new TrapHandleModule) { dut =>
++      dut.io.in.trapInfo.valid.poke(true.B)
++      dut.io.in.trapInfo.bits.trapVec.poke(0.U)
++      dut.io.in.trapInfo.bits.nmi.poke(false.B)
++      dut.io.in.trapInfo.bits.intrVec.poke(1.U)
++      dut.io.in.trapInfo.bits.isInterrupt.poke(true.B)
++      dut.io.in.trapInfo.bits.singleStep.poke(false.B)
++      dut.io.in.trapInfo.bits.irToHS.poke(true.B)
++      dut.io.in.trapInfo.bits.irToVS.poke(false.B)
++      dut.io.in.privState.PRVM.poke(PrivMode.S)
++      dut.io.in.privState.V.poke(VirtMode.Off)
++      dut.io.in.mstatus.MDT.poke(0.U.asTypeOf(dut.io.in.mstatus.MDT))
++      dut.io.in.mstatus.SDT.poke(1.U.asTypeOf(dut.io.in.mstatus.SDT))
++      dut.io.in.vsstatus.SDT.poke(0.U.asTypeOf(dut.io.in.vsstatus.SDT))
++
++      dut.io.in.sstatus.SDT.poke(0.U.asTypeOf(dut.io.in.sstatus.SDT))
++      dut.io.out.hasDTExcp.expect(false.B)
++      dut.io.in.sstatus.SDT.poke(1.U.asTypeOf(dut.io.in.sstatus.SDT))
++      dut.io.out.hasDTExcp.expect(true.B)
++    }
++  }
++}

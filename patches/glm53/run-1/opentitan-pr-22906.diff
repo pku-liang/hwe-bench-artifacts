@@ -1,0 +1,222 @@
+diff --git a/hw/ip/csrng/data/csrng.hjson b/hw/ip/csrng/data/csrng.hjson
+index fe19326e67..2fd66459a7 100644
+--- a/hw/ip/csrng/data/csrng.hjson
++++ b/hw/ip/csrng/data/csrng.hjson
+@@ -380,7 +380,9 @@
+                 0x0: Request completed successfully.
+                 0x1: Request completed with an invalid application command error.
+                      This error indicates that the issued application command doesn't represent a valid operation.
+-                     If this error appears, the main state machine will hang and the entropy complex has to be restarted.
++                     Such commands are dropped and reported with the !!RECOV_ALERT_STS.CS_MAIN_SM_ALERT
++                     recoverable alert. The app interface that issued the command stays usable,
++                     so the entropy complex does not need to be restarted.
+                 0x2: Request completed with an invalid counter drbg generation command error.
+                      This error indicates that CSRNG entropy was generated for a command that is not a generate command.
+                      In this case the entropy should not be considered as valid.
+diff --git a/hw/ip/csrng/doc/registers.md b/hw/ip/csrng/doc/registers.md
+index 84864d6770..657b324f78 100644
+--- a/hw/ip/csrng/doc/registers.md
++++ b/hw/ip/csrng/doc/registers.md
+@@ -210,7 +210,9 @@ To check whether a command was succesful, wait for [`INTR_STATE.CS_CMD_REQ_DONE`
+ 0x0: Request completed successfully.
+ 0x1: Request completed with an invalid application command error.
+      This error indicates that the issued application command doesn't represent a valid operation.
+-     If this error appears, the main state machine will hang and the entropy complex has to be restarted.
++     Such commands are dropped and reported with the [`RECOV_ALERT_STS.CS_MAIN_SM_ALERT`](#recov_alert_sts)
++     recoverable alert. The app interface that issued the command stays usable,
++     so the entropy complex does not need to be restarted.
+ 0x2: Request completed with an invalid counter drbg generation command error.
+      This error indicates that CSRNG entropy was generated for a command that is not a generate command.
+      In this case the entropy should not be considered as valid.
+diff --git a/hw/ip/csrng/doc/theory_of_operation.md b/hw/ip/csrng/doc/theory_of_operation.md
+index 73e4489907..a5cf748090 100644
+--- a/hw/ip/csrng/doc/theory_of_operation.md
++++ b/hw/ip/csrng/doc/theory_of_operation.md
+@@ -48,6 +48,8 @@ Because each request is pipelined, requests from other `cmd_stage` blocks can be
+ This provides some interleaving of commands since a generate command can be programmed to take a very long time.
+ 
+ When sending an unsupported or illegal command, `CS_MAIN_SM_ALERT` will be triggered, but there will be no status response or indication of which app the error occurred in.
++The command is dropped by the `cmd_stage` block that received it, which returns to its idle state without waiting for a command ack.
++This makes unsupported commands a recoverable error: the app interface that issued the command remains usable and subsequent commands are processed normally.
+ 
+ #### Working State Values
+ The CSRNG working state data base (`state_db`) contains the current working state for a given DRBG instance.
+diff --git a/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv b/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
+index d8803b8036..38070192f3 100644
+--- a/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
++++ b/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
+@@ -25,9 +25,9 @@ class csrng_alert_vseq extends csrng_base_vseq;
+ 
+     // Values for the cs_main_sm_alert test.
+     `DV_CHECK_MEMBER_RANDOMIZE_WITH_FATAL(illegal_command, illegal_command inside {INV, GENB,
+-                                                                                   GENU};)
+-    // For clen we just care about 0, 1 and the max value (coverage).
+-    `DV_CHECK_MEMBER_RANDOMIZE_WITH_FATAL(clen, clen inside {0, 1, 11};)
++                                                                                    GENU};)
++    // For clen we just care about 0, 1, 2 and the max value (coverage).
++    `DV_CHECK_MEMBER_RANDOMIZE_WITH_FATAL(clen, clen inside {0, 1, 2, 11};)
+ 
+     // For glen we just care about 0, 1, 5, 9 and 13 at the moment.
+     `DV_CHECK_MEMBER_RANDOMIZE_WITH_FATAL(glen, glen inside {0, 1, 5, 9, 13};)
+@@ -225,20 +225,46 @@ class csrng_alert_vseq extends csrng_base_vseq;
+     // Since we already did a backdoor check, sampling with this value is sufficient.
+     cov_vif.cg_recov_alert_sample(.recov_alert(exp_recov_alert_sts));
+ 
+-    `uvm_info(`gfn, $sformatf("Checking RECOV_ALERT_STS reset"), UVM_MEDIUM)
+-    // Toggle enable to put main FSM back into legal state.
+-    ral.ctrl.enable.set(prim_mubi_pkg::MuBi4False);
+-    csr_update(.csr(ral.ctrl));
+-    cfg.clk_rst_vif.wait_clks(100);
+-    ral.ctrl.enable.set(prim_mubi_pkg::MuBi4True);
+-    csr_update(.csr(ral.ctrl));
+-
+     // Clear recov_alert_sts register.
+     csr_wr(.ptr(ral.recov_alert_sts), .value(32'b0));
+     cfg.clk_rst_vif.wait_clks(100);
++
+     // Check recov_alert_sts register has cleared.
+     csr_rd_check(.ptr(ral.recov_alert_sts), .compare_value(0));
+ 
++    // Clear interrupt states that may have been set by commands not awaiting a response.
++    csr_wr(.ptr(ral.intr_state), .value(32'hF));
++
++    `uvm_info(`gfn, $sformatf("Checking that app %d is still usable after the illegal command",
++        cfg.which_app_err_alert), UVM_MEDIUM)
++
++    // The illegal command must be a recoverable error, meaning the app interface which issued
++    // it has to remain usable. First uninstantiate the instance (in case it was left
++    // instantiated by an earlier command) so that the following sequence is guaranteed to be
++    // valid.
++    cs_item.acmd  = csrng_pkg::UNI;
++    cs_item.clen  = 'h0;
++    cs_item.flags = MuBi4True;
++    cs_item.glen  = 'h0;
++    `uvm_info(`gfn, $sformatf("%s", cs_item.convert2string()), UVM_DEBUG)
++    send_cmd_req(cfg.which_app_err_alert, cs_item, .edn_rst_as_ack(0));
++
++    // Write CSRNG Cmd_Req - Instantiate Command.
++    cs_item.acmd  = csrng_pkg::INS;
++    cs_item.clen  = 'h0;
++    cs_item.flags = MuBi4True;
++    cs_item.glen  = 'h0;
++    `uvm_info(`gfn, $sformatf("%s", cs_item.convert2string()), UVM_DEBUG)
++    send_cmd_req(cfg.which_app_err_alert, cs_item, .edn_rst_as_ack(0));
++
++    // Write CSRNG Cmd_Req - Uninstantiate Command.
++    cs_item.acmd  = csrng_pkg::UNI;
++    cs_item.clen  = 'h0;
++    cs_item.flags = MuBi4True;
++    cs_item.glen  = 'h0;
++    `uvm_info(`gfn, $sformatf("%s", cs_item.convert2string()), UVM_DEBUG)
++    send_cmd_req(cfg.which_app_err_alert, cs_item, .edn_rst_as_ack(0));
++
+     // Turn assertions back on.
+     cfg.csrng_assert_vif.assert_on_alert();
+   endtask : body
+diff --git a/hw/ip/csrng/rtl/csrng_cmd_stage.sv b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+index 2dcfaba1ab..d7838d7846 100644
+--- a/hw/ip/csrng/rtl/csrng_cmd_stage.sv
++++ b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+@@ -88,6 +88,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   logic [GenBitsCntrWidth-1:0] cmd_gen_cnt;
+   csrng_cmd_sts_e              err_sts;
+   logic                        reseed_cnt_exceeded;
++  logic                        cmd_unsupported;
+ 
+   // Flops.
+   logic                    cmd_ack_q, cmd_ack_d;
+@@ -95,23 +96,26 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   logic [3:0]              cmd_len_q, cmd_len_d;
+   logic                    cmd_gen_flag_q, cmd_gen_flag_d;
+   logic [11:0]             cmd_gen_cmd_q, cmd_gen_cmd_d;
++  logic                    cmd_unsupported_q, cmd_unsupported_d;
+ 
+   logic                    local_escalate;
+ 
+ 
+   always_ff @(posedge clk_i or negedge rst_ni)
+     if (!rst_ni) begin
+-      cmd_ack_q       <= '0;
+-      cmd_ack_sts_q   <= CMD_STS_SUCCESS;
+-      cmd_len_q       <= '0;
+-      cmd_gen_flag_q  <= '0;
+-      cmd_gen_cmd_q   <= '0;
++      cmd_ack_q         <= '0;
++      cmd_ack_sts_q     <= CMD_STS_SUCCESS;
++      cmd_len_q         <= '0;
++      cmd_gen_flag_q    <= '0;
++      cmd_gen_cmd_q     <= '0;
++      cmd_unsupported_q <= '0;
+     end else begin
+-      cmd_ack_q       <= cmd_ack_d;
+-      cmd_ack_sts_q   <= cmd_ack_sts_d;
+-      cmd_len_q       <= cmd_len_d;
+-      cmd_gen_flag_q  <= cmd_gen_flag_d;
+-      cmd_gen_cmd_q   <= cmd_gen_cmd_d;
++      cmd_ack_q         <= cmd_ack_d;
++      cmd_ack_sts_q     <= cmd_ack_sts_d;
++      cmd_len_q         <= cmd_len_d;
++      cmd_gen_flag_q    <= cmd_gen_flag_d;
++      cmd_gen_cmd_q     <= cmd_gen_cmd_d;
++      cmd_unsupported_q <= cmd_unsupported_d;
+     end
+ 
+   assign  cmd_stage_sfifo_cmd_err_o = sfifo_cmd_err;
+@@ -184,6 +188,20 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+          cmd_gen_1st_req ? {sfifo_cmd_rdata[11:0]} :
+          cmd_gen_cmd_q;
+ 
++  // Application commands with an opcode that is not supported by the application interfaces get
++  // rejected by the main state machine, which raises a recoverable alert. Since no command ack
++  // is ever sent for such commands, they need to be dropped by this state machine instead of
++  // being processed, which would leave this interface unusable.
++  assign cmd_unsupported = !(sfifo_cmd_rdata[2:0] inside {INS, RES, GEN, UPD, UNI});
++
++  // Capture whether the command currently being processed is unsupported. This is done with the
++  // start of packet (sop) since the command word is only visible at the head of the command fifo
++  // until it gets popped.
++  assign cmd_unsupported_d =
++         (!cs_enable_i) ? 1'b0 :
++         cmd_arb_sop_o ? cmd_unsupported :
++         cmd_unsupported_q;
++
+   // SEC_CM: GEN_CMD.CTR.REDUN
+   prim_count #(
+     .Width(GenBitsCntrWidth),
+@@ -306,7 +324,13 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+           end
+           if (cmd_len == '0) begin
+             cmd_arb_eop_o = 1'b1;
+-            state_d = GenCmdChk;
++            if (cmd_unsupported) begin
++              // Unsupported commands are rejected by the main state machine. Drop the command
++              // here since no command ack will be sent for it.
++              state_d = Idle;
++            end else begin
++              state_d = GenCmdChk;
++            end
+           end else begin
+             state_d = SendMOP;
+           end
+@@ -316,10 +340,17 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+             cmd_fifo_pop = 1'b1;
+             cmd_len_dec = 1'b1;
+             if (cmd_len_q == 4'h1) begin
+-              cmd_arb_mop_o = 1'b1;
+-              cmd_arb_eop_o = 1'b1;
+-              state_d = GenCmdChk;
+-            end else begin
++              if (cmd_unsupported_q) begin
++                // Unsupported commands are rejected by the main state machine. All command
++                // words have been dropped at this point (they are not forwarded to the adata
++                // packer) so this interface can return to the idle state.
++                state_d = Idle;
++              end else begin
++                cmd_arb_mop_o = 1'b1;
++                cmd_arb_eop_o = 1'b1;
++                state_d = GenCmdChk;
++              end
++            end else if (!cmd_unsupported_q) begin
+               cmd_arb_mop_o = 1'b1;
+             end
+           end

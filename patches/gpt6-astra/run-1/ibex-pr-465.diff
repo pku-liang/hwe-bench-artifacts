@@ -1,0 +1,391 @@
+diff --git a/dv/cs_registers/Makefile b/dv/cs_registers/Makefile
+index 1038f27..14d3959 100644
+--- a/dv/cs_registers/Makefile
++++ b/dv/cs_registers/Makefile
+@@ -38,10 +38,18 @@ else
+   INCLUDES += -I$(TOOLDIR)share/verilator/include/vltstd
+ endif
+ 
+-.PHONY: all clean
++.PHONY: all clean test-debug-entry
+ 
+ all: build
+ 
++test-debug-entry:
++	mkdir -p $(BUILDDIR)/debug_entry
++	verilator --cc --exe --build --assert -Wall -CFLAGS "-std=c++14" \
++	  --top-module ibex_cs_registers \
++	  --Mdir $(BUILDDIR)/debug_entry ../../rtl/ibex_pkg.sv \
++	  ../../rtl/ibex_cs_registers.sv $(abspath tb/debug_entry_test.cc)
++	./$(BUILDDIR)/debug_entry/Vibex_cs_registers
++
+ build: $(BINDIR)/$(SO_NAME)
+ 	fusesoc --cores-root=../../ run --setup --build --target=sim --tool=$(TOOL) \
+       lowrisc:ibex:tb_cs_registers --PMPEnable \
+diff --git a/dv/cs_registers/README.md b/dv/cs_registers/README.md
+index 3622e7f..520bed9 100644
+--- a/dv/cs_registers/README.md
++++ b/dv/cs_registers/README.md
+@@ -23,6 +23,17 @@ VCS version:
+    ./build/lowrisc_ibex_tb_cs_registers_0/sim-vcs/lowrisc_ibex_tb_cs_registers_0
+    ```
+ 
++The directed debug-entry regression requires only Verilator and a C++ compiler:
++
++   ```sh
++   make test-debug-entry
++   ```
++
++It checks entry from U-mode and M-mode for halt requests, single stepping, and
++EBREAK, including debug CSR permissions, saved privilege and PC, preservation of
++machine trap state, and privilege restoration on DRET. It also checks ordinary
++exception entry.
++
+ Testbench file structure
+ ------------------------
+ 
+diff --git a/dv/cs_registers/tb/debug_entry_test.cc b/dv/cs_registers/tb/debug_entry_test.cc
+new file mode 100644
+index 0000000..e35cfde
+--- /dev/null
++++ b/dv/cs_registers/tb/debug_entry_test.cc
+@@ -0,0 +1,187 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <initializer_list>
++#include <iostream>
++#include <stdexcept>
++
++#include "Vibex_cs_registers.h"
++#include "verilated.h"
++
++double sc_time_stamp() { return 0; }
++
++namespace {
++
++enum Privilege { kUser = 0, kMachine = 3 };
++enum DebugCause { kEbreak = 1, kHaltRequest = 3, kSingleStep = 4 };
++enum Csr {
++  kMstatus = 0x300,
++  kMepc = 0x341,
++  kMcause = 0x342,
++  kMtval = 0x343,
++  kDcsr = 0x7b0,
++  kDpc = 0x7b1,
++  kDscratch0 = 0x7b2,
++  kDscratch1 = 0x7b3
++};
++
++void Check(bool condition, const char *message) {
++  if (!condition) throw std::runtime_error(message);
++}
++
++void Tick(Vibex_cs_registers &dut) {
++  dut.clk_i = 0;
++  dut.eval();
++  dut.clk_i = 1;
++  dut.eval();
++  dut.clk_i = 0;
++  dut.eval();
++}
++
++uint32_t ReadCsr(Vibex_cs_registers &dut, Csr address, bool illegal = false) {
++  dut.csr_access_i = 1;
++  dut.csr_addr_i = address;
++  dut.csr_op_i = 0;  // CSR_OP_READ
++  dut.eval();
++  Check(dut.illegal_csr_insn_o == illegal, "Incorrect CSR read permission");
++  uint32_t value = dut.csr_rdata_o;
++  dut.csr_access_i = 0;
++  dut.eval();
++  return value;
++}
++
++void WriteCsr(Vibex_cs_registers &dut, Csr address, uint32_t value) {
++  dut.csr_access_i = 1;
++  dut.csr_addr_i = address;
++  dut.csr_op_i = 1;  // CSR_OP_WRITE
++  dut.csr_wdata_i = value;
++  dut.instr_new_id_i = 1;
++  dut.eval();
++  Check(!dut.illegal_csr_insn_o, "Unexpected illegal CSR write");
++  Tick(dut);
++  dut.csr_access_i = 0;
++  dut.csr_op_i = 0;
++  dut.instr_new_id_i = 0;
++  dut.eval();
++}
++
++void TestEntry(Privilege origin, bool debug, DebugCause cause, Privilege resume) {
++  // randReset(0) initializes all inputs, including the inactive control signals.
++  Vibex_cs_registers dut;
++  dut.rst_ni = 0;
++  Tick(dut);
++  dut.rst_ni = 1;
++  dut.eval();
++
++  // Seed the machine trap CSRs so debug entry must preserve their contents.
++  WriteCsr(dut, kMstatus, 0x88 | (origin << 11));
++  WriteCsr(dut, kMepc, 0x2468);
++  WriteCsr(dut, kMcause, 7);
++  WriteCsr(dut, kMtval, 0xabcdef00);
++  if (origin == kUser) {
++    dut.csr_restore_mret_i = 1;
++    Tick(dut);
++    dut.csr_restore_mret_i = 0;
++    dut.eval();
++  }
++  Check(dut.priv_mode_id_o == origin, "Incorrect initial privilege");
++  ReadCsr(dut, kDcsr, true);  // Debug CSRs are inaccessible outside debug mode.
++  if (origin == kUser) ReadCsr(dut, kMstatus, true);
++
++  dut.pc_if_i = 0x1000;
++  dut.pc_id_i = 0x2000;
++  bool save_if = debug && cause != kEbreak;
++  uint32_t saved_pc = save_if ? dut.pc_if_i : dut.pc_id_i;
++  dut.csr_save_if_i = save_if;
++  dut.csr_save_id_i = !save_if;
++  dut.debug_csr_save_i = debug;
++  dut.debug_cause_i = cause;
++  dut.csr_mcause_i = origin == kUser ? 8 : 11;  // ECALL from U/M-mode.
++  dut.csr_mtval_i = 0x87654320;
++  dut.csr_save_cause_i = 1;
++  dut.eval();
++  Check(dut.priv_mode_if_o == kMachine,
++        "Entry must fetch the handler with M-mode privilege");
++  Check(dut.priv_mode_id_o == origin,
++        "Entry must retain the old privilege until the clock edge");
++  Tick(dut);
++  dut.csr_save_cause_i = 0;
++  dut.csr_save_if_i = 0;
++  dut.csr_save_id_i = 0;
++  dut.debug_csr_save_i = 0;
++  dut.debug_mode_i = debug;
++  dut.eval();
++  Check(dut.priv_mode_id_o == kMachine, "Handler must execute in M-mode");
++  Check(dut.priv_mode_lsu_o == kMachine, "Handler data access must use M-mode");
++
++  if (debug) {
++    uint32_t dcsr = ReadCsr(dut, kDcsr);
++    Check((dcsr & 3) == origin, "DCSR must save the original privilege");
++    Check(((dcsr >> 6) & 7) == cause, "DCSR must save the debug cause");
++    Check(ReadCsr(dut, kDpc) == saved_pc, "DPC must save the correct PC");
++    Check(ReadCsr(dut, kMstatus) == (0x88u | (origin << 11)),
++          "Debug entry must preserve MSTATUS");
++    // MRET restores the reset NMI stack's MEPC/MCAUSE when entering U-mode.
++    Check(ReadCsr(dut, kMepc) == (origin == kUser ? 0u : 0x2468u),
++          "Debug entry must preserve MEPC");
++    Check(ReadCsr(dut, kMcause) == (origin == kUser ? 0u : 7u),
++          "Debug entry must preserve MCAUSE");
++    Check(ReadCsr(dut, kMtval) == 0xabcdef00,
++          "Debug entry must preserve MTVAL");
++
++    // Exercise legal reads and writes to every implemented debug CSR.
++    dcsr = (dcsr & ~3u) | resume | (1u << 15);  // Set prv and ebreakm.
++    WriteCsr(dut, kDcsr, dcsr);
++    Check(ReadCsr(dut, kDcsr) == dcsr, "DCSR write failed");
++    for (Csr csr : {kDpc, kDscratch0, kDscratch1}) {
++      WriteCsr(dut, csr, 0x12345678);
++      Check(ReadCsr(dut, csr) == 0x12345678, "Debug CSR write failed");
++    }
++    Tick(dut);
++    Check(dut.priv_mode_id_o == kMachine, "Debug execution must remain in M-mode");
++    Check((ReadCsr(dut, kDcsr) & 3) == resume, "DCSR must retain the return privilege");
++
++    dut.csr_restore_dret_i = 1;
++    dut.eval();
++    Check(dut.priv_mode_if_o == resume, "DRET fetch must use DCSR.prv");
++    Tick(dut);
++    dut.csr_restore_dret_i = 0;
++    dut.debug_mode_i = 0;
++    dut.eval();
++    Check(dut.priv_mode_id_o == resume, "DRET must restore DCSR.prv");
++    ReadCsr(dut, kDcsr, true);
++    ReadCsr(dut, kMstatus, resume == kUser);
++  } else {
++    Check(ReadCsr(dut, kMstatus) == (0x80u | (origin << 11)),
++          "Trap entry must save privilege and disable interrupts");
++    Check(ReadCsr(dut, kMepc) == saved_pc, "Trap entry must save MEPC");
++    Check(ReadCsr(dut, kMcause) == dut.csr_mcause_i, "Trap entry must save MCAUSE");
++    Check(ReadCsr(dut, kMtval) == dut.csr_mtval_i, "Trap entry must save MTVAL");
++    ReadCsr(dut, kDcsr, true);
++  }
++  dut.final();
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  Verilated::randReset(0);
++  try {
++    for (Privilege origin : {kMachine, kUser}) {
++      for (DebugCause cause : {kHaltRequest, kSingleStep, kEbreak}) {
++        for (Privilege resume : {kMachine, kUser}) {
++          TestEntry(origin, true, cause, resume);
++        }
++      }
++      TestEntry(origin, false, kHaltRequest, origin);
++    }
++  } catch (const std::exception &error) {
++    std::cerr << "FAIL: " << error.what() << '\n';
++    return 1;
++  }
++  std::cout << "PASS: debug entry/return and trap entry from U-mode and M-mode\n";
++  return 0;
++}
+diff --git a/dv/cs_registers/tb/tb_cs_registers.sv b/dv/cs_registers/tb/tb_cs_registers.sv
+index 7b986a9..1aed004 100644
+--- a/dv/cs_registers/tb/tb_cs_registers.sv
++++ b/dv/cs_registers/tb/tb_cs_registers.sv
+@@ -70,6 +70,7 @@ module tb_cs_registers #(
+   logic                 csr_save_if_i;
+   logic                 csr_save_id_i;
+   logic                 csr_restore_mret_i;
++  logic                 csr_restore_dret_i;
+   logic                 csr_save_cause_i;
+   ibex_pkg::exc_cause_e csr_mcause_i;
+   logic [31:0]          csr_mtval_i;
+@@ -163,5 +164,6 @@ module tb_cs_registers #(
+   end
+   // Note that CSR accesses only happen if instr_new_id_i is high
+   assign instr_new_id_i = csr_access_i;
++  assign csr_restore_dret_i = 1'b0;
+ 
+ endmodule
+diff --git a/lint/verilator_waiver.vlt b/lint/verilator_waiver.vlt
+index 4f57876..32b2225 100644
+--- a/lint/verilator_waiver.vlt
++++ b/lint/verilator_waiver.vlt
+@@ -57,9 +57,9 @@ lint_off -msg UNUSED -file "*/rtl/ibex_pmp.sv" -lines 16
+ // Signal unoptimizable: Feedback to clock or circular logic:
+ // ibex_core.id_stage_i.controller_i.ctrl_fsm_cs
+ // Issue lowrisc/ibex#211
+-lint_off -msg UNOPTFLAT -file "*/rtl/ibex_controller.sv" -lines 101
++lint_off -msg UNOPTFLAT -file "*/rtl/ibex_controller.sv" -lines 102
+ 
+ // Signal unoptimizable: Feedback to clock or circular logic:
+ // ibex_core.cs_registers_i.mie_q
+ // Issue lowrisc/ibex#212
+-lint_off -msg UNOPTFLAT -file "*/rtl/ibex_cs_registers.sv" -lines 163
++lint_off -msg UNOPTFLAT -file "*/rtl/ibex_cs_registers.sv" -lines 164
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index 07b64e3..ebf0396 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -73,6 +73,7 @@ module ibex_controller (
+     output logic                  csr_save_if_o,
+     output logic                  csr_save_id_o,
+     output logic                  csr_restore_mret_id_o,
++    output logic                  csr_restore_dret_id_o,
+     output logic                  csr_save_cause_o,
+     output logic [31:0]           csr_mtval_o,
+     input  ibex_pkg::priv_lvl_e   priv_mode_i,
+@@ -242,6 +243,7 @@ module ibex_controller (
+     csr_save_if_o         = 1'b0;
+     csr_save_id_o         = 1'b0;
+     csr_restore_mret_id_o = 1'b0;
++    csr_restore_dret_id_o = 1'b0;
+     csr_save_cause_o      = 1'b0;
+     csr_mtval_o           = '0;
+ 
+@@ -557,6 +559,7 @@ module ibex_controller (
+           end else if (dret_insn) begin
+             pc_mux_o              = PC_DRET;
+             pc_set_o              = 1'b1;
++            csr_restore_dret_id_o = 1'b1;
+             debug_mode_d          = 1'b0;
+           end else if (wfi_insn) begin
+             ctrl_fsm_ns           = WAIT_SLEEP;
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index ddcf9df..ac58dbc 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -193,6 +193,7 @@ module ibex_core #(
+   logic        csr_save_if;
+   logic        csr_save_id;
+   logic        csr_restore_mret_id;
++  logic        csr_restore_dret_id;
+   logic        csr_save_cause;
+   logic        csr_mtvec_init;
+   logic [31:0] csr_mtvec;
+@@ -415,6 +416,7 @@ module ibex_core #(
+       .csr_save_if_o                ( csr_save_if            ), // control signal to save PC
+       .csr_save_id_o                ( csr_save_id            ), // control signal to save PC
+       .csr_restore_mret_id_o        ( csr_restore_mret_id    ), // restore mstatus upon MRET
++      .csr_restore_dret_id_o        ( csr_restore_dret_id    ), // restore privilege upon DRET
+       .csr_save_cause_o             ( csr_save_cause         ),
+       .csr_mtval_o                  ( csr_mtval              ),
+       .priv_mode_i                  ( priv_mode_id           ),
+@@ -630,6 +632,7 @@ module ibex_core #(
+       .csr_save_if_i           ( csr_save_if            ),
+       .csr_save_id_i           ( csr_save_id            ),
+       .csr_restore_mret_i      ( csr_restore_mret_id    ),
++      .csr_restore_dret_i      ( csr_restore_dret_id    ),
+       .csr_save_cause_i        ( csr_save_cause         ),
+       .csr_mcause_i            ( exc_cause              ),
+       .csr_mtval_i             ( csr_mtval              ),
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index caecdc7..9e37e19 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -75,6 +75,7 @@ module ibex_cs_registers #(
+     input  logic                 csr_save_if_i,
+     input  logic                 csr_save_id_i,
+     input  logic                 csr_restore_mret_i,
++    input  logic                 csr_restore_dret_i,
+     input  logic                 csr_save_cause_i,
+     input  ibex_pkg::exc_cause_e csr_mcause_i,
+     input  logic [31:0]          csr_mtval_i,
+@@ -516,6 +517,9 @@ module ibex_cs_registers #(
+           default:;
+         endcase
+ 
++        // Exceptions and debug entry always execute in M-mode.
++        priv_lvl_d = PRIV_LVL_M;
++
+         if (debug_csr_save_i) begin
+           // all interrupts are masked
+           // do not update cause, epc, tval, epc and status
+@@ -523,7 +527,6 @@ module ibex_cs_registers #(
+           dcsr_d.cause = debug_cause_i;
+           depc_d       = exception_pc;
+         end else begin
+-          priv_lvl_d     = PRIV_LVL_M;
+           mtval_d        = csr_mtval_i;
+           mstatus_d.mie  = 1'b0; // disable interrupts
+           // save current status
+@@ -551,6 +554,10 @@ module ibex_cs_registers #(
+         mstack_d.mpp   = PRIV_LVL_U;
+       end // csr_restore_mret_i
+ 
++      csr_restore_dret_i: begin // DRET
++        priv_lvl_d = dcsr_q.prv;
++      end // csr_restore_dret_i
++
+       default:;
+     endcase
+   end
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index 66ee511..2cc838d 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -73,6 +73,7 @@ module ibex_id_stage #(
+     output logic                  csr_save_if_o,
+     output logic                  csr_save_id_o,
+     output logic                  csr_restore_mret_id_o,
++    output logic                  csr_restore_dret_id_o,
+     output logic                  csr_save_cause_o,
+     output logic [31:0]           csr_mtval_o,
+     input  ibex_pkg::priv_lvl_e   priv_mode_i,
+@@ -439,6 +440,7 @@ module ibex_id_stage #(
+       .csr_save_if_o                  ( csr_save_if_o          ),
+       .csr_save_id_o                  ( csr_save_id_o          ),
+       .csr_restore_mret_id_o          ( csr_restore_mret_id_o  ),
++      .csr_restore_dret_id_o          ( csr_restore_dret_id_o  ),
+       .csr_save_cause_o               ( csr_save_cause_o       ),
+       .csr_mtval_o                    ( csr_mtval_o            ),
+       .priv_mode_i                    ( priv_mode_i            ),

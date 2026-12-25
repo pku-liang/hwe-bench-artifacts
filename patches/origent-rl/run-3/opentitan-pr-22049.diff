@@ -1,0 +1,173 @@
+diff --git a/hw/ip/i2c/rtl/i2c_core.sv b/hw/ip/i2c/rtl/i2c_core.sv
+index 3e7ce83d8a..094206976b 100644
+--- a/hw/ip/i2c/rtl/i2c_core.sv
++++ b/hw/ip/i2c/rtl/i2c_core.sv
+@@ -146,6 +146,7 @@ module i2c_core import i2c_pkg::*;
+   logic        host_idle;
+   logic        target_idle;
+ 
++  logic        nak_pending;
+   logic        host_enable;
+   logic        target_enable;
+   logic        line_loopback;
+@@ -201,6 +202,7 @@ module i2c_core import i2c_pkg::*;
+ 
+   assign host_enable = reg2hw.ctrl.enablehost.q;
+   assign target_enable = reg2hw.ctrl.enabletarget.q;
++  assign nak_pending = reg2hw.intr_state.nak.q;
+   assign line_loopback = reg2hw.ctrl.llpbk.q;
+ 
+   // Target loopback simply plays back whatever is received from the external host
+@@ -393,6 +395,8 @@ module i2c_core import i2c_pkg::*;
+     .host_enable_i           (host_enable),
+     .target_enable_i         (target_enable),
+ 
++    .nak_pending_i           (nak_pending),
++
+     .fmt_fifo_rvalid_i       (fmt_fifo_rvalid),
+     .fmt_fifo_depth_i        (fmt_fifo_depth),
+     .fmt_fifo_rready_o       (fmt_fifo_rready),
+diff --git a/hw/ip/i2c/rtl/i2c_fsm.sv b/hw/ip/i2c/rtl/i2c_fsm.sv
+index a1ff4d9c1f..d105a97081 100644
+--- a/hw/ip/i2c/rtl/i2c_fsm.sv
++++ b/hw/ip/i2c/rtl/i2c_fsm.sv
+@@ -22,6 +22,7 @@ module i2c_fsm import i2c_pkg::*;
+   input        host_enable_i, // enable host functionality
+   input        target_enable_i, // enable target functionality
+ 
++  input        nak_pending_i, // pending nak interrupt state
+   input                      fmt_fifo_rvalid_i, // indicates there is valid data in fmt_fifo
+   input [FifoDepthWidth-1:0] fmt_fifo_depth_i,  // fmt_fifo_depth
+   output logic               fmt_fifo_rready_o, // populates fmt_fifo
+@@ -123,6 +124,9 @@ module i2c_fsm import i2c_pkg::*;
+   logic        read_byte_clr; // clear read_byte contents
+   logic        shift_data_en; // indicates data must be shifted in from the bus
+   logic        trans_started; // indicates a transaction has started
++  logic        host_nack_done; // indicates the NACK state has been retired to idle
++  logic        host_nack_done_q; // registered NACK retired indicator
++  logic        event_nak_q; // latched host-mode NACK
+   logic        pend_restart;  // there is a pending restart waiting to be processed
+   logic        req_restart;   // request restart
+   logic        log_start;     // indicates start is been issued
+@@ -340,6 +344,8 @@ module i2c_fsm import i2c_pkg::*;
+       trans_started <= '0;
+     end else if (trans_started && !host_enable_i) begin
+       trans_started <= '0;
++    end else if (host_nack_done) begin
++      trans_started <= 1'b0;
+     end else if (log_start) begin
+       trans_started <= 1'b1;
+     end else if (log_stop) begin
+@@ -347,6 +353,29 @@ module i2c_fsm import i2c_pkg::*;
+     end
+   end
+ 
++  // Track when a NACK has been acknowledged so that a new transaction does
++  // not inherit the inactive-NACK state of a previous transaction.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      host_nack_done_q <= 1'b0;
++    end else if (host_nack_done) begin
++      host_nack_done_q <= 1'b1;
++    end else if (!host_enable_i || log_start || stop_det ||
++                 (host_enable_i && fmt_fifo_rvalid_i && fmt_flag_start_before_i)) begin
++      host_nack_done_q <= 1'b0;
++    end
++  end
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      event_nak_q <= 1'b0;
++    end else if (event_nak_o) begin
++      event_nak_q <= 1'b1;
++    end else if (!host_enable_i || host_nack_done_q) begin
++      event_nak_q <= 1'b0;
++    end
++  end
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       pend_restart <= '0;
+@@ -488,6 +517,8 @@ module i2c_fsm import i2c_pkg::*;
+     ReadClockLow, ReadClockPulse, ReadHoldBit,
+     // Host function transmits an ack to the external target
+     HostClockLowAck, HostClockPulseAck, HostHoldBitAck,
++    // Host function waits for software to clear a NACK interrupt
++    HostNackWait,
+ 
+     /////////////////////////
+     // Target function states
+@@ -605,7 +636,7 @@ module i2c_fsm import i2c_pkg::*;
+       // continue pulling SCL low in host mode.
+       Idle : begin
+         sda_d = 1'b1;
+-        if (host_enable_i && trans_started) begin
++        if (host_enable_i && trans_started && !host_nack_done_q) begin
+           host_idle_o = 1'b0;
+           scl_d = 1'b0;
+         end else begin
+@@ -736,6 +767,13 @@ module i2c_fsm import i2c_pkg::*;
+         else sda_d = 1'b0;
+         scl_d = 1'b0;
+       end
++      // HostNackWait: Hold the transaction active while waiting for software
++      // to clear the nak interrupt. Do not advance to the next FIFO entry.
++      HostNackWait : begin
++        host_idle_o = 1'b0;
++        sda_d = 1'b1;
++        scl_d = 1'b0;
++      end
+       // ClockStop: SCL is pulled low, SDA stays low
+       ClockStop : begin
+         host_idle_o = 1'b0;
+@@ -1029,7 +1067,7 @@ module i2c_fsm import i2c_pkg::*;
+       // Idle: initial state, SDA and SCL are released (high)
+       Idle : begin
+         if (!host_enable_i && !target_enable_i) state_d = Idle; // Idle unless host is enabled
+-        else if (host_enable_i) begin
++        else if (host_enable_i && (!host_nack_done_q || fmt_flag_start_before_i)) begin
+           if (fmt_fifo_rvalid_i) state_d = Active;
+         end
+         clear_nack_next_byte = 1'b1;
+@@ -1135,6 +1173,13 @@ module i2c_fsm import i2c_pkg::*;
+             state_d = ClockStop;
+             load_tcount = 1'b1;
+             tcount_sel = tClockStop;
++          end else if (event_nak_o || event_nak_q) begin
++            // A NACK was seen on this byte. Hold the transaction active while
++            // software clears the pending nak interrupt, and do not consume
++            // the next queued format entry.
++            state_d = HostNackWait;
++            load_tcount = 1'b1;
++            tcount_sel = tNoDelay;
+           end else begin
+             state_d = PopFmtFifo;
+             load_tcount = 1'b1;
+@@ -1224,6 +1269,18 @@ module i2c_fsm import i2c_pkg::*;
+           end
+         end
+       end
++      // HostNackWait: Hold the transaction active while waiting for software
++      // to clear the nak interrupt. Do not advance to the next FIFO entry.
++      HostNackWait : begin
++        if (!host_enable_i) begin
++          state_d = ClockStop;
++          load_tcount = 1'b1;
++          tcount_sel = tClockStop;
++        end else if (nak_pending_i === 1'b0) begin
++          host_nack_done = 1'b1;
++          state_d = Idle;
++        end
++      end
+       // ClockStop: SCL is pulled low, SDA stays low
+       ClockStop : begin
+         if (tcount_q == 20'd1) begin
+@@ -1264,7 +1321,7 @@ module i2c_fsm import i2c_pkg::*;
+           state_d = ReadClockLow;
+           load_tcount = 1'b1;
+           tcount_sel = tClockLow;
+-        end else if (fmt_flag_start_before_i && !trans_started) begin
++        end else if (fmt_flag_start_before_i && (!trans_started || host_nack_done_q)) begin
+           state_d = SetupStart;
+           load_tcount = 1'b1;
+           tcount_sel = tSetupStart;

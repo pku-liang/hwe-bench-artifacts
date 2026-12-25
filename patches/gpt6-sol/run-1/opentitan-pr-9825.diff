@@ -1,0 +1,147 @@
+diff --git a/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson b/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson
+index 5955fc550..81d088bb6 100644
+--- a/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson
++++ b/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson
+@@ -61,6 +61,9 @@
+             - Based on prim_alert_ping_request_test, this test adds a parallel sequence to randomly
+               drive `init_trigger_i` in prim_alert_receiver.
+               Check `ping_ok` returns 1.
++            - Request a ping after `init_trigger_i` drops while the receiver is in `InitAckWait`.
++              Check the ping pair stays stable until initialization completes, then toggles once;
++              check for one `ping_ok` with no alert or integrity failure.
+             '''
+       milestone: V2
+       tests: ["prim_async_alert",
+diff --git a/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv b/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv
+index 228ecd205..80dee924f 100644
+--- a/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv
++++ b/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv
+@@ -4,7 +4,7 @@
+ //
+ // Testbench module for prim_alert_sender and prim_alert_receiver pair.
+ //
+-// This direct test has five test sequences:
++// This direct test checks a ping at the initialization boundary and five test sequences:
+ // 1). Alert request sequence.
+ // 2). Alert test sequence.
+ // 3). Ping request sequence.
+@@ -115,6 +115,21 @@ module prim_alert_tb;
+   // Helper Functions/Tasks and Variables
+   //////////////////////////////////////////////////////
+   logic error = 0;
++  logic check_init_ping = 0;
++  logic init_ping_level, init_ping_prev;
++  int init_ping_toggle_count, init_ping_ok_count;
++
++  always @(posedge clk) begin
++    if (check_init_ping) begin
++      if (alert_rx.ping_p != init_ping_prev) init_ping_toggle_count++;
++      init_ping_prev = alert_rx.ping_p;
++      if (ping_ok) init_ping_ok_count++;
++      if (alert_o || integ_fail) begin
++        $error("Unexpected alert or integrity failure during deferred ping");
++        error = 1;
++      end
++    end
++  end
+ 
+   //////////////////////////////////////////////////////
+   // Stimuli Application / Response Checking
+@@ -142,6 +157,52 @@ module prim_alert_tb;
+     main_clk.wait_clks(WaitAlertInitDone);
+     $display("Init sequence finish");
+ 
++    // Request a ping after init_trig has dropped, while the receiver is still
++    // waiting for the sender's initialization acknowledgement to disappear.
++    main_clk.wait_clks(MinHandshakeWait);
++    init_trig = prim_mubi_pkg::MuBi4True;
++    `DV_SPINWAIT(wait (i_alert_receiver.state_q == i_alert_receiver.InitReq &&
++                       i_alert_receiver.alert_sigint);, , ,
++                 "Wait for initialization acknowledgement timeout");
++    main_clk.wait_n_clks(1);
++    init_trig = prim_mubi_pkg::MuBi4False;
++    `DV_SPINWAIT(wait (i_alert_receiver.state_q == i_alert_receiver.InitAckWait);, , ,
++                 "Wait for InitAckWait timeout");
++    main_clk.wait_n_clks(1);
++    if (i_alert_receiver.state_q != i_alert_receiver.InitAckWait) begin
++      $fatal(1, "Receiver left InitAckWait before deferred ping request");
++    end
++
++    init_ping_level = alert_rx.ping_p;
++    init_ping_prev = init_ping_level;
++    init_ping_toggle_count = 0;
++    init_ping_ok_count = 0;
++    check_init_ping = 1;
++    ping_req = 1;
++    for (int cycle = 0; cycle < WaitAlertInitDone; cycle++) begin
++      main_clk.wait_n_clks(1);
++      if (alert_rx.ping_p != init_ping_level) begin
++        $error("Ping pair changed before leaving InitAckWait");
++        error = 1;
++      end
++      if (i_alert_receiver.state_q != i_alert_receiver.InitAckWait) break;
++    end
++    if (i_alert_receiver.state_q == i_alert_receiver.InitAckWait) begin
++      $fatal(1, "Receiver did not leave InitAckWait");
++    end
++    `DV_SPINWAIT(wait (ping_ok);, , , "Wait for deferred ping_ok timeout");
++    main_clk.wait_n_clks(1);
++    ping_req = 0;
++    main_clk.wait_clks(WaitAlertHandshakeDone);
++    main_clk.wait_n_clks(1);
++    check_init_ping = 0;
++    if (init_ping_toggle_count != 1 || init_ping_ok_count != 1) begin
++      $error("Deferred ping toggles=%0d ping_ok pulses=%0d (expected one each)",
++             init_ping_toggle_count, init_ping_ok_count);
++      error = 1;
++    end
++    $display("[prim_alert_seq] Deferred initialization ping sequence finished!");
++
+     // Sequence 1). Alert request sequence.
+     for (int num_trans = 1; num_trans <= 10; num_trans++) begin
+       fork
+diff --git a/hw/ip/prim/rtl/prim_alert_receiver.sv b/hw/ip/prim/rtl/prim_alert_receiver.sv
+index 5c1330ba8..7332b4044 100644
+--- a/hw/ip/prim/rtl/prim_alert_receiver.sv
++++ b/hw/ip/prim/rtl/prim_alert_receiver.sv
+@@ -92,19 +92,22 @@ module prim_alert_receiver
+   /////////////////////////////////////////////////////
+   typedef enum logic [2:0] {Idle, HsAckWait, Pause0, Pause1, InitReq, InitAckWait} state_e;
+   state_e state_d, state_q;
+-  logic ping_rise;
++  logic ping_rise, ping_send;
+   logic ping_tog_pd, ping_tog_pq, ping_tog_dn, ping_tog_nq;
+   logic ack_pd, ack_pq, ack_dn, ack_nq;
+   logic ping_req_d, ping_req_q;
+   logic ping_pending_d, ping_pending_q;
+   logic send_init;
+ 
+-  // signal ping request upon positive transition on ping_req_i
+-  // signalling is performed by a level change event on the diff output
++  // Keep the request history low during initialization so a held request is
++  // sent once after the initialization handshake completes. Record it as
++  // pending immediately, but do not change the ping pair in either init state.
++  // Signalling is performed by a level change event on the diff output.
+   assign ping_req_d  = ping_req_i && !(state_q inside {InitReq, InitAckWait});
+   assign ping_rise   = ping_req_i && !ping_req_q;
++  assign ping_send   = ping_rise && !(state_q inside {InitReq, InitAckWait});
+   assign ping_tog_pd = (send_init) ? 1'b0         :
+-                       (ping_rise) ? ~ping_tog_pq : ping_tog_pq;
++                       (ping_send) ? ~ping_tog_pq : ping_tog_pq;
+ 
+   // in-band reset is performed by sending out an integrity error on purpose.
+   assign ack_dn      = (send_init) ? ack_pd : ~ack_pd;
+@@ -275,8 +278,11 @@ module prim_alert_receiver
+   `ASSERT(InitReq_A, mubi4_test_true_strict(init_trig_i) &&
+           !(state_q inside {InitReq, InitAckWait}) |=> send_init)
+ 
+-  // ping request at input -> need to see encoded ping request
+-  `ASSERT(PingRequest0_A, ##1 $rose(ping_req_i) && !send_init |=> $changed(alert_rx_o.ping_p))
++  // A request sent after initialization must change the encoded ping output.
++  `ASSERT(PingRequest0_A, ##1 ping_send && !send_init |=> $changed(alert_rx_o.ping_p))
++  // A request arriving in InitAckWait must not change the ping pair yet.
++  `ASSERT(PingHeldDuringInitAckWait_A,
++      state_q == InitAckWait |=> $stable(alert_rx_o.ping_p))
+   // ping response implies it has been requested
+   `ASSERT(PingResponse0_A, ping_ok_o |-> ping_pending_q)
+   // correctly latch ping request

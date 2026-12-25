@@ -1,0 +1,138 @@
+diff --git a/hw/ip/entropy_src/doc/_index.md b/hw/ip/entropy_src/doc/_index.md
+index 486e83488..178dbdbb4 100644
+--- a/hw/ip/entropy_src/doc/_index.md
++++ b/hw/ip/entropy_src/doc/_index.md
+@@ -52,7 +52,11 @@ The repetition count test fails if any sequence of bits continuously asserts the
+ The thresholds for these tests should be chosen to achieve a low false-positive rate (&alpha;) given a conservative estimate of the manufacturing tolerances of the PTRNG noise source.
+ The combined choice of threshold and window size then determine the false-negative rate (&beta;), or the probability of missing statistical defects at any particular magnitude.
+ 
+-When the IP is disabled by clearing the `ENABLE` bit in {{< regref "CONF" >}}, all heath checks are disabled and all counters internal to the health checks are reset.
++When the IP is disabled by clearing the `ENABLE` bit in {{< regref "CONF" >}}, all health checks are disabled and all counters internal to the health checks are reset.
++The long-term health test statistics, such as the watermarks, total failure counts and alert
++failure counts, are retained after the block is disabled so that software can read a stable
++snapshot of the completed run. These statistics are cleared when a new run starts as the block is
++enabled again, or when explicitly cleared with the `HEALTH_TEST_CLR` field.
+ 
+ In order to compensate for the fact our tests (like *all* realistic statistical tests) have finite resolution for detecting defects, we conservatively use 2048 bits of PTRNG noise source to construct each 384 bit conditioned entropy sample.
+ When passed through the conditioning block, the resultant entropy stream will be full entropy unless the PTRNG noise source has encountered some statistical defect serious enough to reduce the raw min-entropy to a level below 0.375 bits of entropy per output bit.
+diff --git a/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv b/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
+index c0d361dac..36add1d2a 100644
+--- a/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
++++ b/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
+@@ -57,7 +57,8 @@ class entropy_src_scoreboard extends cip_base_scoreboard
+   uvm_tlm_analysis_fifo#(push_pull_item#(.HostDataWidth(RNG_BUS_WIDTH)))
+       rng_fifo;
+ 
+-  // Enabling, disabling and reset all have some effect in clearing the state of the DUT
++  // Enabling and reset have some effect in clearing the state of the DUT. Disabling only
++  // halts the pipeline, while the health test statistics are retained for later inspection.
+   typedef enum int {
+     HardReset,
+     Disable,
+@@ -783,6 +784,8 @@ class entropy_src_scoreboard extends cip_base_scoreboard
+       "observe_fifo_thresh": begin
+       end
+       "debug_status": begin
++        // debug_status is live hardware state and is polled while disabling the DUT.
++        do_read_check = 1'b0;
+       end
+       "recov_alert_sts": begin
+         do_read_check = 1'b0;
+diff --git a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_base_vseq.sv b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_base_vseq.sv
+index a02c2ef7b..af5e1a09b 100644
+--- a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_base_vseq.sv
++++ b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_base_vseq.sv
+@@ -81,11 +81,15 @@ class entropy_src_base_vseq extends cip_base_vseq #(
+       `uvm_info(`gfn, $sformatf("Found %01d seeds", seeds_found), UVM_HIGH)
+     end while (seeds_found > 0);
+ 
+-    `uvm_info(`gfn, "Checking diagnostics", UVM_MEDIUM)
+-    check_ht_diagnostics();
+     `uvm_info(`gfn, "Disabling DUT", UVM_MEDIUM)
+     ral.conf.enable.set(prim_mubi_pkg::MuBi4False);
+     csr_update(.csr(ral.conf));
++    // Wait for the DUT to finish the disable sequence before reading the health test statistics.
++    // Once the main state machine is idle, the statistics are stable and retain the results of
++    // the completed run.
++    csr_spinwait(.ptr(ral.debug_status.main_sm_idle), .exp_data(1'b1));
++    `uvm_info(`gfn, "Checking diagnostics", UVM_MEDIUM)
++    check_ht_diagnostics();
+     `uvm_info(`gfn, "Clearing Alerts", UVM_MEDIUM)
+     ral.conf.enable.set(prim_mubi_pkg::MuBi4False);
+     ral.recov_alert_sts.es_main_sm_alert.set(1'b0);
+diff --git a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_rng_vseq.sv b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_rng_vseq.sv
+index b0d54d888..dfcf16a6c 100644
+--- a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_rng_vseq.sv
++++ b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_rng_vseq.sv
+@@ -156,6 +156,9 @@ class entropy_src_rng_vseq extends entropy_src_base_vseq;
+       `DV_CHECK_MEMBER_RANDOMIZE_FATAL(dly_to_access_alert_sts)
+       cfg.clk_rst_vif.wait_clks(dly_to_access_alert_sts);
+       csr_wr(.ptr(ral.conf.enable), .value(prim_mubi_pkg::MuBi4False));
++      // Wait for the disable sequence to finish so that the health test statistics are a stable
++      // snapshot of the completed run.
++      csr_spinwait(.ptr(ral.debug_status.main_sm_idle), .exp_data(1'b1));
+       csr_wr(.ptr(ral.recov_alert_sts.es_main_sm_alert), .value(1'b1));
+       `DV_CHECK_MEMBER_RANDOMIZE_FATAL(do_check_ht_diag)
+       if (do_check_ht_diag) begin
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_cntr_reg.sv b/hw/ip/entropy_src/rtl/entropy_src_cntr_reg.sv
+index 98fe35df7..9f7151823 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_cntr_reg.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_cntr_reg.sv
+@@ -31,8 +31,10 @@ module entropy_src_cntr_reg #(
+     end
+ 
+   // counter will not wrap when full value is reached
+-  assign event_cntr_d = (!active_i || clear_i) ? '0 :
+-                        (event_i && (~event_cntr_q != '0)) ? event_cntr_q+1 :
++  // The contents are retained while inactive so that the accumulated statistics can be read
++  // after the block has been disabled. Only an explicit clear resets the counter.
++  assign event_cntr_d = clear_i ? '0 :
++                        (active_i && event_i && (~event_cntr_q != '0)) ? event_cntr_q+1 :
+                         event_cntr_q;
+ 
+   assign  value_o = event_cntr_q;
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 35490bb42..d662d528b 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -787,7 +787,10 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign hw2reg.recov_alert_sts.health_test_clr_field_alert.de = health_test_clr_pfa;
+   assign hw2reg.recov_alert_sts.health_test_clr_field_alert.d  = health_test_clr_pfa;
+ 
+-  assign health_test_clr = health_test_clr_pfe;
++  // The health test statistics are retained when the block is disabled, and are cleared when a
++  // new run starts. The pulse below is asserted on the first cycle after ENABLE is set, before
++  // es_enable (the registered version of the enable) goes high.
++  assign health_test_clr = health_test_clr_pfe || (es_enable_early && !es_enable);
+ 
+   assign health_test_fips_window = reg2hw.health_test_windows.fips_window.q;
+   assign health_test_bypass_window = reg2hw.health_test_windows.bypass_window.q;
+@@ -1744,7 +1747,10 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   // summary and alert registers
+   //--------------------------------------------
+ 
+-  assign alert_cntrs_clr = health_test_clr || rst_alert_cntr;
++  // The alert counters are cleared at the start of a new run (through health_test_clr) and after
++  // each passing test sequence while the block is running. Do not clear them as part of the
++  // shutdown sequence after ENABLE has been cleared, so the post-run values remain readable.
++  assign alert_cntrs_clr = health_test_clr || (rst_alert_cntr && es_enable_early);
+ 
+   entropy_src_cntr_reg #(
+     .RegWidth(HalfRegWidth)
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_watermark_reg.sv b/hw/ip/entropy_src/rtl/entropy_src_watermark_reg.sv
+index 54b14f0a7..fdaa0d3aa 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_watermark_reg.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_watermark_reg.sv
+@@ -34,8 +34,10 @@ module entropy_src_watermark_reg #(
+       event_cntr_q       <= event_cntr_d;
+     end
+ 
+-  assign event_cntr_d = (!active_i || clear_i) ? reg_reset :
+-                        event_i ? event_cntr_change :
++  // The watermark is retained while inactive so that the accumulated statistics can be read
++  // after the block has been disabled. Only an explicit clear resets it.
++  assign event_cntr_d = clear_i ? reg_reset :
++                        (active_i && event_i) ? event_cntr_change :
+                         event_cntr_q;
+ 
+   // Set mode of this counter to be either a high or low watermark

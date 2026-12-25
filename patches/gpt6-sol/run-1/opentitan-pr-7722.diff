@@ -1,0 +1,274 @@
+diff --git a/hw/ip/keymgr/data/keymgr_testplan.hjson b/hw/ip/keymgr/data/keymgr_testplan.hjson
+index f2bcbfe9b..ec18e800e 100644
+--- a/hw/ip/keymgr/data/keymgr_testplan.hjson
++++ b/hw/ip/keymgr/data/keymgr_testplan.hjson
+@@ -118,12 +118,14 @@
+             Checks:
+             - If keymgr is not initialized, check it can't be initialized until life cycle enables
+               keymgr.
++            - If keymgr is disabled during the first advance, check OP_STATUS reports failure,
++              INVALID_OP is recorded, and the working state becomes invalid.
+             - If keymgr is in a valid state after init, key output to KMAC is wiped immediately and
+               SW output will be invalid after OP is done.
+             - If keymgr in disabled state, check the behavior is consistent with normal behavior.
+             '''
+       milestone: V2
+-      tests: ["keymgr_lc_disable"]
++      tests: ["keymgr_lc_disable", "keymgr_reset_advance_disable"]
+     }
+     {
+       name: invalid_cmd
+diff --git a/hw/ip/keymgr/dv/env/keymgr_env.core b/hw/ip/keymgr/dv/env/keymgr_env.core
+index 23029776d..c01a1911b 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_env.core
++++ b/hw/ip/keymgr/dv/env/keymgr_env.core
+@@ -30,6 +30,7 @@ filesets:
+       - seq_lib/keymgr_cfg_regwen_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_direct_to_disabled_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_lc_disable_vseq.sv: {is_include_file: true}
++      - seq_lib/keymgr_reset_advance_disable_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_sw_invalid_input_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_hwsw_invalid_input_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_kmac_rsp_err_vseq.sv: {is_include_file: true}
+diff --git a/hw/ip/keymgr/dv/env/keymgr_if.sv b/hw/ip/keymgr/dv/env/keymgr_if.sv
+index a8c92f1af..c2bf788ae 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_if.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_if.sv
+@@ -222,6 +222,26 @@ interface keymgr_if(input clk, input rst_n);
+     return keymgr_en_sync2 === lc_ctrl_pkg::On;
+   endfunction
+ 
++  // The initial advance has no KMAC response for the scoreboard to observe.
++  function automatic bit is_reset_advance_in_progress();
++    return tb.dut.u_ctrl.working_state_o == keymgr_pkg::StReset &&
++           tb.dut.u_ctrl.op_start_i && tb.dut.u_ctrl.op_i == keymgr_pkg::OpAdvance;
++  endfunction
++
++  function automatic bit is_initial_reseed_pending();
++    return tb.dut.u_ctrl.prng_reseed_req_o;
++  endfunction
++
++  task automatic stall_initial_reseed(bit stall);
++    if (stall) force tb.dut.u_ctrl.prng_reseed_ack_i = 1'b0;
++    else begin
++      // Supply the ack pulse after the stall even if EDN completed while it was held low.
++      force tb.dut.u_ctrl.prng_reseed_ack_i = 1'b1;
++      @(posedge clk);
++      release tb.dut.u_ctrl.prng_reseed_ack_i;
++    end
++  endtask
++
+   task automatic force_cmd_err();
+     @(posedge clk);
+     randcase
+diff --git a/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv b/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
+index 8db4573c1..4886ac8e9 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
+@@ -52,6 +52,8 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+   // local variables
+   keymgr_pkg::keymgr_working_state_e current_state;
+   keymgr_pkg::keymgr_op_status_e     current_op_status;
++  bit                                reset_advance_wip;
++  bit                                reset_advance_aborted;
+   bit                                is_kmac_rsp_err;
+   bit                                is_kmac_invalid_data;
+   bit                                is_sw_share_corrupted;
+@@ -108,6 +110,11 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+       forever begin
+         wait(cfg.keymgr_vif.keymgr_en_sync2 != lc_ctrl_pkg::On);
+ 
++        if (reset_advance_wip && cfg.keymgr_vif.is_reset_advance_in_progress()) begin
++          reset_advance_aborted = 1;
++          set_exp_alert("recov_operation_err");
++        end
++
+         if (current_state != keymgr_pkg::StReset || current_op_status == keymgr_pkg::OpWip) begin
+           wipe_hw_keys();
+         end
+@@ -456,6 +463,7 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+             case (current_state)
+               keymgr_pkg::StReset: begin
+                 if (op == keymgr_pkg::OpAdvance) begin
++                  reset_advance_wip = 1;
+                   // for advance to OwnerRootSecret, both KDF use same otp_key
+                   current_internal_key[Sealing] = {cfg.keymgr_vif.otp_key.key_share1,
+                                                    cfg.keymgr_vif.otp_key.key_share0};
+@@ -530,10 +538,14 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+         end else if (addr_phase_read) begin
+           addr_phase_op_status = current_op_status;
+         end else if (data_phase_read) begin
+-          if (current_state == keymgr_pkg::StReset) begin
+-            // when advance from StReset to StInit, we don't know how long it will take, it's ok
+-            // when status is WIP or success
+-            `DV_CHECK_EQ(item.d_data inside {current_op_status, keymgr_pkg::OpDoneSuccess}, 1)
++          if (reset_advance_wip) begin
++            // The initial advance completes without a KMAC response. Allow its status to change
++            // between the read address and data phases, including failure on life cycle disable.
++            if (reset_advance_aborted) begin
++              `DV_CHECK_EQ(item.d_data inside {current_op_status, keymgr_pkg::OpDoneFail}, 1)
++            end else begin
++              `DV_CHECK_EQ(item.d_data inside {current_op_status, keymgr_pkg::OpDoneSuccess}, 1)
++            end
+             if (item.d_data == keymgr_pkg::OpDoneSuccess) begin
+               current_op_status = keymgr_pkg::OpDoneSuccess;
+               current_state = get_next_state(current_state);
+@@ -541,7 +553,18 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+ 
+               // keymgr should request 2 EDN data during advancing from StReset
+               // function `used` returns the number of entries put into the FIFO
+-              `DV_CHECK_EQ(edn_fifo.used(), 2)
++              if (cfg.keymgr_vif.get_keymgr_en()) begin
++                `DV_CHECK_EQ(edn_fifo.used(), 2)
++              end
++              reset_advance_wip = 0;
++              reset_advance_aborted = 0;
++            end else if (item.d_data == keymgr_pkg::OpDoneFail) begin
++              current_op_status = keymgr_pkg::OpDoneFail;
++              current_state = keymgr_pkg::StInvalid;
++              void'(ral.err_code.predict(.value(`gmv(ral.err_code) |
++                                               (1 << int'(keymgr_pkg::ErrInvalidOp)))));
++              reset_advance_wip = 0;
++              reset_advance_aborted = 0;
+             end
+           end else begin
+             `DV_CHECK_EQ(item.d_data, addr_phase_op_status)
+@@ -985,6 +1008,8 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+     // reset local fifos queues and variables
+     current_state         = keymgr_pkg::StReset;
+     current_op_status     = keymgr_pkg::OpIdle;
++    reset_advance_wip     = 0;
++    reset_advance_aborted = 0;
+     is_kmac_rsp_err       = 0;
+     is_kmac_invalid_data  = 0;
+     is_sw_share_corrupted = 0;
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_reset_advance_disable_vseq.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_reset_advance_disable_vseq.sv
+new file mode 100644
+index 000000000..9faa6478a
+--- /dev/null
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_reset_advance_disable_vseq.sv
+@@ -0,0 +1,41 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Disable keymgr while the first advance is waiting for entropy.
++class keymgr_reset_advance_disable_vseq extends keymgr_base_vseq;
++  `uvm_object_utils(keymgr_reset_advance_disable_vseq)
++  `uvm_object_new
++
++  virtual task pre_start();
++    do_op_before_init = 0;
++    super.pre_start();
++  endtask
++
++  task body();
++    bit [TL_DW-1:0] err_code;
++    bit [TL_DW-1:0] op_status;
++
++    cfg.keymgr_vif.stall_initial_reseed(1);
++    keymgr_advance(.wait_done(0));
++    cfg.clk_rst_vif.wait_clks(2);
++    `DV_CHECK_EQ(cfg.keymgr_vif.is_reset_advance_in_progress(), 1)
++    `DV_CHECK_EQ(cfg.keymgr_vif.is_initial_reseed_pending(), 1)
++    csr_rd(.ptr(ral.op_status), .value(op_status));
++    `DV_CHECK_EQ(op_status, keymgr_pkg::OpWip)
++    csr_rd(.ptr(ral.err_code), .value(err_code));
++    `DV_CHECK_EQ(err_code[keymgr_pkg::ErrInvalidOp], 1'b0)
++
++    cfg.keymgr_vif.keymgr_en = lc_ctrl_pkg::Off;
++    cfg.clk_rst_vif.wait_clks(4);
++    cfg.keymgr_vif.stall_initial_reseed(0);
++
++    csr_spinwait(.ptr(ral.op_status.status), .exp_data(keymgr_pkg::OpWip),
++                 .compare_op(CompareOpNe));
++    `DV_CHECK_EQ(`gmv(ral.op_status.status), keymgr_pkg::OpDoneFail)
++
++    csr_rd(.ptr(ral.err_code), .value(err_code));
++    `DV_CHECK_EQ(err_code[keymgr_pkg::ErrInvalidOp], 1'b1)
++    csr_spinwait(.ptr(ral.working_state), .exp_data(keymgr_pkg::StInvalid));
++  endtask
++endclass
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+index d836a2195..8d76d0e56 100644
+--- a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+@@ -11,6 +11,7 @@
+ `include "keymgr_cfg_regwen_vseq.sv"
+ `include "keymgr_direct_to_disabled_vseq.sv"
+ `include "keymgr_lc_disable_vseq.sv"
++`include "keymgr_reset_advance_disable_vseq.sv"
+ `include "keymgr_sw_invalid_input_vseq.sv"
+ `include "keymgr_hwsw_invalid_input_vseq.sv"
+ `include "keymgr_kmac_rsp_err_vseq.sv"
+diff --git a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+index 62d9eaf7e..59843afee 100644
+--- a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
++++ b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+@@ -97,6 +97,11 @@
+       uvm_test_seq: keymgr_lc_disable_vseq
+     }
+ 
++    {
++      name: keymgr_reset_advance_disable
++      uvm_test_seq: keymgr_reset_advance_disable_vseq
++    }
++
+     {
+       name: keymgr_sw_invalid_input
+       uvm_test_seq: keymgr_sw_invalid_input_vseq
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index 39267810c..c614345d3 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -389,28 +389,40 @@ module keymgr_ctrl import keymgr_pkg::*; (
+         end
+       end
+ 
+-      // reseed entropy
++      // Reseed entropy. Disabling during the initial advance aborts it through the wipe state.
+       StCtrlEntropyReseed: begin
+-        prng_reseed_req_o = 1'b1;
+-        if (prng_reseed_ack_i) begin
+-          state_d = StCtrlRandom;
++        if (!en_i) begin
++          state_d = StCtrlWipe;
++        end else begin
++          prng_reseed_req_o = 1'b1;
++          if (prng_reseed_ack_i) begin
++            state_d = StCtrlRandom;
++          end
+         end
+       end
+ 
+       // This state does not accept any command.
+       StCtrlRandom: begin
+-        prng_en_o = 1'b1;
+-        random_req = 1'b1;
++        if (!en_i) begin
++          state_d = StCtrlWipe;
++        end else begin
++          prng_en_o = 1'b1;
++          random_req = 1'b1;
+ 
+-        if (random_ack) begin
+-          state_d = StCtrlRootKey;
++          if (random_ack) begin
++            state_d = StCtrlRootKey;
++          end
+         end
+       end
+ 
+       // load the root key.
+       StCtrlRootKey: begin
+-        init_o = 1'b1;
+-        state_d = StCtrlInit;
++        if (!en_i) begin
++          state_d = StCtrlWipe;
++        end else begin
++          init_o = 1'b1;
++          state_d = StCtrlInit;
++        end
+       end
+ 
+       // Beginning from the Init state, operations are accepted.

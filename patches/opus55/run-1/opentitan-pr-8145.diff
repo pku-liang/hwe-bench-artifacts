@@ -1,0 +1,222 @@
+diff --git a/sw/device/silicon_creator/lib/meson.build b/sw/device/silicon_creator/lib/meson.build
+index cec69ec81..8b05c565a 100644
+--- a/sw/device/silicon_creator/lib/meson.build
++++ b/sw/device/silicon_creator/lib/meson.build
+@@ -68,6 +68,7 @@ sw_silicon_creator_lib_shutdown = declare_dependency(
+     'sw_silicon_creator_lib_shutdown',
+     sources: [
+       hw_ip_alert_handler_reg_h,
++      hw_ip_lc_ctrl_reg_h,
+       hw_ip_otp_ctrl_reg_h,
+       hw_ip_keymgr_reg_h,
+       hw_ip_sram_ctrl_reg_h,
+@@ -120,6 +121,7 @@ test('sw_silicon_creator_lib_shutdown_unittest', executable(
+     'sw_silicon_creator_lib_shutdown_unittest',
+     sources: [
+       hw_ip_alert_handler_reg_h,
++      hw_ip_lc_ctrl_reg_h,
+       hw_ip_otp_ctrl_reg_h,
+       hw_ip_keymgr_reg_h,
+       hw_ip_sram_ctrl_reg_h,
+diff --git a/sw/device/silicon_creator/lib/shutdown.c b/sw/device/silicon_creator/lib/shutdown.c
+index 170aec2c1..6aa5b6296 100644
+--- a/sw/device/silicon_creator/lib/shutdown.c
++++ b/sw/device/silicon_creator/lib/shutdown.c
+@@ -19,6 +19,7 @@
+ #include "flash_ctrl_regs.h"
+ #include "hw/top_earlgrey/sw/autogen/top_earlgrey.h"
+ #include "keymgr_regs.h"
++#include "lc_ctrl_regs.h"
+ #include "otp_ctrl_regs.h"
+ #include "sram_ctrl_regs.h"
+ 
+@@ -257,6 +258,19 @@ SHUTDOWN_FUNC(noreturn, shutdown_hang(void)) {
+ #endif
+ }
+ 
++/**
++ * Reads the life cycle state directly from the life cycle controller.
++ *
++ * `lifecycle_state_get()` can't be used here because it reads the state using
++ * `sec_mmio`, which calls `shutdown_finalize()` if it detects a fault.
++ */
++static ALWAYS_INLINE lifecycle_state_t shutdown_lifecycle_state_get(void) {
++  return (lifecycle_state_t)bitfield_field32_read(
++      abs_mmio_read32(TOP_EARLGREY_LC_CTRL_BASE_ADDR +
++                      LC_CTRL_LC_STATE_REG_OFFSET),
++      LC_CTRL_LC_STATE_STATE_FIELD);
++}
++
+ #ifndef OT_OFF_TARGET_TEST
+ /**
+  * The shutdown_finalize function goes into the .shutdown section which is
+@@ -265,8 +279,13 @@ SHUTDOWN_FUNC(noreturn, shutdown_hang(void)) {
+ __attribute__((section(".shutdown")))
+ #endif
+ void shutdown_finalize(rom_error_t reason) {
+-  uint32_t redacted_error = shutdown_redact(
+-      reason, otp_read32(OTP_CTRL_PARAM_ROM_ERROR_REPORTING_OFFSET));
++  shutdown_error_redact_t severity = (shutdown_error_redact_t)otp_read32(
++      OTP_CTRL_PARAM_ROM_ERROR_REPORTING_OFFSET);
++  // Never redact errors in RMA so that returned devices can be diagnosed.
++  if (shutdown_lifecycle_state_get() == kLcStateRma) {
++    severity = kShutdownErrorRedactNone;
++  }
++  uint32_t redacted_error = shutdown_redact(reason, severity);
+ 
+   // TODO(lowRISC/opentitan#8236): base_printf is in the .text section.
+   base_printf("boot_fault: 0x%08x\n", redacted_error);
+diff --git a/sw/device/silicon_creator/lib/shutdown.h b/sw/device/silicon_creator/lib/shutdown.h
+index d79c30972..1a1cb0733 100644
+--- a/sw/device/silicon_creator/lib/shutdown.h
++++ b/sw/device/silicon_creator/lib/shutdown.h
+@@ -26,7 +26,8 @@ rom_error_t shutdown_init(lifecycle_state_t lc_state);
+ /**
+  * The error redaction possibilities in increasing severity.
+  *
+- * This value is read from the ROM_ERROR_REPORTING OTP word.
++ * This value is read from the ROM_ERROR_REPORTING OTP word. It is ignored in
++ * the RMA lifecycle state, where errors are never redacted.
+  *
+  * No error code redaction
+  * Redact the specific error code.
+@@ -53,6 +54,10 @@ uint32_t shutdown_redact(rom_error_t reason, shutdown_error_redact_t severity);
+ /**
+  * Perform a shutdown in the Mask ROM in response to an exceptional condition.
+  *
++ * The `reason` is reported before shutting down. It is redacted according to
++ * the ROM_ERROR_REPORTING OTP word unless the chip is in the RMA lifecycle
++ * state, in which case it is reported in full.
++ *
+  * @param reason: A reason for entering the shutdown state.
+  */
+ #ifndef OT_OFF_TARGET_TEST
+diff --git a/sw/device/silicon_creator/lib/shutdown_unittest.cc b/sw/device/silicon_creator/lib/shutdown_unittest.cc
+index 5d94cb00b..2ab9c37c6 100644
+--- a/sw/device/silicon_creator/lib/shutdown_unittest.cc
++++ b/sw/device/silicon_creator/lib/shutdown_unittest.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "sw/device/silicon_creator/lib/shutdown.h"
+ 
++#include <cstdarg>
++
+ #include "gtest/gtest.h"
+ #include "sw/device/lib/base/mmio.h"
+ #include "sw/device/silicon_creator/lib/base/mock_abs_mmio.h"
+@@ -16,6 +18,7 @@
+ #include "alert_handler_regs.h"
+ #include "flash_ctrl_regs.h"
+ #include "hw/top_earlgrey/sw/autogen/top_earlgrey.h"
++#include "lc_ctrl_regs.h"
+ #include "otp_ctrl_regs.h"
+ 
+ // FIXME: I can't get ARRAYSIZE from `memory.h` because the definitions of
+@@ -30,16 +33,13 @@ using ::testing::Return;
+ using ::testing::Test;
+ 
+ namespace {
+-extern "C" {
+-// Dummy out base_printf.
+-int base_printf(const char *fmt, ...) { return 0; }
+-}  // extern "C"
+-
+ // TODO(lowRISC/opentitan#7148): Refactor mocks into their own headers.
+ namespace internal {
+ // Create a mock for shutdown functions.
+ class MockShutdown : public ::mask_rom_test::GlobalMock<MockShutdown> {
+  public:
++  // Error code printed by `shutdown_finalize` via `base_printf`.
++  MOCK_METHOD(void, boot_fault, (uint32_t));
+   MOCK_METHOD(void, shutdown_software_escalate, ());
+   MOCK_METHOD(void, shutdown_keymgr_kill, ());
+   MOCK_METHOD(void, shutdown_flash_kill, ());
+@@ -53,6 +53,16 @@ class MockShutdown : public ::mask_rom_test::GlobalMock<MockShutdown> {
+ using MockShutdown = testing::StrictMock<internal::MockShutdown>;
+ extern "C" {
+ 
++// The only `base_printf` call is the one reporting the error code in
++// `shutdown_finalize`, so forward its argument to the mock.
++int base_printf(const char *fmt, ...) {
++  va_list args;
++  va_start(args, fmt);
++  MockShutdown::Instance().boot_fault(va_arg(args, uint32_t));
++  va_end(args);
++  return 0;
++}
++
+ void shutdown_software_escalate(void) {
+   return MockShutdown::Instance().shutdown_software_escalate();
+ }
+@@ -346,6 +356,23 @@ class ShutdownTest : public mask_rom_test::MaskRomTest {
+         }));
+   }
+ 
++  /**
++   * Sets expectations for a call to `shutdown_finalize()`.
++   *
++   * @param lc_state Value of the STATE field of lc_ctrl's LC_STATE register.
++   * @param error Error code that `shutdown_finalize()` should report.
++   */
++  void ExpectFinalize(uint32_t lc_state, uint32_t error) {
++    EXPECT_ABS_READ32(
++        TOP_EARLGREY_LC_CTRL_BASE_ADDR + LC_CTRL_LC_STATE_REG_OFFSET,
++        {{LC_CTRL_LC_STATE_STATE_OFFSET, lc_state}});
++    EXPECT_CALL(shutdown_, boot_fault(error));
++    EXPECT_CALL(shutdown_, shutdown_software_escalate());
++    EXPECT_CALL(shutdown_, shutdown_keymgr_kill());
++    EXPECT_CALL(shutdown_, shutdown_flash_kill());
++    EXPECT_CALL(shutdown_, shutdown_hang());
++  }
++
+   OtpConfiguration otp_config_ = kOtpConfig;
+   // Use NiceMock because we aren't interested in the specifics of OTP reads,
+   // but we want to mock out calls to otp_read32.
+@@ -506,10 +533,7 @@ TEST(ShutdownModule, RedactErrors) {
+ 
+ TEST_F(ShutdownTest, ShutdownFinalize) {
+   SetupOtpReads();
+-  EXPECT_CALL(shutdown_, shutdown_software_escalate());
+-  EXPECT_CALL(shutdown_, shutdown_keymgr_kill());
+-  EXPECT_CALL(shutdown_, shutdown_flash_kill());
+-  EXPECT_CALL(shutdown_, shutdown_hang());
++  ExpectFinalize(LC_CTRL_LC_STATE_STATE_VALUE_PROD, kErrorUnknown);
+ 
+   // In the RV32 environment, finalize should never return.
+   // In the X86_64 unittest environment, verify that all of the various
+@@ -517,6 +541,35 @@ TEST_F(ShutdownTest, ShutdownFinalize) {
+   shutdown_finalize(kErrorUnknown);
+ }
+ 
++TEST_F(ShutdownTest, ShutdownFinalizeRedactsError) {
++  otp_config_.rom_error_reporting =
++      static_cast<uint32_t>(kShutdownErrorRedactModule);
++  SetupOtpReads();
++  for (uint32_t lc_state : {
++           LC_CTRL_LC_STATE_STATE_VALUE_DEV,
++           LC_CTRL_LC_STATE_STATE_VALUE_PROD,
++           LC_CTRL_LC_STATE_STATE_VALUE_PROD_END,
++       }) {
++    ExpectFinalize(lc_state, 0x00000003);
++    shutdown_finalize(kErrorUartBadBaudRate);
++  }
++}
++
++TEST_F(ShutdownTest, ShutdownFinalizeRmaNoRedaction) {
++  // Errors must be reported in full in RMA, regardless of the OTP setting.
++  SetupOtpReads();
++  for (shutdown_error_redact_t redact : {
++           kShutdownErrorRedactNone,
++           kShutdownErrorRedactError,
++           kShutdownErrorRedactModule,
++           kShutdownErrorRedactAll,
++       }) {
++    otp_config_.rom_error_reporting = static_cast<uint32_t>(redact);
++    ExpectFinalize(LC_CTRL_LC_STATE_STATE_VALUE_RMA, kErrorUartBadBaudRate);
++    shutdown_finalize(kErrorUartBadBaudRate);
++  }
++}
++
+ TEST_F(ShutdownTest, FlashKill) {
+   EXPECT_ABS_WRITE32(TOP_EARLGREY_FLASH_CTRL_CORE_BASE_ADDR +
+                          FLASH_CTRL_FLASH_DISABLE_REG_OFFSET,

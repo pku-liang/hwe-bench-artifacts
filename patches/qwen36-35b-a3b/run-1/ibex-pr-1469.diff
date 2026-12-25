@@ -1,0 +1,189 @@
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index b350745e..090ecb15 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -187,6 +187,7 @@ module ibex_core import ibex_pkg::*; #(
+   logic        pc_set;
+   logic        pc_set_spec;
+   logic        nt_branch_mispredict;
++  logic        predicted_branch_active;
+   pc_sel_e     pc_mux_id;                      // Mux selector for next PC
+   exc_pc_sel_e exc_pc_mux_id;                  // Mux selector for exception PC
+   exc_cause_e  exc_cause;                      // Exception cause
+@@ -445,7 +446,8 @@ module ibex_core import ibex_pkg::*; #(
+     .id_in_ready_i(id_in_ready),
+ 
+     .pc_mismatch_alert_o(pc_mismatch_alert),
+-    .if_busy_o          (if_busy)
++    .if_busy_o          (if_busy),
++    .bta_active_o       (predicted_branch_active)
+   );
+ 
+   // Core is waiting for the ISide when ID/EX stage is ready for a new instruction but none are
+diff --git a/rtl/ibex_icache.sv b/rtl/ibex_icache.sv
+index 279af1da..716f85ca 100644
+--- a/rtl/ibex_icache.sv
++++ b/rtl/ibex_icache.sv
+@@ -32,6 +32,7 @@ module ibex_icache import ibex_pkg::*; #(
+   input  logic                           branch_spec_i,
+   input  logic                           predicted_branch_i,
+   input  logic                           branch_mispredict_i,
++  input  logic                           predicted_branch_active_i,
+   input  logic [31:0]                    addr_i,
+ 
+   // IF stage interface: Pass fetched instructions to the core
+@@ -202,10 +203,16 @@ module ibex_icache import ibex_pkg::*; #(
+     // Where the branch predictor is present record what address followed a predicted branch.  If
+     // that branch is predicted taken but mispredicted (so not-taken) this is used to resume on
+     // the not-taken code path.
++    // The `predicted_branch_active_i` guard prevents new mis-predict address writes while a
++    // preceding predicted branch is still being resolved (speculative execution has started from
++    // its target). This ensures mis-predict recovery uses the correct address for the earliest
++    // predicted branch, not an overwritten address from a later branch on the speculatively
++    // executed path.
+     logic [31:0] branch_mispredict_addr_q;
+     logic        branch_mispredict_addr_en;
+ 
+-    assign branch_mispredict_addr_en = branch_i & predicted_branch_i;
++    assign branch_mispredict_addr_en = ~predicted_branch_active_i &
++                                       branch_i & predicted_branch_i;
+ 
+     if (ResetAll) begin : g_branch_misp_ra
+       always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -227,8 +234,10 @@ module ibex_icache import ibex_pkg::*; #(
+ 
+   end else begin : g_no_branch_predictor
+     logic        unused_predicted_branch;
++    logic        unused_predicted_branch_active;
+ 
+-    assign unused_predicted_branch   = predicted_branch_i;
++    assign unused_predicted_branch         = predicted_branch_i;
++    assign unused_predicted_branch_active  = predicted_branch_active_i;
+ 
+     assign branch_mispredict_addr = '0;
+   end
+diff --git a/rtl/ibex_if_stage.sv b/rtl/ibex_if_stage.sv
+index 0f9baa80..a920dd09 100644
+--- a/rtl/ibex_if_stage.sv
++++ b/rtl/ibex_if_stage.sv
+@@ -108,7 +108,10 @@ module ibex_if_stage import ibex_pkg::*; #(
+ 
+   // misc signals
+   output logic                        pc_mismatch_alert_o,
+-  output logic                        if_busy_o                 // IF stage is busy fetching instr
++  output logic                        if_busy_o,                 // IF stage is busy fetching instr
++  // branch predictor active (speculation is active from a predicted branch)
++  output logic                        bta_active_o
++
+ );
+ 
+   logic              instr_valid_id_d, instr_valid_id_q;
+@@ -216,6 +219,7 @@ module ibex_if_stage import ibex_pkg::*; #(
+         .branch_spec_i       ( branch_spec                ),
+         .predicted_branch_i  ( predicted_branch           ),
+         .branch_mispredict_i ( nt_branch_mispredict_i     ),
++        .predicted_branch_active_i ( predicted_branch_active_q ),
+         .addr_i              ( {fetch_addr_n[31:1], 1'b0} ),
+ 
+         .ready_i             ( fetch_ready                ),
+@@ -263,6 +267,7 @@ module ibex_if_stage import ibex_pkg::*; #(
+         .branch_spec_i       ( branch_spec                ),
+         .predicted_branch_i  ( predicted_branch           ),
+         .branch_mispredict_i ( nt_branch_mispredict_i     ),
++        .predicted_branch_active_i ( predicted_branch_active_q ),
+         .addr_i              ( {fetch_addr_n[31:1], 1'b0} ),
+ 
+         .ready_i             ( fetch_ready                ),
+@@ -487,6 +492,11 @@ module ibex_if_stage import ibex_pkg::*; #(
+ 
+     logic        predict_branch_taken_raw;
+ 
++    // Mis-predict address guarding control. This indicates whether a new mis-predict address
++    // write should be allowed, or whether the old mis-predict address must be kept (as a new
++    // mis-predict from the currently predicted branch has yet to supersede it).
++    logic        predicted_branch_active_d, predicted_branch_active_q;
++
+     // ID stages needs to know if branch was predicted taken so it can signal mispredicts
+     if (ResetAll) begin : g_bp_taken_ra
+       always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -580,13 +590,36 @@ module ibex_if_stage import ibex_pkg::*; #(
+ 
+     assign instr_bp_taken_o = instr_bp_taken_q;
+ 
++    // Mis-predict address guarding control. This tracks whether we are currently executing on the
++    // speculatively forwarded path from a branch prediction, and prevents new mis-predict computes
++    // from corrupting the address needed for recovery of the currently in-flight prediction.
++    // The register is set when a new prediction is taken, and stays set while instructions continue
++    // to flow from that target (speculative execution). It clears once the prediction ends
++    // (e.g. once mispredict handling takes over).
++    assign predicted_branch_active_d = predicted_branch_active_q |
++                                       (predict_branch_taken_raw & id_in_ready_i & ~stall_dummy_instr);
++
++    always_ff @(posedge clk_i or negedge rst_ni) begin
++      if (!rst_ni) begin
++        predicted_branch_active_q <= 1'b0;
++      end else begin
++        predicted_branch_active_q <= predicted_branch_active_d;
++      end
++    end
++
+     `ASSERT(NoPredictSkid, instr_skid_valid_q |-> ~predict_branch_taken)
+     `ASSERT(NoPredictIllegal, predict_branch_taken |-> ~illegal_c_insn)
++    `ASSERT(PredictedBranchActiveMonotonic,
++      predicted_branch_active_q |->
++        (predicted_branch_active_q | `ISTIMES(1, predicted_branch)))
++    assign bta_active_o = predicted_branch_active_q;
++
+   end else begin : g_no_branch_predictor
+     assign instr_bp_taken_o     = 1'b0;
+     assign predict_branch_taken = 1'b0;
+     assign predicted_branch     = 1'b0;
+     assign predict_branch_pc    = 32'b0;
++    assign bta_active_o         = 1'b0;
+ 
+     assign if_instr_valid = fetch_valid;
+     assign if_instr_rdata = fetch_rdata;
+diff --git a/rtl/ibex_prefetch_buffer.sv b/rtl/ibex_prefetch_buffer.sv
+index df991c57..f0579ce1 100644
+--- a/rtl/ibex_prefetch_buffer.sv
++++ b/rtl/ibex_prefetch_buffer.sv
+@@ -22,6 +22,7 @@ module ibex_prefetch_buffer #(
+   input  logic        branch_spec_i,
+   input  logic        predicted_branch_i,
+   input  logic        branch_mispredict_i,
++  input  logic        predicted_branch_active_i,
+   input  logic [31:0] addr_i,
+ 
+ 
+@@ -203,10 +204,16 @@ module ibex_prefetch_buffer #(
+     // Where the branch predictor is present record what address followed a predicted branch.  If
+     // that branch is predicted taken but mispredicted (so not-taken) this is used to resume on
+     // the not-taken code path.
++    // The `predicted_branch_active_i` guard prevents new mis-predict address writes while a
++    // preceding predicted branch is still being resolved (speculative execution has started from
++    // its target). This ensures mis-predict recovery uses the correct address for the earliest
++    // predicted branch, not an overwritten address from a later branch on the speculatively
++    // executed path.
+     logic [31:0] branch_mispredict_addr_q;
+     logic        branch_mispredict_addr_en;
+ 
+-    assign branch_mispredict_addr_en = branch_i & predicted_branch_i;
++    assign branch_mispredict_addr_en = ~predicted_branch_active_i &
++                                       branch_i & predicted_branch_i;
+ 
+     if (ResetAll) begin : g_branch_misp_addr_ra
+       always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -228,9 +235,11 @@ module ibex_prefetch_buffer #(
+   end else begin : g_no_branch_predictor
+     logic        unused_predicted_branch;
+     logic [31:0] unused_addr_next;
++    logic        unused_predicted_branch_active;
+ 
+-    assign unused_predicted_branch = predicted_branch_i;
+-    assign unused_addr_next        = addr_next;
++    assign unused_predicted_branch         = predicted_branch_i;
++    assign unused_addr_next                = addr_next;
++    assign unused_predicted_branch_active  = predicted_branch_active_i;
+ 
+     assign branch_mispredict_addr = '0;
+   end

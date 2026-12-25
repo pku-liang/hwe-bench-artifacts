@@ -1,0 +1,238 @@
+diff --git a/hw/ip/kmac/data/kmac.hjson b/hw/ip/kmac/data/kmac.hjson
+index 82d8da7f1..4ebd6d674 100644
+--- a/hw/ip/kmac/data/kmac.hjson
++++ b/hw/ip/kmac/data/kmac.hjson
+@@ -619,6 +619,9 @@
+ 
+       If the threshold is 0, the refresh by the counter does not work. And the
+       counter is only reset by the CMD.hash_cnt_clr CSR bit.
++
++      The threshold field is implemented as a shadowed register. It takes two
++      matching writes to update the value visible to software and hardware.
+       '''
+       swaccess: "rw"
+       hwaccess: "hro"
+diff --git a/hw/ip/kmac/dv/env/kmac_scoreboard.sv b/hw/ip/kmac/dv/env/kmac_scoreboard.sv
+index 6ba72cb79..84dcec615 100644
+--- a/hw/ip/kmac/dv/env/kmac_scoreboard.sv
++++ b/hw/ip/kmac/dv/env/kmac_scoreboard.sv
+@@ -23,6 +23,10 @@ class kmac_scoreboard extends cip_base_scoreboard #(
+ 
+   bit do_check_digest = 1;
+ 
++  // Tracks the two-phase write of the non-UVM-shadowed threshold field.
++  bit entropy_refresh_staged = 0;
++  bit [31:0] entropy_refresh_staged_value;
++
+   // Represents the number of blocks that have been filled in sha3pad
+   int num_blocks_filled = 0;
+ 
+@@ -222,9 +226,19 @@ class kmac_scoreboard extends cip_base_scoreboard #(
+       process_kmac_app_req_fifo();
+       process_kmac_app_rsp_fifo();
+       process_sideload_key();
++      process_entropy_refresh_reset();
+     join_none
+   endtask
+ 
++  // The threshold field is not represented as a shadowed UVM register, so its
++  // staging state has to be cleared when the DUT is reset.
++  virtual task process_entropy_refresh_reset();
++    forever begin
++      @(posedge cfg.under_reset);
++      entropy_refresh_staged = 1'b0;
++    end
++  endtask
++
+   // This task spins forever and assigns `checked_kmac_cmd` to `unchecked_kmac_cmd`
+   // with a 1 cycle delay.
+   virtual task process_checked_kmac_cmd();
+@@ -1904,6 +1918,7 @@ class kmac_scoreboard extends cip_base_scoreboard #(
+ 
+     bit     do_read_check         = 1'b1;
+     bit     write                 = item.is_write();
++    bit     skip_entropy_refresh_write;
+     uvm_reg_addr_t csr_addr       = cfg.ral_models[ral_name].get_word_aligned_addr(item.a_addr);
+     bit [TL_AW-1:0] csr_addr_mask = ral.get_addr_mask();
+ 
+@@ -1912,6 +1927,8 @@ class kmac_scoreboard extends cip_base_scoreboard #(
+     bit data_phase_read   = (!write && channel == DataChannel);
+     bit data_phase_write  = (write && channel == DataChannel);
+ 
++    skip_entropy_refresh_write = 1'b0;
++
+     // if access was to a valid csr, get the csr handle
+     if (csr_addr inside {cfg.ral_models[ral_name].csr_addrs}) begin
+       csr = cfg.ral_models[ral_name].default_map.get_reg_by_offset(csr_addr);
+@@ -1920,8 +1937,25 @@ class kmac_scoreboard extends cip_base_scoreboard #(
+ 
+       csr_name = csr.get_name();
+ 
++      // The threshold field is implemented as a shadowed register, but the
++      // ENTROPY_REFRESH register is not marked as shadowed in the RAL. Track
++      // its staging phase so the scoreboard does not predict the staged value
++      // as if it were committed.
++      if (addr_phase_write && (csr_name == "entropy_refresh")) begin
++        if (!entropy_refresh_staged) begin
++          entropy_refresh_staged = 1'b1;
++          entropy_refresh_staged_value = item.a_data;
++          skip_entropy_refresh_write = 1'b1;
++        end else if (item.a_data != entropy_refresh_staged_value) begin
++          // The two writes did not match, so keep the committed value.
++          entropy_refresh_staged = 1'b0;
++        end else begin
++          entropy_refresh_staged = 1'b0;
++        end
++      end
++
+       // if incoming access is a write to valid csr, immediately make updates
+-      if (addr_phase_write) begin
++      if (addr_phase_write && !skip_entropy_refresh_write) begin
+ 
+         // following csrs are locked by CFG_REGWEN:
+         // - cfg
+@@ -2011,6 +2045,9 @@ class kmac_scoreboard extends cip_base_scoreboard #(
+       "cfg_regwen": begin
+         // do nothing
+       end
++      "entropy_refresh": begin
++        // Two-phase write handling is performed above.
++      end
+       "cfg_shadowed": begin
+         // don't continue if the write is shadow register's first write,
+         // or the second write has update error
+diff --git a/hw/ip/kmac/dv/env/seq_lib/kmac_base_vseq.sv b/hw/ip/kmac/dv/env/seq_lib/kmac_base_vseq.sv
+index 35328160c..5a1012eb8 100644
+--- a/hw/ip/kmac/dv/env/seq_lib/kmac_base_vseq.sv
++++ b/hw/ip/kmac/dv/env/seq_lib/kmac_base_vseq.sv
+@@ -301,7 +301,13 @@ class kmac_base_vseq extends cip_base_vseq #(
+       csr_wr(.ptr(ral.entropy_period), .value(0));
+     end
+ 
+-    csr_wr(.ptr(ral.entropy_refresh), .value(hash_threshold));
++    // ENTROPY_REFRESH.threshold is a shadowed register; update it with the
++    // required two matching writes (do not let the CSR utility add a second
++    // auto-written shadow round).
++    csr_wr(.ptr(ral.entropy_refresh), .value(hash_threshold),
++           .en_shadow_wr(1'b0));
++    csr_wr(.ptr(ral.entropy_refresh), .value(hash_threshold),
++           .en_shadow_wr(1'b0));
+     csr_wr(.ptr(ral.cmd), .value(hash_cnt_clr << KmacHashCntClrIdx));
+ 
+     // setup CFG csr with default random values
+diff --git a/hw/ip/kmac/rtl/kmac.sv b/hw/ip/kmac/rtl/kmac.sv
+index 391718374..18ce4eda9 100644
+--- a/hw/ip/kmac/rtl/kmac.sv
++++ b/hw/ip/kmac/rtl/kmac.sv
+@@ -1271,7 +1271,8 @@ module kmac
+       reg2hw.cfg_shadowed.msg_mask.err_storage                    ,
+       reg2hw.cfg_shadowed.entropy_ready.err_storage               ,
+       reg2hw.cfg_shadowed.err_processed.err_storage               ,
+-      reg2hw.cfg_shadowed.en_unsupported_modestrength.err_storage
++      reg2hw.cfg_shadowed.en_unsupported_modestrength.err_storage ,
++      reg2hw.entropy_refresh.threshold.err_storage
+     };
+ 
+   assign shadowed_update_err  = |{
+@@ -1282,14 +1283,16 @@ module kmac
+       reg2hw.cfg_shadowed.state_endianness.err_update            ,
+       reg2hw.cfg_shadowed.sideload.err_update                    ,
+       reg2hw.cfg_shadowed.entropy_mode.err_update                ,
+-      reg2hw.cfg_shadowed.entropy_fast_process.err_update        ,
+-      reg2hw.cfg_shadowed.msg_mask.err_update                    ,
++      reg2hw.cfg_shadowed.entropy_fast_process.err_update         ,
++      reg2hw.cfg_shadowed.msg_mask.err_update                   ,
+       reg2hw.cfg_shadowed.entropy_ready.err_update               ,
+       reg2hw.cfg_shadowed.err_processed.err_update               ,
+-      reg2hw.cfg_shadowed.en_unsupported_modestrength.err_update
++      reg2hw.cfg_shadowed.en_unsupported_modestrength.err_update ,
++      reg2hw.entropy_refresh.threshold.err_update
+     };
+ 
+   logic unused_cfg_shadowed_qe;
++  logic unused_entropy_refresh_threshold_qe;
+   assign unused_cfg_shadowed_qe = ^{
+     reg2hw.cfg_shadowed.kmac_en.qe                     ,
+     reg2hw.cfg_shadowed.kstrength.qe                   ,
+@@ -1302,6 +1305,7 @@ module kmac
+     reg2hw.cfg_shadowed.msg_mask.qe                    ,
+     reg2hw.cfg_shadowed.en_unsupported_modestrength.qe
+     };
++  assign unused_entropy_refresh_threshold_qe = reg2hw.entropy_refresh.threshold.qe;
+ 
+   // Alerts
+   assign alert_test = {
+diff --git a/hw/ip/kmac/rtl/kmac_reg_pkg.sv b/hw/ip/kmac/rtl/kmac_reg_pkg.sv
+index daa25dc31..c0da042ae 100644
+--- a/hw/ip/kmac/rtl/kmac_reg_pkg.sv
++++ b/hw/ip/kmac/rtl/kmac_reg_pkg.sv
+@@ -171,6 +171,9 @@ package kmac_reg_pkg;
+   typedef struct packed {
+     struct packed {
+       logic [9:0] q;
++      logic        qe;
++      logic        err_update;
++      logic        err_storage;
+     } threshold;
+   } kmac_reg2hw_entropy_refresh_reg_t;
+ 
+diff --git a/hw/ip/kmac/rtl/kmac_reg_top.sv b/hw/ip/kmac/rtl/kmac_reg_top.sv
+index a677cdd93..b7873b8f5 100644
+--- a/hw/ip/kmac/rtl/kmac_reg_top.sv
++++ b/hw/ip/kmac/rtl/kmac_reg_top.sv
+@@ -235,6 +235,7 @@ module kmac_reg_top (
+   logic [9:0] entropy_period_prescaler_wd;
+   logic [15:0] entropy_period_wait_timer_qs;
+   logic [15:0] entropy_period_wait_timer_wd;
++  logic entropy_refresh_re;
+   logic entropy_refresh_we;
+   logic [9:0] entropy_refresh_threshold_qs;
+   logic [9:0] entropy_refresh_threshold_wd;
+@@ -1212,15 +1213,17 @@ module kmac_reg_top (
+ 
+   // R[entropy_refresh]: V(False)
+   //   F[threshold]: 9:0
+-  prim_subreg #(
++  prim_subreg_shadow #(
+     .DW      (10),
+     .SwAccess(prim_subreg_pkg::SwAccessRW),
+     .RESVAL  (10'h0)
+   ) u_entropy_refresh_threshold (
+     .clk_i   (clk_i),
+     .rst_ni  (rst_ni),
++    .rst_shadowed_ni (rst_shadowed_ni),
+ 
+     // from register interface
++    .re     (entropy_refresh_re),
+     .we     (entropy_refresh_we & cfg_regwen_qs),
+     .wd     (entropy_refresh_threshold_wd),
+ 
+@@ -1229,11 +1232,18 @@ module kmac_reg_top (
+     .d      ('0),
+ 
+     // to internal hardware
+-    .qe     (),
++    .qe     (reg2hw.entropy_refresh.threshold.qe),
+     .q      (reg2hw.entropy_refresh.threshold.q),
+ 
+     // to register interface (read)
+-    .qs     (entropy_refresh_threshold_qs)
++    .qs     (entropy_refresh_threshold_qs),
++
++    // Shadow register phase. Relevant for hwext only.
++    .phase  (),
++
++    // Shadow register error conditions
++    .err_update  (reg2hw.entropy_refresh.threshold.err_update),
++    .err_storage (reg2hw.entropy_refresh.threshold.err_storage)
+   );
+ 
+   //   F[hash_cnt]: 25:16
+@@ -2363,6 +2373,7 @@ module kmac_reg_top (
+   assign cmd_hash_cnt_clr_wd = reg_wdata[9];
+   assign status_re = addr_hit[7] & reg_re & !reg_error;
+   assign entropy_period_we = addr_hit[8] & reg_we & !reg_error;
++  assign entropy_refresh_re = addr_hit[9] & reg_re & !reg_error;
+ 
+   assign entropy_period_prescaler_wd = reg_wdata[9:0];
+ 

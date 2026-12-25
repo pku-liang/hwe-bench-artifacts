@@ -1,0 +1,267 @@
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index 0f1ea78fd..43609a8a4 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -658,12 +658,12 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     Enum(12)
+   val mmio_state = RegInit(m_idle)
+ 
+-  // do mmio fetch only when pmp/pbmt shows it is a uncacheable address and no exception occurs
++  // Uncache fetches only the first 4 bytes; a second-line exception must not suppress the initial request.
+   /* FIXME: we do not distinguish pbmt is NC or IO now
+    *        but we actually can do speculative execution if pbmt is NC, maybe fix this later for performance
+    */
+   val f3_req_is_mmio =
+-    f3_valid && (f3_pmp_mmio || Pbmt.isUncache(f3_itlb_pbmt)) && !ExceptionType.hasException(f3_exception)
++    f3_valid && (f3_pmp_mmio || Pbmt.isUncache(f3_itlb_pbmt)) && !ExceptionType.hasException(f3_exception(0))
+   val mmio_commit = VecInit(io.rob_commits.map { commit =>
+     commit.valid && commit.bits.ftqIdx === f3_ftq_req.ftqIdx && commit.bits.ftqOffset === 0.U
+   }).asUInt.orR
+@@ -750,11 +750,19 @@ class NewIFU(implicit p: Parameters) extends XSModule
+       when(fromUncache.fire) {
+         val isRVC      = fromUncache.bits.data(1, 0) =/= 3.U
+         val exception  = ExceptionType.fromTilelink(fromUncache.bits.corrupt)
++        val crossPageException = Mux(
++          !isRVC && isLastInLine(f3_pc(0)) && f3_doubleLine,
++          f3_exception(1),
++          ExceptionType.none
++        )
+         val needResend = !isRVC && f3_paddrs(0)(2, 1) === 3.U && !ExceptionType.hasException(exception)
+-        mmio_state      := Mux(needResend, m_sendTLB, m_waitCommit)
+-        mmio_exception  := exception
++        mmio_state      := Mux(needResend && !ExceptionType.hasException(crossPageException), m_sendTLB, m_waitCommit)
++        mmio_exception  := ExceptionType.merge(exception, crossPageException)
+         mmio_is_RVC     := isRVC
++        // Keep the second-half fault address even when its known exception skips the resend.
+         mmio_has_resend := needResend
++        mmio_resend_gpaddr            := f3_gpaddr
++        mmio_resend_isForVSnonLeafPTE := f3_isForVSnonLeafPTE
+         f3_mmio_data(0) := fromUncache.bits.data(15, 0)
+         f3_mmio_data(1) := fromUncache.bits.data(31, 16)
+       }
+@@ -1055,7 +1063,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     io.toIbuffer.bits.pd(0).isRet  := isRet
+ 
+     io.toIbuffer.bits.exceptionType(0) := mmio_exception
+-    // exception can happens in next page only when resend
++    // The second half can fault either before the resend or while processing it.
+     io.toIbuffer.bits.crossPageIPFFix(0) := mmio_has_resend && ExceptionType.hasException(mmio_exception)
+     io.toIbuffer.bits.illegalInstr(0)    := mmioRVCExpander.io.ill
+ 
+diff --git a/src/test/scala/xiangshan/frontend/IFUUncacheTest.scala b/src/test/scala/xiangshan/frontend/IFUUncacheTest.scala
+new file mode 100644
+index 000000000..21e7534e5
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/IFUUncacheTest.scala
+@@ -0,0 +1,211 @@
++package xiangshan.frontend
++
++import chisel3._
++import chisel3.reflect.DataMirror
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility._
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++import xiangshan.cache.mmu.Pbmt
++
++class IFUUncacheTest extends AnyFlatSpec with ChiselScalatestTester {
++  private val baseConfig = new DefaultConfig
++  private val config = baseConfig.alterPartial {
++    case XSCoreParamsKey => baseConfig(XSTileKey).head
++    case LogUtilsOptionsKey => LogUtilsOptions(false, false, false, false)
++    case PerfCounterOptionsKey => PerfCounterOptions(false, false, XSPerfLevel.VERBOSE, 0)
++  }
++
++  private def clearInputs(data: Data): Unit = data match {
++    case record: Record => record.elements.values.foreach(clearInputs)
++    case vector: Vec[_] => vector.foreach(clearInputs)
++    case value: Bool if DataMirror.directionOf(value) == ActualDirection.Input => value.poke(false.B)
++    case value: UInt if DataMirror.directionOf(value) == ActualDirection.Input => value.poke(0.U)
++    case value: SInt if DataMirror.directionOf(value) == ActualDirection.Input => value.poke(0.S)
++    case _ =>
++  }
++
++  behavior of "IFU uncached instruction fetch"
++
++  it should "fetch the first portion before reporting a known second-page fault without resending" in {
++    case class FetchCase(
++      name: String,
++      secondException: UInt = ExceptionType.af,
++      firstException: UInt = ExceptionType.none,
++      start: Int = 0xffe,
++      compressed: Boolean = false,
++      corrupt: Boolean = false,
++      pmpMmio: Boolean = true,
++      pbmt: UInt = Pbmt.pma,
++      resend: Boolean = false,
++      expectedException: UInt = ExceptionType.af,
++      crossPageFix: Boolean = true
++    )
++
++    val cases = Seq(
++      FetchCase("MMIO access fault on the second page"),
++      FetchCase("PBMT.NC access fault on the second page", pmpMmio = false, pbmt = Pbmt.nc),
++      FetchCase("PBMT.IO access fault on the second page", pmpMmio = false, pbmt = Pbmt.io),
++      FetchCase("page fault on the second page", secondException = ExceptionType.pf,
++        expectedException = ExceptionType.pf),
++      FetchCase("guest page fault on the second page", secondException = ExceptionType.gpf,
++        expectedException = ExceptionType.gpf),
++      FetchCase("compressed instruction before a faulting page", compressed = true,
++        expectedException = ExceptionType.none, crossPageFix = false),
++      FetchCase("complete instruction before a faulting page", start = 0xff8,
++        expectedException = ExceptionType.none, crossPageFix = false),
++      FetchCase("resend within the first page despite a later page fault", start = 0xff6, resend = true,
++        expectedException = ExceptionType.none, crossPageFix = false),
++      FetchCase("initial read corruption takes priority", secondException = ExceptionType.pf,
++        corrupt = true, crossPageFix = false),
++      FetchCase("first-page exception still prevents an uncached request", firstException = ExceptionType.af,
++        crossPageFix = false),
++      FetchCase("valid crossing instruction still resends", secondException = ExceptionType.none, resend = true,
++        expectedException = ExceptionType.none, crossPageFix = false)
++    )
++
++    test({
++      Constantin.init(false)
++      new NewIFU()(config)
++    }).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
++      val uncache = dut.io.uncacheInter
++      val tlb = dut.io.iTLBInter
++      val ibuffer = dut.io.toIbuffer
++
++      def waitFor(signal: Bool): Unit = {
++        var cycles = 0
++        while (!signal.peek().litToBoolean && cycles < 20) {
++          dut.clock.step()
++          cycles += 1
++        }
++        signal.expect(true.B)
++      }
++
++      def noResend(): Unit = {
++        uncache.toUncache.valid.expect(false.B)
++        tlb.req.valid.expect(false.B)
++        dut.io.pmp.req.valid.expect(false.B)
++      }
++
++      cases.foreach { c => withClue(s"${c.name}: ") {
++        clearInputs(dut.io)
++        dut.reset.poke(true.B)
++        dut.clock.step(2)
++        dut.reset.poke(false.B)
++        dut.clock.step()
++
++        val request = dut.io.ftqInter.fromFtq.req
++        dut.io.icacheInter.icacheReady.poke(true.B)
++        dut.io.mmioCommitRead.mmioLastCommit.poke(true.B)
++        request.bits.startAddr.poke(c.start.U)
++        request.bits.nextlineStart.poke(0x1000.U)
++        request.bits.nextStartAddr.poke((c.start + 4).U)
++        request.valid.poke(true.B)
++        request.ready.expect(true.B)
++        dut.clock.step()
++        request.valid.poke(false.B)
++        dut.clock.step()
++
++        val cache = dut.io.icacheInter.resp
++        cache.bits.doubleline.poke(true.B)
++        cache.bits.vaddr(0).poke(c.start.U)
++        cache.bits.vaddr(1).poke(0x1000.U)
++        cache.bits.paddr(0).poke(c.start.U)
++        cache.bits.paddr(1).poke(0x1000.U)
++        cache.bits.exception(0).poke(c.firstException)
++        cache.bits.exception(1).poke(c.secondException)
++        cache.bits.pmp_mmio.foreach(_.poke(c.pmpMmio.B))
++        cache.bits.itlb_pbmt.foreach(_.poke(c.pbmt))
++        cache.bits.gpaddr.poke(0x12345000L.U)
++        cache.bits.isForVSnonLeafPTE.poke(true.B)
++        // Use dummy compressed cache data so the uncached response determines instruction length.
++        cache.bits.data.poke(BigInt("0001" * (cache.bits.data.getWidth / 16), 16).U)
++        cache.valid.poke(true.B)
++        dut.clock.step()
++        cache.valid.poke(false.B)
++
++        if (c.firstException.litValue == ExceptionType.none.litValue) {
++          waitFor(uncache.toUncache.valid)
++          // Hold the initial request under backpressure before accepting it.
++          for (_ <- 0 until 3) {
++            uncache.toUncache.valid.expect(true.B)
++            uncache.toUncache.bits.addr.expect(c.start.U)
++            uncache.toUncache.bits.flush.expect(false.B)
++            ibuffer.valid.expect(false.B)
++            dut.clock.step()
++          }
++          uncache.toUncache.ready.poke(true.B)
++          dut.clock.step()
++          uncache.toUncache.ready.poke(false.B)
++          for (_ <- 0 until 2) {
++            noResend()
++            ibuffer.valid.expect(false.B)
++            dut.clock.step()
++          }
++
++          uncache.fromUncache.bits.data.poke((if (c.compressed) 0x0001 else 0x0013).U)
++          uncache.fromUncache.bits.corrupt.poke(c.corrupt.B)
++          uncache.fromUncache.valid.poke(true.B)
++          uncache.fromUncache.ready.expect(true.B)
++          dut.clock.step()
++          uncache.fromUncache.valid.poke(false.B)
++
++          if (c.resend) {
++            tlb.req.valid.expect(true.B)
++            tlb.req.bits.vaddr.expect((c.start + 2).U)
++            ibuffer.valid.expect(false.B)
++            tlb.req.ready.poke(true.B)
++            dut.clock.step()
++            tlb.req.ready.poke(false.B)
++            tlb.resp.bits.paddr(0).poke((c.start + 2).U)
++            tlb.resp.bits.pbmt(0).poke(c.pbmt)
++            tlb.resp.valid.poke(true.B)
++            tlb.resp.ready.expect(true.B)
++            dut.clock.step()
++            tlb.resp.valid.poke(false.B)
++            dut.io.pmp.req.valid.expect(true.B)
++            dut.io.pmp.resp.mmio.poke(c.pmpMmio.B)
++            dut.clock.step(2)
++            uncache.toUncache.valid.expect(true.B)
++            uncache.toUncache.bits.addr.expect((c.start + 2).U)
++            uncache.toUncache.ready.poke(true.B)
++            dut.clock.step()
++            uncache.toUncache.ready.poke(false.B)
++            uncache.fromUncache.bits.data.poke(0.U)
++            uncache.fromUncache.valid.poke(true.B)
++            dut.clock.step()
++            uncache.fromUncache.valid.poke(false.B)
++          }
++        }
++
++        // A known second-page fault must go directly to the instruction buffer.
++        // Stall it to check the exception and absence of further requests remain stable.
++        for (_ <- 0 until 4) {
++          noResend()
++          ibuffer.valid.expect(true.B)
++          ibuffer.bits.pc(0).expect(c.start.U)
++          ibuffer.bits.exceptionType(0).expect(c.expectedException)
++          ibuffer.bits.crossPageIPFFix(0).expect(c.crossPageFix.B)
++          if (c.firstException.litValue == ExceptionType.none.litValue) {
++            ibuffer.bits.enqEnable.expect(1.U)
++            ibuffer.bits.pd(0).isRVC.expect(c.compressed.B)
++          }
++          if (c.expectedException.litValue == ExceptionType.gpf.litValue) {
++            dut.io.toBackend.gpaddrMem_wen.expect(true.B)
++            dut.io.toBackend.gpaddrMem_wdata.gpaddr.expect(0x12345000L.U)
++            dut.io.toBackend.gpaddrMem_wdata.isForVSnonLeafPTE.expect(true.B)
++          }
++          dut.clock.step()
++        }
++        ibuffer.ready.poke(true.B)
++        dut.clock.step()
++        for (_ <- 0 until 3) {
++          noResend()
++          ibuffer.valid.expect(false.B)
++          dut.clock.step()
++        }
++      }}
++    }
++  }
++}

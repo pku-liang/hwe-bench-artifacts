@@ -1,0 +1,439 @@
+diff --git a/dv/cs_registers/tb/tb_cs_registers.sv b/dv/cs_registers/tb/tb_cs_registers.sv
+index 7b986a9..1aed004 100644
+--- a/dv/cs_registers/tb/tb_cs_registers.sv
++++ b/dv/cs_registers/tb/tb_cs_registers.sv
+@@ -70,6 +70,7 @@ module tb_cs_registers #(
+   logic                 csr_save_if_i;
+   logic                 csr_save_id_i;
+   logic                 csr_restore_mret_i;
++  logic                 csr_restore_dret_i;
+   logic                 csr_save_cause_i;
+   ibex_pkg::exc_cause_e csr_mcause_i;
+   logic [31:0]          csr_mtval_i;
+@@ -163,5 +164,6 @@ module tb_cs_registers #(
+   end
+   // Note that CSR accesses only happen if instr_new_id_i is high
+   assign instr_new_id_i = csr_access_i;
++  assign csr_restore_dret_i = 1'b0;
+ 
+ endmodule
+diff --git a/dv/verilator/debug_privilege/Makefile b/dv/verilator/debug_privilege/Makefile
+new file mode 100644
+index 0000000..967d4d7
+--- /dev/null
++++ b/dv/verilator/debug_privilege/Makefile
+@@ -0,0 +1,25 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++ROOT := $(abspath ../../..)
++BUILD_DIR ?= build
++VERILATOR ?= verilator
++
++RTL := $(addprefix $(ROOT)/rtl/,$(shell cat $(ROOT)/rtl/ibex_core.f)) \
++       $(ROOT)/rtl/ibex_pmp.sv $(ROOT)/shared/rtl/prim_clock_gating.sv
++
++.PHONY: test clean
++
++test: $(BUILD_DIR)/Vibex_core
++	$(abspath $(BUILD_DIR))/Vibex_core
++
++$(BUILD_DIR)/Vibex_core: $(RTL) debug_privilege.cc Makefile
++	mkdir -p $(BUILD_DIR)
++	$(VERILATOR) --cc --exe --build --top-module ibex_core \
++	  --Mdir $(abspath $(BUILD_DIR)) -Wno-fatal -DRVFI -DSYNTHESIS \
++	  "-GPMPEnable=1'b1" "-GDmExceptionAddr=32'h1a110900" \
++	  -CFLAGS "-std=c++14 -Wall -Wextra" $(RTL) $(abspath debug_privilege.cc)
++
++clean:
++	$(RM) -r $(BUILD_DIR)
+diff --git a/dv/verilator/debug_privilege/README.md b/dv/verilator/debug_privilege/README.md
+new file mode 100644
+index 0000000..f9115ef
+--- /dev/null
++++ b/dv/verilator/debug_privilege/README.md
+@@ -0,0 +1,14 @@
++Debug privilege regression
++==========================
++
++Run from the repository root with locally installed Verilator, Make, and a C++ compiler:
++
++```sh
++make -C dv/verilator/debug_privilege
++```
++
++The test runs instruction sequences on the complete core and checks RVFI output.
++It covers debug requests, single stepping, and EBREAK from both U-mode and M-mode,
++debug CSR reads and writes, and DRET restoring the privilege selected in `dcsr.prv`.
++PMP permits U-mode execution only in the normal program's memory region, so fetching
++the debug ROM also requires the privilege transition to M-mode.
+diff --git a/dv/verilator/debug_privilege/debug_privilege.cc b/dv/verilator/debug_privilege/debug_privilege.cc
+new file mode 100644
+index 0000000..2b57fb5
+--- /dev/null
++++ b/dv/verilator/debug_privilege/debug_privilege.cc
+@@ -0,0 +1,230 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <iostream>
++#include <map>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include "Vibex_core.h"
++#include "verilated.h"
++
++namespace {
++
++constexpr uint32_t kBoot = 0x1000;
++constexpr uint32_t kProgram = 0x1100;
++constexpr uint32_t kDebug = 0x1a110800;
++constexpr uint32_t kDebugException = 0x1a110900;
++constexpr uint32_t kNop = 0x00000013;
++constexpr uint32_t kEbreak = 0x00100073;
++constexpr uint32_t kDret = 0x7b200073;
++
++enum class Trigger { HaltRequest, Ebreak, Step };
++
++void Check(bool condition, const std::string &message) {
++  if (!condition) throw std::runtime_error(message);
++}
++
++uint32_t Addi(unsigned rd, unsigned rs1, uint32_t imm) {
++  return ((imm & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13;
++}
++
++uint32_t ReadCsr(unsigned rd, unsigned csr) {
++  return (csr << 20) | (2 << 12) | (rd << 7) | 0x73;
++}
++
++uint32_t WriteCsr(unsigned csr, unsigned rs1) {
++  return (csr << 20) | (rs1 << 15) | (1 << 12) | 0x73;
++}
++
++void LoadImmediate(std::vector<uint32_t> &code, uint32_t value) {
++  code.push_back(((value + 0x800) & 0xfffff000) | (1 << 7) | 0x37);
++  code.push_back(Addi(1, 1, value));
++}
++
++class Simulation {
++ public:
++  Simulation() {
++    core_.rst_ni = 0;
++    core_.test_en_i = 1;
++    core_.boot_addr_i = kBoot;
++    core_.hart_id_i = 0;
++    core_.fetch_enable_i = 1;
++    core_.debug_req_i = 0;
++    core_.irq_software_i = 0;
++    core_.irq_timer_i = 0;
++    core_.irq_external_i = 0;
++    core_.irq_fast_i = 0;
++    core_.irq_nm_i = 0;
++    core_.instr_gnt_i = 1;
++    core_.instr_err_i = 0;
++    core_.data_gnt_i = 0;
++    core_.data_rvalid_i = 0;
++    core_.data_rdata_i = 0;
++    core_.data_err_i = 0;
++    for (int i = 0; i < 4; ++i) Tick();
++    core_.rst_ni = 1;
++  }
++
++  ~Simulation() { core_.final(); }
++
++  void Run(unsigned origin, unsigned resume, Trigger trigger) {
++    // An unlocked TOR PMP region allows U-mode below 0x2000. Only M-mode
++    // can fetch the debug ROM, which lies outside that region.
++    std::vector<uint32_t> boot;
++    LoadImmediate(boot, 0x2000 >> 2);
++    boot.push_back(WriteCsr(0x3b0, 1));  // pmpaddr0
++    LoadImmediate(boot, 0x0f);
++    boot.push_back(WriteCsr(0x3a0, 1));  // pmpcfg0: TOR, RWX, unlocked
++    LoadImmediate(boot, 0x123);
++    boot.push_back(WriteCsr(0x340, 1));  // mscratch
++    LoadImmediate(boot, (origin << 11) | 0x88);
++    boot.push_back(WriteCsr(0x300, 1));  // mstatus: MPP, MPIE, MIE
++    LoadImmediate(boot, kProgram);
++    boot.push_back(WriteCsr(0x341, 1));  // mepc
++    boot.push_back(0x30200073);         // mret
++    Put(kBoot + 0x80, boot);
++    Put(kProgram, {Addi(2, 2, 1), kNop, 0xff9ff06f});  // jal x0, -8
++    DebugRom(resume, trigger, false);
++
++    bool requested = false;
++    unsigned returns = 0;
++    uint32_t dcsr = 0;
++    uint32_t dpc = 0;
++    const unsigned expected_returns = trigger == Trigger::HaltRequest ? 1 : 2;
++    for (unsigned cycle = 0; cycle < 1000; ++cycle) {
++      Tick();
++      Check(!core_.rvfi_trap, "instruction trapped during debug test");
++      if (!core_.rvfi_valid) continue;
++      const uint32_t pc = core_.rvfi_pc_rdata;
++      if (pc >= kProgram && pc < kProgram + 12) {
++        Check(core_.rvfi_mode == (returns ? resume : origin),
++              "normal execution has incorrect privilege after DRET");
++        if (returns == expected_returns) return;
++        if (!requested) {
++          core_.debug_req_i = 1;
++          requested = true;
++        }
++      } else if (pc >= kDebug && pc < kDebug + 56) {
++        core_.debug_req_i = 0;
++        Check(core_.rvfi_mode == 3, "debug ROM is not executing in M-mode");
++        const uint32_t value = core_.rvfi_rd_wdata;
++        switch (pc - kDebug) {
++          case 0: {
++            dcsr = value;
++            const unsigned cause = returns == 0 ? 3 : trigger == Trigger::Ebreak ? 1 : 4;
++            Check((dcsr & 3) == origin, "DCSR did not save the entry privilege");
++            Check(((dcsr >> 6) & 7) == cause, "DCSR has incorrect debug cause");
++            break;
++          }
++          case 4:
++            dpc = value;
++            Check(dpc >= kProgram && dpc < kProgram + 12,
++                  "DPC did not save the normal program counter");
++            if (returns && trigger == Trigger::Ebreak)
++              Check(dpc == kProgram + 4, "DPC did not save the EBREAK address");
++            break;
++          case 8:
++            Check(value == 0x123, "debug entry changed MSCRATCH");
++            break;
++          case 12:
++            Check(value == 0x88, "debug entry changed MSTATUS");
++            break;
++          case 20:
++            Check(value == dcsr, "DSCRATCH0 write/read failed");
++            break;
++          case 28:
++            Check(value == dpc, "DSCRATCH1 write/read failed");
++            break;
++          case 52:
++            Check(core_.rvfi_insn == kDret, "expected DRET at end of debug ROM");
++            ++returns;
++            DebugRom(resume, trigger, true);
++            memory_[kProgram + 4] = returns < expected_returns && trigger == Trigger::Ebreak
++                                        ? kEbreak : kNop;
++            break;
++        }
++      }
++    }
++    throw std::runtime_error("timed out waiting for debug entry and return");
++  }
++
++ private:
++  void Put(uint32_t address, const std::vector<uint32_t> &code) {
++    for (uint32_t word : code) {
++      memory_[address] = word;
++      address += 4;
++    }
++  }
++
++  void DebugRom(unsigned resume, Trigger trigger, bool second_entry) {
++    std::vector<uint32_t> code = {
++        ReadCsr(10, 0x7b0), ReadCsr(11, 0x7b1),  // dcsr, dpc
++        ReadCsr(12, 0x340), ReadCsr(13, 0x300),  // mscratch, mstatus
++        WriteCsr(0x7b2, 10), ReadCsr(14, 0x7b2), // dscratch0
++        WriteCsr(0x7b3, 11), ReadCsr(15, 0x7b3), // dscratch1
++        Addi(11, 11, second_entry && trigger == Trigger::Ebreak ? 4 : 0),
++        WriteCsr(0x7b1, 11)};
++    uint32_t config = resume;
++    if (!second_entry && trigger == Trigger::Ebreak) config |= resume == 3 ? 0x8000 : 0x1000;
++    if (!second_entry && trigger == Trigger::Step) config |= 4;
++    LoadImmediate(code, config);
++    code.push_back(WriteCsr(0x7b0, 1));
++    code.push_back(kDret);
++    Put(kDebug, code);
++  }
++
++  void Tick() {
++    core_.clk_i = 0;
++    core_.instr_rvalid_i = pending_;
++    core_.instr_rdata_i = pending_data_;
++    core_.eval();
++    const bool request = core_.instr_req_o;
++    const uint32_t address = core_.instr_addr_o;
++    Check(!request || (address != kBoot && address != kDebugException),
++          "core fetched an exception handler during debug test");
++    const auto word = memory_.find(address);
++    const uint32_t data = word == memory_.end() ? kNop : word->second;
++    core_.clk_i = 1;
++    core_.eval();
++    pending_ = request;
++    pending_data_ = data;
++  }
++
++  Vibex_core core_;
++  std::map<uint32_t, uint32_t> memory_;
++  bool pending_ = false;
++  uint32_t pending_data_ = kNop;
++};
++
++}  // namespace
++
++double sc_time_stamp() { return 0; }
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  unsigned failures = 0;
++  for (unsigned origin : {0u, 3u}) {
++    for (Trigger trigger : {Trigger::HaltRequest, Trigger::Ebreak, Trigger::Step}) {
++      try {
++        Simulation().Run(origin, origin, trigger);
++        std::cout << "PASS: origin=" << origin << ", trigger=" << static_cast<int>(trigger) << '\n';
++      } catch (const std::runtime_error &error) {
++        std::cerr << "FAIL: origin=" << origin << ", trigger=" << static_cast<int>(trigger)
++                  << ": " << error.what() << '\n';
++        ++failures;
++      }
++    }
++    try {
++      Simulation().Run(origin, origin == 0 ? 3 : 0, Trigger::HaltRequest);
++      std::cout << "PASS: debugger changed DCSR.prv from " << origin << '\n';
++    } catch (const std::runtime_error &error) {
++      std::cerr << "FAIL: debugger changed DCSR.prv from " << origin << ": " << error.what() << '\n';
++      ++failures;
++    }
++  }
++  return failures ? 1 : 0;
++}
+diff --git a/lint/verilator_waiver.vlt b/lint/verilator_waiver.vlt
+index 4f57876..32b2225 100644
+--- a/lint/verilator_waiver.vlt
++++ b/lint/verilator_waiver.vlt
+@@ -57,9 +57,9 @@ lint_off -msg UNUSED -file "*/rtl/ibex_pmp.sv" -lines 16
+ // Signal unoptimizable: Feedback to clock or circular logic:
+ // ibex_core.id_stage_i.controller_i.ctrl_fsm_cs
+ // Issue lowrisc/ibex#211
+-lint_off -msg UNOPTFLAT -file "*/rtl/ibex_controller.sv" -lines 101
++lint_off -msg UNOPTFLAT -file "*/rtl/ibex_controller.sv" -lines 102
+ 
+ // Signal unoptimizable: Feedback to clock or circular logic:
+ // ibex_core.cs_registers_i.mie_q
+ // Issue lowrisc/ibex#212
+-lint_off -msg UNOPTFLAT -file "*/rtl/ibex_cs_registers.sv" -lines 163
++lint_off -msg UNOPTFLAT -file "*/rtl/ibex_cs_registers.sv" -lines 164
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index 07b64e3..ebf0396 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -73,6 +73,7 @@ module ibex_controller (
+     output logic                  csr_save_if_o,
+     output logic                  csr_save_id_o,
+     output logic                  csr_restore_mret_id_o,
++    output logic                  csr_restore_dret_id_o,
+     output logic                  csr_save_cause_o,
+     output logic [31:0]           csr_mtval_o,
+     input  ibex_pkg::priv_lvl_e   priv_mode_i,
+@@ -242,6 +243,7 @@ module ibex_controller (
+     csr_save_if_o         = 1'b0;
+     csr_save_id_o         = 1'b0;
+     csr_restore_mret_id_o = 1'b0;
++    csr_restore_dret_id_o = 1'b0;
+     csr_save_cause_o      = 1'b0;
+     csr_mtval_o           = '0;
+ 
+@@ -557,6 +559,7 @@ module ibex_controller (
+           end else if (dret_insn) begin
+             pc_mux_o              = PC_DRET;
+             pc_set_o              = 1'b1;
++            csr_restore_dret_id_o = 1'b1;
+             debug_mode_d          = 1'b0;
+           end else if (wfi_insn) begin
+             ctrl_fsm_ns           = WAIT_SLEEP;
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index ddcf9df..ac58dbc 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -193,6 +193,7 @@ module ibex_core #(
+   logic        csr_save_if;
+   logic        csr_save_id;
+   logic        csr_restore_mret_id;
++  logic        csr_restore_dret_id;
+   logic        csr_save_cause;
+   logic        csr_mtvec_init;
+   logic [31:0] csr_mtvec;
+@@ -415,6 +416,7 @@ module ibex_core #(
+       .csr_save_if_o                ( csr_save_if            ), // control signal to save PC
+       .csr_save_id_o                ( csr_save_id            ), // control signal to save PC
+       .csr_restore_mret_id_o        ( csr_restore_mret_id    ), // restore mstatus upon MRET
++      .csr_restore_dret_id_o        ( csr_restore_dret_id    ), // restore privilege upon DRET
+       .csr_save_cause_o             ( csr_save_cause         ),
+       .csr_mtval_o                  ( csr_mtval              ),
+       .priv_mode_i                  ( priv_mode_id           ),
+@@ -630,6 +632,7 @@ module ibex_core #(
+       .csr_save_if_i           ( csr_save_if            ),
+       .csr_save_id_i           ( csr_save_id            ),
+       .csr_restore_mret_i      ( csr_restore_mret_id    ),
++      .csr_restore_dret_i      ( csr_restore_dret_id    ),
+       .csr_save_cause_i        ( csr_save_cause         ),
+       .csr_mcause_i            ( exc_cause              ),
+       .csr_mtval_i             ( csr_mtval              ),
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index caecdc7..0c18643 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -75,6 +75,7 @@ module ibex_cs_registers #(
+     input  logic                 csr_save_if_i,
+     input  logic                 csr_save_id_i,
+     input  logic                 csr_restore_mret_i,
++    input  logic                 csr_restore_dret_i,
+     input  logic                 csr_save_cause_i,
+     input  ibex_pkg::exc_cause_e csr_mcause_i,
+     input  logic [31:0]          csr_mtval_i,
+@@ -516,6 +517,9 @@ module ibex_cs_registers #(
+           default:;
+         endcase
+ 
++        // Trap handlers and the debug ROM execute in M-mode.
++        priv_lvl_d = PRIV_LVL_M;
++
+         if (debug_csr_save_i) begin
+           // all interrupts are masked
+           // do not update cause, epc, tval, epc and status
+@@ -523,7 +527,6 @@ module ibex_cs_registers #(
+           dcsr_d.cause = debug_cause_i;
+           depc_d       = exception_pc;
+         end else begin
+-          priv_lvl_d     = PRIV_LVL_M;
+           mtval_d        = csr_mtval_i;
+           mstatus_d.mie  = 1'b0; // disable interrupts
+           // save current status
+@@ -551,6 +554,10 @@ module ibex_cs_registers #(
+         mstack_d.mpp   = PRIV_LVL_U;
+       end // csr_restore_mret_i
+ 
++      csr_restore_dret_i: begin // DRET
++        priv_lvl_d = dcsr_q.prv;
++      end // csr_restore_dret_i
++
+       default:;
+     endcase
+   end
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index 66ee511..2cc838d 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -73,6 +73,7 @@ module ibex_id_stage #(
+     output logic                  csr_save_if_o,
+     output logic                  csr_save_id_o,
+     output logic                  csr_restore_mret_id_o,
++    output logic                  csr_restore_dret_id_o,
+     output logic                  csr_save_cause_o,
+     output logic [31:0]           csr_mtval_o,
+     input  ibex_pkg::priv_lvl_e   priv_mode_i,
+@@ -439,6 +440,7 @@ module ibex_id_stage #(
+       .csr_save_if_o                  ( csr_save_if_o          ),
+       .csr_save_id_o                  ( csr_save_id_o          ),
+       .csr_restore_mret_id_o          ( csr_restore_mret_id_o  ),
++      .csr_restore_dret_id_o          ( csr_restore_dret_id_o  ),
+       .csr_save_cause_o               ( csr_save_cause_o       ),
+       .csr_mtval_o                    ( csr_mtval_o            ),
+       .priv_mode_i                    ( priv_mode_i            ),

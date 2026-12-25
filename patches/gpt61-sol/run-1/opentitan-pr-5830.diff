@@ -1,0 +1,981 @@
+diff --git a/hw/ip/csrng/data/csrng.hjson b/hw/ip/csrng/data/csrng.hjson
+index c2cf522df..e0fb3966b 100644
+--- a/hw/ip/csrng/data/csrng.hjson
++++ b/hw/ip/csrng/data/csrng.hjson
+@@ -44,6 +44,12 @@
+       act:     "req"
+       package: "entropy_src_pkg"
+     }
++    { struct:  "cs_aes_halt"
++      type:    "req_rsp"
++      name:    "cs_aes_halt"
++      act:     "rsp"
++      package: "entropy_src_pkg"
++    }
+     { struct:  "logic"
+       type:    "uni"
+       name:    "efuse_sw_app_enable"
+diff --git a/hw/ip/csrng/doc/_index.md b/hw/ip/csrng/doc/_index.md
+index af21344d1..002a8168e 100644
+--- a/hw/ip/csrng/doc/_index.md
++++ b/hw/ip/csrng/doc/_index.md
+@@ -137,6 +137,14 @@ Finally, an `ack` response and status will be returned to the application interf
+ 
+  {{< incGenFromIpDesc "../data/csrng.hjson" "hwcfg" >}}
+ 
++The `cs_aes_halt_i` request and `cs_aes_halt_o` response coordinate the AES power budget with ENTROPY_SRC's SHA3 conditioner.
++When `cs_aes_halt_i.cs_aes_halt_req` is asserted, CSRNG stops accepting new AES work and lets any outstanding encryption and its response finish.
++It asserts `cs_aes_halt_o.cs_aes_halt_ack` once the AES cipher is idle and prevents new AES work until the request is deasserted.
++Requests waiting at the block encryption input remain pending and are accepted after the halt is released.
++AES bypass traffic can continue during a halt, but the acknowledgement still waits for any previously started AES operation to finish.
++Connect these ports to ENTROPY_SRC's `cs_aes_halt_o` and `cs_aes_halt_i`, respectively, using the same clock and reset for both IPs.
++If no halt requester is present, tie `cs_aes_halt_i` to `entropy_src_pkg::CS_AES_HALT_REQ_DEFAULT`.
++
+ ## Design Details
+ 
+ #### Non-blocking Commands
+diff --git a/hw/ip/csrng/dv/csrng_aes_halt_sim.core b/hw/ip/csrng/dv/csrng_aes_halt_sim.core
+new file mode 100644
+index 000000000..816b3d3f9
+--- /dev/null
++++ b/hw/ip/csrng/dv/csrng_aes_halt_sim.core
+@@ -0,0 +1,24 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:csrng_aes_halt_sim:0.1"
++description: "Directed SHA3/AES power coordination regression"
++filesets:
++  files_dv:
++    depend:
++      - lowrisc:ip:csrng
++      - lowrisc:ip:entropy_src
++    files:
++      - csrng_aes_halt_tb.sv
++    file_type: systemVerilogSource
++targets:
++  sim:
++    default_tool: vcs
++    filesets:
++      - files_dv
++    toplevel: csrng_aes_halt_tb
++    tools:
++      vcs:
++        vcs_options:
++          - -timescale=1ns/1ps
+diff --git a/hw/ip/csrng/dv/csrng_aes_halt_tb.sv b/hw/ip/csrng/dv/csrng_aes_halt_tb.sv
+new file mode 100644
+index 000000000..1621c343a
+--- /dev/null
++++ b/hw/ip/csrng/dv/csrng_aes_halt_tb.sv
+@@ -0,0 +1,298 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module csrng_aes_halt_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  logic clk = 0;
++  logic rst_n = 0;
++  always #5 clk = !clk;
++
++  logic enable = 0;
++  logic bypass_mode = 0;
++  logic ht_done = 0;
++  logic ht_fail = 0;
++  logic consume_result = 0;
++  logic main_pop, bypass_pop, sha3_start, sha3_process, sha3_done, sm_err;
++  logic halt_req, halt_ack;
++  logic manual_halt_req = 0;
++
++  logic aes_bypass = 0;
++  logic lc_debug_not_on = 1;
++  logic block_req = 0;
++  logic block_ready, block_ack, aes_err;
++  logic block_out_ready = 1;
++  logic [3:0] block_id = 1;
++  logic [3:0] result_id;
++  logic [2:0] result_cmd, fifo_err;
++  logic [127:0] result_data, reference_data;
++  int accepted_blocks = 0;
++  int returned_blocks = 0;
++  int accepted_id, accepted_ids[$];
++
++  logic msg_valid = 0;
++  logic msg_ready, sha3_valid;
++  logic [63:0] msg_data[1] = '{64'h0123456789abcdef};
++  logic [1599:0] sha3_state[1];
++  sha3_pkg::err_t sha3_err;
++
++  entropy_src_main_sm u_main_sm (
++    .clk_i(clk),
++    .rst_ni(rst_n),
++    .enable_i(enable),
++    .ht_done_pulse_i(ht_done),
++    .ht_fail_pulse_i(ht_fail),
++    .rst_alert_cntr_o(),
++    .bypass_mode_i(bypass_mode),
++    .rst_bypass_mode_o(),
++    .main_stage_rdy_i(consume_result),
++    .bypass_stage_rdy_i(consume_result),
++    .sha3_state_vld_i(sha3_valid),
++    .cs_aes_halt_ack_i(halt_ack),
++    .cs_aes_halt_req_o(halt_req),
++    .main_stage_pop_o(main_pop),
++    .bypass_stage_pop_o(bypass_pop),
++    .sha3_start_o(sha3_start),
++    .sha3_process_o(sha3_process),
++    .sha3_done_o(sha3_done),
++    .main_sm_err_o(sm_err)
++  );
++
++  csrng_block_encrypt #(.SBoxImpl(aes_pkg::SBoxImplCanright)) u_block_encrypt (
++    .clk_i(clk),
++    .rst_ni(rst_n),
++    .block_encrypt_bypass_i(aes_bypass),
++    .block_encrypt_enable_i(1'b1),
++    .block_encrypt_lc_hw_debug_not_on_i(lc_debug_not_on),
++    .cs_aes_halt_req_i(halt_req || manual_halt_req),
++    .cs_aes_halt_ack_o(halt_ack),
++    .block_encrypt_req_i(block_req),
++    .block_encrypt_rdy_o(block_ready),
++    .block_encrypt_key_i('0),
++    .block_encrypt_v_i('0),
++    .block_encrypt_cmd_i(3'h1),
++    .block_encrypt_id_i(block_id),
++    .block_encrypt_ack_o(block_ack),
++    .block_encrypt_rdy_i(block_out_ready),
++    .block_encrypt_cmd_o(result_cmd),
++    .block_encrypt_id_o(result_id),
++    .block_encrypt_v_o(result_data),
++    .block_encrypt_aes_cipher_sm_err_o(aes_err),
++    .block_encrypt_sfifo_blkenc_err_o(fifo_err)
++  );
++
++  sha3 u_sha3 (
++    .clk_i(clk),
++    .rst_ni(rst_n),
++    .msg_valid_i(msg_valid),
++    .msg_data_i(msg_data),
++    .msg_strb_i('1),
++    .msg_ready_o(msg_ready),
++    .rand_valid_i(1'b0),
++    .rand_data_i('0),
++    .rand_consumed_o(),
++    .ns_data_i('0),
++    .mode_i(sha3_pkg::Sha3),
++    .strength_i(sha3_pkg::L384),
++    .start_i(sha3_start),
++    .process_i(sha3_process),
++    .run_i(1'b0),
++    .done_i(sha3_done),
++    .absorbed_o(),
++    .squeezing_o(),
++    .block_processed_o(),
++    .sha3_fsm_o(),
++    .state_valid_o(sha3_valid),
++    .state_o(sha3_state),
++    .error_o(sha3_err)
++  );
++
++  always @(posedge clk) begin
++    if (rst_n) begin
++      if (aes_err || sm_err || fifo_err != 0 || sha3_err.valid) begin
++        $fatal(1, "Unexpected datapath or FIFO error");
++      end
++      if (sha3_start && !(halt_req && halt_ack)) $fatal(1, "SHA3 started before AES halt");
++      if ((halt_req || manual_halt_req) && !aes_bypass && block_ready) begin
++        $fatal(1, "AES accepted work during halt");
++      end
++      if (!u_sha3.u_keccak.ready_o &&
++          u_block_encrypt.cipher_in_ready != aes_pkg::SP2V_HIGH) begin
++        $fatal(1, "SHA3 and AES are active simultaneously");
++      end
++      if (block_req && block_ready) begin
++        accepted_ids.push_back(int'(block_id));
++        accepted_blocks++;
++      end
++      if (block_ack) begin
++        if (accepted_ids.size() == 0) $fatal(1, "Response without an accepted request");
++        accepted_id = accepted_ids.pop_front();
++        if (result_id != accepted_id || result_cmd != 1) $fatal(1, "Response tag corrupted");
++        if (aes_bypass) begin
++          if (result_data !== 128'b0) $fatal(1, "Bypass data corrupted");
++        end else if (returned_blocks == 0) begin
++          reference_data = result_data;
++          if ($isunknown(result_data) || result_data == 0) $fatal(1, "Invalid AES result");
++        end else if (result_data !== reference_data) begin
++          $fatal(1, "AES result changed across halt");
++        end
++        returned_blocks++;
++      end
++    end
++  end
++
++  task automatic tick();
++    @(posedge clk);
++    @(negedge clk);
++  endtask
++
++  task automatic start_conditioner();
++    enable = 1;
++    wait (sha3_start);
++    tick();
++  endtask
++
++  task automatic feed_words(input int count);
++    msg_valid = 1;
++    repeat (count) begin
++      do begin
++        @(posedge clk);
++      end while (!msg_ready);
++      @(negedge clk);
++    end
++    msg_valid = 0;
++  endtask
++
++  task automatic finish_discard();
++    wait (sha3_done);
++    if (main_pop) $fatal(1, "Discarded entropy was forwarded");
++    enable = 0;
++    tick();
++    if (halt_req) $fatal(1, "Halt held after discard");
++    tick();
++  endtask
++
++  initial begin
++    repeat (3) tick();
++    rst_n = 1;
++    tick();
++    if (halt_req || halt_ack) $fatal(1, "Halt asserted after reset");
++
++    // Start AES, then request conditioning with another AES request pending.
++    block_req = 1;
++    tick();
++    block_req = 0;
++    enable = 1;
++    tick();
++    if (!halt_req || halt_ack || sha3_start) $fatal(1, "Busy AES was not drained");
++    block_id = 2;
++    block_req = 1;
++    block_out_ready = 0;
++    repeat (40) tick();
++    if (halt_ack || sha3_start) $fatal(1, "Halt acknowledged before AES response drained");
++    block_out_ready = 1;
++    wait (sha3_start);
++    tick();
++    feed_words(26);
++    ht_done = 1;
++    tick();
++    ht_done = 0;
++    wait (sha3_valid);
++    repeat (5) tick();
++    if (!halt_req || block_ready) $fatal(1, "Halt lost while result is pending");
++    consume_result = 1;
++    wait (main_pop);
++    tick();
++    enable = 0;
++    consume_result = 0;
++    if (halt_req || halt_ack || !block_ready) $fatal(1, "AES did not resume");
++    tick();
++    block_req = 0;
++    wait (returned_blocks == 2);
++    tick();
++
++    // A failed health test must finish SHA3 before releasing the power budget.
++    start_conditioner();
++    feed_words(13);
++    ht_done = 1;
++    ht_fail = 1;
++    tick();
++    ht_done = 0;
++    ht_fail = 0;
++    finish_discard();
++
++    // Disabling the source during absorption must also drain and discard SHA3.
++    start_conditioner();
++    feed_words(13);
++    enable = 0;
++    tick();
++    finish_discard();
++
++    // Cancelling before AES acknowledges must never start SHA3.
++    block_id = 3;
++    block_req = 1;
++    tick();
++    block_req = 0;
++    enable = 1;
++    tick();
++    enable = 0;
++    tick();
++    if (halt_req || sha3_start) $fatal(1, "Cancelled conditioning started");
++    wait (returned_blocks == 3);
++    tick();
++
++    // The entropy bypass path never needs to halt AES.
++    bypass_mode = 1;
++    enable = 1;
++    repeat (3) tick();
++    ht_done = 1;
++    tick();
++    ht_done = 0;
++    consume_result = 1;
++    wait (bypass_pop);
++    if (halt_req || sha3_start) $fatal(1, "Bypass requested an AES halt");
++    tick();
++    enable = 0;
++    consume_result = 0;
++    tick();
++
++    // CSRNG's AES bypass continues serving requests during an external halt.
++    manual_halt_req = 1;
++    aes_bypass = 1;
++    lc_debug_not_on = 0;
++    block_id = 4;
++    block_req = 1;
++    tick();
++    block_req = 0;
++    if (!halt_ack) $fatal(1, "Idle bypass did not acknowledge halt");
++    wait (returned_blocks == 4);
++    tick();
++    manual_halt_req = 0;
++    repeat (3) tick();
++    if (accepted_blocks != 4 || accepted_ids.size() != 0) $fatal(1, "Requests lost or duplicated");
++
++    // Reset during conditioning releases the halt and clears both datapaths.
++    aes_bypass = 0;
++    lc_debug_not_on = 1;
++    bypass_mode = 0;
++    start_conditioner();
++    feed_words(13);
++    rst_n = 0;
++    enable = 0;
++    tick();
++    if (halt_req || halt_ack || sha3_valid) $fatal(1, "Reset did not release halt");
++    rst_n = 1;
++    tick();
++    if (!block_ready) $fatal(1, "AES unavailable after reset");
++
++    $display("PASS: SHA3/AES halt coordination");
++    $finish;
++  end
++
++  initial begin
++    #100000;
++    $fatal(1, "Timeout waiting for SHA3/AES coordination");
++  end
++endmodule
+diff --git a/hw/ip/csrng/dv/tb.sv b/hw/ip/csrng/dv/tb.sv
+index 1933a67f3..2d2a8098d 100644
+--- a/hw/ip/csrng/dv/tb.sv
++++ b/hw/ip/csrng/dv/tb.sv
+@@ -50,6 +50,9 @@ module tb;
+                                CSRNG_BUS_WIDTH-1:0], entropy_src_if.h_data[entropy_src_pkg::
+                                CSRNG_BUS_WIDTH]}),
+ 
++    .cs_aes_halt_i           (entropy_src_pkg::CS_AES_HALT_REQ_DEFAULT),
++    .cs_aes_halt_o           (),
++
+     .csrng_cmd_i             (csrng_if.cmd_req),
+     .csrng_cmd_o             (csrng_if.cmd_rsp),
+ 
+diff --git a/hw/ip/csrng/rtl/csrng.sv b/hw/ip/csrng/rtl/csrng.sv
+index 94b1d4235..44b9d2c51 100644
+--- a/hw/ip/csrng/rtl/csrng.sv
++++ b/hw/ip/csrng/rtl/csrng.sv
+@@ -31,6 +31,10 @@ module csrng
+   output entropy_src_pkg::entropy_src_hw_if_req_t entropy_src_hw_if_o,
+   input  entropy_src_pkg::entropy_src_hw_if_rsp_t entropy_src_hw_if_i,
+ 
++  // CSRNG AES Halt Interface
++  input  entropy_src_pkg::cs_aes_halt_req_t cs_aes_halt_i,
++  output entropy_src_pkg::cs_aes_halt_rsp_t cs_aes_halt_o,
++
+   // Application Interfaces
+   input  csrng_req_t  [NHwApps-1:0] csrng_cmd_i,
+   output csrng_rsp_t  [NHwApps-1:0] csrng_cmd_o,
+@@ -83,6 +87,9 @@ module csrng
+     .entropy_src_hw_if_o,
+     .entropy_src_hw_if_i,
+ 
++    .cs_aes_halt_i,
++    .cs_aes_halt_o,
++
+     // Application Interfaces
+     .csrng_cmd_i,
+     .csrng_cmd_o,
+@@ -118,6 +125,7 @@ module csrng
+   `ASSERT_KNOWN(TlDValidKnownO_A, tl_o.d_valid)
+   `ASSERT_KNOWN(TlAReadyKnownO_A, tl_o.a_ready)
+   `ASSERT_KNOWN(EsReqKnownO_A, entropy_src_hw_if_o.es_req)
++  `ASSERT_KNOWN(CsAesHaltAckKnownO_A, cs_aes_halt_o.cs_aes_halt_ack)
+ 
+   // Application Interface Asserts
+   for (genvar i = 0; i < NHwApps; i = i+1) begin : gen_app_if_asserts
+diff --git a/hw/ip/csrng/rtl/csrng_block_encrypt.sv b/hw/ip/csrng/rtl/csrng_block_encrypt.sv
+index 8710a78ab..f4ca4c137 100644
+--- a/hw/ip/csrng/rtl/csrng_block_encrypt.sv
++++ b/hw/ip/csrng/rtl/csrng_block_encrypt.sv
+@@ -5,6 +5,8 @@
+ // Description: csrng block encrypt module
+ //
+ 
++`include "prim_assert.sv"
++
+ module csrng_block_encrypt #(
+   parameter aes_pkg::sbox_impl_e SBoxImpl = aes_pkg::SBoxImplLut,
+   parameter int Cmd = 3,
+@@ -19,6 +21,8 @@ module csrng_block_encrypt #(
+   input logic                block_encrypt_bypass_i,
+   input logic                block_encrypt_enable_i,
+   input logic                block_encrypt_lc_hw_debug_not_on_i,
++  input logic                cs_aes_halt_req_i,
++  output logic               cs_aes_halt_ack_o,
+   input logic                block_encrypt_req_i,
+   output logic               block_encrypt_rdy_o,
+   input logic [KeyLen-1:0]   block_encrypt_key_i,
+@@ -84,7 +88,11 @@ module csrng_block_encrypt #(
+   //--------------------------------------------
+   // aes cipher core
+   //--------------------------------------------
+-  assign cipher_in_valid = (aes_cipher_core_enable && block_encrypt_req_i) ?
++  // Finish an outstanding encryption before acknowledging the halt. Readiness
++  // is asserted only in the cipher's idle state, including when AES is bypassed.
++  assign cs_aes_halt_ack_o = cs_aes_halt_req_i && (cipher_in_ready == aes_pkg::SP2V_HIGH);
++  assign cipher_in_valid = (aes_cipher_core_enable && block_encrypt_req_i &&
++                           !cs_aes_halt_req_i) ?
+       aes_pkg::SP2V_HIGH : aes_pkg::SP2V_LOW;
+ 
+   // Cipher core
+@@ -147,11 +155,11 @@ module csrng_block_encrypt #(
+     .depth_o  ()
+   );
+ 
+-  assign sfifo_blkenc_push = block_encrypt_req_i && !sfifo_blkenc_full;
++  assign sfifo_blkenc_push = block_encrypt_req_i && block_encrypt_rdy_o;
+   assign sfifo_blkenc_wdata = {block_encrypt_v_i,block_encrypt_id_i,block_encrypt_cmd_i};
+ 
+   assign block_encrypt_rdy_o = !aes_cipher_core_enable ? !sfifo_blkenc_full :
+-               (cipher_in_ready == aes_pkg::SP2V_HIGH) ? 1'b1               : 1'b0;
++         !cs_aes_halt_req_i && (cipher_in_ready == aes_pkg::SP2V_HIGH);
+ 
+   assign sfifo_blkenc_pop = block_encrypt_ack_o;
+   assign {sfifo_blkenc_v,sfifo_blkenc_id,sfifo_blkenc_cmd} = sfifo_blkenc_rdata;
+@@ -170,4 +178,8 @@ module csrng_block_encrypt #(
+           (sfifo_blkenc_pop && !sfifo_blkenc_not_empty),
+           (sfifo_blkenc_full && !sfifo_blkenc_not_empty)};
+ 
++  `ASSERT(HaltBlocksAesInput_A, cs_aes_halt_req_i |-> cipher_in_valid == aes_pkg::SP2V_LOW)
++  `ASSERT(HaltAckOnlyWhenIdle_A, cs_aes_halt_ack_o |->
++          cs_aes_halt_req_i && (cipher_in_ready == aes_pkg::SP2V_HIGH))
++
+ endmodule
+diff --git a/hw/ip/csrng/rtl/csrng_core.sv b/hw/ip/csrng/rtl/csrng_core.sv
+index e3ea366c4..5dee04705 100644
+--- a/hw/ip/csrng/rtl/csrng_core.sv
++++ b/hw/ip/csrng/rtl/csrng_core.sv
+@@ -26,6 +26,10 @@ module csrng_core import csrng_pkg::*; #(
+   output entropy_src_pkg::entropy_src_hw_if_req_t entropy_src_hw_if_o,
+   input  entropy_src_pkg::entropy_src_hw_if_rsp_t entropy_src_hw_if_i,
+ 
++  // CSRNG AES Halt Interface
++  input  entropy_src_pkg::cs_aes_halt_req_t cs_aes_halt_i,
++  output entropy_src_pkg::cs_aes_halt_rsp_t cs_aes_halt_o,
++
+   // Application Interfaces
+   input  csrng_req_t  [NHwApps-1:0] csrng_cmd_i,
+   output csrng_rsp_t  [NHwApps-1:0] csrng_cmd_o,
+@@ -1173,6 +1177,8 @@ module csrng_core import csrng_pkg::*; #(
+     .block_encrypt_bypass_i(!aes_cipher_enable),
+     .block_encrypt_enable_i(cs_enable),
+     .block_encrypt_lc_hw_debug_not_on_i(lc_hw_debug_not_on_q),
++    .cs_aes_halt_req_i(cs_aes_halt_i.cs_aes_halt_req),
++    .cs_aes_halt_ack_o(cs_aes_halt_o.cs_aes_halt_ack),
+     .block_encrypt_req_i(benblk_arb_vld),
+     .block_encrypt_rdy_o(benblk_arb_rdy),
+     .block_encrypt_key_i(benblk_arb_key),
+diff --git a/hw/ip/entropy_src/data/entropy_src.hjson b/hw/ip/entropy_src/data/entropy_src.hjson
+index 1cee6fc99..fea98def2 100644
+--- a/hw/ip/entropy_src/data/entropy_src.hjson
++++ b/hw/ip/entropy_src/data/entropy_src.hjson
+@@ -21,6 +21,12 @@
+       act:     "rsp",
+       package: "entropy_src_pkg",
+     }
++    { struct:  "cs_aes_halt",
++      type:    "req_rsp",
++      name:    "cs_aes_halt",
++      act:     "req",
++      package: "entropy_src_pkg",
++    }
+     { struct:  "entropy_src_rng",
+       type:    "req_rsp",
+       name:    "entropy_src_rng",
+diff --git a/hw/ip/entropy_src/doc/_index.md b/hw/ip/entropy_src/doc/_index.md
+index cec43a893..2a206fc33 100644
+--- a/hw/ip/entropy_src/doc/_index.md
++++ b/hw/ip/entropy_src/doc/_index.md
+@@ -183,6 +183,13 @@ At any time, the `ENABLE` field can be cleared to halt the entropy generation (a
+ 
+ {{< incGenFromIpDesc "../data/entropy_src.hjson" "hwcfg" >}}
+ 
++The `cs_aes_halt_o` request and `cs_aes_halt_i` response coordinate the power budget with CSRNG.
++Before starting SHA3 conditioning, ENTROPY_SRC asserts `cs_aes_halt_o.cs_aes_halt_req` and waits for `cs_aes_halt_i.cs_aes_halt_ack`.
++It keeps the request asserted until SHA3 has finished and its result has been consumed or discarded, including when a health test fails or the block is disabled.
++Bypass mode does not request an AES halt.
++Connect these ports to CSRNG's `cs_aes_halt_i` and `cs_aes_halt_o`, respectively, using the same clock and reset for both IPs.
++An integration without a competing AES datapath can tie `cs_aes_halt_i.cs_aes_halt_ack` high.
++
+ ## Design Details
+ 
+ ### Initialization
+diff --git a/hw/ip/entropy_src/pre_dv/entropy_src_tb.sv b/hw/ip/entropy_src/pre_dv/entropy_src_tb.sv
+index cd6ef378a..1ed5a276d 100644
+--- a/hw/ip/entropy_src/pre_dv/entropy_src_tb.sv
++++ b/hw/ip/entropy_src/pre_dv/entropy_src_tb.sv
+@@ -336,6 +336,8 @@ module entropy_src_tb;
+        .rst_ni(rst_n),
+        .tl_i(tl_i),
+        .tl_o(tl_o),
++       .cs_aes_halt_o(),
++       .cs_aes_halt_i('{cs_aes_halt_ack: 1'b1}),
+        .es_entropy_valid_o(es_entropy_valid_o),
+        .es_entropy_fifo_err_o(es_entropy_fifo_err_o)
+        );
+diff --git a/hw/ip/entropy_src/rtl/entropy_src.sv b/hw/ip/entropy_src/rtl/entropy_src.sv
+index 469feadf4..a09312e17 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src.sv
+@@ -31,6 +31,10 @@ module entropy_src
+   input  entropy_src_hw_if_req_t entropy_src_hw_if_i,
+   output entropy_src_hw_if_rsp_t entropy_src_hw_if_o,
+ 
++  // CSRNG AES Halt Interface
++  output cs_aes_halt_req_t cs_aes_halt_o,
++  input  cs_aes_halt_rsp_t cs_aes_halt_i,
++
+   // RNG Interface
+   output entropy_src_rng_req_t entropy_src_rng_o,
+   input  entropy_src_rng_rsp_t entropy_src_rng_i,
+@@ -82,6 +86,9 @@ module entropy_src
+     .entropy_src_hw_if_o,
+     .entropy_src_hw_if_i,
+ 
++    .cs_aes_halt_o,
++    .cs_aes_halt_i,
++
+     .entropy_src_xht_o,
+     .entropy_src_xht_i,
+ 
+@@ -124,6 +131,7 @@ module entropy_src
+   `ASSERT_KNOWN(EsHwIfEsAckKnownO_A, entropy_src_hw_if_o.es_ack)
+   `ASSERT_KNOWN(EsHwIfEsBitsKnownO_A, entropy_src_hw_if_o.es_bits)
+   `ASSERT_KNOWN(EsHwIfEsFipsKnownO_A, entropy_src_hw_if_o.es_fips)
++  `ASSERT_KNOWN(CsAesHaltReqKnownO_A, cs_aes_halt_o.cs_aes_halt_req)
+ 
+   // RNG Interface
+   `ASSERT_KNOWN(EsRngEnableKnownO_A, entropy_src_rng_o.rng_enable)
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index ed1756112..1040cca68 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -25,6 +25,10 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   input  entropy_src_hw_if_req_t entropy_src_hw_if_i,
+   output entropy_src_hw_if_rsp_t entropy_src_hw_if_o,
+ 
++  // CSRNG AES Halt Interface
++  output cs_aes_halt_req_t cs_aes_halt_o,
++  input  cs_aes_halt_rsp_t cs_aes_halt_i,
++
+   // RNG Interface
+   output entropy_src_rng_req_t entropy_src_rng_o,
+   input  entropy_src_rng_rsp_t entropy_src_rng_i,
+@@ -1742,7 +1746,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+ 
+   assign pfifo_cond_push = pfifo_precon_pop && sha3_msgfifo_ready &&
+-  !es_bypass_mode;
++         !es_bypass_mode && es_enable && cs_aes_halt_o.cs_aes_halt_req &&
++         cs_aes_halt_i.cs_aes_halt_ack;
+ 
+   assign pfifo_cond_wdata = pfifo_precon_rdata;
+ 
+@@ -1846,6 +1851,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .main_stage_rdy_i   (pfifo_cond_not_empty),
+     .bypass_stage_rdy_i (pfifo_bypass_not_empty),
+     .sha3_state_vld_i   (sha3_state_vld),
++    .cs_aes_halt_ack_i  (cs_aes_halt_i.cs_aes_halt_ack),
++    .cs_aes_halt_req_o  (cs_aes_halt_o.cs_aes_halt_req),
+     .main_stage_pop_o   (main_stage_pop),
+     .bypass_stage_pop_o (bypass_stage_pop),
+     .sha3_start_o       (sha3_start),
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+index 528e0f9ac..233614576 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+@@ -6,6 +6,8 @@
+ //
+ //   determines when new entropy is ready to be forwarded
+ 
++`include "prim_assert.sv"
++
+ module entropy_src_main_sm (
+   input logic                clk_i,
+   input logic                rst_ni,
+@@ -19,6 +21,8 @@ module entropy_src_main_sm (
+   input logic                main_stage_rdy_i,
+   input logic                bypass_stage_rdy_i,
+   input logic                sha3_state_vld_i,
++  input logic                cs_aes_halt_ack_i,
++  output logic               cs_aes_halt_req_o,
+   output logic               main_stage_pop_o,
+   output logic               bypass_stage_pop_o,
+   output logic               sha3_start_o,
+@@ -28,7 +32,7 @@ module entropy_src_main_sm (
+ );
+ 
+ // Encoding generated with:
+-// $ ./util/design/sparse-fsm-encode.py -d 3 -m 9 -n 8 \
++// $ ./util/design/sparse-fsm-encode.py -d 3 -m 10 -n 8 \
+ //      -s 3744885553 --language=sv
+ //
+ // Hamming distance histogram:
+@@ -36,11 +40,11 @@ module entropy_src_main_sm (
+ //  0: --
+ //  1: --
+ //  2: --
+-//  3: |||||||||||||||||| (25.00%)
+-//  4: |||||||||||||||||||| (27.78%)
+-//  5: |||||||||||||||||||| (27.78%)
+-//  6: |||||||||||| (16.67%)
+-//  7: || (2.78%)
++//  3: ||||||||||||||||| (26.67%)
++//  4: |||||||||||||||||||| (31.11%)
++//  5: ||||||||||||||| (24.44%)
++//  6: |||||||||| (15.56%)
++//  7: | (2.22%)
+ //  8: --
+ //
+ // Minimum Hamming distance: 3
+@@ -54,12 +58,13 @@ module entropy_src_main_sm (
+     Idle              = 8'b10111100, // idle
+     BootHTRunning     = 8'b11100101, // boot mode, wait for health test done pulse
+     BootPostHTChk     = 8'b10011010, // boot mode, wait for post health test packer not empty state
+-    NormHTStart       = 8'b00010011, // normal mode, pulse the sha3 start input
++    NormHTStart       = 8'b00010011, // normal mode, wait for AES halt then start SHA3
+     NormHTRunning     = 8'b11001001, // normal mode, wait for health test done pulse
+     NormSha3Process   = 8'b11010100, // normal mode, pulse the sha3 process input
+     NormSha3Valid     = 8'b00101101, // normal mode, wait for sha3 valid indication
+     NormSha3Done      = 8'b01111011, // normal mode, capture sha3 result, pulse done input
+-    Error             = 8'b01000110  // illegal state reached and hang
++    Error             = 8'b01000110, // illegal state reached and hang
++    NormSha3Discard   = 8'b10000111  // finish a failed or disabled conditioning operation
+   } state_e;
+ 
+   state_e state_d, state_q;
+@@ -89,6 +94,7 @@ module entropy_src_main_sm (
+     sha3_start_o = 1'b0;
+     sha3_process_o = 1'b0;
+     sha3_done_o = 1'b0;
++    cs_aes_halt_req_o = 1'b0;
+     main_sm_err_o = 1'b0;
+     unique case (state_q)
+       Idle: begin
+@@ -101,7 +107,9 @@ module entropy_src_main_sm (
+         end
+       end
+       BootHTRunning: begin
+-        if (ht_done_pulse_i) begin
++        if (!enable_i) begin
++          state_d = Idle;
++        end else if (ht_done_pulse_i) begin
+           if (ht_fail_pulse_i) begin
+             state_d = Idle;
+           end else begin
+@@ -110,7 +118,9 @@ module entropy_src_main_sm (
+         end
+       end
+       BootPostHTChk: begin
+-        if (!bypass_stage_rdy_i) begin
++        if (!enable_i) begin
++          state_d = Idle;
++        end else if (!bypass_stage_rdy_i) begin
+         end else begin
+           rst_alert_cntr_o = 1'b1;
+           rst_bypass_mode_o = 1'b1;
+@@ -119,41 +129,75 @@ module entropy_src_main_sm (
+         end
+       end
+       NormHTStart: begin
+-        sha3_start_o = 1'b1;
+-        state_d = NormHTRunning;
++        // Request exclusive use of the power budget before starting SHA3.
++        // CSRNG may need to drain a previously accepted AES operation first.
++        cs_aes_halt_req_o = enable_i;
++        if (!enable_i) begin
++          state_d = Idle;
++        end else if (cs_aes_halt_ack_i) begin
++          sha3_start_o = 1'b1;
++          state_d = NormHTRunning;
++        end
+       end
+       NormHTRunning: begin
+-        if (ht_done_pulse_i) begin
++        cs_aes_halt_req_o = 1'b1;
++        if (!enable_i) begin
++          sha3_process_o = 1'b1;
++          state_d = NormSha3Discard;
++        end else if (ht_done_pulse_i) begin
+           if (ht_fail_pulse_i) begin
+-            sha3_done_o = 1'b1;
+-            state_d = Idle;
++            // SHA3 only accepts done after absorbing has finished. Complete
++            // the hash and discard it while keeping AES halted.
++            sha3_process_o = 1'b1;
++            state_d = NormSha3Discard;
+           end else begin
+             state_d = NormSha3Process;
+           end
+         end
+       end
+       NormSha3Process: begin
++        cs_aes_halt_req_o = 1'b1;
+         rst_alert_cntr_o = 1'b1;
+         sha3_process_o = 1'b1;
+-        state_d = NormSha3Valid;
++        state_d = enable_i ? NormSha3Valid : NormSha3Discard;
+       end
+       NormSha3Valid: begin
+-        if (sha3_state_vld_i) begin
++        cs_aes_halt_req_o = 1'b1;
++        if (!enable_i) begin
++          state_d = NormSha3Discard;
++        end else if (sha3_state_vld_i) begin
+           state_d = NormSha3Done;
+         end
+       end
+       NormSha3Done: begin
+-        if (main_stage_rdy_i) begin
++        cs_aes_halt_req_o = 1'b1;
++        if (!enable_i) begin
++          sha3_done_o = 1'b1;
++          state_d = Idle;
++        end else if (main_stage_rdy_i) begin
+           sha3_done_o = 1'b1;
+           main_stage_pop_o = 1'b1;
+           state_d = Idle;
+         end
+       end
+       Error: begin
++        cs_aes_halt_req_o = 1'b1;
+         main_sm_err_o = 1'b1;
+       end
++      NormSha3Discard: begin
++        cs_aes_halt_req_o = 1'b1;
++        if (sha3_state_vld_i) begin
++          sha3_done_o = 1'b1;
++          state_d = Idle;
++        end
++      end
+       default: state_d = Error;
+     endcase
+   end
+ 
++  `ASSERT(Sha3StartAfterAesHalt_A, sha3_start_o |->
++          cs_aes_halt_req_o && cs_aes_halt_ack_i)
++  `ASSERT(Sha3ControlsWhileAesHalted_A, sha3_process_o || sha3_done_o |->
++          cs_aes_halt_req_o && cs_aes_halt_ack_i)
++
+ endmodule
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_pkg.sv b/hw/ip/entropy_src/rtl/entropy_src_pkg.sv
+index c8dadae7e..ea706e1a6 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_pkg.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_pkg.sv
+@@ -28,6 +28,19 @@ package entropy_src_pkg;
+   parameter entropy_src_hw_if_req_t ENTROPY_SRC_HW_IF_REQ_DEFAULT = '{default: '0};
+   parameter entropy_src_hw_if_rsp_t ENTROPY_SRC_HW_IF_RSP_DEFAULT = '{default: '0};
+ 
++  // CSRNG AES halt interface. The acknowledgement grants exclusive use of the
++  // cryptographic datapath power budget until the request is deasserted.
++  typedef struct packed {
++    logic cs_aes_halt_req;
++  } cs_aes_halt_req_t;
++
++  typedef struct packed {
++    logic cs_aes_halt_ack;
++  } cs_aes_halt_rsp_t;
++
++  parameter cs_aes_halt_req_t CS_AES_HALT_REQ_DEFAULT = '{default: '0};
++  parameter cs_aes_halt_rsp_t CS_AES_HALT_RSP_DEFAULT = '{default: '0};
++
+ 
+   // ast rng i/f
+   typedef struct packed {
+diff --git a/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson b/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson
+index d9742f79a..9207b3232 100644
+--- a/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson
++++ b/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson
+@@ -4306,6 +4306,18 @@
+           top_signame: csrng_entropy_src_hw_if
+           index: -1
+         }
++        {
++          name: cs_aes_halt
++          struct: cs_aes_halt
++          package: entropy_src_pkg
++          type: req_rsp
++          act: rsp
++          width: 1
++          inst_name: csrng
++          default: ""
++          top_signame: entropy_src_cs_aes_halt
++          index: -1
++        }
+         {
+           name: efuse_sw_app_enable
+           struct: logic
+@@ -4381,6 +4393,19 @@
+           top_signame: csrng_entropy_src_hw_if
+           index: -1
+         }
++        {
++          name: cs_aes_halt
++          struct: cs_aes_halt
++          package: entropy_src_pkg
++          type: req_rsp
++          act: req
++          width: 1
++          inst_name: entropy_src
++          default: ""
++          end_idx: -1
++          top_signame: entropy_src_cs_aes_halt
++          index: -1
++        }
+         {
+           name: entropy_src_rng
+           struct: entropy_src_rng
+@@ -5419,6 +5444,10 @@
+       [
+         entropy_src.entropy_src_hw_if
+       ]
++      entropy_src.cs_aes_halt:
++      [
++        csrng.cs_aes_halt
++      ]
+       flash_ctrl.flash:
+       [
+         eflash.flash_ctrl
+@@ -11691,6 +11720,18 @@
+         top_signame: csrng_entropy_src_hw_if
+         index: -1
+       }
++      {
++        name: cs_aes_halt
++        struct: cs_aes_halt
++        package: entropy_src_pkg
++        type: req_rsp
++        act: rsp
++        width: 1
++        inst_name: csrng
++        default: ""
++        top_signame: entropy_src_cs_aes_halt
++        index: -1
++      }
+       {
+         name: efuse_sw_app_enable
+         struct: logic
+@@ -11736,6 +11777,19 @@
+         top_signame: csrng_entropy_src_hw_if
+         index: -1
+       }
++      {
++        name: cs_aes_halt
++        struct: cs_aes_halt
++        package: entropy_src_pkg
++        type: req_rsp
++        act: req
++        width: 1
++        inst_name: entropy_src
++        default: ""
++        end_idx: -1
++        top_signame: entropy_src_cs_aes_halt
++        index: -1
++      }
+       {
+         name: entropy_src_rng
+         struct: entropy_src_rng
+@@ -13653,6 +13707,28 @@
+         suffix: rsp
+         default: ""
+       }
++      {
++        package: entropy_src_pkg
++        struct: cs_aes_halt_req
++        signame: entropy_src_cs_aes_halt_req
++        width: 1
++        type: req_rsp
++        end_idx: -1
++        act: req
++        suffix: req
++        default: ""
++      }
++      {
++        package: entropy_src_pkg
++        struct: cs_aes_halt_rsp
++        signame: entropy_src_cs_aes_halt_rsp
++        width: 1
++        type: req_rsp
++        end_idx: -1
++        act: req
++        suffix: rsp
++        default: ""
++      }
+       {
+         package: flash_ctrl_pkg
+         struct: flash_req
+diff --git a/hw/top_earlgrey/data/top_earlgrey.hjson b/hw/top_earlgrey/data/top_earlgrey.hjson
+index 1e7c0030e..4bdfbe299 100644
+--- a/hw/top_earlgrey/data/top_earlgrey.hjson
++++ b/hw/top_earlgrey/data/top_earlgrey.hjson
+@@ -831,6 +831,7 @@
+                                    'pwrmgr_aon.esc_rst_tx'],
+       'csrng.csrng_cmd'         : ['edn0.csrng_cmd', 'edn1.csrng_cmd'],
+       'csrng.entropy_src_hw_if' : ['entropy_src.entropy_src_hw_if'],
++      'entropy_src.cs_aes_halt' : ['csrng.cs_aes_halt'],
+       'flash_ctrl.flash'        : ['eflash.flash_ctrl'],
+       'flash_ctrl.keymgr'       : ['keymgr.flash'],
+       'flash_ctrl.otp'          : ['otp_ctrl.flash_otp_key'],
+diff --git a/hw/top_earlgrey/rtl/autogen/top_earlgrey.sv b/hw/top_earlgrey/rtl/autogen/top_earlgrey.sv
+index bae47ce7d..fc12d157c 100644
+--- a/hw/top_earlgrey/rtl/autogen/top_earlgrey.sv
++++ b/hw/top_earlgrey/rtl/autogen/top_earlgrey.sv
+@@ -426,6 +426,8 @@ module top_earlgrey #(
+   csrng_pkg::csrng_rsp_t [1:0] csrng_csrng_cmd_rsp;
+   entropy_src_pkg::entropy_src_hw_if_req_t       csrng_entropy_src_hw_if_req;
+   entropy_src_pkg::entropy_src_hw_if_rsp_t       csrng_entropy_src_hw_if_rsp;
++  entropy_src_pkg::cs_aes_halt_req_t       entropy_src_cs_aes_halt_req;
++  entropy_src_pkg::cs_aes_halt_rsp_t       entropy_src_cs_aes_halt_rsp;
+   flash_ctrl_pkg::flash_req_t       flash_ctrl_flash_req;
+   flash_ctrl_pkg::flash_rsp_t       flash_ctrl_flash_rsp;
+   flash_ctrl_pkg::keymgr_flash_t       flash_ctrl_keymgr;
+@@ -2029,6 +2031,8 @@ module top_earlgrey #(
+       .csrng_cmd_o(csrng_csrng_cmd_rsp),
+       .entropy_src_hw_if_o(csrng_entropy_src_hw_if_req),
+       .entropy_src_hw_if_i(csrng_entropy_src_hw_if_rsp),
++      .cs_aes_halt_i(entropy_src_cs_aes_halt_req),
++      .cs_aes_halt_o(entropy_src_cs_aes_halt_rsp),
+       .efuse_sw_app_enable_i('0),
+       .lc_hw_debug_en_i(lc_ctrl_pkg::Off),
+       .tl_i(csrng_tl_req),
+@@ -2055,6 +2059,8 @@ module top_earlgrey #(
+       // Inter-module signals
+       .entropy_src_hw_if_i(csrng_entropy_src_hw_if_req),
+       .entropy_src_hw_if_o(csrng_entropy_src_hw_if_rsp),
++      .cs_aes_halt_o(entropy_src_cs_aes_halt_req),
++      .cs_aes_halt_i(entropy_src_cs_aes_halt_rsp),
+       .entropy_src_rng_o(es_rng_req_o),
+       .entropy_src_rng_i(es_rng_rsp_i),
+       .entropy_src_xht_o(),

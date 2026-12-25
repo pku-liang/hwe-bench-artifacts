@@ -1,0 +1,185 @@
+diff --git a/hw/ip/keymgr/data/keymgr_testplan.hjson b/hw/ip/keymgr/data/keymgr_testplan.hjson
+index 435d57371..211b83784 100644
+--- a/hw/ip/keymgr/data/keymgr_testplan.hjson
++++ b/hw/ip/keymgr/data/keymgr_testplan.hjson
+@@ -121,6 +121,8 @@
+               keymgr.
+             - If keymgr is in a valid state after init, key output to KMAC is wiped immediately and
+               SW output will be invalid after OP is done.
++            - If disable arrives during a KMAC operation, the request keeps valid byte strobes and
++              OP_STATUS stays WIP until KMAC completes, including when the last beat is stalled.
+             - If keymgr in disabled state, check the behavior is consistent with normal behavior.
+             '''
+       milestone: V2
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_vseq.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_vseq.sv
+index 0d2986573..e61e34a12 100644
+--- a/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_vseq.sv
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_vseq.sv
+@@ -23,7 +23,7 @@ class keymgr_lc_disable_vseq extends keymgr_random_vseq;
+     join
+   endtask : body
+ 
+-  // disable keymgr after 3 kinds of random delay
++  // Disable keymgr after one of several delays, including a stalled final KMAC beat.
+   virtual task add_random_delay(ref bit regular_vseq_done);
+     uint delay_cycles;
+ 
+@@ -73,6 +73,23 @@ class keymgr_lc_disable_vseq extends keymgr_random_vseq;
+                                                               [11:100] :/ 1};)
+         cfg.clk_rst_vif.wait_clks(delay_cycles);
+       end
++      // Keep the final KMAC beat stalled while life cycle disable propagates
++      // through its synchronizer.
++      1: begin
++        cfg.m_keymgr_kmac_agent_cfg.zero_delays = 0;
++        cfg.m_keymgr_kmac_agent_cfg.rsp_delay_min = 20;
++        cfg.m_keymgr_kmac_agent_cfg.rsp_delay_max = 20;
++        cfg.m_keymgr_kmac_agent_cfg.m_data_push_agent_cfg.zero_delays = 0;
++        cfg.m_keymgr_kmac_agent_cfg.m_data_push_agent_cfg.device_delay_min = 20;
++        cfg.m_keymgr_kmac_agent_cfg.m_data_push_agent_cfg.device_delay_max = 20;
++
++        forever begin
++          @(negedge cfg.keymgr_vif.clk);
++          if (regular_vseq_done) return;
++          if (cfg.keymgr_vif.kmac_data_req.valid && cfg.keymgr_vif.kmac_data_req.last &&
++              !cfg.keymgr_vif.kmac_data_rsp.ready) break;
++        end
++      end
+     endcase
+   endtask : add_random_delay
+ 
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index adcc1660e..20fa6d524 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -112,7 +112,8 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+     StRandomize,
+     StAdv,
+     StAdvAck,
+-    StWait
++    StWaitId,
++    StWaitGen
+   } keymgr_op_state_e;
+ 
+   keymgr_ctrl_state_e state_q, state_d;
+@@ -506,13 +507,14 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+         stage_sel_o = Disable;
+         invalid_op = op_start_i;
+ 
+-        // If the enable is dropped during the middle of a transaction, we clear and wait for that
+-        // transaction to gracefully complete (if it can).
+-        // There are two scenarios:
+-        // 1. the operation completed right when we started wiping, in which case the done would
+-        //    clear the start.
+-        // 2. the operation completed before we started wiping, or there was never an operation to
+-        //    begin with (op_start_i == 0), in this case, don't wait and immediately transition
++        // Keep an accepted KMAC operation active until its response arrives.
++        // In particular, the KMAC key must remain valid and OP_STATUS must
++        // remain WIP while the request or response is outstanding.
++        op_req = op_start_i &&
++                 (op_state_q inside {StAdv, StAdvAck, StWaitId, StWaitGen});
++
++        // Keep wiping until the accepted operation has completed and its start
++        // bit has cleared. With no operation pending, shutdown can finish now.
+         if (!op_start_i) begin
+           state_d = StCtrlInvalid;
+         end
+@@ -603,8 +605,10 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+           op_state_d = StRandomize;
+         end else if (adv_req) begin
+           op_state_d = StAdv;
+-        end else if (id_req || gen_req) begin
+-          op_state_d = StWait;
++        end else if (id_req) begin
++          op_state_d = StWaitId;
++        end else if (gen_req) begin
++          op_state_d = StWaitGen;
+         end
+       end
+ 
+@@ -646,11 +650,11 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+         op_state_d = StAdv;
+       end
+ 
+-      // Not an advanced operation
+-      StWait: begin
+-
+-        id_en_o = id_req;
+-        gen_en_o = gen_req;
++      // Hold the accepted operation select even if life cycle enable is
++      // withdrawn while KMAC is transmitting the request.
++      StWaitId, StWaitGen: begin
++        id_en_o = op_state_q == StWaitId;
++        gen_en_o = op_state_q == StWaitGen;
+ 
+         if (kmac_done_i) begin
+           op_ack = 1'b1;
+@@ -806,4 +810,8 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+   // The count value should always be 0 when a transaction start
+   `ASSERT(CntZero_A, $rose(op_start_i) |-> cnt == '0)
+ 
++  `ASSERT(KmacOpWip_A,
++          op_start_i && (op_state_q inside {StAdv, StAdvAck, StWaitId, StWaitGen}) && !op_ack
++          |-> status_o == OpWip)
++
+ endmodule
+diff --git a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+index 54ce29ff5..6e48eadc3 100644
+--- a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
++++ b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+@@ -307,27 +307,50 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+   assign id_sel = LastIdRound - cnt;
+   assign gen_sel = LastGenRound - cnt;
+ 
++  logic [KmacDataIfWidth-1:0] selected_data, stalled_data_q;
++  logic stalled_q;
++
++  // A life cycle transition can change the selected input data while a beat
++  // is waiting for KMAC. Preserve the offered beat until it is accepted.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      stalled_q <= 1'b0;
++      stalled_data_q <= '0;
++    end else begin
++      stalled_q <= valid && !kmac_data_i.ready;
++      if (valid && !kmac_data_i.ready && !stalled_q) begin
++        stalled_data_q <= selected_data;
++      end else if (!valid || kmac_data_i.ready) begin
++        // Do not retain a completed beat after it leaves the interface.
++        stalled_data_q <= decoy_data;
++      end
++    end
++  end
++
+   // The count is maintained as a downcount
+   // so a subtract is necessary to send the right byte
+   // alternatively we can also reverse the order of the input
+   assign decoy_data = {DecoyCopies{entropy_i[1]}};
+   always_comb begin
+-    kmac_data_o.data  = decoy_data;
++    selected_data = decoy_data;
+     if (|cmd_error_o || inputs_invalid_o || fsm_error_o) begin
+-      kmac_data_o.data  = decoy_data;
++      selected_data = decoy_data;
+     end else if (valid && adv_en_i) begin
+-      kmac_data_o.data  = adv_data[adv_sel];
++      selected_data = adv_data[adv_sel];
+     end else if (valid && id_en_i) begin
+-      kmac_data_o.data  = id_data[id_sel];
++      selected_data = id_data[id_sel];
+     end else if (valid && gen_en_i) begin
+-      kmac_data_o.data  = gen_data[gen_sel];
++      selected_data = gen_data[gen_sel];
+     end
+   end
+ 
++  assign kmac_data_o.data  = valid && stalled_q ? stalled_data_q : selected_data;
+   assign kmac_data_o.valid = valid;
+   assign kmac_data_o.last  = last;
+   assign kmac_data_o.strb  = strb;
+ 
++  `ASSERT(ValidStrb_A, kmac_data_o.valid |-> kmac_data_o.strb != '0)
++
+   // the enables must be 1 hot
+   logic [2:0] enables, enables_sub;
+   assign enables = {adv_en_i, id_en_i, gen_en_i};

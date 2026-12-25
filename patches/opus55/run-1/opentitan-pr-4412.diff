@@ -1,0 +1,180 @@
+diff --git a/hw/ip/kmac/data/kmac.hjson b/hw/ip/kmac/data/kmac.hjson
+index fae785a0..f6340122 100644
+--- a/hw/ip/kmac/data/kmac.hjson
++++ b/hw/ip/kmac/data/kmac.hjson
+@@ -486,6 +486,10 @@
+               Any write to this window will be appended to the FIFO. Only lower
+               2 bits `[1:0]` of the address matter to writes within the window
+               in order to handle with sub-word writes.
++
++              Writes are accepted only after the software issues the Start
++              command to !!CMD. Otherwise the write completes but the message
++              is discarded, and the error is reported in !!ERR_CODE.
+               '''
+       }
+     } // W: MSG_FIFO
+diff --git a/hw/ip/kmac/doc/_index.md b/hw/ip/kmac/doc/_index.md
+index 827ba9ad..a520ec89 100644
+--- a/hw/ip/kmac/doc/_index.md
++++ b/hw/ip/kmac/doc/_index.md
+@@ -214,6 +214,7 @@ Because this logic sees the first valid data as an initiator, KeyMgr cannot run
+ After the logic switches to accept the message bitstream from KeyMgr, it forces the KMAC to use the sideloaded key as a secret key.
+ Also it ignores the command issued from the software.
+ Instead it generates the commands and sends them to the KMAC core.
++The software writes to MSG_FIFO in this period are discarded and reported as an error (see [Error Report](#error-report)).
+ 
+ The last beat of the KeyMgr data moves the state machine to append the encoded output length.
+ The output length is the digest width, which is 256 bit.
+@@ -233,7 +234,17 @@ _TBD_
+ 
+ ### Error Report
+ 
+-_TBD_
++The KMAC/SHA3 HWIP reports an error by updating !!ERR_CODE and raising the `kmac_err` interrupt.
++!!ERR_CODE[31:24] is the error code, and !!ERR_CODE[23:0] is additional information for debugging.
++The KMAC error codes are defined in `kmac_pkg::err_code_e`, and the SHA3 error codes in `sha3_pkg::err_code_e`.
++
++#### ErrSwPushedMsgFifo (0x02)
++
++The software owns MSG_FIFO only between issuing Start and Done commands to !!CMD.
++If the software writes to MSG_FIFO at any other time, e.g. before issuing the Start command or while KeyMgr is using KMAC, the KMAC/SHA3 HWIP reports `ErrSwPushedMsgFifo`.
++The write still completes on TL-UL without a bus error, so it does not block the bus, but the message is discarded.
++The software may issue the Start command afterwards and push the message again.
++!!ERR_CODE[15:8] holds the state of the KeyMgr interface logic, and !!ERR_CODE[7:0] holds its data mux selection at the time of the write.
+ 
+ # Programmers Guide
+ 
+@@ -262,7 +273,7 @@ The software can XOR the unmasked secret key with entropy.
+ The XORed value is a share and the entropy used is the other share.
+ 
+ After configuring, the software notifies the KMAC/SHA3 engine to accept incoming messages by issuing Start command into !!CMD .
+-If Start command is not issued, the incoming message is discarded.
++If Start command is not issued, the incoming message is discarded and the `ErrSwPushedMsgFifo` error is reported.
+ If KMAC is enabled, the software pushes the `right_encode(output_length)` value at the end of the message.
+ For example, if the desired output length is 256 bit, the software writes `0x00020100` to MSG_FIFO.
+ 
+diff --git a/hw/ip/kmac/dv/env/kmac_env.sv b/hw/ip/kmac/dv/env/kmac_env.sv
+index e6647a56..7055ab54 100644
+--- a/hw/ip/kmac/dv/env/kmac_env.sv
++++ b/hw/ip/kmac/dv/env/kmac_env.sv
+@@ -28,4 +28,10 @@ class kmac_env extends cip_base_env #(
+     super.connect_phase(phase);
+   endfunction
+ 
++  virtual function void end_of_elaboration_phase(uvm_phase phase);
++    super.end_of_elaboration_phase(phase);
++    // msg_fifo supports partial write, set it after ral model is locked
++    cfg.ral.msg_fifo.set_mem_partial_write_support(1);
++  endfunction
++
+ endclass
+diff --git a/hw/ip/kmac/rtl/kmac_keymgr.sv b/hw/ip/kmac/rtl/kmac_keymgr.sv
+index 9679e132..a14c5149 100644
+--- a/hw/ip/kmac/rtl/kmac_keymgr.sv
++++ b/hw/ip/kmac/rtl/kmac_keymgr.sv
+@@ -189,6 +189,10 @@ module kmac_keymgr
+   // Mux selection signal
+   mux_sel_e mux_sel;
+ 
++  // Error from the FSM (KeyMgr) and from the data mux (SW). Only one is
++  // reported to error_o at a time.
++  kmac_pkg::err_t fsm_err, mux_err;
++
+   /////////
+   // FSM //
+   /////////
+@@ -212,7 +216,7 @@ module kmac_keymgr
+     absorbed_o = 1'b 0;
+ 
+     // Error
+-    error_o = '{valid: 1'b 0, code: ErrNone, info: '0};
++    fsm_err = '{valid: 1'b 0, code: ErrNone, info: '0};
+ 
+     unique case (st)
+       StIdle: begin
+@@ -223,9 +227,9 @@ module kmac_keymgr
+         end else if (keymgr_data_i.valid && !keymgr_key_i.valid) begin
+           st_d = StKeyMgrErrKeyNotValid;
+ 
+-          error_o.valid = 1'b 1;
+-          error_o.code = ErrKeyNotValid;
+-          error_o.info = '0;
++          fsm_err.valid = 1'b 1;
++          fsm_err.code = ErrKeyNotValid;
++          fsm_err.info = '0;
+         end else if (sw_cmd_i == CmdStart) begin
+           st_d = StSw;
+           // Software initiates the sequence
+@@ -309,9 +313,14 @@ module kmac_keymgr
+   // represents the MSG_FIFO ready, only when it is in StKeyMgrMsg state.
+   // After KeyMgr sends last beat, the kmac interface (to MSG_FIFO) is switched
+   // to OutLen. OutLen is pre-defined values. See `EncodeOutLen` parameter above.
++  //
++  // SW owns the MSG_FIFO only in StSw. In other states, the SW write is
++  // acknowledged (sw_ready_o is 1) and dropped, so the TL-UL transaction
++  // completes rather than waiting for a state that may never come. The drop is
++  // reported as ErrSwPushedMsgFifo below.
+   always_comb begin
+     keymgr_data_ready = 1'b 0;
+-    sw_ready_o = 1'b 0;
++    sw_ready_o = 1'b 1;
+ 
+     kmac_valid_o = 1'b 0;
+     kmac_data_o = '0;
+@@ -351,6 +360,27 @@ module kmac_keymgr
+     endcase
+   end
+ 
++  // Error Detecting
++  // ErrSwPushedMsgFifo:
++  //   info[ 7:0]: mux_sel when SW wrote
++  //   info[15:8]: st when SW wrote
++  //  - SW wrote MSG_FIFO while the mux is not on SW. sw_ready_o is 1 in that
++  //    case, so each write is reported once.
++  always_comb begin
++    mux_err = '{valid: 1'b 0, code: ErrNone, info: '0};
++
++    if (sw_valid_i && mux_sel != SelSw) begin
++      mux_err = '{
++        valid: 1'b 1,
++        code: ErrSwPushedMsgFifo,
++        info: 24'({8'(st), 8'(mux_sel)})
++      };
++    end
++  end
++
++  // The FSM error precedes as it stops the KeyMgr operation for good.
++  assign error_o = fsm_err.valid ? fsm_err : mux_err;
++
+   // Keccak state Demux
+   // Keccak state --> Register output is enabled when state is in StSw
+   always_comb begin
+@@ -417,5 +447,9 @@ module kmac_keymgr
+   `ASSERT_INIT(SideloadKeySameToDigest_A, KeyMgrKeyW == KeyMgrDigestW)
+   `ASSERT_INIT(KeyMgrInRange_A, KeyMgrDigestW inside {128, 192, 256, 384, 512})
+ 
++  // SW must not be blocked if the mux is not on SW. Otherwise the TL-UL write
++  // to MSG_FIFO never completes.
++  `ASSERT(SwReadyIfNotSelected_A, mux_sel != SelSw |-> sw_ready_o)
++
+ 
+ endmodule
+diff --git a/hw/ip/kmac/rtl/kmac_pkg.sv b/hw/ip/kmac/rtl/kmac_pkg.sv
+index ba7dfc70..85d02d9b 100644
+--- a/hw/ip/kmac/rtl/kmac_pkg.sv
++++ b/hw/ip/kmac/rtl/kmac_pkg.sv
+@@ -97,7 +97,13 @@ package kmac_pkg;
+ 
+     // ErrKeyNotValid: KeyMgr interface raises an error if the secret key is
+     // not valid when KeyMgr initiates KDF.
+-    ErrKeyNotValid = 8'h 01
++    ErrKeyNotValid = 8'h 01,
++
++    // ErrSwPushedMsgFifo: SW writes to MSG_FIFO while it does not own the
++    // message path. e.g) SW pushes messages before issuing CmdStart or while
++    // KeyMgr is in operation. KeyMgr interface completes the write but
++    // discards the message.
++    ErrSwPushedMsgFifo = 8'h 02
+   } err_code_e;
+ 
+   typedef struct packed {

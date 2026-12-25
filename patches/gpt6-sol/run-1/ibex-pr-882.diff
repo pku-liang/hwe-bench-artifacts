@@ -1,0 +1,223 @@
+diff --git a/dv/uvm/icache/dv/ibex_icache_core_agent/ibex_icache_core_driver.sv b/dv/uvm/icache/dv/ibex_icache_core_agent/ibex_icache_core_driver.sv
+index d6e0d8e..87474e2 100644
+--- a/dv/uvm/icache/dv/ibex_icache_core_agent/ibex_icache_core_driver.sv
++++ b/dv/uvm/icache/dv/ibex_icache_core_agent/ibex_icache_core_driver.sv
+@@ -112,15 +112,9 @@ class ibex_icache_core_driver
+   virtual task automatic read_insn();
+     int unsigned delay;
+ 
+-    // TODO: The icache sometimes currently requires the ready signal before it asserts valid. This
+-    //       is tracked by issue #850.
+-    if (0) begin
+-
+-      // Maybe (1 time in 10) wait for a valid signal before even considering asserting ready.
+-      if ($urandom_range(9) == 0)
+-        wait (cfg.vif.driver_cb.valid);
+-
+-    end
++    // Maybe (1 time in 10) wait for a valid signal before even considering asserting ready.
++    if ($urandom_range(9) == 0)
++      wait (cfg.vif.driver_cb.valid);
+ 
+     // Then pick how long we wait before asserting that we are ready.
+     //
+diff --git a/dv/verilator/icache/ready_valid_test.cpp b/dv/verilator/icache/ready_valid_test.cpp
+new file mode 100644
+index 0000000..492765b
+--- /dev/null
++++ b/dv/verilator/icache/ready_valid_test.cpp
+@@ -0,0 +1,161 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Build from the repository root with the RAM model's optional DPI helpers disabled:
++// verilator --cc --exe --build -Wno-fatal -UVERILATOR --top-module ibex_icache \
++//   -Ishared/rtl --Mdir /tmp/ibex_icache_ready_valid_obj \
++//   rtl/ibex_icache.sv shared/rtl/prim_generic_ram_1p.sv \
++//   "$(pwd)/dv/verilator/icache/ready_valid_test.cpp"
++// /tmp/ibex_icache_ready_valid_obj/Vibex_icache
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++
++#include "Vibex_icache.h"
++
++namespace {
++
++uint32_t memory_word(uint32_t addr) {
++  switch (addr) {
++    case 0x100: return 0x00b30001;  // 32-bit instruction starts at 0x102.
++    case 0x104: return 0x0001cafe;  // Its upper half, then a compressed instruction.
++    case 0x200: return 0x00010001;  // Compressed instruction starts at 0x202.
++    default: return 0x00010001;
++  }
++}
++
++void require(bool condition, const char *message) {
++  if (!condition) {
++    std::fprintf(stderr, "FAIL: %s\n", message);
++    std::exit(1);
++  }
++}
++
++struct Response {
++  bool valid;
++  uint32_t data;
++  uint32_t addr;
++  bool err;
++  bool err_plus2;
++};
++
++class Simulation {
++ public:
++  Vibex_icache dut;
++
++  explicit Simulation(bool cache_enable) {
++    dut.clk_i = 0;
++    dut.rst_ni = 0;
++    dut.req_i = 0;
++    dut.branch_i = 0;
++    dut.addr_i = 0;
++    dut.ready_i = 0;
++    dut.instr_gnt_i = 0;
++    dut.instr_rvalid_i = 0;
++    dut.instr_rdata_i = 0;
++    dut.instr_err_i = 0;
++    dut.instr_pmp_err_i = 0;
++    dut.icache_enable_i = cache_enable;
++    dut.icache_inval_i = 0;
++    dut.eval();
++  }
++
++  Response cycle() {
++    dut.clk_i = 0;
++    dut.instr_rvalid_i = pending_;
++    dut.instr_rdata_i = memory_word(pending_addr_);
++    dut.instr_gnt_i = 0;
++    dut.eval();
++    dut.instr_gnt_i = dut.instr_req_o;
++    dut.eval();
++
++    const Response response = {static_cast<bool>(dut.valid_o), dut.rdata_o,
++                               dut.addr_o, static_cast<bool>(dut.err_o),
++                               static_cast<bool>(dut.err_plus2_o)};
++    const bool next_pending = dut.instr_req_o && dut.instr_gnt_i;
++    const uint32_t next_addr = dut.instr_addr_o;
++
++    dut.clk_i = 1;
++    dut.eval();
++    pending_ = next_pending;
++    pending_addr_ = next_addr;
++    return response;
++  }
++
++ private:
++  bool pending_ = false;
++  uint32_t pending_addr_ = 0;
++};
++
++Response wait_for_valid(Simulation &sim, uint32_t address) {
++  for (int cycle = 0; cycle < 30; ++cycle) {
++    const Response response = sim.cycle();
++    if (response.valid) {
++      require(response.addr == address, "response address is wrong");
++      return response;
++    }
++  }
++  require(false, "valid did not assert while ready was low");
++  return {};
++}
++
++void check_stalled(Simulation &sim, const Response &expected, bool compressed) {
++  for (int cycle = 0; cycle < 4; ++cycle) {
++    const Response response = sim.cycle();
++    require(response.valid, "valid dropped while ready was low");
++    require(response.addr == expected.addr, "address changed while stalled");
++    require(response.err == expected.err, "error changed while stalled");
++    require(response.err_plus2 == expected.err_plus2, "error offset changed while stalled");
++    if (compressed) {
++      require((response.data & 0xffff) == (expected.data & 0xffff),
++              "compressed instruction changed while stalled");
++    } else {
++      require(response.data == expected.data, "instruction changed while stalled");
++    }
++  }
++}
++
++void run_scenario(bool cache_enable) {
++  Simulation sim(cache_enable);
++  sim.cycle();
++  sim.cycle();
++  sim.dut.rst_ni = 1;
++  for (int cycle = 0; cycle < 270; ++cycle) sim.cycle();
++
++  sim.dut.req_i = 1;
++  sim.dut.branch_i = 1;
++  sim.dut.addr_i = 0x102;
++  sim.cycle();
++  sim.dut.branch_i = 0;
++
++  const Response unaligned = wait_for_valid(sim, 0x102);
++  require(unaligned.data == 0xcafe00b3, "unaligned instruction was not assembled");
++  require(!unaligned.err, "unexpected error on unaligned instruction");
++  check_stalled(sim, unaligned, false);
++
++  sim.dut.ready_i = 1;
++  require(sim.cycle().valid, "unaligned response vanished before consumption");
++  sim.dut.ready_i = 0;
++  const Response following = wait_for_valid(sim, 0x106);
++  require((following.data & 0xffff) == 0x0001, "following compressed instruction is wrong");
++  check_stalled(sim, following, true);
++
++  sim.dut.branch_i = 1;
++  sim.dut.addr_i = 0x202;
++  sim.cycle();
++  sim.dut.branch_i = 0;
++  const Response compressed = wait_for_valid(sim, 0x202);
++  require((compressed.data & 0xffff) == 0x0001, "redirected compressed instruction is wrong");
++  check_stalled(sim, compressed, true);
++}
++
++}  // namespace
++
++int main() {
++  run_scenario(false);
++  run_scenario(true);
++  std::puts("PASS: icache presents stalled instruction responses with cache disabled and enabled");
++  return 0;
++}
+diff --git a/rtl/ibex_icache.sv b/rtl/ibex_icache.sv
+index e1d4bfc..99334a6 100644
+--- a/rtl/ibex_icache.sv
++++ b/rtl/ibex_icache.sv
+@@ -856,7 +856,7 @@ module ibex_icache #(
+   // Skid buffer data
+   assign skid_data_d = output_data[31:16];
+ 
+-  assign skid_en     = data_valid & ready_i;
++  assign skid_en     = data_valid & output_ready;
+ 
+   always_ff @(posedge clk_i) begin
+     if (skid_en) begin
+@@ -868,7 +868,9 @@ module ibex_icache #(
+   // The data in the skid buffer is a complete compressed instruction
+   assign skid_complete_instr = skid_valid_q & (skid_data_q[1:0] != 2'b11);
+ 
+-  assign output_ready = ready_i & ~skid_complete_instr;
++  // Consume a word internally when it only supplies the first half of an unaligned
++  // uncompressed instruction. The completed instruction still waits for ready_i.
++  assign output_ready = (ready_i | ~output_valid) & ~skid_complete_instr;
+ 
+   assign output_compressed = (rdata_o[1:0] != 2'b11);
+ 
+@@ -878,7 +880,7 @@ module ibex_icache #(
+       // Once valid, the skid buffer stays valid until a compressed instruction realigns the stream
+       (skid_valid_q ? ~(ready_i & (skid_data_q[1:0] != 2'b11)) :
+       // The skid buffer becomes valid when a compressed instruction misaligns the stream
+-                      ((output_addr_q[1] ^ output_compressed) & data_valid & ready_i));
++                      ((output_addr_q[1] ^ output_compressed) & data_valid & output_ready));
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin

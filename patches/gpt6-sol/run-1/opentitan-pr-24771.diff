@@ -1,0 +1,268 @@
+diff --git a/hw/ip/hmac/rtl/hmac.sv b/hw/ip/hmac/rtl/hmac.sv
+index c344bd7a88..2fe8c5ea42 100644
+--- a/hw/ip/hmac/rtl/hmac.sv
++++ b/hw/ip/hmac/rtl/hmac.sv
+@@ -169,9 +169,9 @@ module hmac
+       end
+ 
+       DoneAwaitMessageComplete: begin
+-        if (digest_on_blk) begin
+-          // Once the digest is being computed for the complete message block, wait for the hash to
+-          // complete.
++        if (digest_on_blk || sha_hash_done) begin
++          // A delayed stop can arrive after the digest update, when digest_on_blk did not assert
++          // because SHA was waiting for more FIFO data. The completion pulse covers that case.
+           done_state_d = DoneAwaitHashComplete;
+         end
+       end
+diff --git a/hw/ip/prim/rtl/prim_sha2.sv b/hw/ip/prim/rtl/prim_sha2.sv
+index 27cf8d2988..d119511991 100644
+--- a/hw/ip/prim/rtl/prim_sha2.sv
++++ b/hw/ip/prim/rtl/prim_sha2.sv
+@@ -57,6 +57,15 @@ module prim_sha2 import prim_sha2_pkg::*;
+   logic hash_done_next; // to meet the phase with digest value
+   logic hash_go;
+ 
++  // SHA control (shared)
++  typedef enum logic [1:0] {
++    ShaIdle,
++    ShaCompress,
++    ShaUpdateDigest
++  } sha_st_t;
++
++  sha_st_t sha_st_q, sha_st_d;
++
+   // datapath signals - shared for both modes
+   logic [RndWidth512-1:0] round_d, round_q;
+   logic [3:0]             w_index_d, w_index_q;
+@@ -328,7 +337,12 @@ module prim_sha2 import prim_sha2_pkg::*;
+       end
+ 
+       FifoLoadFromFifo: begin
+-        if (!shaf_rvalid) begin
++        if (msg_feed_complete && (sha_st_q == ShaIdle) && (w_index_q == '0)) begin
++          // A stop command can arrive after the last full block has already been compressed.
++          // In that case FifoWait has returned here, so there will be no more FIFO data to load.
++          fifo_st_d      = FifoIdle;
++          hash_done_next = 1'b1;
++        end else if (!shaf_rvalid) begin
+           // Wait until it is filled
+           fifo_st_d          = FifoLoadFromFifo;
+           update_w_from_fifo = 1'b0;
+@@ -372,15 +386,6 @@ module prim_sha2 import prim_sha2_pkg::*;
+     else         digest_mode_flag_q <= digest_mode_flag_d;
+   end
+ 
+-  // SHA control (shared)
+-  typedef enum logic [1:0] {
+-    ShaIdle,
+-    ShaCompress,
+-    ShaUpdateDigest
+-  } sha_st_t;
+-
+-  sha_st_t sha_st_q, sha_st_d;
+-
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) sha_st_q <= ShaIdle;
+     else         sha_st_q <= sha_st_d;
+diff --git a/sw/device/lib/crypto/drivers/BUILD b/sw/device/lib/crypto/drivers/BUILD
+index 819f946d51..0fe8705302 100644
+--- a/sw/device/lib/crypto/drivers/BUILD
++++ b/sw/device/lib/crypto/drivers/BUILD
+@@ -183,7 +183,6 @@ cc_library(
+         "//sw/device/lib/base:macros",
+         "//sw/device/lib/base:memory",
+         "//sw/device/lib/crypto/impl:status",
+-        "//sw/device/lib/runtime:ibex",
+     ],
+ )
+ 
+diff --git a/sw/device/lib/crypto/drivers/hmac.c b/sw/device/lib/crypto/drivers/hmac.c
+index 0366c415ff..8b4ffaaed7 100644
+--- a/sw/device/lib/crypto/drivers/hmac.c
++++ b/sw/device/lib/crypto/drivers/hmac.c
+@@ -9,7 +9,6 @@
+ #include "sw/device/lib/base/hardened.h"
+ #include "sw/device/lib/base/memory.h"
+ #include "sw/device/lib/crypto/impl/status.h"
+-#include "sw/device/lib/runtime/ibex.h"
+ 
+ #include "hmac_regs.h"  // Generated.
+ #include "hw/top_earlgrey/sw/autogen/top_earlgrey.h"
+@@ -77,10 +76,6 @@ enum {
+    * Let's take a large margin and consider that 200 loops are enough.
+    */
+   kNumIterTimeout = 200,
+-  /* Temporary delay linked to issue #24767, which should be equivalent to at
+-   * least 80 clock cycles of the HMAC clock plus a margin.
+-   */
+-  kHmacTmpDelay = 200,
+ };
+ 
+ /**
+@@ -273,41 +268,6 @@ static void msg_fifo_write(const uint8_t *message, size_t message_len) {
+   }
+ }
+ 
+-/**
+- * Temporary workaround linked to issue #24767
+- *
+- * The HMAC HWIP is not told to stop. This will cause the HW to be in an
+- * unexpected state, which could be exited by trigerring a simple HASH process
+- * operation. Before doing that, the context should be saved (message length
+- * and digest). This context is only available after a duration equivalent to
+- * 64 clock cycles in SHA2-256 and 80 clock cycles in SHA2-384/512, after the
+- * message length is on a block boundary (512 for SHA2-256 or 1024 bits for
+- * SHA2-384/512).
+- *
+- * @param[out] ctx Context to which values are written.
+- */
+-static status_t tmp_avoid_hw_hang(hmac_ctx_t *ctx) {
+-  // Insert a delay
+-  ibex_timeout_t timeout;
+-  timeout.cycles = kHmacTmpDelay;
+-  timeout.start = ibex_mcycle_read();
+-  while (!ibex_timeout_check(&timeout)) {
+-    // NULL statement
+-  }
+-
+-  // Save current context as it is updated after each block even if stop is not
+-  // triggered
+-  context_save(ctx);
+-
+-  // Trigger hash_process
+-  uint32_t cmd_reg = abs_mmio_read32(kHmacBaseAddr + HMAC_CMD_REG_OFFSET);
+-  cmd_reg = bitfield_bit32_write(cmd_reg, HMAC_CMD_HASH_PROCESS_BIT, true);
+-  abs_mmio_write32(kHmacBaseAddr + HMAC_CMD_REG_OFFSET, cmd_reg);
+-
+-  // Wait for HMAC HWIP operation to be completed.
+-  return hmac_idle_wait();
+-}
+-
+ /**
+  * For given `hmac_mode`, derive the matching CFG value and block/digest
+  * lengths.
+@@ -449,24 +409,13 @@ status_t hmac_update(hmac_ctx_t *ctx, const uint8_t *data, size_t len) {
+   // Keep writing incoming bytes
+   msg_fifo_write(data, len - leftover_len);
+ 
+-  /*
+-   * TODO should be uncommented once the issue #24767 will be solved in the HW
+-   * and tmp_avoid_hw_hang should be removed.
+-   *
+-   * // Time to tell HMAC HWIP to stop, because we do not have enough message
+-   * // bytes for another round.
+-   * uint32_t cmd_reg =
+-   *     bitfield_bit32_write(HMAC_CMD_REG_RESVAL, HMAC_CMD_HASH_STOP_BIT, 1);
+-   * abs_mmio_write32(kHmacBaseAddr + HMAC_CMD_REG_OFFSET, cmd_reg);
+-   *
+-   * // Wait for HMAC HWIP operation to be completed.
+-   * HARDENED_TRY(hmac_idle_wait());
+-   *
+-   * // Store context into `ctx`.
+-   * context_save(ctx);
+-   */
+-
+-  tmp_avoid_hw_hang(ctx);
++  // Stop after the last complete block, then save the intermediate digest and
++  // message length for the next update or final call.
++  uint32_t cmd_reg =
++      bitfield_bit32_write(HMAC_CMD_REG_RESVAL, HMAC_CMD_HASH_STOP_BIT, true);
++  abs_mmio_write32(kHmacBaseAddr + HMAC_CMD_REG_OFFSET, cmd_reg);
++  HARDENED_TRY(hmac_idle_wait());
++  context_save(ctx);
+ 
+   // Write leftover bytes to `partial_block`, so that future update/final call
+   // can feed them to HMAC HWIP.
+diff --git a/sw/device/tests/BUILD b/sw/device/tests/BUILD
+index 724cc3d9f8..5522463eb0 100644
+--- a/sw/device/tests/BUILD
++++ b/sw/device/tests/BUILD
+@@ -2082,10 +2082,14 @@ opentitan_test(
+         },
+     ),
+     deps = [
++        "//hw/ip/hmac/data:hmac_c_regs",
+         "//hw/top_earlgrey/sw/autogen:top_earlgrey",
+         "//sw/device/lib/arch:device",
++        "//sw/device/lib/base:bitfield",
+         "//sw/device/lib/base:mmio",
+         "//sw/device/lib/dif:hmac",
++        "//sw/device/lib/runtime:hart",
++        "//sw/device/lib/runtime:ibex",
+         "//sw/device/lib/runtime:log",
+         "//sw/device/lib/testing:hmac_testutils",
+         "//sw/device/lib/testing/test_framework:ottf_main",
+diff --git a/sw/device/tests/hmac_smoketest.c b/sw/device/tests/hmac_smoketest.c
+index 1a0dd91d6b..c344c0d671 100644
+--- a/sw/device/tests/hmac_smoketest.c
++++ b/sw/device/tests/hmac_smoketest.c
+@@ -3,13 +3,17 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ #include "sw/device/lib/arch/device.h"
++#include "sw/device/lib/base/bitfield.h"
+ #include "sw/device/lib/base/mmio.h"
+ #include "sw/device/lib/dif/dif_hmac.h"
++#include "sw/device/lib/runtime/hart.h"
++#include "sw/device/lib/runtime/ibex.h"
+ #include "sw/device/lib/runtime/log.h"
+ #include "sw/device/lib/testing/hmac_testutils.h"
+ #include "sw/device/lib/testing/test_framework/check.h"
+ #include "sw/device/lib/testing/test_framework/ottf_main.h"
+ 
++#include "hmac_regs.h"  // Generated.
+ #include "hw/top_earlgrey/sw/autogen/top_earlgrey.h"
+ 
+ OTTF_DEFINE_TEST_CONFIG();
+@@ -97,6 +101,38 @@ static void run_test(const dif_hmac_t *hmac, const char *data, size_t len,
+       hmac_testutils_finish_and_check_polled(hmac, expected_digest));
+ }
+ 
++static void run_delayed_stop_test(const dif_hmac_t *hmac, const uint8_t *key) {
++  enum {
++    kSha256BlockBytes = 64,
++    kStopDelayMicros = 10,
++    kIdleTimeoutMicros = 1000
++  };
++
++  test_start(hmac, key);
++  CHECK_STATUS_OK(hmac_testutils_push_message(hmac, kData, kSha256BlockBytes));
++  IBEX_SPIN_FOR(bitfield_bit32_read(
++                    mmio_region_read32(hmac->base_addr, HMAC_STATUS_REG_OFFSET),
++                    HMAC_STATUS_FIFO_EMPTY_BIT),
++                kIdleTimeoutMicros);
++  // Let compression finish before issuing stop, as can happen during interrupt
++  // latency.
++  busy_spin_micros(kStopDelayMicros);
++  CHECK(!bitfield_bit32_read(
++      mmio_region_read32(hmac->base_addr, HMAC_STATUS_REG_OFFSET),
++      HMAC_STATUS_HMAC_IDLE_BIT));
++
++  mmio_region_write32(hmac->base_addr, HMAC_CMD_REG_OFFSET,
++                      1u << HMAC_CMD_HASH_STOP_BIT);
++  IBEX_SPIN_FOR(bitfield_bit32_read(
++                    mmio_region_read32(hmac->base_addr, HMAC_STATUS_REG_OFFSET),
++                    HMAC_STATUS_HMAC_IDLE_BIT),
++                kIdleTimeoutMicros);
++
++  // A stopped block must also report completion before the digest can be read.
++  dif_hmac_digest_t digest;
++  CHECK_STATUS_OK(hmac_testutils_finish_polled(hmac, &digest));
++}
++
+ bool test_main(void) {
+   LOG_INFO("Running HMAC DIF test...");
+ 
+@@ -117,5 +153,11 @@ bool test_main(void) {
+   run_test(&hmac, kData, sizeof(kData), (uint8_t *)(&kHmacKey[0]),
+            &kExpectedHmacDigest);
+ 
++  LOG_INFO("Running SHA256 delayed stop after one block...");
++  run_delayed_stop_test(&hmac, NULL);
++
++  LOG_INFO("Running HMAC delayed stop after one message block...");
++  run_delayed_stop_test(&hmac, (uint8_t *)kHmacKey);
++
+   return true;
+ }

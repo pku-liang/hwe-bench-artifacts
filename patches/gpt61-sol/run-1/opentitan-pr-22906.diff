@@ -1,0 +1,144 @@
+diff --git a/hw/ip/csrng/data/csrng_testplan.hjson b/hw/ip/csrng/data/csrng_testplan.hjson
+index 2b24e44154..60e805972b 100644
+--- a/hw/ip/csrng/data/csrng_testplan.hjson
++++ b/hw/ip/csrng/data/csrng_testplan.hjson
+@@ -44,6 +44,9 @@
+             - The genbits bus value is equal to the prior valid value.
+             - When an illegal command is used (0x0,0x6-0xf).
+             Verify that writing zeros to the recoverable alert status register resets all the status bits.
++            Verify that an unsupported SW command with additional data (GENU with clen=2) allows
++            subsequent instantiate and uninstantiate commands to complete successfully after the
++            recoverable alert is cleared, without resetting or disabling CSRNG.
+             Verify fatal_alert asserts when:
+             - An illegal state is reached.
+             - The AES block raises a fatal alert.
+diff --git a/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv b/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
+index d8803b8036..b5befd45cc 100644
+--- a/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
++++ b/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
+@@ -208,11 +208,12 @@ class csrng_alert_vseq extends csrng_base_vseq;
+     `uvm_info(`gfn, $sformatf("Testing cs_main_sm_alert for app %d", cfg.which_app_err_alert), UVM_MEDIUM)
+ 
+     // Here we send an illegal command to CSRNG to check that cs_main_sm_alert is triggered.
+-    // Sending an illegal command does not get a response from CSRNG.
++    // Do not wait for successful completion of the rejected command.
+     cs_item.acmd  = illegal_command;
+     cs_item.clen  = clen;
+     cs_item.flags = get_rand_mubi4_val(.t_weight(4), .f_weight(4), .other_weight(0));
+     cs_item.glen  = glen;
++    repeat (clen) cs_item.cmd_data_q.push_back($urandom());
+     send_cmd_req(cfg.which_app_err_alert, cs_item, .await_response(1'b0));
+ 
+     `uvm_info(`gfn, $sformatf("Waiting for alert ack to complete"), UVM_MEDIUM)
+@@ -239,6 +240,46 @@ class csrng_alert_vseq extends csrng_base_vseq;
+     // Check recov_alert_sts register has cleared.
+     csr_rd_check(.ptr(ral.recov_alert_sts), .compare_value(0));
+ 
++    // An unsupported command with additional data must not wedge the SW command stage. Handle
++    // and clear the recoverable alert, then check that legal commands complete without resetting
++    // or disabling CSRNG.
++    `uvm_info(`gfn, "Testing SW command recovery after GENU with clen = 2", UVM_MEDIUM)
++    cs_item.acmd  = csrng_pkg::GENU;
++    cs_item.clen  = 2;
++    cs_item.flags = MuBi4True;
++    cs_item.glen  = 1;
++    cs_item.cmd_data_q = '{32'h01234567, 32'h89abcdef};
++    send_cmd_req(SW_APP, cs_item, .await_response(1'b0));
++
++    cfg.m_alert_agent_cfgs["recov_alert"].vif.wait_ack_complete();
++    csr_spinwait(.ptr(ral.recov_alert_sts), .exp_data(exp_recov_alert_sts));
++    cov_vif.cg_recov_alert_sample(.recov_alert(exp_recov_alert_sts));
++    csr_wr(.ptr(ral.recov_alert_sts), .value(32'b0));
++    cfg.clk_rst_vif.wait_clks(100);
++    csr_rd_check(.ptr(ral.recov_alert_sts), .compare_value(0));
++
++    // Clear any completion from the rejected request so only the new commands can satisfy the
++    // completion checks below.
++    csr_wr(.ptr(ral.intr_state), .value(1 << CmdReqDone));
++    csr_rd_check(.ptr(ral.intr_state.cs_cmd_req_done), .compare_value(0));
++
++    cs_item.acmd  = csrng_pkg::INS;
++    cs_item.clen  = 0;
++    cs_item.flags = MuBi4True;
++    cs_item.glen  = 0;
++    send_cmd_req(SW_APP, cs_item, .await_response(1'b0));
++    csr_spinwait(.ptr(ral.intr_state.cs_cmd_req_done), .exp_data(1'b1),
++                 .timeout_ns(100_000));
++    csr_rd_check(.ptr(ral.sw_cmd_sts.cmd_sts), .compare_value(CMD_STS_SUCCESS));
++    check_interrupts(.interrupts(1 << CmdReqDone), .check_set(1'b1));
++
++    cs_item.acmd = csrng_pkg::UNI;
++    send_cmd_req(SW_APP, cs_item, .await_response(1'b0));
++    csr_spinwait(.ptr(ral.intr_state.cs_cmd_req_done), .exp_data(1'b1),
++                 .timeout_ns(100_000));
++    csr_rd_check(.ptr(ral.sw_cmd_sts.cmd_sts), .compare_value(CMD_STS_SUCCESS));
++    check_interrupts(.interrupts(1 << CmdReqDone), .check_set(1'b1));
++
+     // Turn assertions back on.
+     cfg.csrng_assert_vif.assert_on_alert();
+   endtask : body
+diff --git a/hw/ip/csrng/rtl/csrng_cmd_stage.sv b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+index 2dcfaba1ab..d1527c945e 100644
+--- a/hw/ip/csrng/rtl/csrng_cmd_stage.sv
++++ b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+@@ -83,6 +83,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   logic                        cmd_gen_1st_req;
+   logic                        cmd_gen_inc_req;
+   logic                        cmd_gen_cnt_last;
++  logic                        cmd_supported;
+   logic                        cmd_final_ack;
+   logic                        cmd_err_ack;
+   logic [GenBitsCntrWidth-1:0] cmd_gen_cnt;
+@@ -173,7 +174,8 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+          cmd_len_dec ? (cmd_len_q-1) :
+          cmd_len_q;
+ 
+-  // For gen commands, capture information from the orignal command for use later.
++  // Capture whether this is a Generate command and retain the command for opcode checking and
++  // subsequent Generate requests.
+   assign cmd_gen_flag_d =
+          (!cs_enable_i) ? '0 :
+          cmd_gen_1st_req ? (sfifo_cmd_rdata[2:0] == GEN) :
+@@ -184,6 +186,8 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+          cmd_gen_1st_req ? {sfifo_cmd_rdata[11:0]} :
+          cmd_gen_cmd_q;
+ 
++  assign cmd_supported = cmd_gen_cmd_q[2:0] inside {INS, RES, GEN, UPD, UNI};
++
+   // SEC_CM: GEN_CMD.CTR.REDUN
+   prim_count #(
+     .Width(GenBitsCntrWidth),
+@@ -315,20 +319,26 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+           if (!cmd_fifo_zero) begin
+             cmd_fifo_pop = 1'b1;
+             cmd_len_dec = 1'b1;
++            // The main state machine rejects unsupported commands on the SOP. Discard their
++            // additional data locally so it cannot be used by a subsequent command.
++            cmd_arb_mop_o = cmd_supported;
+             if (cmd_len_q == 4'h1) begin
+-              cmd_arb_mop_o = 1'b1;
+-              cmd_arb_eop_o = 1'b1;
++              cmd_arb_eop_o = cmd_supported;
+               state_d = GenCmdChk;
+-            end else begin
+-              cmd_arb_mop_o = 1'b1;
+             end
+           end
+         end
+         GenCmdChk: begin
+-          if (cmd_gen_flag_q) begin
+-            cmd_gen_cnt_dec = 1'b1;
++          if (!cmd_supported) begin
++            // The core reports the rejection directly to the application interface. There is no
++            // state database update and hence no cmd_ack_i to wait for.
++            state_d = Idle;
++          end else begin
++            if (cmd_gen_flag_q) begin
++              cmd_gen_cnt_dec = 1'b1;
++            end
++            state_d = CmdAck;
+           end
+-          state_d = CmdAck;
+         end
+         CmdAck: begin
+           if (cmd_ack_i) begin

@@ -1,0 +1,216 @@
+diff --git a/hw/ip/usbdev/data/usbdev_testplan.hjson b/hw/ip/usbdev/data/usbdev_testplan.hjson
+index c46073bae4..82ca30dda6 100644
+--- a/hw/ip/usbdev/data/usbdev_testplan.hjson
++++ b/hw/ip/usbdev/data/usbdev_testplan.hjson
+@@ -307,6 +307,8 @@
+             - Set the 'out_stall' register's bit to 1 for a particular endpoint, then host issues an OUT token packet
+               followed by data packet for that endpoint.
+             - Verify that the device responds with the PID STALL Handshake.
++            - Clear the 'out_stall' register's bit and verify that the next OUT packet is received correctly,
++              indicating that the STALLed packet was discarded.
+             '''
+       stage: V2
+       tests: ["usbdev_out_stall"]
+@@ -694,9 +696,12 @@
+               transaction to the device on stalled endpoint.
+             - Verify that the SETUP being higher in priority shall clear both in_stall and out_stall
+               bits for that endpoint
++            - Precede the SETUP transaction with an OUT transaction of up to the maximum packet
++              length, and verify that the STALLed OUT packet does not consume a buffer nor affect
++              the reception of the SETUP packet.
+             '''
+       stage: V2
+-      tests: []
++      tests: ["usbdev_setup_priority_over_stall_response"]
+     }
+     {
+       name: stall_priority_over_nak
+diff --git a/hw/ip/usbdev/dv/env/seq_lib/usbdev_out_stall_vseq.sv b/hw/ip/usbdev/dv/env/seq_lib/usbdev_out_stall_vseq.sv
+index dbef46710b..b00b00eb50 100644
+--- a/hw/ip/usbdev/dv/env/seq_lib/usbdev_out_stall_vseq.sv
++++ b/hw/ip/usbdev/dv/env/seq_lib/usbdev_out_stall_vseq.sv
+@@ -8,6 +8,17 @@ class usbdev_out_stall_vseq extends usbdev_base_vseq;
+ 
+   `uvm_object_new
+ 
++  // Length of the OUT DATA packet that shall be STALLed; favor long packets (62 bytes or more)
++  // because they are the most demanding of the packet length logic.
++  rand bit [6:0] stall_len;
++
++  constraint stall_len_c {
++    stall_len dist {
++      [0:MaxPktSizeByte - 3]              :/ 1,
++      [MaxPktSizeByte - 2:MaxPktSizeByte] :/ 1
++    };
++  }
++
+   task body();
+     // Configure out transaction
+     configure_out_trans(ep_default);
+@@ -15,7 +26,16 @@ class usbdev_out_stall_vseq extends usbdev_base_vseq;
+     ral.out_stall[0].endpoint[ep_default].set(1'b1);
+     csr_update(ral.out_stall[0]);
+     // Out token packet followed by a data packet
+-    send_prnd_out_packet(ep_default, PidTypeData0, .randomize_length(1'b1), .num_of_bytes(0));
++    send_prnd_out_packet(ep_default, PidTypeData0, .randomize_length(1'b0),
++                         .num_of_bytes(stall_len));
+     check_response_matches(PidTypeStall);
++
++    // The STALLed packet must have been discarded, leaving the buffer and the Data Toggle unused;
++    // once the STALL is cleared the next OUT packet shall be received intact.
++    ral.out_stall[0].endpoint[ep_default].set(1'b0);
++    csr_update(ral.out_stall[0]);
++    send_prnd_out_packet(ep_default, PidTypeData0, .randomize_length(1'b1), .num_of_bytes(0));
++    check_response_matches(PidTypeAck);
++    check_pkt_received(ep_default, 0, out_buffer_id, m_data_pkt.data);
+   endtask
+ endclass
+diff --git a/hw/ip/usbdev/dv/env/seq_lib/usbdev_setup_priority_over_stall_response_vseq.sv b/hw/ip/usbdev/dv/env/seq_lib/usbdev_setup_priority_over_stall_response_vseq.sv
+new file mode 100644
+index 0000000000..4320e16fbb
+--- /dev/null
++++ b/hw/ip/usbdev/dv/env/seq_lib/usbdev_setup_priority_over_stall_response_vseq.sv
+@@ -0,0 +1,92 @@
++// Copyright lowRISC contributors (OpenTitan project).
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Check that STALLing an endpoint does not prevent the reception of a SETUP packet, and that the
++// SETUP packet clears the STALL condition for both the IN and OUT directions of that endpoint.
++//
++// Each SETUP packet immediately follows an OUT packet that is STALLed; the rejected OUT packet
++// must be discarded without consuming any buffer, and without affecting the length or content of
++// the SETUP packet that follows. Long OUT packets (62 bytes or more) are favored because they are
++// the most demanding of the packet length logic.
++class usbdev_setup_priority_over_stall_response_vseq extends usbdev_base_vseq;
++  `uvm_object_utils(usbdev_setup_priority_over_stall_response_vseq)
++
++  `uvm_object_new
++
++  constraint num_trans_c {
++    num_trans inside {[8:16]};
++  }
++
++  // Length of the OUT DATA packet that shall be STALLed.
++  rand bit [6:0] stall_len;
++
++  constraint stall_len_c {
++    stall_len dist {
++      [0:MaxPktSizeByte - 3]              :/ 1,
++      [MaxPktSizeByte - 2:MaxPktSizeByte] :/ 1
++    };
++  }
++
++  // Check that the STALL bits for the endpoint have the expected state.
++  task check_stall_bits(bit [3:0] ep, bit exp_stall);
++    uvm_reg_data_t out_stall;
++    uvm_reg_data_t in_stall;
++    csr_rd(.ptr(ral.out_stall[0]), .value(out_stall));
++    csr_rd(.ptr(ral.in_stall[0]), .value(in_stall));
++    `DV_CHECK_EQ(out_stall[ep], exp_stall, "Unexpected out_stall bit")
++    `DV_CHECK_EQ(in_stall[ep], exp_stall, "Unexpected in_stall bit")
++  endtask
++
++  // Check that the RX FIFO contains the expected number of packet descriptions.
++  task check_rx_level(int unsigned exp_level);
++    uvm_reg_data_t act_level;
++    csr_rd(.ptr(ral.usbstat.rx_depth), .value(act_level));
++    `DV_CHECK_EQ(act_level, exp_level, "RX FIFO does not have expected level")
++  endtask
++
++  task body();
++    // Configure the endpoint as a Control Endpoint; this supplies a single buffer to each of the
++    // Available SETUP and Available OUT Buffer FIFOs.
++    configure_setup_trans(ep_default);
++    configure_out_trans(ep_default);
++    csr_wr(.ptr(ral.ep_in_enable[0].enable[ep_default]), .value(1'b1));
++
++    for (int unsigned txn = 0; txn < num_trans; txn++) begin
++      `DV_CHECK_MEMBER_RANDOMIZE_FATAL(stall_len)
++      `uvm_info(`gfn, $sformatf("Txn %0d: ep %0d STALLed OUT packet of %0d byte(s)", txn,
++                                ep_default, stall_len), UVM_MEDIUM)
++
++      // STALL both directions of the endpoint, as software does for a protocol stall.
++      csr_wr(.ptr(ral.out_stall[0].endpoint[ep_default]), .value(1'b1));
++      csr_wr(.ptr(ral.in_stall[0].endpoint[ep_default]), .value(1'b1));
++      check_stall_bits(ep_default, 1'b1);
++
++      // The OUT packet shall be STALLed and must not be stored; the Data Toggle is not checked
++      // whilst the endpoint is STALLed.
++      send_prnd_out_packet(ep_default, ($urandom & 1) ? PidTypeData1 : PidTypeData0,
++                           .randomize_length(1'b0), .num_of_bytes(stall_len));
++      check_response_matches(PidTypeStall);
++
++      // The SETUP packet that immediately follows shall be accepted and stored intact.
++      send_prnd_setup_packet(ep_default);
++      check_response_matches(PidTypeAck);
++      check_rx_level(1);
++      check_rx_packet(ep_default, 1'b1, setup_buffer_id, m_data_pkt.data);
++      // Return the SETUP buffer to the DUT.
++      csr_wr(.ptr(ral.avsetupbuffer), .value(setup_buffer_id));
++
++      // Receipt of the SETUP packet shall have cleared the STALL conditions.
++      check_stall_bits(ep_default, 1'b0);
++
++      // The endpoint now accepts OUT packets again, using the buffer that the STALLed OUT packet
++      // must not have consumed. The SETUP packet leaves the OUT side expecting DATA1.
++      send_prnd_out_packet(ep_default, PidTypeData1, .randomize_length(1'b1));
++      check_response_matches(PidTypeAck);
++      check_rx_level(1);
++      check_rx_packet(ep_default, 1'b0, out_buffer_id, m_data_pkt.data);
++      // Return the OUT buffer to the DUT.
++      csr_wr(.ptr(ral.avoutbuffer), .value(out_buffer_id));
++    end
++  endtask
++endclass : usbdev_setup_priority_over_stall_response_vseq
+diff --git a/hw/ip/usbdev/dv/env/seq_lib/usbdev_vseq_list.sv b/hw/ip/usbdev/dv/env/seq_lib/usbdev_vseq_list.sv
+index 1e9dcb4a73..5aafce034c 100644
+--- a/hw/ip/usbdev/dv/env/seq_lib/usbdev_vseq_list.sv
++++ b/hw/ip/usbdev/dv/env/seq_lib/usbdev_vseq_list.sv
+@@ -47,6 +47,7 @@
+ `include "usbdev_rx_full_vseq.sv"
+ `include "usbdev_rx_pid_err_vseq.sv"
+ `include "usbdev_setup_priority_vseq.sv"
++`include "usbdev_setup_priority_over_stall_response_vseq.sv"
+ `include "usbdev_setup_stage_vseq.sv"
+ `include "usbdev_setup_trans_ignored_vseq.sv"
+ `include "usbdev_spray_packets_vseq.sv"
+diff --git a/hw/ip/usbdev/dv/env/usbdev_env.core b/hw/ip/usbdev/dv/env/usbdev_env.core
+index 9729bb3e0c..a9381dc064 100644
+--- a/hw/ip/usbdev/dv/env/usbdev_env.core
++++ b/hw/ip/usbdev/dv/env/usbdev_env.core
+@@ -82,6 +82,7 @@ filesets:
+       - seq_lib/usbdev_phy_pins_sense_vseq.sv: {is_include_file: true}
+       - seq_lib/usbdev_in_stall_vseq.sv: {is_include_file: true}
+       - seq_lib/usbdev_setup_priority_vseq.sv: {is_include_file: true}
++      - seq_lib/usbdev_setup_priority_over_stall_response_vseq.sv: {is_include_file: true}
+       - seq_lib/usbdev_stall_priority_over_nak_vseq.sv: {is_include_file: true}
+       - seq_lib/usbdev_in_iso_vseq.sv: {is_include_file: true}
+     file_type: systemVerilogSource
+diff --git a/hw/ip/usbdev/dv/usbdev_sim_cfg.hjson b/hw/ip/usbdev/dv/usbdev_sim_cfg.hjson
+index 7819652e34..6d2560bcd2 100644
+--- a/hw/ip/usbdev/dv/usbdev_sim_cfg.hjson
++++ b/hw/ip/usbdev/dv/usbdev_sim_cfg.hjson
+@@ -309,6 +309,10 @@
+       // Simple sequence, limited need of randomization.
+       reseed: 5
+     }
++    {
++      name: usbdev_setup_priority_over_stall_response
++      uvm_test_seq: usbdev_setup_priority_over_stall_response_vseq
++    }
+     {
+       name: usbdev_smoke
+       uvm_test_seq: usbdev_smoke_vseq
+diff --git a/hw/ip/usbdev/rtl/usb_fs_nb_out_pe.sv b/hw/ip/usbdev/rtl/usb_fs_nb_out_pe.sv
+index 6e11682020..c74587a053 100644
+--- a/hw/ip/usbdev/rtl/usb_fs_nb_out_pe.sv
++++ b/hw/ip/usbdev/rtl/usb_fs_nb_out_pe.sv
+@@ -288,6 +288,7 @@ module usb_fs_nb_out_pe #(
+           // Non-isochronous OUT transactions end here
+           if (out_ep_stall_i[out_ep_index]) begin
+             tx_pid_o = {UsbPidStall}; // STALL
++            rollback_data = 1'b1; // The packet has been rejected, so discard it
+           end else if (nak_out_transaction | out_ep_full_i[out_ep_index]) begin
+             tx_pid_o = {UsbPidNak}; // NAK -- the endpoint could not accept the data at the moment
+             rollback_data = 1'b1;

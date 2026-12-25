@@ -1,0 +1,184 @@
+diff --git a/hw/ip/entropy_src/data/entropy_src.hjson b/hw/ip/entropy_src/data/entropy_src.hjson
+index b0dab045da..823803f00f 100644
+--- a/hw/ip/entropy_src/data/entropy_src.hjson
++++ b/hw/ip/entropy_src/data/entropy_src.hjson
+@@ -56,9 +56,9 @@
+                While SHA3 runs, Entropy Source keeps the request high.
+                CSRNG may not drop the acknowledge before Entropy Source drops the request.
+ 
+-               Current limitations:
+-               1. During startup and in Firmware Override - Extract & Insert mode, Entropy Source makes no AES Halt requests but still activates its SHA3 engine.
+-               2. Outside Firmware Override - Extract & Insert mode, Entropy Source may activate its SHA3 engine without requesting AES Halt, but no more than for 24 Keccak rounds (24 clock cycles) every 512 clock cycles.
++               Entropy Source waits for the acknowledge before starting its SHA3 engine and keeps
++               the request asserted until the SHA3 operation is complete. This prevents the SHA3
++               and CSRNG AES engines from running concurrently.
+                '''
+     }
+     { struct:  "entropy_src_rng",
+diff --git a/hw/ip/entropy_src/doc/interfaces.md b/hw/ip/entropy_src/doc/interfaces.md
+index b4e9c6a55c..4902db0a07 100644
+--- a/hw/ip/entropy_src/doc/interfaces.md
++++ b/hw/ip/entropy_src/doc/interfaces.md
+@@ -13,7 +13,7 @@ Referring to the [Comportable guideline for peripheral device functionality](htt
+ | Port Name                  | Package::Struct                    | Type    | Act   |   Width | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+ |:---------------------------|:-----------------------------------|:--------|:------|--------:|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+ | entropy_src_hw_if          | entropy_src_pkg::entropy_src_hw_if | req_rsp | rsp   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+-| cs_aes_halt                | entropy_src_pkg::cs_aes_halt       | req_rsp | req   |       1 | Coordinate activity between CSRNG's AES and Entropy Source's SHA3. The idea is that Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts its SHA3. While SHA3 runs, Entropy Source keeps the request high. CSRNG may not drop the acknowledge before Entropy Source drops the request. Current limitations: 1. During startup and in Firmware Override - Extract & Insert mode, Entropy Source makes no AES Halt requests but still activates its SHA3 engine. 2. Outside Firmware Override - Extract & Insert mode, Entropy Source may activate its SHA3 engine without requesting AES Halt, but no more than for 24 Keccak rounds (24 clock cycles) every 512 clock cycles. |
++| cs_aes_halt                | entropy_src_pkg::cs_aes_halt       | req_rsp | req   |       1 | Coordinate activity between CSRNG's AES and Entropy Source's SHA3. The idea is that Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts its SHA3. While SHA3 runs, Entropy Source keeps the request high. CSRNG may not drop the acknowledge before Entropy Source drops the request. Entropy Source waits for the acknowledge before starting its SHA3 engine and keeps the request asserted until the SHA3 operation is complete. This prevents the SHA3 and CSRNG AES engines from running concurrently. |
+ | entropy_src_rng            | entropy_src_pkg::entropy_src_rng   | req_rsp | req   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+ | entropy_src_xht            | entropy_src_pkg::entropy_src_xht   | req_rsp | req   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+ | otp_en_entropy_src_fw_read | prim_mubi_pkg::mubi8               | uni     | rcv   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+diff --git a/hw/ip/entropy_src/doc/programmers_guide.md b/hw/ip/entropy_src/doc/programmers_guide.md
+index ccc4397f56..72054bd7f5 100644
+--- a/hw/ip/entropy_src/doc/programmers_guide.md
++++ b/hw/ip/entropy_src/doc/programmers_guide.md
+@@ -61,9 +61,8 @@ Any entropy bits arriving after the observe FIFO is full are being discarded.
+ Firmware has to read out the entire observe FIFO to restart entropy collection.
+ Only entropy bits inserted by firmware by writing the [`FW_OV_WR_DATA`](registers.md#fw_ov_wr_data) register may eventually reach the block hardware interface.
+ 
+-The `cs_aes_halt` interface that should halt CSRNG's AES while Entropy Source's SHA3 is active (to prevent power peaks) does not work when firmware inserts entropy.
+-In this case, SHA3 activity is controlled by software.
+-Thus, if power peaks are a concern, software must ensure that SHA3 is not active too frequently or not together with CSRNG's AES.
++The `cs_aes_halt` interface halts CSRNG's AES while Entropy Source's SHA3 is active (to prevent power peaks).
++Entropy Source waits for CSRNG's acknowledge before starting SHA3 and keeps the request high until SHA3 completes.
+ 
+ If firmware does not want to use hardware conditioning for the inserted entropy bits, it has to do one of the two following points:
+ 1. Set the `FIPS_ENABLE` field in the [`CONF`](registers.md#conf) register to `kMultiBitBool4False`.
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index acc348ae02..d8ed4161f9 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -2929,14 +2929,6 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   //--------------------------------------------
+ 
+ `ifdef INC_ASSERT
+-  // entropy_src is known to activate Keccak without AES Halt handshakes with CSRNG (#17941).
+-  // This code ensures that this does not happen too often (i.e., at most `KAWAH_THRESHOLD` out of
+-  // `KAWAH_WINDOW_SIZE` consecutive clock cycles) outside *Firmware Override - Extract & Insert*
+-  // mode.  When firmware inserts entropy, it is essentially in control of the SHA3 core
+-  // and the current HW implementation cannot make guarantees around AES Halt and Keccak activity.
+-  //
+-  // When issue #17941 gets resolved and there are assertions (or equivalent checks) in place to
+-  // ensure that Keccak is not activated without AES Halt handshakes, this code should be removed.
+ 
+   // Track activity of Keccak.
+   logic keccak_active;
+@@ -2948,46 +2940,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign cs_aes_halt_active = cs_aes_halt_o.cs_aes_halt_req && cs_aes_halt_i.cs_aes_halt_ack;
+   `ASSERT_KNOWN(CsAesHaltActiveKnown_A, cs_aes_halt_active)
+ 
+-  // Track when Keccak is active without AES Halt ('KAWAH') outside FW entropy insertion mode.
+-  localparam int unsigned KAWAH_WINDOW_SIZE = 512;
+-  logic [KAWAH_WINDOW_SIZE-1:0] kawah_window_d, kawah_window_q;
+-  assign kawah_window_d[0] = keccak_active & ~cs_aes_halt_active & ~fw_ov_mode_entropy_insert;
+-  assign kawah_window_d[KAWAH_WINDOW_SIZE-1:1] = kawah_window_q[KAWAH_WINDOW_SIZE-2:0];
+-
+-  // Count how many cycles Keccak was active without AES Halt in the current window.
+-  localparam int unsigned KAWAH_COUNTER_SIZE = $clog2(KAWAH_WINDOW_SIZE);
+-  logic [KAWAH_COUNTER_SIZE-1:0] kawah_counter_d, kawah_counter_q;
+-  always_comb begin
+-    kawah_counter_d = kawah_counter_q;
+-    // Increment counter if Keccak is active without AES Halt in the current cycle.
+-    if (kawah_window_d[0]) kawah_counter_d += 1;
+-    // Decrement counter if Keccak was active without AES Halt in the cycle that falls out of the
+-    // sliding window in this cycle.
+-    if (kawah_window_q[KAWAH_WINDOW_SIZE-1]) begin
+-      // If the counter would underflow, a testbench error has happened (only relevant if reset is
+-      // deasserted).
+-      `ASSERT_I(KawahCounterNoUnderflow_A, rst_ni !== 1'b1 || kawah_counter_d > 0)
+-      kawah_counter_d -= 1;
+-    end
+-  end
+-  // Ensure counter does not overflow.
+-  `ASSERT(KawahCounterNoOverflow_A, kawah_counter_d < KAWAH_WINDOW_SIZE - 1)
+-
+-  // Assert that in the last KAWAH_WINDOW_SIZE clock cycles, Keccak was active without AES Halt for
+-  // at most KAWAH_THRESHOLD clock cycles.
+-  localparam int unsigned KAWAH_THRESHOLD = 24;
+-  `ASSERT(KeccakNotTooActiveWithoutAesHalt_A, kawah_counter_q <= KAWAH_THRESHOLD)
+-  `ASSERT_INIT(KawahParametersLegal_A, KAWAH_THRESHOLD < KAWAH_WINDOW_SIZE)
+-
+-  always_ff @(posedge clk_i, negedge rst_ni) begin
+-    if (!rst_ni) begin
+-      kawah_counter_q <= '0;
+-      kawah_window_q  <= '0;
+-    end else begin
+-      kawah_counter_q <= kawah_counter_d;
+-      kawah_window_q  <= kawah_window_d;
+-    end
+-  end
++  `ASSERT(KeccakActiveImpliesCsAesHaltActive_A, keccak_active |-> cs_aes_halt_active)
+ `endif
+ 
+   //--------------------------------------------
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+index 7544d8d014..cdd96992bd 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+@@ -64,10 +64,11 @@ module entropy_src_main_sm
+         if (enable_i) begin
+           // running fw override mode and in sha3 mode
+           if (fw_ov_ent_insert_i && !bypass_mode_i) begin
+-            sha3_start_o = 1'b1;
++            cs_aes_halt_req_o = 1'b1;
+             if (fw_ov_sha3_start_i) begin
+               state_d = FWInsertMsg;
+-            end else begin
++            end else if (cs_aes_halt_ack_i) begin
++              sha3_start_o = 1'b1;
+               state_d = FWInsertStart;
+             end
+           // running in bypass_mode and not fw override mode
+@@ -134,8 +135,11 @@ module entropy_src_main_sm
+         if (!enable_i) begin
+           state_d = Idle;
+         end else begin
+-          sha3_start_o = 1'b1;
+-          state_d = StartupPhase1;
++          cs_aes_halt_req_o = 1'b1;
++          if (cs_aes_halt_ack_i) begin
++            sha3_start_o = 1'b1;
++            state_d = StartupPhase1;
++          end
+         end
+       end
+       StartupPhase1: begin
+@@ -197,15 +201,22 @@ module entropy_src_main_sm
+           // 2) The total amount of received entropy is equal to the configured health test window
+           //    size. This condition is checked by this FSM which then triggers the SHA3 engine
+           //    using the sha3_process_o signal.
+-          sha3_start_o = 1'b1;
+-          state_d = ContHTRunning;
++          cs_aes_halt_req_o = 1'b1;
++          if (cs_aes_halt_ack_i) begin
++            sha3_start_o = 1'b1;
++            state_d = ContHTRunning;
++          end
+         end
+       end
+       ContHTRunning: begin
+         if (!enable_i) begin
+           state_d = Idle;
+         end else begin
+-          if (ht_done_pulse_i) begin
++          cs_aes_halt_req_o = 1'b1;
++          if (cs_aes_halt_ack_i) begin
++            sha3_start_o = 1'b1;
++          end
++          if (ht_done_pulse_i && cs_aes_halt_ack_i) begin
+             // We've finished testing the current window and all the collected and tested entropy
+             // has been forwarded to the SHA3 engine and has at least partially been absorbed.
+             if (alert_thresh_fail_i) begin
+@@ -222,7 +233,11 @@ module entropy_src_main_sm
+         if (!enable_i) begin
+           state_d = Idle;
+         end else if (fw_ov_sha3_start_i) begin
+-          state_d = FWInsertMsg;
++          cs_aes_halt_req_o = 1'b1;
++          if (cs_aes_halt_ack_i) begin
++            sha3_start_o = 1'b1;
++            state_d = FWInsertMsg;
++          end
+         end
+       end
+       FWInsertMsg: begin

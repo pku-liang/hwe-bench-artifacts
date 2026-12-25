@@ -1,0 +1,207 @@
+diff --git a/src/main/scala/xiangshan/mem/pipeline/NewLoadUnit.scala b/src/main/scala/xiangshan/mem/pipeline/NewLoadUnit.scala
+index 29b733474..07e2fd609 100644
+--- a/src/main/scala/xiangshan/mem/pipeline/NewLoadUnit.scala
++++ b/src/main/scala/xiangshan/mem/pipeline/NewLoadUnit.scala
+@@ -294,7 +294,8 @@ class LoadUnitS0(param: ExeUnitParams)(
+   val _align = ParallelPriorityMux(needAlignCheckValids, alignCheckResults._1)
+   val _crossWordInsideBank = ParallelPriorityMux(needAlignCheckValids, alignCheckResults._2)
+   val _crossBank = ParallelPriorityMux(needAlignCheckValids, alignCheckResults._3)
+-  val align = noAlignCheck || _align
++  // An unaligned tail remains unaligned even though its bank access is aligned.
++  val align = !unalignTail.valid && (noAlignCheck || _align)
+   val crossWordInsideBank = needAlignCheck && _crossWordInsideBank
+   val crossBank = needAlignCheck && _crossBank
+   val readWholeBank = unalignTail.valid || crossWordInsideBank
+@@ -914,12 +915,13 @@ class LoadUnitS2(param: ExeUnitParams)(
+   // load access fault
+   val afUnaccessable = uop.exceptionVec(loadAccessFault) || pmpUnaccessable
+   val afVectorUncache = accessType.isVector() && isUncache
++  val afScalarUnalignMMIO = !in.align.get && accessType.isScalar() && isMMIO
+   val afTagError = io.dcacheResp.bits.tag_error && tlbHit && io.csrCtrl.cache_error_enable
+   val afForwardDenied = Wire(Bool())
+   val afBypassDenied = Wire(Bool())
+-  val af = afUnaccessable || afVectorUncache || afTagError || afForwardDenied || afBypassDenied
+-  // load address misaligned
+-  val am = !in.align.get && accessType.isScalar() && isUncache && !pmpUnaccessable
++  val af = afUnaccessable || afVectorUncache || afScalarUnalignMMIO || afTagError || afForwardDenied || afBypassDenied
++  // Misaligned scalar loads to idempotent NC memory still report address misaligned.
++  val am = !in.align.get && accessType.isScalar() && isNC && !pmpUnaccessable
+   // hardware error
+   val hweForwardCorrupt = Wire(Bool())
+   val hweBypassCorrupt = Wire(Bool())
+diff --git a/src/test/scala/xiangshan/mem/LoadUnitUncacheTest.scala b/src/test/scala/xiangshan/mem/LoadUnitUncacheTest.scala
+new file mode 100644
+index 000000000..d303f38f7
+--- /dev/null
++++ b/src/test/scala/xiangshan/mem/LoadUnitUncacheTest.scala
+@@ -0,0 +1,170 @@
++package xiangshan.mem
++
++import chisel3._
++import chisel3.reflect.DataMirror
++import chisel3.simulator.scalatest.ChiselSim
++import chisel3.util._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import org.scalatest.matchers.should.Matchers
++import top.TLConfig
++import utility._
++import xiangshan._
++import xiangshan.ExceptionNO._
++import xiangshan.cache.mmu.Pbmt
++
++// Exercise the real alignment, tail injection, and exception stages with cache hits
++// and controllable translation and protection results.
++private class LoadUnitUncacheHarness(implicit p: Parameters) extends XSModule with HasMemBlockParameters {
++  val io = IO(new Bundle {
++    val valid = Input(Bool())
++    val ready = Output(Bool())
++    val offset = Input(UInt(4.W))
++    val size = Input(UInt(2.W))
++    val pbmt = Input(Pbmt())
++    val mmio = Input(Bool())
++    val pmpFault = Input(Bool())
++    val tlbMiss = Input(Bool())
++    val pageFault = Input(Bool())
++    val guestPageFault = Input(Bool())
++    val tlbAccessFault = Input(Bool())
++    val resultValid = Output(Bool())
++    val aligned = Output(Bool())
++    val tail = Output(Bool())
++    val exceptionVec = Output(ExceptionVec())
++  })
++
++  val param = ldaParams.head
++  param.bindBackendParam(backendParams)
++  param.bindIssueBlockParam(backendParams.allIssueParams.find(_.exuBlockParams.contains(param)).get)
++  val s0 = Module(new LoadUnitS0(param))
++  val s1 = Module(new LoadUnitS1(param))
++  val s2 = Module(new LoadUnitS2(param))
++
++  def clearInputs(data: Data): Unit = data match {
++    case aggregate: Aggregate => aggregate.getElements.foreach(clearInputs)
++    case leaf if DataMirror.directionOf(leaf) == ActualDirection.Input => leaf := 0.U.asTypeOf(leaf)
++    case _ =>
++  }
++  Seq(s0.io, s1.io, s2.io).foreach(clearInputs)
++
++  s1 <> s0
++  s2 <> s1
++  s0.io.unalignTail <> s1.io.unalignTail
++  s2.io_pipeOut.get.ready := true.B
++  s0.io.dcacheReq.ready := true.B
++  s0.io.tlbReq.ready := true.B
++  s0.io.ldin.valid := io.valid
++  s0.io.ldin.bits.src(0) := io.offset
++  s0.io.ldin.bits.fuOpType := MuxLookup(io.size, LSUOpType.ld)(Seq(
++    0.U -> LSUOpType.lb, 1.U -> LSUOpType.lh, 2.U -> LSUOpType.lw, 3.U -> LSUOpType.ld
++  ))
++  io.ready := s0.io.ldin.ready
++
++  s1.io.tlbResp.valid := true.B
++  s1.io.tlbResp.bits.miss := io.tlbMiss
++  s1.io.tlbResp.bits.pbmt.foreach(_ := io.pbmt)
++  s1.io.tlbResp.bits.excp.foreach { excp =>
++    excp.pf.ld := io.pageFault
++    excp.gpf.ld := io.guestPageFault
++    excp.af.ld := io.tlbAccessFault
++  }
++  s2.io.pmp.mmio := io.mmio
++  s2.io.pmp.ld := io.pmpFault
++  s2.io.dcacheResp.valid := true.B
++  s2.io.rarNukeQueryReq.ready := true.B
++  s2.io.rawNukeQueryReq.ready := true.B
++
++  val result = s2.io_pipeOut.get
++  io.resultValid := result.valid
++  io.aligned := result.bits.align.get
++  io.tail := LoadEntrance.isUnalignTail(result.bits.entrance)
++  io.exceptionVec := result.bits.uop.exceptionVec
++}
++
++class LoadUnitUncacheTest extends AnyFlatSpec with Matchers with ChiselSim {
++  private val baseConfig = new TLConfig
++  private implicit val config: Parameters = baseConfig.alterPartial {
++    case XSCoreParamsKey => baseConfig(XSTileKey).head
++    case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = false, fpgaPlatform = true)
++    case PerfCounterOptionsKey => PerfCounterOptions(false, false, XSPerfLevel.NORMAL, 0)
++  }
++
++  behavior of "LoadUnit scalar uncacheable loads"
++
++  it should "preserve split alignment and distinguish MMIO from NC exceptions" in {
++    import chisel3.simulator.HasSimulator.simulators.verilator
++
++    simulate(new LoadUnitUncacheHarness) { dut =>
++      dut.io.valid.poke(false.B)
++      dut.io.offset.poke(0.U)
++      dut.io.size.poke(0.U)
++      dut.io.pbmt.poke(Pbmt.pma)
++      dut.io.mmio.poke(false.B)
++      dut.io.pmpFault.poke(false.B)
++      dut.io.tlbMiss.poke(false.B)
++      dut.io.pageFault.poke(false.B)
++      dut.io.guestPageFault.poke(false.B)
++      dut.io.tlbAccessFault.poke(false.B)
++      dut.reset.poke(true.B)
++      dut.clock.step(2)
++      dut.reset.poke(false.B)
++
++      def checkLoad(size: Int, offset: Int, expectedExceptions: Set[Int]): Unit = {
++        val aligned = offset % (1 << size) == 0
++        val split = offset + (1 << size) > 16
++        dut.io.size.poke(size.U)
++        dut.io.offset.poke(offset.U)
++        dut.io.valid.poke(true.B)
++        dut.io.ready.expect(true.B)
++        dut.clock.step()
++        dut.io.valid.poke(false.B)
++
++        var responses = 0
++        for (_ <- 0 until 5) {
++          if (dut.io.resultValid.peek().litToBoolean) {
++            dut.io.aligned.expect(aligned.B)
++            dut.io.tail.expect((responses == 1).B)
++            for (exception <- Seq(loadAddrMisaligned, loadAccessFault, loadPageFault, loadGuestPageFault)) {
++              dut.io.exceptionVec(exception).expect(expectedExceptions.contains(exception).B)
++            }
++            responses += 1
++          }
++          dut.clock.step()
++        }
++        responses shouldBe (if (split) 2 else 1)
++      }
++
++      // PBMT IO and PMA MMIO both fault; PBMT NC remains idempotent even when PMA says MMIO.
++      for ((pbmt, mmio, misalignedException) <- Seq(
++        (Pbmt.pma, false, Set.empty[Int]),
++        (Pbmt.pma, true, Set(loadAccessFault)),
++        (Pbmt.io, false, Set(loadAccessFault)),
++        (Pbmt.nc, false, Set(loadAddrMisaligned)),
++        (Pbmt.nc, true, Set(loadAddrMisaligned))
++      )) {
++        dut.io.pbmt.poke(pbmt)
++        dut.io.mmio.poke(mmio.B)
++        for (size <- 0 to 3; offset <- 0 until 16) {
++          withClue(s"pbmt=${pbmt.litValue}, mmio=$mmio, size=$size, offset=$offset: ") {
++            checkLoad(size, offset, if (offset % (1 << size) == 0) Set.empty else misalignedException)
++          }
++        }
++
++        // Translation and protection failures must not become alignment exceptions.
++        for ((fault, exception) <- Seq(
++          (dut.io.pmpFault, Set(loadAccessFault)),
++          (dut.io.tlbMiss, Set.empty[Int]),
++          (dut.io.pageFault, Set(loadPageFault)),
++          (dut.io.guestPageFault, Set(loadGuestPageFault)),
++          (dut.io.tlbAccessFault, Set(loadAccessFault))
++        )) {
++          fault.poke(true.B)
++          checkLoad(3, 1, exception)
++          checkLoad(3, 15, exception)
++          fault.poke(false.B)
++        }
++      }
++    }
++  }
++}

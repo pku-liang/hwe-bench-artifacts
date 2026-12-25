@@ -1,0 +1,285 @@
+diff --git a/doc/03_reference/exception_interrupts.rst b/doc/03_reference/exception_interrupts.rst
+index 3a010e78..022efaa4 100644
+--- a/doc/03_reference/exception_interrupts.rst
++++ b/doc/03_reference/exception_interrupts.rst
+@@ -55,6 +55,7 @@ In Ibex they take priority over all other interrupts and between fast interrupts
+ 
+ The NMI is enabled independent of the values in the ``mstatus`` and ``mie`` CSRs, and it is not visible through the ``mip`` CSR.
+ It has interrupt ID 31, i.e., it has the highest priority of all interrupts and the core jumps to the trap-handler base address (in ``mtvec``) plus 0x7C to handle the NMI.
++The NMI is also asserted for load-data integrity errors, which are reported to software via ``mcause``.
+ When handling the NMI, all interrupts including the NMI are ignored.
+ Nested NMIs are not supported.
+ 
+diff --git a/doc/03_reference/load_store_unit.rst b/doc/03_reference/load_store_unit.rst
+index 0898fc11..72c4a49a 100644
+--- a/doc/03_reference/load_store_unit.rst
++++ b/doc/03_reference/load_store_unit.rst
+@@ -59,7 +59,8 @@ Bus Integrity Checking
+ 
+ The core can optionally generate and verify check bits sent alongside the data for memory accesses.
+ Checkbits are generated and checked using an inverted 39/32 Hsaio code (see :file:`vendor/lowrisc_ip/ip/prim/rtl/prim_secded_inv_39_32_enc.sv`).
+-When this feature is used, any mismatch in checkbits will generate a major alert.
++When this feature is used, any mismatch in checkbits will generate a major alert. A load-data
++mismatch additionally triggers a non-maskable interrupt.
+ 
+ This feature is only used if the core is configured with the SecureIbex parameter set.
+ For all other configurations, the integrity signals can be ignored.
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index ebf78bf2..d1373924 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -58,6 +58,7 @@ module ibex_controller #(
+   input  logic [31:0]           lsu_addr_last_i,         // for mtval
+   input  logic                  load_err_i,
+   input  logic                  store_err_i,
++  input  logic                  load_intg_err_i,
+   output logic                  wb_exception_o,          // Instruction in WB taking an exception
+   output logic                  id_exception_o,          // Instruction in ID taking an exception
+ 
+@@ -114,6 +115,7 @@ module ibex_controller #(
+   logic debug_mode_q, debug_mode_d;
+   logic load_err_q, load_err_d;
+   logic store_err_q, store_err_d;
++  logic load_intg_err_q, load_intg_err_d;
+   logic exc_req_q, exc_req_d;
+   logic illegal_insn_q, illegal_insn_d;
+ 
+@@ -125,6 +127,7 @@ module ibex_controller #(
+   logic ebrk_insn_prio;
+   logic store_err_prio;
+   logic load_err_prio;
++  logic load_intg_err_prio;
+ 
+   logic stall;
+   logic halt_if;
+@@ -174,6 +177,7 @@ module ibex_controller #(
+ 
+   assign load_err_d  = load_err_i;
+   assign store_err_d = store_err_i;
++  assign load_intg_err_d = load_intg_err_i | (load_intg_err_q & ~nmi_mode_q);
+ 
+   // Decoder doesn't take instr_valid into account, factor it in here.
+   assign ecall_insn      = ecall_insn_i      & instr_valid_i;
+@@ -202,7 +206,7 @@ module ibex_controller #(
+                      (ctrl_fsm_cs != FLUSH);
+ 
+   // LSU exception requests
+-  assign exc_req_lsu = store_err_i | load_err_i;
++  assign exc_req_lsu = store_err_i | load_err_i | load_intg_err_i;
+ 
+   assign id_exception_o = exc_req_d;
+ 
+@@ -232,11 +236,14 @@ module ibex_controller #(
+       ebrk_insn_prio       = 0;
+       store_err_prio       = 0;
+       load_err_prio        = 0;
++      load_intg_err_prio   = 0;
+ 
+       // Note that with the writeback stage store/load errors occur on the instruction in writeback,
+       // all other exception/faults occur on the instruction in ID/EX. The faults from writeback
+       // must take priority as that instruction is architecurally ordered before the one in ID/EX.
+-      if (store_err_q) begin
++      if (load_intg_err_q) begin
++        load_intg_err_prio = 1'b1;
++      end else if (store_err_q) begin
+         store_err_prio = 1'b1;
+       end else if (load_err_q) begin
+         load_err_prio  = 1'b1;
+@@ -261,8 +268,11 @@ module ibex_controller #(
+       ebrk_insn_prio       = 0;
+       store_err_prio       = 0;
+       load_err_prio        = 0;
++      load_intg_err_prio   = 0;
+ 
+-      if (instr_fetch_err) begin
++      if (load_intg_err_q) begin
++        load_intg_err_prio = 1'b1;
++      end else if (instr_fetch_err) begin
+         instr_fetch_err_prio = 1'b1;
+       end else if (illegal_insn_q) begin
+         illegal_insn_prio = 1'b1;
+@@ -285,7 +295,8 @@ module ibex_controller #(
+                       ecall_insn_prio,
+                       ebrk_insn_prio,
+                       store_err_prio,
+-                      load_err_prio}),
++                      load_err_prio,
++                      load_intg_err_prio}),
+              (ctrl_fsm_cs == FLUSH) & exc_req_q)
+ 
+   ////////////////
+@@ -328,7 +339,7 @@ module ibex_controller #(
+   // - while in NMI mode (nested NMIs are not supported, NMI has highest priority and
+   //   cannot be interrupted by regular interrupts).
+   assign handle_irq = ~debug_mode_q & ~nmi_mode_q &
+-      (irq_nm_i | (irq_pending_i & csr_mstatus_mie_i));
++      (irq_nm_i | load_intg_err_i | load_intg_err_q | (irq_pending_i & csr_mstatus_mie_i));
+ 
+   // generate ID of fast interrupts, highest priority to lowest ID
+   always_comb begin : gen_mfip_id
+@@ -422,7 +433,8 @@ module ibex_controller #(
+ 
+         // normal execution flow
+         // in debug mode or single step mode we leave immediately (wfi=nop)
+-        if (irq_nm_i || irq_pending_i || debug_req_i || debug_mode_q || debug_single_step_i) begin
++        if (irq_nm_i || load_intg_err_i || load_intg_err_q || irq_pending_i || debug_req_i ||
++            debug_mode_q || debug_single_step_i) begin
+           ctrl_fsm_ns = FIRST_FETCH;
+         end else begin
+           // Make sure clock remains disabled.
+@@ -542,7 +554,7 @@ module ibex_controller #(
+           csr_save_cause_o = 1'b1;
+ 
+           // interrupt priorities according to Privileged Spec v1.11 p.31
+-          if (irq_nm_i && !nmi_mode_q) begin
++          if ((irq_nm_i | load_intg_err_q) && !nmi_mode_q) begin
+             exc_cause_o = EXC_CAUSE_IRQ_NM;
+             nmi_mode_d  = 1'b1; // enter NMI mode
+           end else if (irqs_i.irq_fast != 15'b0) begin
+@@ -632,25 +644,30 @@ module ibex_controller #(
+ 
+         // exceptions: set exception PC, save PC and exception cause
+         // exc_req_lsu is high for one clock cycle only (in DECODE)
+-        if (exc_req_q || store_err_q || load_err_q) begin
++        if (exc_req_q || store_err_q || load_err_q || load_intg_err_q) begin
+           pc_set_o         = 1'b1;
+           pc_mux_o         = PC_EXC;
+-          exc_pc_mux_o     = debug_mode_q ? EXC_PC_DBG_EXC : EXC_PC_EXC;
++          exc_pc_mux_o     = load_intg_err_q ? EXC_PC_IRQ :
++                                               (debug_mode_q ? EXC_PC_DBG_EXC : EXC_PC_IRQ);
+ 
+           if (WritebackStage) begin : g_writeback_mepc_save
+             // With the writeback stage present whether an instruction accessing memory will cause
+             // an exception is only known when it is in writeback. So when taking such an exception
+             // epc must come from writeback.
+-            csr_save_id_o  = ~(store_err_q | load_err_q);
+-            csr_save_wb_o  = store_err_q | load_err_q;
++            csr_save_id_o  = ~(store_err_q | load_intg_err_q);
++            csr_save_wb_o  = store_err_q | load_intg_err_q;
+           end else begin : g_no_writeback_mepc_save
+-            csr_save_id_o  = 1'b0;
++            csr_save_id_o  = load_intg_err_q;
+           end
+ 
+           csr_save_cause_o = 1'b1;
+ 
+           // Exception/fault prioritisation logic will have set exactly 1 X_prio signal
+           unique case (1'b1)
++            load_intg_err_prio: begin
++              exc_cause_o = EXC_CAUSE_IRQ_NM;
++              nmi_mode_d  = 1'b1;
++            end
+             instr_fetch_err_prio: begin
+               exc_cause_o = EXC_CAUSE_INSTR_ACCESS_FAULT;
+               csr_mtval_o = instr_fetch_err_plus2_i ? (pc_id_i + 32'd2) : pc_id_i;
+@@ -786,6 +803,7 @@ module ibex_controller #(
+       enter_debug_mode_prio_q <= 1'b0;
+       load_err_q              <= 1'b0;
+       store_err_q             <= 1'b0;
++      load_intg_err_q         <= 1'b0;
+       exc_req_q               <= 1'b0;
+       illegal_insn_q          <= 1'b0;
+     end else begin
+@@ -796,6 +814,7 @@ module ibex_controller #(
+       enter_debug_mode_prio_q <= enter_debug_mode_prio_d;
+       load_err_q              <= load_err_d;
+       store_err_q             <= store_err_d;
++      load_intg_err_q         <= load_intg_err_d;
+       exc_req_q               <= exc_req_d;
+       illegal_insn_q          <= illegal_insn_d;
+     end
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 35528b3b..3f5e1163 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -202,6 +202,7 @@ module ibex_core import ibex_pkg::*; #(
+   logic        lsu_load_err;
+   logic        lsu_store_err;
+   logic        lsu_load_intg_err;
++  logic        irq_nm;
+ 
+   // LSU signals
+   logic        lsu_addr_incr_req;
+@@ -590,12 +591,13 @@ module ibex_core import ibex_pkg::*; #(
+ 
+     .lsu_load_err_i (lsu_load_err),
+     .lsu_store_err_i(lsu_store_err),
++    .lsu_load_intg_err_i(lsu_load_intg_err),
+ 
+     // Interrupt Signals
+     .csr_mstatus_mie_i(csr_mstatus_mie),
+     .irq_pending_i    (irq_pending_o),
+     .irqs_i           (irqs),
+-    .irq_nm_i         (irq_nm_i),
++    .irq_nm_i         (irq_nm),
+     .nmi_mode_o       (nmi_mode),
+ 
+     // Debug Signal
+@@ -872,6 +874,7 @@ module ibex_core import ibex_pkg::*; #(
+   // Major internal alert - core is unrecoverable
+   assign alert_major_internal_o = rf_ecc_err_comb | pc_mismatch_alert | csr_shadow_err;
+   // Major bus alert
++  assign irq_nm = irq_nm_i | lsu_load_intg_err;
+   assign alert_major_bus_o = lsu_load_intg_err | instr_intg_err;
+ 
+   // Explict INC_ASSERT block to avoid unused signal lint warnings were asserts are not included
+@@ -1299,7 +1302,7 @@ module ibex_core import ibex_pkg::*; #(
+   // altering the names or meanings of these signals or this comment please adjust the documentation
+   // appropriately.
+   assign new_debug_req = (debug_req_i & ~debug_mode);
+-  assign new_nmi = irq_nm_i & ~nmi_mode & ~debug_mode;
++  assign new_nmi = irq_nm & ~nmi_mode & ~debug_mode;
+   assign new_irq = irq_pending_o & csr_mstatus_mie & ~nmi_mode & ~debug_mode;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -1313,7 +1316,7 @@ module ibex_core import ibex_pkg::*; #(
+       // haven't yet captured
+       if (~instr_valid_id & (new_debug_req | new_irq | new_nmi) & ~captured_valid) begin
+         captured_valid     <= 1'b1;
+-        captured_nmi       <= irq_nm_i;
++        captured_nmi       <= irq_nm;
+         captured_mip       <= cs_registers_i.mip;
+         captured_debug_req <= debug_req_i;
+       end
+@@ -1339,7 +1342,7 @@ module ibex_core import ibex_pkg::*; #(
+     end else if (if_stage_i.instr_valid_id_d & if_stage_i.instr_new_id_d) begin
+       rvfi_ext_stage_mip[0]       <= instr_valid_id | ~captured_valid ? cs_registers_i.mip :
+                                                                         captured_mip;
+-      rvfi_ext_stage_nmi[0]       <= instr_valid_id | ~captured_valid ? irq_nm_i :
++      rvfi_ext_stage_nmi[0]       <= instr_valid_id | ~captured_valid ? irq_nm :
+                                                                         captured_nmi;
+       rvfi_ext_stage_debug_req[0] <= instr_valid_id | ~captured_valid ? debug_req_i        :
+                                                                         captured_debug_req;
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index 722789fc..2b9c32af 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -130,6 +130,7 @@ module ibex_id_stage #(
+ 
+   input  logic                      lsu_load_err_i,
+   input  logic                      lsu_store_err_i,
++  input  logic                      lsu_load_intg_err_i,
+ 
+   // Debug Signal
+   output logic                      debug_mode_o,
+@@ -585,6 +586,7 @@ module ibex_id_stage #(
+     .lsu_addr_last_i(lsu_addr_last_i),
+     .load_err_i     (lsu_load_err_i),
+     .store_err_i    (lsu_store_err_i),
++    .load_intg_err_i(lsu_load_intg_err_i),
+     .wb_exception_o (wb_exception),
+     .id_exception_o (id_exception),
+ 
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index 72b563d5..7c85dba5 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -353,7 +353,7 @@ module ibex_load_store_unit #(
+     assign data_intg_err = 1'b0;
+   end
+ 
+-  assign data_err = data_intg_err | data_bus_err_i;
++  assign data_err = data_bus_err_i;
+ 
+   /////////////
+   // LSU FSM //

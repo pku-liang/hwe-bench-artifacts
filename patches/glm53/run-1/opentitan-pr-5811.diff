@@ -1,0 +1,130 @@
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+index 5cd1c0455..ae077b478 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+@@ -403,9 +403,17 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+         {[SW_WINDOW_BASE_ADDR : SW_WINDOW_BASE_ADDR + SW_WINDOW_SIZE]}) begin
+       if (data_phase_read) begin
+         bit [TL_AW-1:0] otp_addr = (csr_addr & addr_mask - SW_WINDOW_BASE_ADDR) >> 2;
+-        `DV_CHECK_EQ(item.d_data, otp_a[otp_addr],
+-                     $sformatf("mem read mismatch at TLUL addr %0h, csr_addr %0h",
+-                     csr_addr, otp_addr << 2))
++        if (cfg.otp_ctrl_vif.lc_esc_on) begin
++          // If lc_escalate_en is on, the partition FSMs are locked in ErrorSt and all reads
++          // via the TL-UL window return an error response with all-zero data.
++          `DV_CHECK_EQ(item.d_data, 0,
++                       $sformatf("mem read mismatch at TLUL addr %0h, csr_addr %0h, exp 0",
++                                 csr_addr, otp_addr << 2))
++        end else begin
++          `DV_CHECK_EQ(item.d_data, otp_a[otp_addr],
++                       $sformatf("mem read mismatch at TLUL addr %0h, csr_addr %0h",
++                                 csr_addr, otp_addr << 2))
++        end
+       end
+       return;
+     // TEST ACCESS window
+@@ -995,6 +1003,15 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+   virtual function bit is_tl_mem_access_allowed(tl_seq_item item);
+     // If sw partition is read locked, then access policy changes from RO to no access
+     uvm_reg_addr_t addr = ral.get_word_aligned_addr(item.a_addr);
++    // If lc_escalate_en is on, all partition FSMs are locked in ErrorSt, and reads via the
++    // TL-UL window return an error response with all-zero data.
++    if (cfg.otp_ctrl_vif.lc_esc_on &&
++        addr inside {[cfg.mem_ranges[0].start_addr :
++                      cfg.mem_ranges[0].start_addr + CreatorSwCfgSize + OwnerSwCfgSize - 1]}) begin
++      `DV_CHECK_EQ(item.d_data, 0,
++                   $sformatf("escalated mem read mismatch at TLUL addr %0h", addr))
++      return 0;
++    end
+     if (`gmv(ral.creator_sw_cfg_read_lock) == 0) begin
+       if (addr inside {[cfg.mem_ranges[0].start_addr :
+                        cfg.mem_ranges[0].start_addr + CreatorSwCfgSize - 1]}) begin
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
+index 6ab42eef4..c025dcdf9 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
+@@ -112,6 +112,12 @@ module otp_ctrl_part_unbuf
+ 
+   logic [SwWindowAddrWidth-1:0] tlul_addr_d, tlul_addr_q;
+ 
++  // Indicates that a granted TL-UL request is still awaiting its response. If the
++  // FSM enters the terminal error state while a response is outstanding, or if a
++  // new request arrives while the FSM is in the terminal error state, the request
++  // is completed with a bus error response so that it does not hang the bus.
++  logic tlul_rsp_pending_d, tlul_rsp_pending_q;
++
+   part_access_t access;
+ 
+   // Output partition error state.
+@@ -245,11 +251,21 @@ module otp_ctrl_part_unbuf
+       ///////////////////////////////////////////////////////////////////
+       // Terminal Error State. This locks access to the partition.
+       // Make sure the partition signals an error state if no error
+-      // code has been latched so far.
++      // code has been latched so far. Since the partition can no
++      // longer process TL-UL readouts, incoming or pending TL-UL
++      // requests are acknowledged and completed with a bus error so
++      // that they do not remain hanging on the bus.
+       ErrorSt: begin
+         if (!error_q) begin
+           error_d = FsmStateError;
+         end
++        if (tlul_req_i) begin
++          tlul_gnt_o = 1'b1;
++        end else if (tlul_rsp_pending_q) begin
++          // This causes the TL-UL adapter to return a bus error.
++          tlul_rvalid_o = 1'b1;
++          tlul_rerror_o = 2'b11;
++        end
+       end
+       ///////////////////////////////////////////////////////////////////
+       // We should never get here. If we do (e.g. via a malicious
+@@ -280,6 +296,19 @@ module otp_ctrl_part_unbuf
+   // Signals to/from TL-UL Adapter //
+   ///////////////////////////////////
+ 
++  // Track whether a granted TL-UL request is still awaiting its response. Note that
++  // grant takes priority, so that every granted request is guaranteed to eventually
++  // produce a response.
++  always_comb begin : p_tlul_rsp_pending
++    tlul_rsp_pending_d = tlul_rsp_pending_q;
++    if (tlul_rvalid_o) begin
++      tlul_rsp_pending_d = 1'b0;
++    end
++    if (tlul_gnt_o) begin
++      tlul_rsp_pending_d = 1'b1;
++    end
++  end
++
+   assign tlul_addr_d  = tlul_addr_i;
+   // Do not forward data in case of an error.
+   assign tlul_rdata_o = (tlul_rvalid_o && tlul_rerror_o == '0) ? otp_rdata_i[31:0] : '0;
+@@ -372,10 +401,12 @@ module otp_ctrl_part_unbuf
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin : p_regs
+     if (!rst_ni) begin
+-      error_q       <= NoError;
+-      tlul_addr_q   <= '0;
++      error_q            <= NoError;
++      tlul_addr_q        <= '0;
++      tlul_rsp_pending_q <= 1'b0;
+     end else begin
+-      error_q       <= error_d;
++      error_q            <= error_d;
++      tlul_rsp_pending_q <= tlul_rsp_pending_d;
+       if (tlul_gnt_o) begin
+         tlul_addr_q <= tlul_addr_d;
+       end
+@@ -424,6 +455,12 @@ module otp_ctrl_part_unbuf
+       tlul_req_i && tlul_gnt_o ##1 access_o.read_lock != Unlocked
+       |->
+       tlul_rerror_o > '0 && tlul_rvalid_o)
++  // Any TL-UL request that has been granted while the FSM is in the terminal
++  // error state must be completed with a bus error in the following cycle.
++  `ASSERT(TlulErrorStateRsp_A,
++      state_q == ErrorSt && tlul_req_i && tlul_gnt_o
++      |=>
++      tlul_rvalid_o && tlul_rerror_o == 2'b11)
+   // ECC error in buffer regs.
+   `ASSERT(EccErrorState_A,
+       ecc_err

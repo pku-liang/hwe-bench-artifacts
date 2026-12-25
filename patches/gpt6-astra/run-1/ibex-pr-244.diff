@@ -1,0 +1,389 @@
+diff --git a/dv/verilator/csr_interrupt_test.cc b/dv/verilator/csr_interrupt_test.cc
+new file mode 100644
+index 0000000..4ba9f0b
+--- /dev/null
++++ b/dv/verilator/csr_interrupt_test.cc
+@@ -0,0 +1,195 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include "Vibex_core.h"
++#include "verilated.h"
++
++#include <cstdint>
++#include <iostream>
++#include <map>
++#include <stdexcept>
++
++namespace {
++
++constexpr uint32_t kBootPc = 0x80;
++constexpr uint32_t kHandlerPc = 0x200;
++constexpr uint32_t kMstatus = 0x300;
++constexpr uint32_t kMie = 0x304;
++constexpr uint32_t kNop = 0x00000013;
++
++// CSR funct3 values: CSRRW, CSRRS, CSRRWI, CSRRSI.
++constexpr unsigned kEnableOps[] = {1, 2, 5, 6};
++enum class Pending { Enabled, None, SourceMasked, GloballyMasked };
++
++uint32_t Csr(unsigned op, uint32_t address, unsigned operand, unsigned rd = 0) {
++  return (address << 20) | (operand << 15) | (op << 12) | (rd << 7) | 0x73;
++}
++
++uint32_t Addi(unsigned rd, unsigned rs1, uint32_t immediate) {
++  return ((immediate & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13;
++}
++
++uint32_t Jump(uint32_t offset) {
++  return ((offset & 0x100000) << 11) | ((offset & 0x7fe) << 20) |
++         ((offset & 0x800) << 9) | (offset & 0xff000) | 0x6f;
++}
++
++void Require(bool condition, const char *message) {
++  if (!condition) throw std::runtime_error(message);
++}
++
++void RunCase(unsigned irq, unsigned source_op, unsigned global_op,
++             bool source_first, Pending pending) {
++  Vibex_core core;
++  std::map<uint32_t, uint32_t> memory;
++  const uint32_t source_mask = pending == Pending::SourceMasked ? 0 : 1u << irq;
++  const unsigned global_mask = pending == Pending::GloballyMasked ? 0 : 8;
++  const bool expect_irq = pending == Pending::Enabled;
++  const uint32_t vector_pc = 4 * irq;
++
++  // Load the source mask into x1 and the global mask into x2. No assembler or
++  // software toolchain is needed to run this directed instruction sequence.
++  uint32_t pc = kBootPc;
++  memory[pc] = ((source_mask + 0x800) & 0xfffff000) | (1 << 7) | 0x37;
++  pc += 4;
++  memory[pc] = Addi(1, 1, source_mask);
++  pc += 4;
++  memory[pc] = Addi(2, 0, global_mask);
++  pc += 4;
++  const uint32_t source_enable =
++      Csr(source_op, kMie, source_op < 4 ? 1 : source_mask);
++  const uint32_t global_enable =
++      Csr(global_op, kMstatus, global_op < 4 ? 2 : global_mask);
++  memory[pc] = source_first ? source_enable : global_enable;
++  pc += 4;
++  memory[pc] = source_first ? global_enable : source_enable;
++  pc += 4;
++  const uint32_t resume_pc = pc;
++  memory[pc] = Csr(7, kMstatus, 8);  // csrci mstatus, 8
++  pc += 4;
++  const uint32_t marker_pc = pc;
++  memory[pc] = Addi(10, 0, 1);
++  memory[pc + 4] = Jump(0);
++
++  memory[vector_pc] = Jump(kHandlerPc - vector_pc);
++  memory[kHandlerPc] = Csr(2, 0x341, 0, 3);      // csrr x3, mepc
++  memory[kHandlerPc + 4] = Csr(2, 0x342, 0, 4);  // csrr x4, mcause
++  memory[kHandlerPc + 8] = Csr(2, kMstatus, 0, 5);
++  memory[kHandlerPc + 12] = 0x30200073;          // mret
++
++  core.clk_i = 0;
++  core.rst_ni = 0;
++  core.test_en_i = 1;
++  core.core_id_i = 0;
++  core.cluster_id_i = 0;
++  core.boot_addr_i = 0;
++  core.fetch_enable_i = 0;
++  core.instr_gnt_i = 1;
++  core.instr_rvalid_i = 0;
++  core.instr_rdata_i = kNop;
++  core.instr_err_i = 0;
++  core.data_gnt_i = 0;
++  core.data_rvalid_i = 0;
++  core.data_rdata_i = 0;
++  core.data_err_i = 0;
++  core.irq_software_i = pending != Pending::None && irq == 3;
++  core.irq_timer_i = pending != Pending::None && irq == 7;
++  core.irq_external_i = pending != Pending::None && irq == 11;
++  core.irq_fast_i = 0;
++  core.irq_nm_i = 0;
++  core.debug_req_i = 0;
++
++  bool response_valid = false;
++  uint32_t response_data = kNop;
++  bool entered_handler = false;
++  unsigned checked_csrs = 0;
++  for (unsigned cycle = 0; cycle < 200; ++cycle) {
++    core.clk_i = 0;
++    core.rst_ni = cycle >= 2;
++    core.fetch_enable_i = cycle >= 2;
++    core.instr_rvalid_i = response_valid;
++    core.instr_rdata_i = response_data;
++    core.eval();
++
++    // Each granted instruction request receives a response one cycle later.
++    response_valid = core.instr_req_o;
++    const auto word = memory.find(core.instr_addr_o);
++    response_data = word == memory.end() ? kNop : word->second;
++    core.clk_i = 1;
++    core.eval();
++
++    if (!core.rvfi_valid) continue;
++    Require(!core.rvfi_trap, "unexpected instruction exception");
++    const uint32_t retired_pc = core.rvfi_pc_rdata;
++    if (retired_pc == vector_pc) {
++      Require(expect_irq, "interrupt taken while masked or not pending");
++      Require(!entered_handler, "interrupt handler entered twice");
++      entered_handler = true;
++      // Acknowledge the interrupt so mret can resume the interrupted program.
++      core.irq_software_i = 0;
++      core.irq_timer_i = 0;
++      core.irq_external_i = 0;
++      core.irq_fast_i = 0;
++    } else if (retired_pc == kHandlerPc) {
++      Require(entered_handler, "handler entered without its interrupt vector");
++      Require(core.rvfi_rd_addr == 3 && core.rvfi_rd_wdata == resume_pc,
++              "mepc does not point to the interrupt-clear instruction");
++      checked_csrs |= 1;
++    } else if (retired_pc == kHandlerPc + 4) {
++      Require(core.rvfi_rd_addr == 4 && core.rvfi_rd_wdata == (0x80000000u | irq),
++              "mcause does not identify the pending interrupt");
++      checked_csrs |= 2;
++    } else if (retired_pc == kHandlerPc + 8) {
++      Require(core.rvfi_rd_addr == 5 && (core.rvfi_rd_wdata & 0x88) == 0x80,
++              "interrupt entry did not save MIE into MPIE and clear MIE");
++      checked_csrs |= 4;
++    } else if (retired_pc == resume_pc || retired_pc == marker_pc) {
++      Require(!expect_irq || entered_handler,
++              "normal instruction retired before the pending interrupt");
++      if (retired_pc == marker_pc) {
++        Require(core.rvfi_rd_addr == 10 && core.rvfi_rd_wdata == 1,
++                "normal execution did not resume correctly");
++        Require(!expect_irq || checked_csrs == 7, "handler CSR checks incomplete");
++        core.final();
++        return;
++      }
++    }
++  }
++  throw std::runtime_error("timed out before normal execution resumed");
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  unsigned cases = 0;
++  unsigned failures = 0;
++  for (unsigned irq : {3, 7, 11}) {
++    for (unsigned source_op : kEnableOps) {
++      // Only the software interrupt's mie bit fits in the CSR immediate.
++      if (source_op >= 4 && irq != 3) continue;
++      for (unsigned global_op : kEnableOps) {
++        for (bool source_first : {false, true}) {
++          for (Pending pending : {Pending::Enabled, Pending::None,
++                                  Pending::SourceMasked, Pending::GloballyMasked}) {
++            ++cases;
++            try {
++              RunCase(irq, source_op, global_op, source_first, pending);
++            } catch (const std::exception &error) {
++              if (++failures <= 8) {
++                std::cerr << "FAIL irq=" << irq << " mie_op=" << source_op
++                          << " mstatus_op=" << global_op
++                          << " source_first=" << source_first
++                          << " pending=" << static_cast<unsigned>(pending)
++                          << ": " << error.what() << '\n';
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++  std::cout << cases - failures << '/' << cases << " CSR interrupt cases passed\n";
++  return failures ? 1 : 0;
++}
+diff --git a/dv/verilator/run_csr_interrupt_test.py b/dv/verilator/run_csr_interrupt_test.py
+new file mode 100644
+index 0000000..127e67a
+--- /dev/null
++++ b/dv/verilator/run_csr_interrupt_test.py
+@@ -0,0 +1,44 @@
++#!/usr/bin/env python3
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Run the directed CSR interrupt regression using Verilator and a C++ compiler.
++
++Usage from the repository root: python3 dv/verilator/run_csr_interrupt_test.py
++No RISC-V toolchain or external dependencies are downloaded.
++"""
++
++from pathlib import Path
++import subprocess
++
++
++def main():
++    root = Path(__file__).resolve().parents[2]
++    build = root / "build" / "csr_interrupt_test"
++    build.mkdir(parents=True, exist_ok=True)
++    rtl = root / "rtl"
++    sources = [str(rtl / name) for name in (rtl / "ibex_core.f").read_text().splitlines()
++               if name.strip()]
++    commands = [
++        # Existing RVFI width and combinational-loop warnings are retained in
++        # the build log; they must not prevent this simulation from running.
++        ["verilator", "--cc", "--exe", "--top-module", "ibex_core",
++         "-DSYNTHESIS", "-DRVFI", "-Wno-DEPRECATED", "-Wno-fatal",
++         "--Mdir", str(build), str(root / "lint" / "verilator_waiver.vlt"),
++         *sources, str(root / "dv" / "uvm" / "tb" / "prim_clock_gating.sv"),
++         str(root / "dv" / "verilator" / "csr_interrupt_test.cc")],
++        ["make", "-C", str(build), "-f", "Vibex_core.mk", "-j2"],
++    ]
++    log_path = build / "build.log"
++    with log_path.open("w") as log:
++        for command in commands:
++            result = subprocess.run(command, cwd=root, stdout=log, stderr=subprocess.STDOUT)
++            if result.returncode:
++                print(log_path.read_text())
++                raise SystemExit(result.returncode)
++    raise SystemExit(subprocess.run([str(build / "Vibex_core")], cwd=root).returncode)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index 1e03adf..d37648d 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -38,7 +38,7 @@ module ibex_controller (
+     input  logic                  dret_insn_i,           // decoder has DRET instr
+     input  logic                  wfi_insn_i,            // decoder has WFI instr
+     input  logic                  ebrk_insn_i,           // decoder has EBREAK instr
+-    input  logic                  csr_status_i,          // decoder has CSR status instr
++    input  logic                  csr_pipe_flush_i,      // CSR requires pipeline flush
+ 
+     // from IF-ID pipeline stage
+     input  logic                  instr_valid_i,         // instr from IF-ID reg is valid
+@@ -158,7 +158,7 @@ module ibex_controller (
+   assign exc_req_lsu = store_err_i | load_err_i;
+ 
+   // special requests: special instructions, pipeline flushes, exceptions...
+-  assign special_req = mret_insn_i | dret_insn_i | wfi_insn_i | csr_status_i |
++  assign special_req = mret_insn_i | dret_insn_i | wfi_insn_i | csr_pipe_flush_i |
+       exc_req | exc_req_lsu;
+ 
+   ////////////////
+@@ -526,6 +526,10 @@ module ibex_controller (
+             debug_mode_d          = 1'b0;
+           end else if (wfi_insn_i) begin
+             ctrl_fsm_ns           = WAIT_SLEEP;
++          end else if (csr_pipe_flush_i && handle_irq) begin
++            // A CSR write may have enabled a pending interrupt. Take it before
++            // allowing the next instruction into the ID stage.
++            ctrl_fsm_ns           = IRQ_TAKEN;
+           end
+         end // exc_req
+ 
+diff --git a/rtl/ibex_decoder.sv b/rtl/ibex_decoder.sv
+index d472c50..a6a5775 100644
+--- a/rtl/ibex_decoder.sv
++++ b/rtl/ibex_decoder.sv
+@@ -82,7 +82,7 @@ module ibex_decoder #(
+     // CSRs
+     output logic                 csr_access_o,          // access to CSR
+     output ibex_pkg::csr_op_e    csr_op_o,              // operation to perform on CSR
+-    output logic                 csr_status_o,          // access to xstatus CSR
++    output logic                 csr_pipe_flush_o,      // CSR access requires pipeline flush
+ 
+     // LSU
+     output logic                 data_req_o,            // start transaction to data memory
+@@ -145,9 +145,9 @@ module ibex_decoder #(
+     assign illegal_reg_rv32e = 1'b0;
+   end
+ 
+-  ///////////////////////
+-  // CSR operand check //
+-  ///////////////////////
++  /////////////////
++  // CSR control //
++  /////////////////
+   always_comb begin : csr_operand_check
+     csr_op_o = csr_op;
+ 
+@@ -157,6 +157,21 @@ module ibex_decoder #(
+         instr[`REG_S1] == '0) begin
+       csr_op_o = CSR_OP_READ;
+     end
++
++    csr_pipe_flush_o = 1'b0;
++    if (csr_access_o) begin
++      unique case (csr_num_e'(instr[31:20]))
++        // Writes and sets can enable interrupts. Flush to check the updated
++        // interrupt enables before executing the next instruction.
++        CSR_MSTATUS, CSR_MIE: begin
++          csr_pipe_flush_o = (csr_op_o == CSR_OP_WRITE) || (csr_op_o == CSR_OP_SET);
++        end
++        CSR_DCSR, CSR_DPC, CSR_DSCRATCH0, CSR_DSCRATCH1: begin
++          csr_pipe_flush_o = 1'b1;
++        end
++        default: csr_pipe_flush_o = 1'b0;
++      endcase
++    end
+   end
+ 
+   /////////////
+@@ -183,7 +198,6 @@ module ibex_decoder #(
+     regfile_we                  = 1'b0;
+ 
+     csr_access_o                = 1'b0;
+-    csr_status_o                = 1'b0;
+     csr_illegal                 = 1'b0;
+     csr_op                      = CSR_OP_READ;
+ 
+@@ -555,17 +569,6 @@ module ibex_decoder #(
+             default: csr_illegal = 1'b1;
+           endcase
+ 
+-          if (!csr_illegal) begin
+-            // flush pipeline on access to mstatus or debug CSRs
+-            if (csr_num_e'(instr[31:20]) == CSR_MSTATUS   ||
+-                csr_num_e'(instr[31:20]) == CSR_DCSR      ||
+-                csr_num_e'(instr[31:20]) == CSR_DPC       ||
+-                csr_num_e'(instr[31:20]) == CSR_DSCRATCH0 ||
+-                csr_num_e'(instr[31:20]) == CSR_DSCRATCH1) begin
+-              csr_status_o = 1'b1;
+-            end
+-          end
+-
+           illegal_insn = csr_illegal;
+         end
+ 
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index e27df8f..91c40b2 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -219,7 +219,7 @@ module ibex_id_stage #(
+   logic        data_req_id, data_req_dec;
+ 
+   // CSR control
+-  logic        csr_status;
++  logic        csr_pipe_flush;
+ 
+   logic [31:0] alu_operand_a;
+   logic [31:0] alu_operand_b;
+@@ -378,7 +378,7 @@ module ibex_id_stage #(
+       // CSRs
+       .csr_access_o                    ( csr_access_o         ),
+       .csr_op_o                        ( csr_op_o             ),
+-      .csr_status_o                    ( csr_status           ),
++      .csr_pipe_flush_o                ( csr_pipe_flush       ),
+ 
+       // LSU
+       .data_req_o                      ( data_req_dec         ),
+@@ -413,7 +413,7 @@ module ibex_id_stage #(
+       .dret_insn_i                    ( dret_insn_dec          ),
+       .wfi_insn_i                     ( wfi_insn_dec           ),
+       .ebrk_insn_i                    ( ebrk_insn              ),
+-      .csr_status_i                   ( csr_status             ),
++      .csr_pipe_flush_i               ( csr_pipe_flush         ),
+ 
+       // from IF-ID pipeline
+       .instr_valid_i                  ( instr_valid_i          ),

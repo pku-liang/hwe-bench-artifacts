@@ -1,0 +1,130 @@
+diff --git a/hw/ip/rstmgr/data/rstmgr_testplan.hjson b/hw/ip/rstmgr/data/rstmgr_testplan.hjson
+index 4bcc083f3..083c8e621 100644
+--- a/hw/ip/rstmgr/data/rstmgr_testplan.hjson
++++ b/hw/ip/rstmgr/data/rstmgr_testplan.hjson
+@@ -66,16 +66,23 @@
+             - Clear each `sw_rst_regwen` bit and write `sw_rst_ctrl_n` CSR with
+               all 0's.
+             - After each regwen bit check set `sw_rst_ctrl_n` to all 1's.
++            - For each `sw_rst_ctrl_n` bit, write a reset request that is
++              removed before the child reset indication is visible to the
++              reset consistency checker (slow down the leaf clocks so the
++              synchronizer delay exceeds the request pulse).
+ 
+             **Checks**:
+             - Check that the zero bits in `sw_rst_ctrl_n` enabled by
+               `sw_rst_regwen` cause the respective resets to become active.
+             - Check that the zero bits in `sw_rst_ctrl_n` disabled by
+               `sw_rst_regwen` have no effect on resets.
++            - Check the `err_code` CSR is not modified, in particular no
++              reset consistency error is flagged for the short software reset
++              requests.
+             - Check the `reset_info`, `cpu_info`, and `alert_info` CSRs are not modified.
+             '''
+       milestone: V2
+-      tests: []
++      tests: ["rstmgr_sw_rst"]
+     }
+     {
+       name: reset_info
+diff --git a/hw/ip/rstmgr/dv/env/rstmgr_scoreboard.sv b/hw/ip/rstmgr/dv/env/rstmgr_scoreboard.sv
+index 3fcae7fa4..3d2f7f0ce 100644
+--- a/hw/ip/rstmgr/dv/env/rstmgr_scoreboard.sv
++++ b/hw/ip/rstmgr/dv/env/rstmgr_scoreboard.sv
+@@ -91,6 +91,10 @@ class rstmgr_scoreboard extends cip_base_scoreboard #(
+         // RW1C.
+         do_read_check = 1'b0;
+       end
++      "err_code": begin
++        // RW1C, set by hardware.
++        do_read_check = 1'b0;
++      end
+       "alert_regwen": begin
+         // RW0C.
+         // do_read_check = 1'b0;
+diff --git a/hw/ip/rstmgr/dv/env/seq_lib/rstmgr_sw_rst_vseq.sv b/hw/ip/rstmgr/dv/env/seq_lib/rstmgr_sw_rst_vseq.sv
+index d4f191e04..2088759dc 100644
+--- a/hw/ip/rstmgr/dv/env/seq_lib/rstmgr_sw_rst_vseq.sv
++++ b/hw/ip/rstmgr/dv/env/seq_lib/rstmgr_sw_rst_vseq.sv
+@@ -18,11 +18,48 @@ class rstmgr_sw_rst_vseq extends rstmgr_base_vseq;
+   task body();
+     bit [NumSwResets-1:0] exp_ctrl_n;
+     bit [NumSwResets-1:0] sw_rst_regwen = '1;
++    // Software request pulse lengths in clk_i cycles, sweeping from the
++    // shortest CSR write spacing up to longer than the child reset indication
++    // delay.
++    int pulse_clks_arr[6] = '{0, 2, 8, 16, 32, 48};
+     set_alert_and_cpu_info_for_capture(.alert_dump('1), .cpu_dump('1));
+     for (int i = 0; i < num_trans; ++i) begin
+       `DV_CHECK_RANDOMIZE_FATAL(this)
+       check_sw_rst_ctrl_n(sw_rst_ctrl_n, sw_rst_regwen, i % 2);
+     end
++    // Check the reset consistency checker does not flag an error when the
++    // software reset request is removed before the child reset indication
++    // becomes visible to the checker: the child reset indication is delayed
++    // by the leaf clock domain synchronizers, so the checker must still
++    // recognize the software request as the cause of the child reset.
++    // Slow down the leaf clocks so the synchronizer delay is much longer than
++    // the software request pulse.
++    cfg.io_clk_rst_vif.set_freq_mhz(3);
++    cfg.io_div2_clk_rst_vif.set_freq_mhz(3);
++    cfg.io_div4_clk_rst_vif.set_freq_mhz(3);
++    cfg.usb_clk_rst_vif.set_freq_mhz(3);
++    for (int i = 0; i < NumSwResets; ++i) begin
++      bit [NumSwResets-1:0] sw_rst_val = ~(1 << i);
++      for (int j = 0; j < 6; ++j) begin
++        int pulse_clks = pulse_clks_arr[j];
++        csr_wr(.ptr(ral.sw_rst_ctrl_n[0]), .value(sw_rst_val));
++        if (pulse_clks) cfg.clk_rst_vif.wait_clks(pulse_clks);
++        csr_wr(.ptr(ral.sw_rst_ctrl_n[0]), .value('1));
++        // Wait long enough for the child reset indication to propagate and
++        // any spurious alert handshake to be detected.
++        cfg.clk_rst_vif.wait_clks(100);
++      end
++    end
++    // Restore the original leaf clock frequencies.
++    cfg.io_clk_rst_vif.set_freq_mhz(96);
++    cfg.io_div2_clk_rst_vif.set_freq_mhz(48);
++    cfg.io_div4_clk_rst_vif.set_freq_mhz(24);
++    cfg.usb_clk_rst_vif.set_freq_mhz(48);
++    // No reset consistency error must be flagged for the software requested
++    // resets above, even when the request is removed before the child reset
++    // indication becomes visible to the checker.
++    csr_rd_check(.ptr(ral.err_code), .compare_value('0),
++                 .err_msg("Expected no reset consistency error"));
+     // In preparation for the per-bit enable test, set sw_rst_ctrl_n to all 1.
+     csr_wr(.ptr(ral.sw_rst_ctrl_n[0]), .value('1));
+     for (int i = 0; i < NumSwResets; ++i) begin
+diff --git a/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv b/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
+index afbd8e580..f88a692dc 100644
+--- a/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
++++ b/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
+@@ -113,8 +113,27 @@ module rstmgr_cnsty_chk
+     end
+   end
+ 
++  // The software reset request is visible in the clk_i domain as soon as it is
++  // made, while the child reset indication is delayed by the leaf clock domain
++  // synchronizers.  If software removes the request before the synchronized
++  // child reset indication arrives, the checker would observe a child reset
++  // with no matching source and raise a false alert.  Register the request and
++  // hold it until the child reset indication is observed so that a software
++  // requested reset is always recognized as such.
++  logic sw_rst_req_q;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      sw_rst_req_q <= '0;
++    end else if (sw_rst_req_i) begin
++      sw_rst_req_q <= 1'b1;
++    end else if (sync_child_rst) begin
++      sw_rst_req_q <= '0;
++    end
++  end
++
+   logic src_valid;
+-  assign src_valid = sync_parent_rst || sw_rst_req_i;
++  assign src_valid = sync_parent_rst || sw_rst_req_i || sw_rst_req_q;
+ 
+   logic sync_child_ack;
+ 

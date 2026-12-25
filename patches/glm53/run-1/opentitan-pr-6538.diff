@@ -1,0 +1,93 @@
+diff --git a/hw/ip/csrng/dv/env/csrng_env_pkg.sv b/hw/ip/csrng/dv/env/csrng_env_pkg.sv
+index a0f6afbe9..d5c86f9a4 100644
+--- a/hw/ip/csrng/dv/env/csrng_env_pkg.sv
++++ b/hw/ip/csrng/dv/env/csrng_env_pkg.sv
+@@ -24,10 +24,15 @@ package csrng_env_pkg;
+   parameter string   LIST_OF_ALERTS[] = {"fatal_alert"};
+   parameter uint     NUM_ALERTS = 1;
+ 
++  // Expected genbits for a zero-seed deterministic instantiate followed by
++  // a generate with no additional data in AES cipher bypass mode.
++  // INS(clen=0,flag0=1): Update(0,0,0) -> K={1,2}, V=3.
++  // GEN(clen=0,glen=1) with no adata performs no state update
++  // (NIST SP 800-90A CTR_DRBG_Generate step 2), so the block is V+1 = 4.
+   parameter bit [TL_DW-1:0] [3:0] ZERO_SEED_GENBITS = {32'h0,
+                                                        32'h0,
+                                                        32'h0,
+-                                                       32'h7};
++                                                       32'h4};
+ 
+   // types
+   typedef enum int {
+diff --git a/hw/ip/csrng/rtl/csrng_ctr_drbg_cmd.sv b/hw/ip/csrng/rtl/csrng_ctr_drbg_cmd.sv
+index d3575f404..e4d8f5777 100644
+--- a/hw/ip/csrng/rtl/csrng_ctr_drbg_cmd.sv
++++ b/hw/ip/csrng/rtl/csrng_ctr_drbg_cmd.sv
+@@ -91,6 +91,11 @@ module csrng_ctr_drbg_cmd import csrng_pkg::*; #(
+   logic               rcstage_fips;
+   logic               fips_modified;
+ 
++  // gen cmds with no additional data require no state update
++  // (see NIST SP 800-90A CTR_DRBG_Generate, step 2)
++  logic               cmdreq_gen_no_adata;
++  logic               sfifo_keyvrc_push_no_adata;
++
+   // cmdreq fifo
+   logic [CmdreqFifoWidth-1:0] sfifo_cmdreq_rdata;
+   logic                       sfifo_cmdreq_push;
+@@ -149,7 +154,13 @@ module csrng_ctr_drbg_cmd import csrng_pkg::*; #(
+ 
+   assign sfifo_cmdreq_push = ctr_drbg_cmd_enable_i && ctr_drbg_cmd_req_i;
+ 
+-  assign sfifo_cmdreq_pop = ctr_drbg_cmd_enable_i && upd_cmd_rdy_i && sfifo_cmdreq_not_empty;
++  // gen cmds with no adata skip the state update, so they only need to
++  // wait for the downstream fifos to clear
++  assign cmdreq_gen_no_adata = (cmdreq_ccmd == GEN) && (cmdreq_adata == '0);
++
++  assign sfifo_cmdreq_pop = ctr_drbg_cmd_enable_i && sfifo_cmdreq_not_empty &&
++         (cmdreq_gen_no_adata ? (!sfifo_keyvrc_full && !sfifo_rcstage_not_empty) :
++          upd_cmd_rdy_i);
+ 
+   assign {cmdreq_key,cmdreq_v,cmdreq_rc,
+           cmdreq_entropy_fips,cmdreq_entropy,cmdreq_adata,
+@@ -195,8 +206,9 @@ module csrng_ctr_drbg_cmd import csrng_pkg::*; #(
+          (cmdreq_ccmd == UPD) ? cmdreq_rc :
+          '0;
+ 
+-  // send to the update block
+-  assign cmd_upd_req_o = sfifo_cmdreq_not_empty;
++  // send to the update block (skipped for gen cmds with no adata, which
++  // require no state update)
++  assign cmd_upd_req_o = sfifo_cmdreq_not_empty && !cmdreq_gen_no_adata;
+   assign cmd_upd_ccmd_o = cmdreq_ccmd;
+   assign cmd_upd_inst_id_o = cmdreq_id;
+   assign cmd_upd_pdata_o = prep_seed_material;
+@@ -228,7 +240,7 @@ module csrng_ctr_drbg_cmd import csrng_pkg::*; #(
+     .depth_o        ()
+   );
+ 
+-  assign sfifo_rcstage_push = sfifo_cmdreq_pop;
++  assign sfifo_rcstage_push = sfifo_cmdreq_pop && !cmdreq_gen_no_adata;
+   assign sfifo_rcstage_wdata = {prep_rc,cmdreq_entropy_fips,cmdreq_adata,cmdreq_ccmd};
+   assign sfifo_rcstage_pop = sfifo_rcstage_not_empty && upd_cmd_ack_i;
+   assign {rcstage_rc,rcstage_fips,rcstage_adata,rcstage_ccmd} = sfifo_rcstage_rdata;
+@@ -264,10 +276,17 @@ module csrng_ctr_drbg_cmd import csrng_pkg::*; #(
+     .depth_o        ()
+   );
+ 
+-  assign sfifo_keyvrc_push = sfifo_rcstage_pop;
++  // for gen cmds with no adata, the original key,v,rc values are passed
++  // through to the keyvrc fifo with no state update
++  assign sfifo_keyvrc_push_no_adata = sfifo_cmdreq_pop && cmdreq_gen_no_adata;
++
++  assign sfifo_keyvrc_push = sfifo_rcstage_pop || sfifo_keyvrc_push_no_adata;
+ 
+   // if a UNI command, reset the state values
+-  assign sfifo_keyvrc_wdata = (rcstage_ccmd == UNI) ?
++  assign sfifo_keyvrc_wdata = sfifo_keyvrc_push_no_adata ?
++         {cmdreq_key,cmdreq_v,cmdreq_rc,cmdreq_entropy_fips,
++          cmdreq_adata,cmdreq_id,cmdreq_ccmd} :
++         (rcstage_ccmd == UNI) ?
+          {{(KeyLen+BlkLen+CtrLen+1+SeedLen){1'b0}},upd_cmd_inst_id_i,upd_cmd_ccmd_i} :
+          {upd_cmd_key_i,upd_cmd_v_i,rcstage_rc,rcstage_fips,
+           rcstage_adata,upd_cmd_inst_id_i,upd_cmd_ccmd_i};

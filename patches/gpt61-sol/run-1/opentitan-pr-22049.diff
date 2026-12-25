@@ -1,0 +1,286 @@
+diff --git a/hw/ip/i2c/dv/i2c_sim.core b/hw/ip/i2c/dv/i2c_sim.core
+index c54f40ce7c..5de4a07e16 100644
+--- a/hw/ip/i2c/dv/i2c_sim.core
++++ b/hw/ip/i2c/dv/i2c_sim.core
+@@ -18,6 +18,11 @@ filesets:
+       - tb/i2c_port_conv.sv
+     file_type: systemVerilogSource
+ 
++  files_host_nak:
++    files:
++      - tb/i2c_host_nak_tb.sv
++    file_type: systemVerilogSource
++
+ targets:
+   sim: &sim_target
+     toplevel: tb
+@@ -28,3 +33,16 @@ targets:
+ 
+   lint:
+     <<: *sim_target
++
++  host_nak:
++    toplevel: i2c_host_nak_tb
++    filesets:
++      - files_rtl
++      - files_host_nak
++    default_tool: vcs
++    tools:
++      vcs:
++        vcs_options:
++          - -sverilog
++          - -timescale=1ns/1ps
++          - +define+SIMULATION
+diff --git a/hw/ip/i2c/dv/tb/i2c_host_nak_tb.sv b/hw/ip/i2c/dv/tb/i2c_host_nak_tb.sv
+new file mode 100644
+index 0000000000..53f646fca4
+--- /dev/null
++++ b/hw/ip/i2c/dv/tb/i2c_host_nak_tb.sv
+@@ -0,0 +1,209 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++// Directed host NACK regression. Run from the repository root:
++// fusesoc --cores-root=. run --target=host_nak lowrisc:dv:i2c_sim
++module i2c_host_nak_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  logic clk_i = 1'b0;
++  logic rst_ni = 1'b0;
++  always #5 clk_i = ~clk_i;
++
++  i2c_reg_pkg::i2c_reg2hw_t reg_cfg, reg2hw;
++  i2c_reg_pkg::i2c_hw2reg_t hw2reg;
++  logic nak_pending_q, clear_nak;
++  logic target_sda = 1'b1;
++  wire scl, sda, scl_host, sda_host, intr_nak;
++  assign scl = scl_host;
++  assign sda = sda_host & target_sda;
++
++  always_comb begin
++    reg2hw = reg_cfg;
++    reg2hw.intr_state.nak.q = nak_pending_q;
++  end
++
++  // Model the sticky INTR_STATE.nak register and its software W1C operation.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      nak_pending_q <= 1'b0;
++    end else if (hw2reg.intr_state.nak.de) begin
++      nak_pending_q <= hw2reg.intr_state.nak.d;
++    end else if (clear_nak) begin
++      nak_pending_q <= 1'b0;
++    end
++  end
++
++  i2c_core dut (
++    .clk_i,
++    .rst_ni,
++    .ram_cfg_i(prim_ram_1p_pkg::RAM_1P_CFG_DEFAULT),
++    .reg2hw,
++    .hw2reg,
++    .scl_i(scl),
++    .scl_o(scl_host),
++    .sda_i(sda),
++    .sda_o(sda_host),
++    .intr_nak_o(intr_nak),
++    .intr_fmt_threshold_o(),
++    .intr_rx_threshold_o(),
++    .intr_acq_threshold_o(),
++    .intr_rx_overflow_o(),
++    .intr_scl_interference_o(),
++    .intr_sda_interference_o(),
++    .intr_stretch_timeout_o(),
++    .intr_sda_unstable_o(),
++    .intr_cmd_complete_o(),
++    .intr_tx_stretch_o(),
++    .intr_tx_threshold_o(),
++    .intr_acq_full_o(),
++    .intr_unexp_stop_o(),
++    .intr_host_timeout_o()
++  );
++
++  task automatic wait_start();
++    forever begin
++      @(negedge sda);
++      if (scl) return;
++    end
++  endtask
++
++  task automatic wait_stop();
++    forever begin
++      @(posedge sda);
++      if (scl) return;
++    end
++  endtask
++
++  task automatic receive_byte(input logic [7:0] expected, input bit ack);
++    logic [7:0] received;
++    for (int i = 7; i >= 0; i--) begin
++      @(posedge scl);
++      #1;
++      received[i] = sda;
++    end
++    if (received !== expected) begin
++      $fatal(1, "Transmitted byte mismatch: got %02x, expected %02x", received, expected);
++    end
++    @(negedge scl);
++    target_sda = !ack;
++    @(posedge scl);
++    @(negedge scl);
++    target_sda = 1'b1;
++  endtask
++
++  task automatic write_fdata(input logic [7:0] data, input bit start,
++                             input bit stop, input bit nakok);
++    @(negedge clk_i);
++    reg_cfg.fdata.fbyte = '{q: data, qe: 1'b1};
++    reg_cfg.fdata.start = '{q: start, qe: 1'b1};
++    reg_cfg.fdata.stop = '{q: stop, qe: 1'b1};
++    reg_cfg.fdata.readb = '{q: 1'b0, qe: 1'b1};
++    reg_cfg.fdata.rcont = '{q: 1'b0, qe: 1'b1};
++    reg_cfg.fdata.nakok = '{q: nakok, qe: 1'b1};
++    @(negedge clk_i);
++    reg_cfg.fdata = '0;
++  endtask
++
++  task automatic run_case(input string name, input int nack_byte,
++                          input bit nakok, input bit stop_on_failure, input bit irq_enable);
++    int paused_depth;
++    logic [12:0] paused_entry;
++    $display("CASE: %s", name);
++    @(negedge clk_i);
++    rst_ni = 1'b0;
++    clear_nak = 1'b0;
++    target_sda = 1'b1;
++    reg_cfg = '0;
++    reg_cfg.timing0.thigh.q = 16'd12;
++    reg_cfg.timing0.tlow.q = 16'd18;
++    reg_cfg.timing1.t_r.q = 16'd2;
++    reg_cfg.timing1.t_f.q = 16'd2;
++    reg_cfg.timing2.tsu_sta.q = 16'd12;
++    reg_cfg.timing2.thd_sta.q = 16'd12;
++    reg_cfg.timing3.tsu_dat.q = 16'd4;
++    reg_cfg.timing3.thd_dat.q = 16'd4;
++    reg_cfg.timing4.tsu_sto.q = 16'd12;
++    reg_cfg.timing4.t_buf.q = 16'd18;
++    reg_cfg.intr_enable.nak.q = irq_enable;
++    repeat (5) @(negedge clk_i);
++    rst_ni = 1'b1;
++    repeat (5) @(negedge clk_i);
++
++    // Queue the complete transfer while the host is disabled.
++    write_fdata(8'h52, 1'b1, 1'b0, nakok && nack_byte == 0);
++    write_fdata(8'h96, 1'b0, stop_on_failure, nakok && nack_byte == 1);
++    write_fdata(stop_on_failure ? 8'h64 : 8'hc3, stop_on_failure, 1'b0, 1'b0);
++    write_fdata(8'h5a, 1'b0, 1'b1, 1'b0);
++    repeat (5) @(negedge clk_i);
++    if (hw2reg.host_fifo_status.fmtlvl.d !== 16'd4) $fatal(1, "FDATA was not queued");
++
++    fork
++      begin
++        wait_start();
++        receive_byte(8'h52, nack_byte != 0);
++        receive_byte(8'h96, nack_byte != 1);
++        if (stop_on_failure) wait_start();
++        receive_byte(stop_on_failure ? 8'h64 : 8'hc3, 1'b1);
++        receive_byte(8'h5a, 1'b1);
++        wait_stop();
++      end
++      begin
++        reg_cfg.ctrl.enablehost.q = 1'b1;
++        if (nack_byte >= 0 && !nakok) begin
++          wait (nak_pending_q);
++          paused_depth = 4 - nack_byte;
++          // Allow ACK pulse and data hold timing to finish before checking the paused bus.
++          repeat (80) @(negedge clk_i);
++          paused_entry = dut.fmt_fifo_rdata;
++          repeat (256) begin
++            @(negedge clk_i);
++            if (!nak_pending_q || intr_nak !== irq_enable ||
++                hw2reg.status.hostidle.d !== 1'b0 || scl !== 1'b0 ||
++                dut.fmt_fifo_rready !== 1'b0 ||
++                hw2reg.host_fifo_status.fmtlvl.d != paused_depth ||
++                dut.fmt_fifo_rdata !== paused_entry) begin
++              $fatal(1, "Host did not pause: nak=%b irq=%b idle=%b scl=%b depth=%0d expected=%0d",
++                     nak_pending_q, intr_nak, hw2reg.status.hostidle.d,
++                     scl, hw2reg.host_fifo_status.fmtlvl.d, paused_depth);
++            end
++          end
++          clear_nak = 1'b1;
++          @(negedge clk_i);
++          clear_nak = 1'b0;
++          if (nak_pending_q) $fatal(1, "Software failed to clear NACK");
++          if (!stop_on_failure) begin
++            repeat (8) @(negedge clk_i);
++            if (hw2reg.host_fifo_status.fmtlvl.d != paused_depth - 1) begin
++              $fatal(1, "Clearing NACK did not promptly resume the format FIFO");
++            end
++          end
++        end
++      end
++    join
++    repeat (80) @(negedge clk_i);
++    if (nak_pending_q || intr_nak || hw2reg.status.hostidle.d !== 1'b1 ||
++        hw2reg.host_fifo_status.fmtlvl.d !== 16'd0) begin
++      $fatal(1, "Transfer did not finish after NACK handling");
++    end
++    $display("PASS: %s", name);
++  endtask
++
++  initial begin
++    run_case("all bytes ACKed", -1, 1'b0, 1'b0, 1'b1);
++    run_case("data NACK pauses queued FDATA", 1, 1'b0, 1'b0, 1'b1);
++    run_case("data NACK pauses with interrupt disabled", 1, 1'b0, 1'b0, 1'b0);
++    run_case("address NACK pauses queued FDATA", 0, 1'b0, 1'b0, 1'b1);
++    run_case("data NACK pauses before STOP", 1, 1'b0, 1'b1, 1'b1);
++    run_case("NAKOK data NACK continues", 1, 1'b1, 1'b0, 1'b1);
++    run_case("NAKOK address NACK continues", 0, 1'b1, 1'b0, 1'b1);
++    $display("ALL I2C NACK CHECKS PASSED");
++    $finish;
++  end
++
++  initial begin
++    #1ms;
++    $fatal(1, "I2C NACK test timed out");
++  end
++endmodule
+diff --git a/hw/ip/i2c/rtl/i2c_core.sv b/hw/ip/i2c/rtl/i2c_core.sv
+index 3e7ce83d8a..58d222b100 100644
+--- a/hw/ip/i2c/rtl/i2c_core.sv
++++ b/hw/ip/i2c/rtl/i2c_core.sv
+@@ -392,6 +392,7 @@ module i2c_core import i2c_pkg::*;
+ 
+     .host_enable_i           (host_enable),
+     .target_enable_i         (target_enable),
++    .nak_pending_i           (reg2hw.intr_state.nak.q),
+ 
+     .fmt_fifo_rvalid_i       (fmt_fifo_rvalid),
+     .fmt_fifo_depth_i        (fmt_fifo_depth),
+diff --git a/hw/ip/i2c/rtl/i2c_fsm.sv b/hw/ip/i2c/rtl/i2c_fsm.sv
+index a1ff4d9c1f..77ed94d8d9 100644
+--- a/hw/ip/i2c/rtl/i2c_fsm.sv
++++ b/hw/ip/i2c/rtl/i2c_fsm.sv
+@@ -21,6 +21,7 @@ module i2c_fsm import i2c_pkg::*;
+ 
+   input        host_enable_i, // enable host functionality
+   input        target_enable_i, // enable target functionality
++  input        nak_pending_i, // unexpected NACK interrupt is pending
+ 
+   input                      fmt_fifo_rvalid_i, // indicates there is valid data in fmt_fifo
+   input [FifoDepthWidth-1:0] fmt_fifo_depth_i,  // fmt_fifo_depth
+@@ -1131,7 +1132,12 @@ module i2c_fsm import i2c_pkg::*;
+       // HoldDevAck: SCL is pulled low
+       HoldDevAck : begin
+         if (tcount_q == 20'd1) begin
+-          if (fmt_flag_stop_after_i) begin
++          if (nak_pending_i) begin
++            // Keep the failed format entry and pause until software clears the interrupt.
++            // Hold the counter at its terminal value so clearing the interrupt resumes promptly.
++            load_tcount = 1'b1;
++            tcount_sel = tNoDelay;
++          end else if (fmt_flag_stop_after_i) begin
+             state_d = ClockStop;
+             load_tcount = 1'b1;
+             tcount_sel = tClockStop;

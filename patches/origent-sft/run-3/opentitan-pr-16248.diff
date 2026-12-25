@@ -1,0 +1,164 @@
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index e424275a0..f96262474 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -121,6 +121,40 @@ module keymgr_ctrl
+ 
+   state_e state_q, state_d;
+ 
++  logic pre_init_op_started_q, pre_init_op_disabled_q, pre_init_op_failed;
++  logic pre_init_op_invalid;
++  logic adv_op;
++  // States where the key manager has not yet completed initialization
++  logic in_pre_init;
++  assign in_pre_init = state_q inside {StCtrlReset,
++                                       StCtrlEntropyReseed,
++                                       StCtrlRandom,
++                                       StCtrlRootKey,
++                                       StCtrlInit};
++
++  // Track lifecycle disable cases for an advance that was started before
++  // initialization finished.  The operation is not allowed to complete as a
++  // success even if the lifecycle enable is restored before the operation ends.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      pre_init_op_started_q <= 1'b0;
++      pre_init_op_disabled_q <= 1'b0;
++    end else if (op_start_i & adv_op) begin
++      // A new start with lifecycle enable clears any stale tracking from a
++      // previous pre-init attempt.
++      pre_init_op_started_q <= 1'b1;
++      pre_init_op_disabled_q <= ~en_i;
++    end else if (op_done_o) begin
++      pre_init_op_started_q <= 1'b0;
++      pre_init_op_disabled_q <= 1'b0;
++    end else begin
++      pre_init_op_started_q <= op_start_i & adv_op & in_pre_init;
++      if (!en_i) begin
++        pre_init_op_disabled_q <= 1'b1;
++      end
++    end
++  end
++
+   // There are two versions of the key state, one for sealing one for attestation
+   // Among each version, there are multiple shares
+   // Each share is a fixed multiple of the entropy width
+@@ -142,7 +176,7 @@ module keymgr_ctrl
+   //  General operation decode
+   ///////////////////////////
+ 
+-  logic adv_op, dis_op, gen_id_op, gen_sw_op, gen_hw_op, gen_op;
++  logic dis_op, gen_id_op, gen_sw_op, gen_hw_op, gen_op;
+   assign adv_op    = (op_i == OpAdvance);
+   assign gen_id_op = (op_i == OpGenId);
+   assign gen_sw_op = (op_i == OpGenSwOut);
+@@ -164,6 +198,14 @@ module keymgr_ctrl
+   // disable is selected whenever a normal operation is not set
+   assign disable_sel    = (op_start_i & dis_op) | !en_i;
+ 
++  assign pre_init_op_invalid = op_start_i & adv_op & in_pre_init & ~en_i;
++
++  // Track lifecycle disable cases for an advance that was started before
++  // initialization finished.  The operation is not allowed to complete as a
++  // success even if the lifecycle enable is restored before the operation ends.
++  assign pre_init_op_failed = op_done_o &
++                              (pre_init_op_disabled_q | pre_init_op_invalid);
++
+ 
+   ///////////////////////////
+   //  interaction between main control fsm and operation fsm
+@@ -462,42 +504,48 @@ module keymgr_ctrl
+ 
+         // key state is updated when it is an advance call
+         // all other operations are invalid, including disable
+-        invalid_op = op_start_i & ~advance_sel;
++        invalid_op = op_start_i & ~advance_sel | pre_init_op_invalid;
+ 
+         // if there was a structural fault before anything began, wipe immediately
+         if (inv_state) begin
+           state_d = StCtrlWipe;
+         end else if (advance_sel) begin
+           state_d = StCtrlEntropyReseed;
++        end else if (op_start_i & ~en_i) begin
++          // falling off the enable before initialization can start is invalid
++          state_d = StCtrlWipe;
+         end
+       end
+ 
+       // reseed entropy
+       StCtrlEntropyReseed: begin
+         prng_reseed_req_o = 1'b1;
++        invalid_op = pre_init_op_invalid;
+ 
+         if (prng_reseed_ack_i) begin
+-          state_d = StCtrlRandom;
++          state_d = en_i ? StCtrlRandom : StCtrlWipe;
+         end
+       end
+ 
+       // This state does not accept any command.
+       StCtrlRandom: begin
+         random_req = 1'b1;
++        invalid_op = pre_init_op_invalid;
+ 
+         // when mask population is complete, xor the root_key into the zero share
+         // if in the future the root key is updated to 2 shares, it will direclty overwrite
+         // the values here
+         if (int'(cnt) == EntropyRounds-1) begin
+-          random_ack = 1'b1;
+-          state_d = StCtrlRootKey;
++          state_d = en_i ? StCtrlRootKey : StCtrlWipe;
+         end
+       end
+ 
+       // load the root key.
+       StCtrlRootKey: begin
+-        init_o = 1'b1;
+-        state_d = inv_state ? StCtrlWipe : StCtrlInit;
++        // do not complete the transition to initialization while disabled
++        invalid_op = pre_init_op_invalid;
++        init_o = en_i & ~|async_fault;
++        state_d = !init_o ? StCtrlWipe : StCtrlInit;
+       end
+ 
+       // Beginning from the Init state, operations are accepted.
+@@ -508,7 +556,8 @@ module keymgr_ctrl
+ 
+         // when advancing select creator data, otherwise use random input
+         stage_sel_o = advance_sel ? Creator : Disable;
+-        invalid_op = op_start_i & ~(advance_sel | disable_sel);
++        invalid_op = op_start_i & ~(advance_sel | disable_sel) |
++                     pre_init_op_invalid;
+ 
+         // as long as an operation is not requested, continously load root key
+         // if it is valid.
+@@ -775,6 +824,7 @@ module keymgr_ctrl
+     .rst_ni,
+     .invalid_op_i(invalid_op),
+     .disabled_i(disabled),
++    .pre_init_op_failed_i(pre_init_op_failed),
+     .invalid_i(invalid),
+     .kmac_input_invalid_i,
+     .shadowed_update_err_i,
+diff --git a/hw/ip/keymgr/rtl/keymgr_err.sv b/hw/ip/keymgr/rtl/keymgr_err.sv
+index 09fe8e550..9b1a2f241 100644
+--- a/hw/ip/keymgr/rtl/keymgr_err.sv
++++ b/hw/ip/keymgr/rtl/keymgr_err.sv
+@@ -16,6 +16,7 @@ module keymgr_err
+ 
+   input invalid_op_i,
+   input disabled_i,
++  input pre_init_op_failed_i,
+   input invalid_i,
+   input kmac_input_invalid_i,
+   input shadowed_update_err_i,
+@@ -68,7 +69,8 @@ module keymgr_err
+   // sync errors
+   // When an operation encounters a fault, the operation is always rejected as the FSM
+   // transitions to wipe.  When an operation is ongoing and en drops, it is also rejected.
+-  assign sync_err_d[SyncErrInvalidOp] = err_vld & (invalid_op_i |
++  assign sync_err_d[SyncErrInvalidOp] = pre_init_op_failed_i |
++                                        err_vld & (invalid_op_i |
+                                                    disabled_i |
+                                                    invalid_i |
+                                                    (|fault_o));

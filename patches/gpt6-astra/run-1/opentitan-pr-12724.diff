@@ -1,0 +1,420 @@
+diff --git a/hw/ip/spi_device/pre_dv/program/prog_passthrough_host.sv b/hw/ip/spi_device/pre_dv/program/prog_passthrough_host.sv
+index c43baa17c..93e9121fa 100644
+--- a/hw/ip/spi_device/pre_dv/program/prog_passthrough_host.sv
++++ b/hw/ip/spi_device/pre_dv/program/prog_passthrough_host.sv
+@@ -9,6 +9,8 @@ program prog_passthrough_host
+   input logic clk,
+   input logic rst_n,
+ 
++  input bit upload_done,
++
+   spi_if sif
+ );
+ 
+@@ -466,11 +468,12 @@ program prog_passthrough_host
+     SpiTransProgram trans;
+     // Sequence
+ 
+-    // Issue Chip Erase
+-    spiflash_oponly(
+-      sif.tb,
+-      CmdChipErase
+-    );
++    // End the opcode-only transaction after exactly eight clocks. There is
++    // no extra input clock edge to finish storing the command or its event.
++    spi_start(sif.tb);
++    spi_sendbyte(sif.tb, CmdChipErase, IoSingle);
++    sif.csb = 1'b 1;
++    sif.sd_in = 'Z;
+ 
+     wait_trans();
+ 
+@@ -501,7 +504,10 @@ program prog_passthrough_host
+ 
+     wait_trans();
+ 
+-    // TODO: Check in scoreboard if opcode/ payload matches
++    // Exercise non-uploaded transactions after software consumes Page Program.
++    repeat (3) read_status();
++    wait(upload_done);
++    pass = 1'b 1;
+   endtask : test_upload
+ 
+   // Access to Mirrored storage
+diff --git a/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv b/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
+index c0388a813..5b85cd963 100644
+--- a/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
++++ b/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
+@@ -11,6 +11,9 @@ program prog_passthrough_sw
+   input logic clk,
+   input logic rst_n,
+ 
++  input logic csb,
++  output bit upload_done,
++
+   output tlul_pkg::tl_h2d_t h2d,
+   input  tlul_pkg::tl_d2h_t d2h,
+ 
+@@ -21,6 +24,7 @@ program prog_passthrough_sw
+     automatic string testname;
+ 
+     h2d = tlul_pkg::TL_H2D_DEFAULT;
++    upload_done = 1'b 0;
+ 
+     // Wait reset relase
+     @(posedge rst_n);
+@@ -48,7 +52,6 @@ program prog_passthrough_sw
+       end
+ 
+       "upload": begin
+-        // TODO: Read and check if cmds...
+         test_upload();
+       end
+     endcase
+@@ -247,86 +250,106 @@ program prog_passthrough_sw
+   endtask : test_program
+ 
+   static task test_upload();
+-    automatic logic [31:0] tl_rdata;
+-    automatic logic [ 7:0] opcode; // cmd opcode
+-    automatic logic [31:0] address;
+-    automatic spi_data_t payload [256];
++    // Also exercise polling while the previous command is still in the FIFO.
++    // Clearing only the interrupt must not report the same transaction again.
++    if ($test$plusargs("DELAY_UPLOAD_READ")) begin
++      wait(intr.upload_cmdfifo_not_empty);
++      clear_upload_interrupt();
++      #1us;
++      check_upload_interrupt_clear();
++    end else begin
++      wait(intr.upload_cmdfifo_not_empty);
++    end
+ 
+-    // Wait Upload Command FIFO
+-    wait(intr.upload_cmdfifo_not_empty);
++    fetch_upload_command(spi_device_pkg::CmdChipErase);
+ 
+-    // Fetch CMDFIFO
+-    tlul_read(
++    // The host polls READ_STATUS while software processes the erase.
++    #($urandom_range(5,2) * 1us);
++    check_upload_interrupt_clear();
++    check_upload_fifo_empty();
++
++    @(negedge clk);
++
++    // Clear BUSY
++    tlul_rmw(
+       clk, h2d, d2h,
+-      32'(spi_device_reg_pkg::SPI_DEVICE_UPLOAD_CMDFIFO_OFFSET),
+-      tl_rdata
++      32'(spi_device_reg_pkg::SPI_DEVICE_FLASH_STATUS_OFFSET),
++      32'h 0, // value
++      32'h 1  // mask
+     );
+ 
+-    opcode = tl_rdata[7:0];
++    // Wait for a new event after the whole Page Program transaction.
++    wait(intr.upload_cmdfifo_not_empty);
++    fetch_upload_command(spi_device_pkg::CmdPageProgram);
+ 
+-    $display("SW: Received Command: %2Xh", opcode);
++    // The host polls again after Page Program has been consumed.
++    #2us;
++    check_upload_interrupt_clear();
++    check_upload_fifo_empty();
++    upload_done = 1'b 1;
++  endtask : test_upload
+ 
+-    if (opcode != spi_device_pkg::CmdChipErase) begin
+-      $display("SW: Unexpected Command: %2Xh / EXP(%2Xh)",
+-        opcode,
+-        spi_device_pkg::CmdChipErase);
+-    end
++  task automatic fetch_upload_command(input logic [7:0] expected_opcode);
++    logic [31:0] tl_rdata;
+ 
+-    // Process cmd (or push to TLM to process later)
++    if (csb !== 1'b 1) begin
++      $fatal(1, "SW: Upload reported before CSb deassertion");
++    end
+ 
+-    // Clear Interrupt
+-    tlul_write(
++    tlul_read(
+       clk, h2d, d2h,
+-      32'(spi_device_reg_pkg::SPI_DEVICE_INTR_STATE_OFFSET),
+-      1 << BitCmdfifoNotEmpty,
+-      4'b 1111
++      32'(spi_device_reg_pkg::SPI_DEVICE_UPLOAD_STATUS_OFFSET),
++      tl_rdata
+     );
++    if (tl_rdata[4:0] !== 5'd 1 || tl_rdata[7] !== 1'b 1) begin
++      $fatal(1, "SW: Expected one uploaded command, status: %8Xh", tl_rdata);
++    end
+ 
+-    // Expect CMDFIFO Depth 0 (the delay is short so that Page Program should not arrived yet)
++    // Fetch CMDFIFO
+     tlul_read(
+       clk, h2d, d2h,
+-      32'(spi_device_reg_pkg::SPI_DEVICE_UPLOAD_STATUS_OFFSET),
++      32'(spi_device_reg_pkg::SPI_DEVICE_UPLOAD_CMDFIFO_OFFSET),
+       tl_rdata
+     );
+ 
+-    if (tl_rdata[4:0] != 0) begin
+-      $display("SW: CMDFIFO not empty after fetching: %2d", tl_rdata[4:0]);
++    $display("SW: Received Command: %2Xh", tl_rdata[7:0]);
++    if (tl_rdata[7:0] !== expected_opcode) begin
++      $fatal(1, "SW: Unexpected Command: %2Xh / EXP(%2Xh)",
++             tl_rdata[7:0], expected_opcode);
+     end
+ 
+-    // Will have two or more Read Status
+-
+-    #($urandom_range(5,2) * 1us);
+-
+-    @(negedge clk);
++    clear_upload_interrupt();
++    check_upload_interrupt_clear();
++    check_upload_fifo_empty();
++  endtask : fetch_upload_command
+ 
+-    // Clear BUSY
+-    tlul_rmw(
++  task automatic clear_upload_interrupt();
++    tlul_write(
+       clk, h2d, d2h,
+-      32'(spi_device_reg_pkg::SPI_DEVICE_FLASH_STATUS_OFFSET),
+-      32'h 0, // value
+-      32'h 1  // mask
++      32'(spi_device_reg_pkg::SPI_DEVICE_INTR_STATE_OFFSET),
++      1 << BitCmdfifoNotEmpty,
++      4'b 1111
+     );
++  endtask : clear_upload_interrupt
+ 
+-    // Wait for Page Program
+-    wait(intr.upload_cmdfifo_not_empty);
++  function automatic void check_upload_interrupt_clear();
++    if (intr.upload_cmdfifo_not_empty !== 1'b 0) begin
++      $fatal(1, "SW: Stale upload interrupt after clearing the previous event");
++    end
++  endfunction : check_upload_interrupt_clear
++
++  task automatic check_upload_fifo_empty();
++    logic [31:0] tl_rdata;
+ 
+-    // Fetch CMDFIFO
+     tlul_read(
+       clk, h2d, d2h,
+-      32'(spi_device_reg_pkg::SPI_DEVICE_UPLOAD_CMDFIFO_OFFSET),
++      32'(spi_device_reg_pkg::SPI_DEVICE_UPLOAD_STATUS_OFFSET),
+       tl_rdata
+     );
+ 
+-    opcode = tl_rdata[7:0];
+-
+-    $display("SW: Received Command: %2Xh", opcode);
+-
+-    if (opcode != spi_device_pkg::CmdPageProgram) begin
+-      $display("SW: Unexpected Command: %2Xh / EXP(%2Xh)",
+-        opcode,
+-        spi_device_pkg::CmdChipErase);
++    if (tl_rdata[4:0] !== 5'd 0 || tl_rdata[7] !== 1'b 0) begin
++      $fatal(1, "SW: CMDFIFO not empty after fetching, status: %8Xh", tl_rdata);
+     end
+-
+-  endtask : test_upload
++  endtask : check_upload_fifo_empty
+ 
+ endprogram : prog_passthrough_sw
+diff --git a/hw/ip/spi_device/pre_dv/spid_passthrough_sim_cfg.hjson b/hw/ip/spi_device/pre_dv/spid_passthrough_sim_cfg.hjson
+index 432ebd624..61696adcd 100644
+--- a/hw/ip/spi_device/pre_dv/spid_passthrough_sim_cfg.hjson
++++ b/hw/ip/spi_device/pre_dv/spid_passthrough_sim_cfg.hjson
+@@ -50,6 +50,14 @@
+         "+TESTNAME=upload"
+       ]
+     }
++    {
++      name: spid_passthrough_upload_pending
++      // Poll status with the erase command still pending in the upload FIFO.
++      run_opts: [
++        "+TESTNAME=upload",
++        "+DELAY_UPLOAD_READ"
++      ]
++    }
+   ]
+ 
+   regressions: [
+@@ -65,7 +73,9 @@
+       name: nightly
+       tests: [
+         "spid_passthrough_readbasic",
+-        "spid_passthrough_addr4b"
++        "spid_passthrough_addr4b",
++        "spid_passthrough_upload",
++        "spid_passthrough_upload_pending"
+       ]
+     }
+   ]
+diff --git a/hw/ip/spi_device/pre_dv/tb/spid_passthrough_tb.sv b/hw/ip/spi_device/pre_dv/tb/spid_passthrough_tb.sv
+index 0c8ea713f..ad9621031 100644
+--- a/hw/ip/spi_device/pre_dv/tb/spid_passthrough_tb.sv
++++ b/hw/ip/spi_device/pre_dv/tb/spid_passthrough_tb.sv
+@@ -80,6 +80,25 @@ module tb;
+   prim_ram_2p_pkg::ram_2p_cfg_t ram_cfg; // tied
+ 
+   interrupt_t intr;
++  bit upload_done;
++  int unsigned upload_event_count;
++
++  // Count the events that set the sticky interrupt, including events that
++  // would otherwise be hidden while the interrupt is already pending.
++  always @(posedge clk) begin
++    if (!rst_n) begin
++      upload_event_count <= 0;
++    end else if (dut.cmdfifo_set_pulse) begin
++      if (sif.csb !== 1'b 1) $fatal(1, "Upload event before CSb deassertion");
++      upload_event_count <= upload_event_count + 1;
++    end
++  end
++
++  always @(posedge upload_done) begin
++    if (upload_event_count != 2) begin
++      $fatal(1, "Expected two upload events, received %0d", upload_event_count);
++    end
++  end
+ 
+   // TB
+   initial begin
+@@ -98,12 +117,17 @@ module tb;
+     .clk   (host_clk),
+     .rst_n (host_rst_n),
+ 
++    .upload_done (upload_done),
++
+     .sif (sif)
+   );
+   prog_passthrough_sw sw (
+     .clk   (sw_clk),
+     .rst_n (sw_rst_n),
+ 
++    .csb (sif.csb),
++    .upload_done (upload_done),
++
+     // TL ports
+     .h2d (tl_h2d),
+     .d2h (tl_d2h),
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index 1324f2622..557e381a2 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -1097,9 +1097,6 @@ module spi_device
+             p2s_valid = sub_p2s_valid[IoModeUpload];
+             p2s_data  = sub_p2s_data[IoModeUpload];
+             sub_p2s_sent[IoModeUpload] = p2s_sent;
+-
+-            mem_b_l2m = sub_sram_l2m[IoModeUpload];
+-            sub_sram_m2l[IoModeUpload] = mem_b_m2l;
+           end
+           // DpUnknown:
+           default: begin
+@@ -1108,6 +1105,15 @@ module spi_device
+             sub_p2s_sent[IoModeCmdParse] = p2s_sent;
+           end
+         endcase
++
++        // Upload writes the opcode on its last input clock edge, including
++        // for opcode-only commands. The output-clock selection can still be
++        // DpNone if the last opcode bit selects upload, so use the current
++        // selection to route the SRAM write before the FIFO pointer advances.
++        if (cmd_dp_sel == DpUpload) begin
++          mem_b_l2m = sub_sram_l2m[IoModeUpload];
++          sub_sram_m2l[IoModeUpload] = mem_b_m2l;
++        end
+       end
+ 
+       default: begin
+diff --git a/hw/ip/spi_device/rtl/spid_upload.sv b/hw/ip/spi_device/rtl/spid_upload.sv
+index 64fcee6f3..287f14c74 100644
+--- a/hw/ip/spi_device/rtl/spid_upload.sv
++++ b/hw/ip/spi_device/rtl/spid_upload.sv
+@@ -183,7 +183,7 @@ module spid_upload
+   logic               cmdfifo_wvalid;
+   logic               cmdfifo_wready; // Assume always ready
+   logic [7:0]         cmdfifo_wdata ;
+-  logic [CmdPtrW-1:0] cmdfifo_depth; // Write side depth to check if FIFO empty
++  logic [CmdPtrW-1:0] unused_cmdfifo_depth; // Used by the FIFO push assertion
+ 
+   logic        addrfifo_wvalid;
+   logic        addrfifo_wready; // Assume always ready
+@@ -263,44 +263,29 @@ module spid_upload
+     end
+   end
+ 
+-  // sys_cmdfifo_not_empty_o -> sys_cmdfifo_set_o
++  // Report each uploaded command when its SPI transaction completes.
+   //
+-  // The signal is generated from SCK domain write fifo depth signal. The
+-  // reason is to delay the interrupt. If the notempty interrupt comes from
+-  // the CMDFIFO directly, then SW waits the SPI transaction to be completed
+-  // in order to get the correct address and payload.
++  // The FIFO becomes nonempty during the opcode phase. Delay the interrupt
++  // until CSb deasserts so software can also read the address and payload.
+   //
+-  // cmdfifo_depth (SCK) is a registered signal. So, it becomes notempty after
+-  // 8th beat of the SCK. The CSb as a clock latches the signal to be != 0,
+-  // then sys_csb_deasserted_pulse_i signal let SYS_CLK latch the notemtpy
+-  // signal. as CSb as a clock is synced clock to the SCK, there is no CDC
+-  // issue here. Please check the chip Synopsys Design Constraints (SDC) file.
++  // Remember a successful push for this transaction, including opcode-only
++  // commands with no further SCK edges. Clear the flag in StIdle at the start
++  // of the next transaction, independently of FIFO depth: unread commands or
++  // a read pointer still crossing into SCK must not cause another event for
++  // a non-uploaded command such as READ_STATUS.
+   //
+-  // The case to be considered: If two commands are back-to-back and uploaded
+-  // into the CMDFIFO. Then, if SW pops the first one, the notempty keeps
+-  // high. The edge detector could not catch the change.
+-  //
+-  // To resolve the issue describe above, the notempty interrupt @ SCK catches
+-  // the current transaction only. It means that the notempty becomes one if
+-  // the FIFO is empty and becomes notempty. If the FIFO is not empty and
+-  // the logic pushes one more to the FIFO, it does not generate event
+-  // signal.
+-  //
+-  // In the SYS_CLK, logics see the event. If it is high, the logic generates
+-  // a pulse to set the interrupt (along with the status). So that the SW can
+-  // get the event.
++  // CSb latches the flag before the synchronized deassertion pulse transfers
++  // it into SYS_CLK. The flag must not use the CSb-derived rst_ni, which would
++  // clear it at the same edge that captures it.
+ 
+   logic sck_cmdfifo_set;
+   always_ff @(posedge clk_i or negedge sys_rst_ni) begin
+-    // Can't use rst_ni, as it is basically CSb. conflict to @posedge CSb
+-    if (!sys_rst_ni)                           sck_cmdfifo_set <= 1'b 0;
+-    // Can't use cmdfifo_depth != '0 as cmdfifo_depth is latched by SCK
+-    // CmdOnly SPI transaction cannot catch
++    if (!sys_rst_ni)                          sck_cmdfifo_set <= 1'b 0;
+     else if (cmdfifo_wvalid && cmdfifo_wready) sck_cmdfifo_set <= 1'b 1;
+-    else if (cmdfifo_depth == '0)              sck_cmdfifo_set <= 1'b 0;
++    else if (st_q == StIdle)                  sck_cmdfifo_set <= 1'b 0;
+   end
+   `ASSERT(CmdFifoPush_A,
+-          cmdfifo_wvalid && cmdfifo_wready |=> cmdfifo_depth != 0,
++          cmdfifo_wvalid && cmdfifo_wready |=> unused_cmdfifo_depth != 0,
+           clk_i, !sys_rst_ni)
+ 
+   logic csb_cmdfifo_set;
+@@ -528,7 +513,7 @@ module spid_upload
+     .wvalid_i  (cmdfifo_wvalid),
+     .wready_o  (cmdfifo_wready),
+     .wdata_i   (cmdfifo_wdata ),
+-    .wdepth_o  (cmdfifo_depth),
++    .wdepth_o  (unused_cmdfifo_depth),
+ 
+     .clk_rd_i  (sys_clk_i),
+     .rst_rd_ni (sys_rst_ni),

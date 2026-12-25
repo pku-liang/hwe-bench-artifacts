@@ -1,0 +1,186 @@
+diff --git a/hw/ip/edn/data/edn.hjson b/hw/ip/edn/data/edn.hjson
+index 64fd43a7b..6423d3ee3 100644
+--- a/hw/ip/edn/data/edn.hjson
++++ b/hw/ip/edn/data/edn.hjson
+@@ -73,7 +73,9 @@
+         { bits: "0",
+           name: "EDN_ENABLE",
+           desc: '''
+-                 Setting this bit enables the EDN module.
++                 Setting this bit enables the EDN module. Clearing this bit abandons any boot-time
++                 request sequence that is in progress, the next start in BOOT_REQ_MODE begins again
++                 with the instantiate command.
+                  '''
+         },
+         { bits: "1",
+@@ -133,7 +135,9 @@
+                 been suspended, this status bit should be polled to know when the last remaining
+                 state machine command has been completed, at which point is safe to issue custom
+                 commands via the software command forwarding interface. A value of zero indicates
+-                that all commands have completed, and the state machine is idle.
++                that all commands have completed, and the state machine is idle. The exception is
++                clearing EDN_ENABLE during a boot-time request sequence, which returns the state
++                machine to idle without waiting for the last command to complete.
+                 '''
+         }
+         { bits: "1",
+diff --git a/hw/ip/edn/data/edn_testplan.hjson b/hw/ip/edn/data/edn_testplan.hjson
+index 878a28efc..3e3816d9a 100644
+--- a/hw/ip/edn/data/edn_testplan.hjson
++++ b/hw/ip/edn/data/edn_testplan.hjson
+@@ -38,6 +38,8 @@
+             Verify auto-request mode (RESEED_CMD/GENERATE_CMD registers) behaves as predicted.
+             Verify max_num_reqs_between_reseeds in auto-generate mode.
+             Verify boot-time request mode behaves as predicted.
++            Verify clearing EDN_ENABLE at any point of a boot-time request sequence stops it, and
++            that the next boot-time start begins with the instantiate command.
+             Verify SUM_STS register bits behave as predicted.
+             '''
+       milestone: V2
+diff --git a/hw/ip/edn/doc/_index.md b/hw/ip/edn/doc/_index.md
+index ae9631b2f..1233a310a 100644
+--- a/hw/ip/edn/doc/_index.md
++++ b/hw/ip/edn/doc/_index.md
+@@ -103,6 +103,10 @@ Once firmware initialization is complete, it is important to exit this mode if t
+ This is done by either *clearing* the `EDN_ENABLE` bit or *setting* the `BOOT_REQ_DIS` bit in {{< regref "CTRL" >}} to halt the boot-time request state machine.
+ Firmware must then wait for successful the shutdown of the state machine by polling the `REQ_MODE_SM_STS` field of the {{< regref "SUM_STS" >}} register.
+ 
++Clearing the `EDN_ENABLE` bit abandons a boot-time sequence that is still in progress.
++The remaining steps are discarded and any `generate` command held by the EDN is flushed, so the next boot-time start begins again with the `instantiate` command.
++This is what allows firmware to start the EDN in boot-time request mode, stop it, and then start it again in a different mode.
++
+ #### Note on Security Considerations when Using Boot-time Request Mode
+ 
+ Boot-time request mode is not intended for normal operation, as it tolerates the potential use of preliminary seeds for the attached CSRNG instance.
+@@ -143,6 +147,9 @@ Once `REQ_MODE_SM_STS` reads zero, the state machine is idle and new firmware-dr
+ ### Note on State Machine Shutdown Delays
+ 
+ When leaving boot-time request mode or auto request mode, the EDN state machine waits for completion of the last command, before sending a shutdown acknowledgement to firmware.
++The exception is clearing the `EDN_ENABLE` bit during a boot-time sequence, which returns the state machine to idle without waiting, so `REQ_MODE_SM_STS` can read zero while the CSRNG is still processing the last command.
++That command cannot be recalled, and the `edn_cmd_req_done` interrupt still fires when it completes.
++Firmware should wait for this interrupt before issuing further commands to the same CSRNG instance, or else change `HW_REQ_MODE` first and poll `REQ_MODE_SM_STS` before clearing `EDN_ENABLE`.
+ The longest possible commands are the `instantiate` or `reseed` requests, which typically take about 5ms, due to the time required to gather the necessary physical entropy.
+ By contrast, the largest possible `generate` command allowed by [NIST SP 800-90A](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-90Ar1.pdf) is for 2<sup>19</sup> bits (or 4096 AES codewords).
+ Assuming an AES encryption delay of 16 clocks, and a 100 MHz clock frequency, the longest allowable `generate` command would take only 0.7 ms to complete.
+diff --git a/hw/ip/edn/rtl/edn_core.sv b/hw/ip/edn/rtl/edn_core.sv
+index 645002a59..af1f10599 100644
+--- a/hw/ip/edn/rtl/edn_core.sv
++++ b/hw/ip/edn/rtl/edn_core.sv
+@@ -88,6 +88,7 @@ module edn_core import edn_pkg::*;
+   logic                      boot_wr_cmd_reg;
+   logic                      boot_wr_cmd_genfifo;
+   logic                      boot_auto_req;
++  logic                      boot_req_abort;
+ 
+   logic [NumEndPoints-1:0]   packer_ep_clr;
+   logic [NumEndPoints-1:0]   packer_ep_ack;
+@@ -145,6 +146,7 @@ module edn_core import edn_pkg::*;
+   logic [3:0]                         boot_req_q, boot_req_d;
+   logic                               boot_auto_req_wack_q, boot_auto_req_wack_d;
+   logic                               boot_auto_req_dly_q, boot_auto_req_dly_d;
++  logic                               boot_req_busy_q, boot_req_busy_d;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni)
+     if (!rst_ni) begin
+@@ -161,6 +163,7 @@ module edn_core import edn_pkg::*;
+       boot_req_q <= '0;
+       boot_auto_req_wack_q <= '0;
+       boot_auto_req_dly_q <= '0;
++      boot_req_busy_q <= '0;
+     end else begin
+       cs_cmd_req_q  <= cs_cmd_req_d;
+       cs_cmd_req_vld_q  <= cs_cmd_req_vld_d;
+@@ -175,6 +178,7 @@ module edn_core import edn_pkg::*;
+       boot_req_q <= boot_req_d;
+       boot_auto_req_wack_q <= boot_auto_req_wack_d;
+       boot_auto_req_dly_q <= boot_auto_req_dly_d;
++      boot_req_busy_q <= boot_req_busy_d;
+     end
+ 
+   //--------------------------------------------
+@@ -325,7 +329,9 @@ module edn_core import edn_pkg::*;
+          send_gencmd ? sfifo_gencmd_rdata :
+          cs_cmd_req_out_q;
+ 
+-  assign cs_cmd_req_vld_out_d = seq_auto_req_mode ? (send_rescmd || send_gencmd) :
++  assign cs_cmd_req_vld_out_d =
++         boot_req_abort ? 1'b0 :
++         seq_auto_req_mode ? (send_rescmd || send_gencmd) :
+          cs_cmd_req_vld_q;
+ 
+   // drive outputs
+@@ -421,6 +427,7 @@ module edn_core import edn_pkg::*;
+     .clk_i(clk_i),
+     .rst_ni(rst_ni),
+     .auto_req_mode_i(auto_req_mode || boot_auto_req_dly_q),
++    .boot_req_abort_i(boot_req_abort),
+     .seq_auto_req_mode_o(seq_auto_req_mode),
+     .auto_req_mode_end_o(auto_req_mode_end),
+     .csrng_cmd_ack_i(csrng_cmd_ack),
+@@ -465,21 +472,35 @@ module edn_core import edn_pkg::*;
+          boot_request ? 1'b1 :
+          boot_req_q[0];
+ 
+-  assign boot_req_d[3:1] = boot_req_q[2:0];
+-  assign boot_wr_cmd_reg = !boot_req_q[1] && boot_req_q[0];
+-  assign boot_wr_cmd_genfifo =!boot_req_q[2] && boot_req_q[1];
+-  assign boot_auto_req = !boot_req_q[3] && boot_req_q[2];
++  assign boot_req_d[3:1] =
++         (!edn_enable) ? '0 :
++         boot_req_q[2:0];
++
++  assign boot_wr_cmd_reg = edn_enable && !boot_req_q[1] && boot_req_q[0];
++  assign boot_wr_cmd_genfifo = edn_enable && !boot_req_q[2] && boot_req_q[1];
++  assign boot_auto_req = edn_enable && !boot_req_q[3] && boot_req_q[2];
+ 
++  // an ack seen before the sm is waiting for one belongs to an abandoned sequence
+   assign boot_auto_req_wack_d =
+          (!edn_enable) ? '0 :
+          boot_auto_req ? 1'b1 :
+-         csrng_cmd_ack ? 1'b0 :
++         (csrng_cmd_ack && seq_auto_req_mode) ? 1'b0 :
+          boot_auto_req_wack_q;
+ 
+   assign boot_auto_req_dly_d =
+          (!edn_enable) ? '0 :
+          boot_auto_req_wack_q;
+ 
++  // busy from the first boot step until the sm has finished the sequence
++  assign boot_req_busy_d =
++         (!edn_enable) ? '0 :
++         boot_wr_cmd_reg ? 1'b1 :
++         auto_req_mode_end ? 1'b0 :
++         boot_req_busy_q;
++
++  // clearing edn_enable while busy abandons the sequence
++  assign boot_req_abort = !edn_enable && boot_req_busy_q;
++
+ 
+   //--------------------------------------------
+   // packer arbitration
+diff --git a/hw/ip/edn/rtl/edn_main_sm.sv b/hw/ip/edn/rtl/edn_main_sm.sv
+index cd4920e41..06ec08d35 100644
+--- a/hw/ip/edn/rtl/edn_main_sm.sv
++++ b/hw/ip/edn/rtl/edn_main_sm.sv
+@@ -11,6 +11,7 @@ module edn_main_sm (
+   input logic                rst_ni,
+ 
+   input logic                auto_req_mode_i,
++  input logic                boot_req_abort_i,
+   output logic               seq_auto_req_mode_o,
+   output logic               auto_req_mode_end_o,
+   input logic                csrng_cmd_ack_i,
+@@ -132,6 +133,13 @@ module edn_main_sm (
+       end
+       default: state_d = Error;
+     endcase
++
++    // an abandoned boot sequence goes straight back to Idle and flushes the
++    // cmd fifos, but an illegal state still ends up in Error
++    if (boot_req_abort_i && (state_d != Error)) begin
++      auto_req_mode_end_o = 1'b1;
++      state_d = Idle;
++    end
+   end
+ 
+ endmodule

@@ -1,0 +1,247 @@
+diff --git a/hw/ip/keymgr/data/keymgr.hjson b/hw/ip/keymgr/data/keymgr.hjson
+index 841b7414d..3e50bae61 100644
+--- a/hw/ip/keymgr/data/keymgr.hjson
++++ b/hw/ip/keymgr/data/keymgr.hjson
+@@ -1105,6 +1105,11 @@
+           resval: "0x0"
+           desc: "Sideload control key select error, synchronous fault",
+         },
++        { bits: "13",
++          name: "KEY_ECC",
++          resval: "0x0"
++          desc: "The retained working key has a storage ECC error, asynchronous fault",
++        },
+       ]
+     },
+ 
+diff --git a/hw/ip/keymgr/keymgr.core b/hw/ip/keymgr/keymgr.core
+index 9d5b4583e..5a9246976 100644
+--- a/hw/ip/keymgr/keymgr.core
++++ b/hw/ip/keymgr/keymgr.core
+@@ -15,6 +15,7 @@ filesets:
+       - lowrisc:prim:msb_extend
+       - lowrisc:prim:mubi
+       - lowrisc:prim:sec_anchor
++      - lowrisc:prim:secded
+       - lowrisc:prim:sparse_fsm
+       - lowrisc:ip:flash_ctrl_pkg
+       - lowrisc:ip:keymgr_pkg
+diff --git a/hw/ip/keymgr/rtl/keymgr.sv b/hw/ip/keymgr/rtl/keymgr.sv
+index 46e3ff276..cb892ea49 100644
+--- a/hw/ip/keymgr/rtl/keymgr.sv
++++ b/hw/ip/keymgr/rtl/keymgr.sv
+@@ -635,6 +635,8 @@ module keymgr
+   assign hw2reg.fault_status.reseed_cnt.de    = fault_code[FaultReseedCnt];
+   assign hw2reg.fault_status.side_ctrl_fsm.de = fault_code[FaultSideFsm];
+   assign hw2reg.fault_status.side_ctrl_sel.de = fault_code[FaultSideSel];
++  assign hw2reg.fault_status.key_ecc.de        = fault_code[FaultKeyEcc];
++  assign hw2reg.fault_status.key_ecc.d         = 1'b1;
+   assign hw2reg.fault_status.cmd.d            = 1'b1;
+   assign hw2reg.fault_status.kmac_fsm.d       = 1'b1;
+   assign hw2reg.fault_status.kmac_done.d      = 1'b1;
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index 746ec8cc4..18bcfb011 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -131,10 +131,55 @@ module keymgr_ctrl
+   logic data_fsm_err;
+   logic state_intg_err_q, state_intg_err_d;
+ 
++  // The retained working key is stored with SECDED ECC.  The raw key is held
++  // for comparison so that any corruption of the read data is detected as well.
++  localparam int KeyWordWidth = 32;
++  localparam int KeyWordEccWidth = KeyWordWidth + 7;
++  localparam int KeyWordEccWords = KeyWidth / KeyWordWidth;
++  localparam logic [CDIs*Shares*KeyWordEccWords*KeyWordEccWidth-1:0] KeyStateEccResetVal =
++    {CDIs*Shares*KeyWordEccWords{prim_secded_pkg::SecdedInv3932ZeroWord}};
++  logic [CDIs-1:0][Shares-1:0][KeyWordEccWords-1:0][KeyWordEccWidth-1:0] key_state_ecc_q,
++                                                                       key_state_ecc_d;
++  logic [CDIs-1:0][Shares-1:0][KeyWordEccWords-1:0][31:0] key_state_ecc_decoded;
++  logic [CDIs-1:0][Shares-1:0][KeyWordEccWords-1:0][1:0] key_state_ecc_err_d, key_state_ecc_err;
++
++  for (genvar cdi = 0; cdi < CDIs; cdi++) begin : gen_cdi
++    for (genvar share = 0; share < Shares; share++) begin : gen_share
++      for (genvar word = 0; word < KeyWordEccWords; word++) begin : gen_word
++        // SEC_CM: KEY.STATE.ECC
++        prim_secded_inv_39_32_enc u_key_state_ecc_enc (
++          .data_i(key_state_d[cdi][share][word * KeyWordWidth +: KeyWordWidth]),
++          .data_o(key_state_ecc_d[cdi][share][word * KeyWordEccWidth +: KeyWordEccWidth])
++        );
++        prim_secded_inv_39_32_dec u_key_state_ecc_dec (
++          .data_i(key_state_ecc_q[cdi][share][word * KeyWordEccWidth +: KeyWordEccWidth]),
++          .data_o(key_state_ecc_decoded[cdi][share][word * KeyWordWidth +: KeyWordWidth]),
++          .syndrome_o(),
++          .err_o(key_state_ecc_err_d[cdi][share][word * 2 +: 2])
++        );
++      end
++    end
++  end
++
++  always_comb begin
++    key_state_ecc_err = key_state_ecc_err_d;
++    for (int cdi = 0; cdi < CDIs; cdi++) begin : cdi_gen
++      for (int share = 0; share < Shares; share++) begin : share_gen
++        for (int word = 0; word < KeyWordEccWords; word++) begin : word_gen
++          if (key_state_q[cdi][share][word * KeyWordWidth +: KeyWordWidth] !==
++              key_state_ecc_decoded[cdi][share][word * KeyWordWidth +: KeyWordWidth]) begin
++            // Treat any mismatch between the raw key and the ECC decoded key as
++            // an ECC error.  This catches corruption of either storage copy.
++            key_state_ecc_err[cdi][share][word] |= 2'b11;
++          end
++        end
++      end
++    end
++  end
++
+   ///////////////////////////
+   //  General operation decode
+   ///////////////////////////
+-
+   logic adv_op, dis_op, gen_id_op, gen_sw_op, gen_hw_op, gen_op;
+   assign adv_op    = (op_i == OpAdvance);
+   assign gen_id_op = (op_i == OpGenId);
+@@ -269,9 +314,11 @@ module keymgr_ctrl
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+-      key_state_q <= '0;
++      key_state_q        <= '0;
++      key_state_ecc_q    <= KeyStateEccResetVal;
+     end else begin
+-      key_state_q <= key_state_d;
++      key_state_q        <= key_state_d;
++      key_state_ecc_q    <= key_state_ecc_d;
+     end
+   end
+ 
+@@ -848,6 +895,7 @@ module keymgr_ctrl
+   assign async_fault_d[AsyncFaultCntErr ]  = cnt_err;
+   assign async_fault_d[AsyncFaultRCntErr]  = reseed_cnt_err_i;
+   assign async_fault_d[AsyncFaultSideErr]  = sideload_fsm_err_i;
++  assign async_fault_d[AsyncFaultKeyEcc]   = key_state_ecc_err & rst_ni;
+ 
+   // certain errors/faults can only happen when there's an actual kmac transaction,
+   // others can happen with or without.
+@@ -870,6 +918,7 @@ module keymgr_ctrl
+   assign fault_o[FaultCtrlCnt]    = async_fault[AsyncFaultCntErr];
+   assign fault_o[FaultReseedCnt]  = async_fault[AsyncFaultRCntErr];
+   assign fault_o[FaultSideFsm]    = async_fault[AsyncFaultSideErr];
++  assign fault_o[FaultKeyEcc]     = async_fault[AsyncFaultKeyEcc];
+ 
+   always_comb begin
+     status_o = OpIdle;
+diff --git a/hw/ip/keymgr/rtl/keymgr_pkg.sv b/hw/ip/keymgr/rtl/keymgr_pkg.sv
+index e8d668aaf..f66ff64d1 100644
+--- a/hw/ip/keymgr/rtl/keymgr_pkg.sv
++++ b/hw/ip/keymgr/rtl/keymgr_pkg.sv
+@@ -168,6 +168,7 @@ package keymgr_pkg;
+     AsyncFaultCntErr,
+     AsyncFaultRCntErr,
+     AsyncFaultSideErr,
++    AsyncFaultKeyEcc,
+     AsyncFaultLastIdx
+   } keymgr_async_fault_e;
+ 
+@@ -196,6 +197,7 @@ package keymgr_pkg;
+     FaultReseedCnt,
+     FaultSideFsm,
+     FaultSideSel,
++    FaultKeyEcc,
+     FaultLastPos
+   } keymgr_fault_pos_e;
+ 
+diff --git a/hw/ip/keymgr/rtl/keymgr_reg_pkg.sv b/hw/ip/keymgr/rtl/keymgr_reg_pkg.sv
+index 5ec2e8858..30d80fc5f 100644
+--- a/hw/ip/keymgr/rtl/keymgr_reg_pkg.sv
++++ b/hw/ip/keymgr/rtl/keymgr_reg_pkg.sv
+@@ -155,6 +155,9 @@ package keymgr_reg_pkg;
+     struct packed {
+       logic        q;
+     } side_ctrl_sel;
++    struct packed {
++      logic        q;
++    } key_ecc;
+   } keymgr_reg2hw_fault_status_reg_t;
+ 
+   typedef struct packed {
+@@ -263,6 +266,10 @@ package keymgr_reg_pkg;
+       logic        d;
+       logic        de;
+     } side_ctrl_sel;
++    struct packed {
++      logic        d;
++      logic        de;
++    } key_ecc;
+   } keymgr_hw2reg_fault_status_reg_t;
+ 
+   // Register -> HW type
+@@ -283,7 +290,7 @@ package keymgr_reg_pkg;
+     keymgr_reg2hw_max_creator_key_ver_shadowed_reg_t max_creator_key_ver_shadowed; // [108:77]
+     keymgr_reg2hw_max_owner_int_key_ver_shadowed_reg_t max_owner_int_key_ver_shadowed; // [76:45]
+     keymgr_reg2hw_max_owner_key_ver_shadowed_reg_t max_owner_key_ver_shadowed; // [44:13]
+-    keymgr_reg2hw_fault_status_reg_t fault_status; // [12:0]
++    keymgr_reg2hw_fault_status_reg_t fault_status; // [13:0]
+   } keymgr_reg2hw_t;
+ 
+   // HW -> register type
+@@ -297,7 +304,7 @@ package keymgr_reg_pkg;
+     keymgr_hw2reg_working_state_reg_t working_state; // [38:35]
+     keymgr_hw2reg_op_status_reg_t op_status; // [34:32]
+     keymgr_hw2reg_err_code_reg_t err_code; // [31:26]
+-    keymgr_hw2reg_fault_status_reg_t fault_status; // [25:0]
++    keymgr_hw2reg_fault_status_reg_t fault_status; // [26:0]
+   } keymgr_hw2reg_t;
+ 
+   // Register offsets
+diff --git a/hw/ip/keymgr/rtl/keymgr_reg_top.sv b/hw/ip/keymgr/rtl/keymgr_reg_top.sv
+index e7c79c802..35d8a94a4 100644
+--- a/hw/ip/keymgr/rtl/keymgr_reg_top.sv
++++ b/hw/ip/keymgr/rtl/keymgr_reg_top.sv
+@@ -315,6 +315,7 @@ module keymgr_reg_top (
+   logic fault_status_reseed_cnt_qs;
+   logic fault_status_side_ctrl_fsm_qs;
+   logic fault_status_side_ctrl_sel_qs;
++  logic fault_status_key_ecc_qs;
+ 
+   // Register instances
+   // R[intr_state]: V(False)
+@@ -2420,6 +2421,31 @@ module keymgr_reg_top (
+   );
+ 
+ 
++  //   F[key_ecc]: 13:13
++  prim_subreg #(
++    .DW      (1),
++    .SwAccess(prim_subreg_pkg::SwAccessRO),
++    .RESVAL  (1'h0)
++  ) u_fault_status_key_ecc (
++    .clk_i   (clk_i),
++    .rst_ni  (rst_ni),
++
++    // from register interface
++    .we     (1'b0),
++    .wd     ('0),
++
++    // from internal hardware
++    .de     (hw2reg.fault_status.key_ecc.de),
++    .d      (hw2reg.fault_status.key_ecc.d),
++
++    // to internal hardware
++    .qe     (),
++    .q      (reg2hw.fault_status.key_ecc.q),
++
++    // to register interface (read)
++    .qs     (fault_status_key_ecc_qs)
++  );
++
+ 
+   logic [61:0] addr_hit;
+   always_comb begin
+@@ -3018,6 +3044,7 @@ module keymgr_reg_top (
+         reg_rdata_next[10] = fault_status_reseed_cnt_qs;
+         reg_rdata_next[11] = fault_status_side_ctrl_fsm_qs;
+         reg_rdata_next[12] = fault_status_side_ctrl_sel_qs;
++        reg_rdata_next[13] = fault_status_key_ecc_qs;
+       end
+ 
+       default: begin

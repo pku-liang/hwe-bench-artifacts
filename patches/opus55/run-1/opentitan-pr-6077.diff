@@ -1,0 +1,358 @@
+diff --git a/hw/ip/otp_ctrl/doc/_index.md b/hw/ip/otp_ctrl/doc/_index.md
+index e3bc67fff..6d3bd48bf 100644
+--- a/hw/ip/otp_ctrl/doc/_index.md
++++ b/hw/ip/otp_ctrl/doc/_index.md
+@@ -917,6 +917,9 @@ Error Code | Enum Name            | Recoverable | DAI | LCI | Unbuf | Buf   | De
+ All non-zero error codes listed above trigger an `otp_error` interrupt.
+ In addition, all unrecoverable OTP `Macro*` errors (codes 0x1, 0x3) trigger a `fatal_macro_error` alert, while all remaining unrecoverable errors trigger a `fatal_check_error` alert.
+ 
++Note that a `fatal_check_error` also triggers escalation locally within the OTP controller, which moves all partitions as well as the DAI and LCI into their terminal error state.
++This locks down all access to OTP and resets all buffered hardware outputs to their defaults, independently of whether global escalation via `lc_escalate_en_i` has been asserted or not.
++
+ ## Direct Access Memory Map
+ 
+ The table below provides a detailed overview of the items stored in the OTP partitions.
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_if.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_if.sv
+index fd517c8fa..239c9a25c 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_if.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_if.sv
+@@ -30,10 +30,16 @@ interface otp_ctrl_if(input clk_i, input rst_ni);
+   // LC_escalate_en is async, take two clock cycles to sync.
+   lc_ctrl_pkg::lc_tx_e lc_esc_dly1, lc_esc_dly2;
+   // For lc_escalate_en, every value that is not Off is a On.
++  // Note that this is also set if a fatal check error triggers local escalation within OTP_CTRL,
++  // since both move all partitions and the DAI/LCI into their terminal error state.
+   bit                  lc_esc_on;
+   bit                  lc_check_byp_en = 1;
+   bit [1:0]            force_sw_parts_ecc_reg;
+ 
++  // Fatal check errors trigger local escalation within OTP_CTRL.
++  logic                fatal_check_error;
++  assign fatal_check_error = tb.dut.fatal_check_error_q;
++
+   // Lc_err could trigger during LC program, so check intr and status after lc_req is finished.
+   // Lc_err takes one clock cycle to propogate to intr signal. So avoid intr check if it happens
+   // during the transition.
+@@ -51,7 +57,7 @@ interface otp_ctrl_if(input clk_i, input rst_ni);
+       if (lc_prog_req && lc_check_byp_en_i == lc_ctrl_pkg::Off && lc_check_byp_en) begin
+         lc_check_byp_en_i <= lc_ctrl_pkg::On;
+       end
+-      if (lc_esc_dly2 == lc_ctrl_pkg::On && !lc_esc_on) begin
++      if ((lc_esc_dly2 == lc_ctrl_pkg::On || fatal_check_error) && !lc_esc_on) begin
+         lc_esc_on <= 1;
+       end
+     end
+@@ -140,5 +146,34 @@ interface otp_ctrl_if(input clk_i, input rst_ni);
+ 
+   // TODO: add assertions when esc_en is On
+   `undef OTP_ASSERT_WO_LC_ESC
++
++  // Once escalated (either via lc_escalate_en or locally due to a fatal check error), all
++  // partitions are in their terminal error state and the buffered hardware outputs are reset to
++  // their defaults. Allow a few cycles for the escalation to propagate.
++  `define OTP_ESC_ASSERT(NAME, SEQ) \
++    `ASSERT(NAME, lc_esc_on [*3] |-> (SEQ), clk_i, !rst_ni)
++
++  `OTP_ESC_ASSERT(OtpHwCfgInvalidOnEsc_A,
++                  otp_hw_cfg_o.valid == lc_ctrl_pkg::Off &&
++                  otp_hw_cfg_o.data == PartInvDefault[HwCfgOffset*8 +: HwCfgSize*8])
++
++  `OTP_ESC_ASSERT(OtpLcDataInvalidOnEsc_A,
++                  !lc_data_o.valid && lc_data_o.error &&
++                  lc_data_o.state == PartInvDefault[LcStateOffset*8 +: LcStateSize*8] &&
++                  lc_data_o.count ==
++                  PartInvDefault[LcTransitionCntOffset*8 +: LcTransitionCntSize*8] &&
++                  lc_data_o.test_unlock_token ==
++                  PartInvDefault[TestUnlockTokenOffset*8 +: TestUnlockTokenSize*8] &&
++                  lc_data_o.test_exit_token ==
++                  PartInvDefault[TestExitTokenOffset*8 +: TestExitTokenSize*8] &&
++                  lc_data_o.rma_token == PartInvDefault[RmaTokenOffset*8 +: RmaTokenSize*8])
++
++  `OTP_ESC_ASSERT(OtpKeymgrKeyInvalidOnEsc_A,
++                  keymgr_key_o.key_share0 ==
++                  PartInvDefault[CreatorRootKeyShare0Offset*8 +: CreatorRootKeyShare0Size*8] &&
++                  keymgr_key_o.key_share1 ==
++                  PartInvDefault[CreatorRootKeyShare1Offset*8 +: CreatorRootKeyShare1Size*8])
++
++  `undef OTP_ESC_ASSERT
+   `undef ECC_REG_PATH
+ endinterface
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+index 3705788a0..f12826979 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+@@ -170,33 +170,62 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+     end
+   endtask
+ 
++  // Escalation can either be triggered globally via lc_escalate_en, or locally within OTP_CTRL
++  // if a fatal check error (e.g. a check timeout) occurs.
+   virtual task process_lc_esc();
+     forever begin
+       wait(cfg.otp_ctrl_vif.lc_esc_on == 1);
+-      // LC_escalate_en will trigger fatal check alert.
+-      set_exp_alert("fatal_check_error", 1, 5);
+-
+-      // Update status bits.
+-      exp_status = '0;
+-      for (int i = 0; i < OtpTimeoutErrIdx; i++) begin
+-        predict_err(.status_err_idx(otp_status_e'(i)), .err_code(OtpFsmStateError),
+-                    .update_esc_err(1));
+-      end
+-      exp_status[OtpDerivKeyFsmErrIdx:OtpLfsrFsmErrIdx] = '1;
++      if (cfg.en_scb) begin
++        // Escalation will trigger fatal check alert.
++        set_exp_alert("fatal_check_error", 1, 5);
++
++        // Update status bits.
++        if (cfg.otp_ctrl_vif.lc_escalate_en_i != lc_ctrl_pkg::Off) begin
++          exp_status = '0;
++          for (int i = 0; i < OtpTimeoutErrIdx; i++) begin
++            predict_err(.status_err_idx(otp_status_e'(i)), .err_code(OtpFsmStateError),
++                        .update_esc_err(1));
++          end
++          exp_status[OtpDerivKeyFsmErrIdx:OtpLfsrFsmErrIdx] = '1;
++        end else begin
++          // Local escalation only affects the partitions and the DAI/LCI. FSMs that are already
++          // in their terminal error state keep their error code.
++          exp_status[OtpDaiIdleIdx] = 0;
++          for (int i = 0; i < OtpTimeoutErrIdx; i++) begin
++            if (!is_terminal_err(otp_status_e'(i))) begin
++              predict_err(.status_err_idx(otp_status_e'(i)), .err_code(OtpFsmStateError),
++                          .update_esc_err(1));
++            end
++          end
++        end
+ 
+-      // Update digest values and direct_access_regwen.
+-      predict_rdata(1, 0, 0);
+-      void'(ral.direct_access_regwen.predict(0));
++        // Update digest values and direct_access_regwen.
++        predict_rdata(1, 0, 0);
++        void'(ral.direct_access_regwen.predict(0));
+ 
+-      // Unlike reset, OTP write won't exit immediately when lc_escalate_en is On.
+-      // So here wait until otp program done, then backdoor read.
+-      cfg.clk_rst_vif.wait_clks(12);
+-      recover_interrupted_op();
++        // Unlike reset, OTP write won't exit immediately when lc_escalate_en is On.
++        // So here wait until otp program done, then backdoor read.
++        cfg.clk_rst_vif.wait_clks(12);
++        recover_interrupted_op();
++      end
+ 
+       wait(cfg.otp_ctrl_vif.lc_esc_on == 0);
+     end
+   endtask
+ 
++  // Returns 1 if the predicted error code indicates that the corresponding partition, DAI or LCI
++  // FSM is already in its terminal error state.
++  virtual function bit is_terminal_err(otp_status_e status_err_idx);
++    dv_base_reg_field err_code_flds[$];
++    otp_err_code_e    err_code;
++    ral.err_code.get_dv_base_reg_fields(err_code_flds);
++    err_code = otp_err_code_e'(`gmv(err_code_flds[status_err_idx]));
++    // The LCI moves into its terminal error state upon any programming error.
++    if (status_err_idx == OtpLciErrIdx) return err_code != OtpNoError;
++    return err_code inside {OtpMacroError, OtpMacroEccUncorrError, OtpCheckFailError,
++                            OtpFsmStateError};
++  endfunction
++
+   virtual task process_lc_prog_req();
+     forever begin
+       push_pull_item#(.DeviceDataWidth(1), .HostDataWidth(LC_PROG_DATA_SIZE)) rcv_item;
+@@ -1048,10 +1077,12 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+ 
+   // this function retrieves keys (128 bits) from scb's otp_array with a starting address
+   // if not locked, it will return 0
++  // if escalated, the secret partitions output their default values instead
+   // this is mainly used for scrambling key algo
+   virtual function bit [SCRAMBLE_KEY_SIZE-1:0] get_key_from_otp(bit locked, int start_i);
+     bit [SCRAMBLE_KEY_SIZE-1:0] key;
+     if (!locked) return 0;
++    if (cfg.otp_ctrl_vif.lc_esc_on) return PartInvDefault[start_i * TL_DW +: SCRAMBLE_KEY_SIZE];
+     for (int i = 0; i < 4; i++) key |= otp_a[i + start_i] << (TL_DW * i);
+     return key;
+   endfunction
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_background_chks_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_background_chks_vseq.sv
+index 8631589b2..59f3ca97f 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_background_chks_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_background_chks_vseq.sv
+@@ -24,6 +24,8 @@ class otp_ctrl_background_chks_vseq extends otp_ctrl_dai_errs_vseq;
+ 
+   task body();
+     int check_wait_cycles;
++    bit [TL_DW-1:0] status_val;
++    bit [OtpLciErrIdx:0] exp_part_errs = '1;
+     super.body();
+ 
+     // Write background check
+@@ -54,7 +56,11 @@ class otp_ctrl_background_chks_vseq extends otp_ctrl_dai_errs_vseq;
+ 
+     cfg.clk_rst_vif.wait_clks($urandom_range(50, 1000));
+     csr_rd_check(.ptr(ral.status.timeout_error), .compare_value(1));
+-    csr_rd_check(.ptr(ral.status.dai_idle),      .compare_value(1));
++    // The fatal check error triggers local escalation, which moves all partitions and the DAI/LCI
++    // into their terminal error state.
++    csr_rd_check(.ptr(ral.status.dai_idle), .compare_value(0));
++    csr_rd(.ptr(ral.status), .value(status_val));
++    `DV_CHECK_EQ(status_val[OtpLciErrIdx:0], exp_part_errs)
+   endtask
+ 
+   virtual task post_start();
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv
+index 923367d33..d48ee08e7 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv
+@@ -261,6 +261,12 @@ class otp_ctrl_base_vseq extends cip_base_vseq #(
+     csr_wr(ral.check_trigger, val);
+     if (wait_done && val) csr_spinwait(ral.status.check_pending, 0);
+ 
++    // A check timeout triggers local escalation, wait until it has taken effect.
++    if (wait_done && val && `gmv(ral.check_trigger_regwen) &&
++        `gmv(ral.check_timeout) inside {[1 : CHK_TIMEOUT_CYC]}) begin
++      wait(cfg.otp_ctrl_vif.lc_esc_on || cfg.under_reset);
++    end
++
+     if (ecc_err_mask) begin
+       cfg.mem_bkdr_vif.write32(addr, backdoor_rd_val);
+       cfg.ecc_chk_err = '{default: OtpNoEccErr};
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_init_fail_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_init_fail_vseq.sv
+index 82cf1813a..8215a3288 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_init_fail_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_init_fail_vseq.sv
+@@ -149,6 +149,14 @@ class otp_ctrl_init_fail_vseq extends otp_ctrl_smoke_vseq;
+   endtask
+ 
+   virtual task check_otp_fatal_err(string alert_name, bit [TL_DW-1:0] exp_status, bit is_init = 1);
++    // A fatal check error triggers local escalation, which moves all partitions and the DAI/LCI
++    // into their terminal error state.
++    bit local_esc = (alert_name == "fatal_check_error");
++    if (local_esc) begin
++      exp_status[OtpLciErrIdx:0] = '1;
++      exp_status[OtpDaiIdleIdx]  = 0;
++    end
++
+     cfg.otp_ctrl_vif.drive_pwr_otp_init(1);
+ 
+     // Wait until OTP_INIT process the error
+@@ -165,8 +173,10 @@ class otp_ctrl_init_fail_vseq extends otp_ctrl_smoke_vseq;
+     csr_rd_check(.ptr(ral.status), .compare_value(exp_status));
+ 
+     if (is_init) begin
+-      `DV_CHECK_EQ(cfg.otp_ctrl_vif.pwr_otp_done_o, 0)
+-      `DV_CHECK_EQ(cfg.otp_ctrl_vif.pwr_otp_idle_o, 0)
++      // Once escalated, the DAI and LCI are in their terminal error state, which signals that
++      // initialization is done and that there are no pending OTP programming operations.
++      `DV_CHECK_EQ(cfg.otp_ctrl_vif.pwr_otp_done_o, local_esc)
++      `DV_CHECK_EQ(cfg.otp_ctrl_vif.pwr_otp_idle_o, local_esc)
+     end
+ 
+     // Issue reset to stop fatal alert
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv
+index 595151f37..f030c6d4a 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv
+@@ -158,7 +158,8 @@ class otp_ctrl_smoke_vseq extends otp_ctrl_base_vseq;
+         if (cfg.otp_ctrl_vif.lc_prog_req == 0) csr_rd(.ptr(ral.err_code), .value(tlul_val));
+       end
+ 
+-      if (do_lc_trans) begin
++      // The LCI does not respond to requests anymore once escalated.
++      if (do_lc_trans && !cfg.otp_ctrl_vif.lc_esc_on) begin
+         req_lc_transition(do_lc_trans, lc_prog_blocking);
+         req_lc_token();
+         if (cfg.otp_ctrl_vif.lc_prog_req == 0) csr_rd(.ptr(ral.err_code), .value(tlul_val));
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl.sv
+index cf30f8fe6..78f2feac0 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl.sv
+@@ -119,7 +119,7 @@ module otp_ctrl
+   lc_ctrl_pkg::lc_tx_t       lc_creator_seed_sw_rw_en, lc_seed_hw_rd_en, lc_check_byp_en;
+   lc_ctrl_pkg::lc_tx_t [1:0] lc_dft_en;
+   // NumAgents + lfsr timer and scrambling datapath.
+-  lc_ctrl_pkg::lc_tx_t [NumAgentsIdx+1:0] lc_escalate_en;
++  lc_ctrl_pkg::lc_tx_t [NumAgentsIdx+1:0] lc_escalate_en, lc_escalate_en_synced;
+ 
+   prim_lc_sync #(
+     .NumCopies(NumAgentsIdx+2)
+@@ -127,7 +127,7 @@ module otp_ctrl
+     .clk_i,
+     .rst_ni,
+     .lc_en_i(lc_escalate_en_i),
+-    .lc_en_o(lc_escalate_en)
++    .lc_en_o(lc_escalate_en_synced)
+   );
+ 
+   prim_lc_sync #(
+@@ -413,6 +413,19 @@ module otp_ctrl
+     end
+   end
+ 
++  // If a fatal check error has been observed in any of the partitions or FSMs, we locally trigger
++  // escalation within OTP. This moves all partitions and the DAI/LCI into their terminal error
++  // state, which locks down access to OTP and resets all buffered hardware outputs to their
++  // defaults, without having to wait for escalation to come back via the life cycle controller.
++  always_comb begin : p_local_esc
++    lc_escalate_en = lc_escalate_en_synced;
++    if (fatal_check_error_q) begin
++      for (int k = 0; k < NumPart+2; k++) begin
++        lc_escalate_en[k] = lc_ctrl_pkg::On;
++      end
++    end
++  end
++
+   //////////////////////////////////
+   // Interrupts and Alert Senders //
+   //////////////////////////////////
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv
+index 9efa78f2a..2d28738df 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv
+@@ -778,9 +778,11 @@ module otp_ctrl_dai
+   `ASSERT_KNOWN(ScrmblValidKnown_A,  scrmbl_valid_o)
+ 
+   // OTP error response
++  // Note that escalation takes precedence and overrides the latched error code.
+   `ASSERT(OtpErrorState_A,
+       state_q inside {InitOtpSt, ReadWaitSt, WriteWaitSt, DigReadWaitSt} && otp_rvalid_i &&
+-      !(otp_err_e'(otp_err_i) inside {NoError, MacroEccCorrError, MacroWriteBlankError})
++      !(otp_err_e'(otp_err_i) inside {NoError, MacroEccCorrError, MacroWriteBlankError}) &&
++      escalate_en_i == lc_ctrl_pkg::Off
+       |=>
+       state_q == ErrorSt && error_o == $past(otp_err_e'(otp_err_i)))
+ 
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_buf.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_buf.sv
+index 679e504ab..c8c9bdd81 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_buf.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_buf.sv
+@@ -736,9 +736,11 @@ module otp_ctrl_part_buf
+       |=>
+       state_q == ErrorSt)
+   // OTP error response
++  // Note that escalation takes precedence and overrides the latched error code.
+   `ASSERT(OtpErrorState_A,
+       state_q inside {InitWaitSt, CnstyReadWaitSt} && otp_rvalid_i &&
+-      !(otp_err_e'(otp_err_i) inside {NoError, MacroEccCorrError}) && !ecc_err
++      !(otp_err_e'(otp_err_i) inside {NoError, MacroEccCorrError}) && !ecc_err &&
++      escalate_en_i == lc_ctrl_pkg::Off
+       |=>
+       state_q == ErrorSt && error_o == $past(otp_err_e'(otp_err_i)))
+ 
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
+index 95cb60a55..a32d9fede 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
+@@ -455,9 +455,11 @@ module otp_ctrl_part_unbuf
+       |=>
+       state_q == ErrorSt)
+   // OTP error response
++  // Note that escalation takes precedence and overrides the latched error code.
+   `ASSERT(OtpErrorState_A,
+       state_q inside {InitWaitSt, ReadWaitSt} && otp_rvalid_i &&
+-      !(otp_err_e'(otp_err_i) inside {NoError, MacroEccCorrError}) && !ecc_err
++      !(otp_err_e'(otp_err_i) inside {NoError, MacroEccCorrError}) && !ecc_err &&
++      escalate_en_i == lc_ctrl_pkg::Off
+       |=>
+       state_q == ErrorSt && error_o == $past(otp_err_e'(otp_err_i)))
+ 

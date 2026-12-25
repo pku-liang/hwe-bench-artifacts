@@ -1,0 +1,295 @@
+diff --git a/hw/ip/kmac/data/kmac.hjson b/hw/ip/kmac/data/kmac.hjson
+index faf34a6d0..763f9aaba 100644
+--- a/hw/ip/kmac/data/kmac.hjson
++++ b/hw/ip/kmac/data/kmac.hjson
+@@ -818,14 +818,15 @@
+               prefix[end:0] := {PREFIX(N-1), ..., PREFIX(1), PREFIX(0) }
+ 
+               The registers are allowed to be updated when the engine is in Idle state.
+-              If the engine computes the hash, it discards any attempts to update the secret keys
+-              and report an error.
++              Writes while the engine is active are ignored so the prefix remains stable
++              for the duration of a KMAC operation, including KeyMgr requests.
+               '''
+         count: "NumWordsPrefix"
+         cname: "KMAC"
+         hwext: "false"
+         swaccess: "rw"
+         hwaccess: "hro"
++        regwen: "CFG_REGWEN"
+         fields: [
+           { bits: "31:0"
+             name: "prefix"
+diff --git a/hw/ip/kmac/data/kmac_base_testplan.hjson b/hw/ip/kmac/data/kmac_base_testplan.hjson
+index e3a41bf71..9515813f0 100644
+--- a/hw/ip/kmac/data/kmac_base_testplan.hjson
++++ b/hw/ip/kmac/data/kmac_base_testplan.hjson
+@@ -46,6 +46,16 @@
+       milestone: V1
+       tests: ["{variant}_smoke"]
+     }
++    {
++      name: prefix_lock
++      desc: '''
++            Run a KMAC operation and attempt to rewrite every prefix CSR after the engine leaves
++            idle. Check that the stored values and the digest remain unchanged, then check that
++            prefix writes work again after the engine returns to idle.
++            '''
++      milestone: V2
++      tests: ["{variant}_prefix_lock"]
++    }
+     {
+       name: long_msg_and_output
+       desc: '''
+@@ -127,7 +137,7 @@
+       desc: '''
+             Try several error sequences:
+ 
+-            - Update key/prefix/config during absorption/process/squeeze stage.
++            - Update key/config during absorption/process/squeeze stage.
+             - Write msg to msg_fifo during process/squeeze stage
+             - When in KMAC mode, set the function name to not "KMAC"
+             - Incorrect SHA3 control flow:
+diff --git a/hw/ip/kmac/dv/env/kmac_env.core b/hw/ip/kmac/dv/env/kmac_env.core
+index 647d0bdaa..f98bf2c8a 100644
+--- a/hw/ip/kmac/dv/env/kmac_env.core
++++ b/hw/ip/kmac/dv/env/kmac_env.core
+@@ -28,6 +28,7 @@ filesets:
+       - seq_lib/kmac_base_vseq.sv: {is_include_file: true}
+       - seq_lib/kmac_common_vseq.sv: {is_include_file: true}
+       - seq_lib/kmac_smoke_vseq.sv: {is_include_file: true}
++      - seq_lib/kmac_prefix_lock_vseq.sv: {is_include_file: true}
+       - seq_lib/kmac_long_msg_and_output_vseq.sv: {is_include_file: true}
+       - seq_lib/kmac_sideload_vseq.sv: {is_include_file: true}
+       - seq_lib/kmac_test_vectors_base_vseq.sv: {is_include_file: true}
+diff --git a/hw/ip/kmac/dv/env/kmac_scoreboard.sv b/hw/ip/kmac/dv/env/kmac_scoreboard.sv
+index 6ba72cb79..262ab0a16 100644
+--- a/hw/ip/kmac/dv/env/kmac_scoreboard.sv
++++ b/hw/ip/kmac/dv/env/kmac_scoreboard.sv
+@@ -1929,9 +1929,10 @@ class kmac_scoreboard extends cip_base_scoreboard #(
+         // - entropy_seed_lower
+         // - entropy_seed_upper
+         // - key_len
++        // - prefix
+         // if writes to these csrs are seen, must check that they are not locked first.
+         if (ral.cfg_regwen.locks_reg_or_fld(dv_base_csr) &&
+-            `gmv(ral.cfg_regwen) == 0) return;
++            (!sha3_idle || `gmv(ral.cfg_regwen) == 0)) return;
+ 
+         void'(csr.predict(.value(item.a_data), .kind(UVM_PREDICT_WRITE), .be(item.a_mask)));
+       end
+diff --git a/hw/ip/kmac/dv/env/seq_lib/kmac_prefix_lock_vseq.sv b/hw/ip/kmac/dv/env/seq_lib/kmac_prefix_lock_vseq.sv
+new file mode 100644
+index 000000000..f396906f9
+--- /dev/null
++++ b/hw/ip/kmac/dv/env/seq_lib/kmac_prefix_lock_vseq.sv
+@@ -0,0 +1,64 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++class kmac_prefix_lock_vseq extends kmac_smoke_vseq;
++
++  `uvm_object_utils(kmac_prefix_lock_vseq)
++  `uvm_object_new
++
++  constraint num_trans_c {
++    num_trans == 1;
++  }
++
++  constraint prefix_lock_c {
++    kmac_en == 1;
++  }
++
++  // Keep the normal smoke-test hash and digest check, but try to replace every
++  // prefix word after START has taken the engine out of idle.
++  virtual task issue_cmd(kmac_cmd_e cmd);
++    bit [TL_DW-1:0] prefix_before[KMAC_NUM_PREFIX_WORDS];
++    bit [TL_DW-1:0] write_data;
++    uvm_reg csr;
++
++    if (cmd != CmdStart) begin
++      super.issue_cmd(cmd);
++      return;
++    end
++
++    foreach (prefix_before[i]) begin
++      csr = ral.get_reg_by_name($sformatf("prefix_%0d", i));
++      csr_rd(.ptr(csr), .value(prefix_before[i]));
++    end
++
++    super.issue_cmd(cmd);
++    csr_spinwait(.ptr(ral.status.sha3_idle), .exp_data(1'b0));
++    csr_rd_check(.ptr(ral.cfg_regwen), .compare_value(1'b0));
++
++    foreach (prefix_before[i]) begin
++      csr = ral.get_reg_by_name($sformatf("prefix_%0d", i));
++      write_data = ~prefix_before[i];
++      tl_access(.addr(csr.get_address()), .write(1'b1), .data(write_data), .blocking(1'b1));
++      csr_rd_check(.ptr(csr), .compare_value(prefix_before[i]));
++    end
++  endtask
++
++  virtual task body();
++    bit [TL_DW-1:0] prefix_before;
++    bit [TL_DW-1:0] write_data;
++    uvm_reg csr;
++
++    super.body();
++
++    // Once DONE returns the engine to idle, prefix writes work again.
++    csr_spinwait(.ptr(ral.status.sha3_idle), .exp_data(1'b1));
++    csr_rd_check(.ptr(ral.cfg_regwen), .compare_value(1'b1));
++    csr = ral.get_reg_by_name("prefix_10");
++    csr_rd(.ptr(csr), .value(prefix_before));
++    write_data = ~prefix_before;
++    csr_wr(.ptr(csr), .value(write_data));
++    csr_rd_check(.ptr(csr), .compare_value(write_data));
++  endtask
++
++endclass
+diff --git a/hw/ip/kmac/dv/env/seq_lib/kmac_vseq_list.sv b/hw/ip/kmac/dv/env/seq_lib/kmac_vseq_list.sv
+index bbd5fc196..48d09b08c 100644
+--- a/hw/ip/kmac/dv/env/seq_lib/kmac_vseq_list.sv
++++ b/hw/ip/kmac/dv/env/seq_lib/kmac_vseq_list.sv
+@@ -4,6 +4,7 @@
+ 
+ `include "kmac_base_vseq.sv"
+ `include "kmac_smoke_vseq.sv"
++`include "kmac_prefix_lock_vseq.sv"
+ `include "kmac_common_vseq.sv"
+ `include "kmac_long_msg_and_output_vseq.sv"
+ `include "kmac_sideload_vseq.sv"
+diff --git a/hw/ip/kmac/dv/kmac_base_sim_cfg.hjson b/hw/ip/kmac/dv/kmac_base_sim_cfg.hjson
+index 1cef2fd64..bd4340135 100644
+--- a/hw/ip/kmac/dv/kmac_base_sim_cfg.hjson
++++ b/hw/ip/kmac/dv/kmac_base_sim_cfg.hjson
+@@ -78,6 +78,10 @@
+       name: "{variant}_smoke"
+       uvm_test_seq: kmac_smoke_vseq
+     }
++    {
++      name: "{variant}_prefix_lock"
++      uvm_test_seq: kmac_prefix_lock_vseq
++    }
+     {
+       name: "{variant}_long_msg_and_output"
+       uvm_test_seq: kmac_long_msg_and_output_vseq
+diff --git a/hw/ip/kmac/rtl/kmac.sv b/hw/ip/kmac/rtl/kmac.sv
+index 39f02c282..a92dcdd99 100644
+--- a/hw/ip/kmac/rtl/kmac.sv
++++ b/hw/ip/kmac/rtl/kmac.sv
+@@ -456,6 +456,10 @@ module kmac
+   logic engine_stable;
+   assign engine_stable = sha3_fsm == sha3_pkg::StIdle;
+ 
++  // The CSR prefix is also used by KeyMgr requests, so it must not change
++  // while SHA3 is processing either a software or application operation.
++  `ASSERT(PrefixStableWhenBusy_A, !engine_stable |=> $stable(reg_ns_prefix))
++
+   // SEC_CM: CFG_SHADOWED.CONFIG.REGWEN
+   assign hw2reg.cfg_regwen.d = engine_stable;
+ 
+diff --git a/hw/ip/kmac/rtl/kmac_reg_top.sv b/hw/ip/kmac/rtl/kmac_reg_top.sv
+index 1e64a9fdb..bf2295b7d 100644
+--- a/hw/ip/kmac/rtl/kmac_reg_top.sv
++++ b/hw/ip/kmac/rtl/kmac_reg_top.sv
+@@ -2065,7 +2065,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_0_we),
++    .we     (prefix_0_we & cfg_regwen_qs),
+     .wd     (prefix_0_wd),
+ 
+     // from internal hardware
+@@ -2092,7 +2092,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_1_we),
++    .we     (prefix_1_we & cfg_regwen_qs),
+     .wd     (prefix_1_wd),
+ 
+     // from internal hardware
+@@ -2119,7 +2119,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_2_we),
++    .we     (prefix_2_we & cfg_regwen_qs),
+     .wd     (prefix_2_wd),
+ 
+     // from internal hardware
+@@ -2146,7 +2146,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_3_we),
++    .we     (prefix_3_we & cfg_regwen_qs),
+     .wd     (prefix_3_wd),
+ 
+     // from internal hardware
+@@ -2173,7 +2173,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_4_we),
++    .we     (prefix_4_we & cfg_regwen_qs),
+     .wd     (prefix_4_wd),
+ 
+     // from internal hardware
+@@ -2200,7 +2200,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_5_we),
++    .we     (prefix_5_we & cfg_regwen_qs),
+     .wd     (prefix_5_wd),
+ 
+     // from internal hardware
+@@ -2227,7 +2227,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_6_we),
++    .we     (prefix_6_we & cfg_regwen_qs),
+     .wd     (prefix_6_wd),
+ 
+     // from internal hardware
+@@ -2254,7 +2254,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_7_we),
++    .we     (prefix_7_we & cfg_regwen_qs),
+     .wd     (prefix_7_wd),
+ 
+     // from internal hardware
+@@ -2281,7 +2281,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_8_we),
++    .we     (prefix_8_we & cfg_regwen_qs),
+     .wd     (prefix_8_wd),
+ 
+     // from internal hardware
+@@ -2308,7 +2308,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_9_we),
++    .we     (prefix_9_we & cfg_regwen_qs),
+     .wd     (prefix_9_wd),
+ 
+     // from internal hardware
+@@ -2335,7 +2335,7 @@ module kmac_reg_top (
+     .rst_ni  (rst_ni),
+ 
+     // from register interface
+-    .we     (prefix_10_we),
++    .we     (prefix_10_we & cfg_regwen_qs),
+     .wd     (prefix_10_wd),
+ 
+     // from internal hardware

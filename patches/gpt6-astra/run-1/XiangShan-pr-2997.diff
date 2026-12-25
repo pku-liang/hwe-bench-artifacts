@@ -1,0 +1,144 @@
+diff --git a/src/main/scala/xiangshan/frontend/FrontendBundle.scala b/src/main/scala/xiangshan/frontend/FrontendBundle.scala
+index a7acc677b..4447c90c0 100644
+--- a/src/main/scala/xiangshan/frontend/FrontendBundle.scala
++++ b/src/main/scala/xiangshan/frontend/FrontendBundle.scala
+@@ -48,7 +48,8 @@ class FetchRequestBundle(implicit p: Parameters) extends XSBundle with HasICache
+     this.startAddr := b.startAddr
+     this.nextlineStart := b.nextLineAddr
+     when (b.fallThruError) {
+-      val nextBlockHigherTemp = Mux(startAddr(log2Ceil(PredictWidth)+instOffsetBits), b.startAddr, b.nextLineAddr)
++      // Use the next line's upper bits only when advancing crosses a cache line.
++      val nextBlockHigherTemp = Mux(startAddr(log2Ceil(PredictWidth)+instOffsetBits), b.nextLineAddr, b.startAddr)
+       val nextBlockHigher = nextBlockHigherTemp(VAddrBits-1, log2Ceil(PredictWidth)+instOffsetBits+1)
+       this.nextStartAddr :=
+         Cat(nextBlockHigher,
+@@ -542,7 +543,8 @@ class FullBranchPrediction(implicit p: Parameters) extends XSBundle with HasBPUC
+ 
+     val startLower        = Cat(0.U(1.W),    pc(instOffsetBits+log2Ceil(PredictWidth)-1, instOffsetBits))
+     val endLowerwithCarry = Cat(entry.carry, entry.pftAddr)
+-    fallThroughErr := startLower >= endLowerwithCarry
++    // The fall-through must advance by at most one fetch window.
++    fallThroughErr := startLower >= endLowerwithCarry || (entry.carry && entry.pftAddr > startLower)
+     fallThroughAddr := Mux(fallThroughErr, pc + (FetchWidth * 4).U, entry.getFallThrough(pc, last_stage_entry))
+   }
+ 
+diff --git a/src/test/scala/xiangshan/frontend/FallThroughTest.scala b/src/test/scala/xiangshan/frontend/FallThroughTest.scala
+new file mode 100644
+index 000000000..aad6182f1
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/FallThroughTest.scala
+@@ -0,0 +1,114 @@
++package xiangshan.frontend
++
++import chisel3._
++import chisel3.util._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import xiangshan._
++
++class FallThroughHarness(implicit p: Parameters) extends XSModule {
++  val io = IO(new Bundle {
++    val pc = Input(UInt(VAddrBits.W))
++    val pftAddr = Input(UInt(log2Ceil(PredictWidth).W))
++    val carry = Input(Bool())
++    val hit = Input(Bool())
++    val nextLineAddr = Input(UInt(VAddrBits.W))
++    val normalNextStartAddr = Input(UInt(VAddrBits.W))
++    val fallThroughAddr = Output(UInt(VAddrBits.W))
++    val fallThruError = Output(Bool())
++    val request = Output(new FetchRequestBundle)
++  })
++
++  val entry = WireInit(0.U.asTypeOf(new FTBEntry))
++  entry.pftAddr := io.pftAddr
++  entry.carry := io.carry
++
++  val prediction = WireInit(0.U.asTypeOf(new FullBranchPrediction))
++  prediction.hit := io.hit
++  prediction.fromFtbEntry(entry, io.pc)
++  io.fallThroughAddr := prediction.fallThroughAddr
++  io.fallThruError := prediction.fallThruError
++
++  val ftqPc = WireInit(0.U.asTypeOf(new Ftq_RF_Components))
++  ftqPc.startAddr := io.pc
++  ftqPc.nextLineAddr := io.nextLineAddr
++  ftqPc.fallThruError := prediction.fallThruError
++
++  io.request := 0.U.asTypeOf(new FetchRequestBundle)
++  io.request.nextStartAddr := io.normalNextStartAddr
++  io.request.fromFtqPcBundle(ftqPc)
++}
++
++class FallThroughTest extends XSTester {
++  private val parameters = config.alterPartial {
++    case DebugOptionsKey => config(DebugOptionsKey).copy(FPGAPlatform = true)
++  }
++
++  behavior of "Frontend fall-through handling"
++
++  it should "accept exactly the fall-through targets within one fetch window" in {
++    test(new FallThroughHarness()(parameters)) { dut =>
++      val fetchBytes = dut.FetchWidth * 4
++      val base = BigInt("80000000", 16)
++      val normalTarget = BigInt("90000000", 16)
++      dut.io.hit.poke(true.B)
++      dut.io.normalNextStartAddr.poke(normalTarget.U)
++
++      // Cover both halves of a cache line, including exact window ends.
++      for {
++        startOffset <- 0 until 2 * dut.PredictWidth
++        carry <- Seq(false, true)
++        pft <- 0 until dut.PredictWidth
++      } {
++        val pc = base + startOffset * dut.instBytes
++        val encodedTarget = (pc / fetchBytes + (if (carry) 1 else 0)) * fetchBytes + pft * dut.instBytes
++        val error = encodedTarget <= pc || encodedTarget > pc + fetchBytes
++        val expectedFallThrough = if (error) pc + fetchBytes else encodedTarget
++
++        dut.io.pc.poke(pc.U)
++        dut.io.nextLineAddr.poke((pc + 2 * fetchBytes).U)
++        dut.io.carry.poke(carry.B)
++        dut.io.pftAddr.poke(pft.U)
++
++        dut.io.fallThruError.expect(error.B)
++        dut.io.fallThroughAddr.expect(expectedFallThrough.U)
++        dut.io.request.nextStartAddr.expect((if (error) pc + fetchBytes else normalTarget).U)
++      }
++    }
++  }
++
++  it should "recover sequentially across cache lines and pages and preserve requests on a miss" in {
++    test(new FallThroughHarness()(parameters)) { dut =>
++      val fetchBytes = dut.FetchWidth * 4
++      val addressSpace = BigInt(1) << dut.VAddrBits
++      val addressMask = addressSpace - 1
++      val normalTarget = BigInt("90000000", 16)
++      val bases = Seq(BigInt(0), BigInt("80000fc0", 16), addressSpace - 2 * fetchBytes)
++
++      // A fall-through at or before the start is always invalid.
++      dut.io.carry.poke(false.B)
++      dut.io.pftAddr.poke(0.U)
++      dut.io.normalNextStartAddr.poke(normalTarget.U)
++
++      for {
++        base <- bases
++        startOffset <- 0 until 2 * dut.PredictWidth
++        hit <- Seq(false, true)
++      } {
++        val pc = base + startOffset * dut.instBytes
++        val nextLine = (pc + 2 * fetchBytes) & addressMask
++        val sequential = (pc + fetchBytes) & addressMask
++
++        dut.io.pc.poke(pc.U)
++        dut.io.nextLineAddr.poke(nextLine.U)
++        dut.io.hit.poke(hit.B)
++
++        dut.io.fallThruError.expect(hit.B)
++        dut.io.fallThroughAddr.expect(sequential.U)
++        dut.io.request.startAddr.expect(pc.U)
++        dut.io.request.nextlineStart.expect(nextLine.U)
++        dut.io.request.nextStartAddr.expect((if (hit) sequential else normalTarget).U)
++      }
++    }
++  }
++}

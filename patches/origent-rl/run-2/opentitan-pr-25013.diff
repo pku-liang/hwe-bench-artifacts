@@ -1,0 +1,257 @@
+diff --git a/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson b/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson
+index 77ee4416a1..f4b02cba41 100644
+--- a/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson
++++ b/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson
+@@ -52,5 +52,11 @@
+       type: "int"
+       default: "2"
+     }
++    {
++      name: "wait_for_external_reset"
++      desc: "Hold the FSM in the reset wait state until the external reset has been asserted and deasserted"
++      type: "int"
++      default: "0"
++    }
+   ]
+ }
+diff --git a/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv b/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv
+index 690e690d61..58e4164492 100644
+--- a/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv
+@@ -594,6 +594,8 @@ module pwrmgr
+     .ack_pwrdn_i         (ack_pwrdn),
+     .low_power_entry_i   (low_power_entry),
+     .reset_reqs_i        (peri_reqs_masked.rstreqs),
++    .int_reset_req_i     (sw_rst_req),
++    .ext_reset_req_i     (rstreqs_i[NumRstReqs-1]),
+     .fsm_invalid_i       (fsm_invalid),
+     .clr_slow_req_o      (clr_slow_req),
+     .usb_ip_clk_en_i     (usb_ip_clk_en),
+diff --git a/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv b/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv.tpl
+similarity index 87%
+rename from hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv
+rename to hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv.tpl
+index 1ac7f6b743..f2b79e18df 100644
+--- a/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv
++++ b/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv.tpl
+@@ -22,6 +22,8 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   input low_power_entry_i,
+   input main_pd_ni,
+   input [TotalResetWidth-1:0] reset_reqs_i,
++  input logic int_reset_req_i,
++  input logic ext_reset_req_i,
+   input fsm_invalid_i,
+   output logic clr_slow_req_o,
+   input usb_ip_clk_en_i,
+@@ -79,6 +81,9 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   // The code below always assumes the always on domain is index 0
+   `ASSERT_INIT(AlwaysOnIndex_A, ALWAYS_ON_DOMAIN == 0)
+ 
++  // External reset wait configuration
++  localparam bit WaitForExternalReset = ${wait_for_external_reset};
++
+   // when there are multiple on domains, the latter 1 should become another parameter
+   localparam int OffDomainSelStart = ALWAYS_ON_DOMAIN + 1;
+ 
+@@ -96,6 +101,9 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+ 
+   // reset request
+   logic reset_req;
++  logic int_reset_pending_q;
++  logic ext_reset_seen_q;
++  logic exit_reset_wait;
+   logic direct_rst_req;
+   logic ndmreset_req;
+   logic hw_rst_req;
+@@ -131,8 +139,24 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+ 
+   assign all_rsts_asserted = lc_rsts_valid & sys_rsts_valid;
+ 
+-  // Any reset request was asserted.
+-  assign reset_req = |reset_reqs_i;
++  // Whether the FSM may leave the reset wait state this cycle.
++  generate
++    if (WaitForExternalReset) begin : gen_WaitForExternalReset
++      // Any reset request was asserted. The internal request can clear before
++      // the external reset completes, so keep it latched while waiting for
++      // the external reset to be asserted and deasserted.
++      assign reset_req = |reset_reqs_i | int_reset_pending_q;
++
++      // Only leave reset wait after the external reset cycle is complete.
++      assign exit_reset_wait =
++          reset_valid && !reset_reqs_i[ResetMainPwrIdx] &&
++          !int_reset_req_i && !ext_reset_req_i &&
++          !int_reset_pending_q;
++    end else begin : gen_wait_for_external_reset_else
++      assign reset_req = |reset_reqs_i;
++      assign exit_reset_wait = reset_valid && !reset_reqs_i[ResetMainPwrIdx];
++    end
++  endgenerate
+ 
+   // Any peripheral triggererd hardware reset request.
+   assign hw_rst_req = |reset_reqs_i[NumRstReqs-1:0];
+@@ -175,6 +199,36 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+     end
+   end
+ 
++  // Latch the internal reset request until the external reset has completed
++  // its full assertion/deassertion cycle.
++  generate
++    if (WaitForExternalReset) begin : gen_WaitForExternalReset_ff
++      always_ff @(posedge clk_i or negedge rst_ni) begin
++        if (!rst_ni) begin
++          int_reset_pending_q <= 1'b0;
++          ext_reset_seen_q <= 1'b0;
++        end else if (int_reset_req_i) begin
++          // Latch the internal request until the external reset completes its
++          // full assertion/deassertion cycle. Capture whether the external
++          // reset is already asserted at the same time.
++          int_reset_pending_q <= 1'b1;
++          ext_reset_seen_q    <= ext_reset_req_i;
++        end else if (ext_reset_req_i) begin
++          // Keep the internal request latched until the external reset
++          // deasserts.
++          ext_reset_seen_q <= 1'b1;
++        end else if (ext_reset_seen_q) begin
++          // The external reset cycle is complete.
++          int_reset_pending_q <= 1'b0;
++          ext_reset_seen_q    <= 1'b0;
++        end
++      end
++    end else begin : gen_wait_for_external_reset_ff_else
++      assign int_reset_pending_q = 1'b0;
++      assign ext_reset_seen_q = 1'b0;
++    end
++  endgenerate
++
+   // SEC_CM: FSM.SPARSE
+   `PRIM_FLOP_SPARSE_FSM(u_state_regs, state_d, state_q, fast_pwr_state_e, FastPwrStateLowPower)
+ 
+@@ -471,7 +525,7 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+         // cleared before proceeding.  This also implies if the system is under a persistent
+         // glitch, or if someone just turned off the power before pwrmgr turns it off itself,
+         // we will stay stuck here and perpetually hold the system in reset.
+-        if (reset_valid && !reset_reqs_i[ResetMainPwrIdx]) begin
++        if (exit_reset_wait) begin
+           state_d = FastPwrStateLowPower;
+         end
+       end
+diff --git a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv
+index 690e690d61..58e4164492 100644
+--- a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv
+@@ -594,6 +594,8 @@ module pwrmgr
+     .ack_pwrdn_i         (ack_pwrdn),
+     .low_power_entry_i   (low_power_entry),
+     .reset_reqs_i        (peri_reqs_masked.rstreqs),
++    .int_reset_req_i     (sw_rst_req),
++    .ext_reset_req_i     (rstreqs_i[NumRstReqs-1]),
+     .fsm_invalid_i       (fsm_invalid),
+     .clr_slow_req_o      (clr_slow_req),
+     .usb_ip_clk_en_i     (usb_ip_clk_en),
+diff --git a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv
+index 1ac7f6b743..7990f5cb4e 100644
+--- a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv
++++ b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv
+@@ -22,6 +22,8 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   input low_power_entry_i,
+   input main_pd_ni,
+   input [TotalResetWidth-1:0] reset_reqs_i,
++  input logic int_reset_req_i,
++  input logic ext_reset_req_i,
+   input fsm_invalid_i,
+   output logic clr_slow_req_o,
+   input usb_ip_clk_en_i,
+@@ -79,6 +81,9 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   // The code below always assumes the always on domain is index 0
+   `ASSERT_INIT(AlwaysOnIndex_A, ALWAYS_ON_DOMAIN == 0)
+ 
++  // External reset wait configuration
++  localparam bit WaitForExternalReset = 0;
++
+   // when there are multiple on domains, the latter 1 should become another parameter
+   localparam int OffDomainSelStart = ALWAYS_ON_DOMAIN + 1;
+ 
+@@ -96,6 +101,9 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+ 
+   // reset request
+   logic reset_req;
++  logic int_reset_pending_q;
++  logic ext_reset_seen_q;
++  logic exit_reset_wait;
+   logic direct_rst_req;
+   logic ndmreset_req;
+   logic hw_rst_req;
+@@ -131,8 +139,24 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+ 
+   assign all_rsts_asserted = lc_rsts_valid & sys_rsts_valid;
+ 
+-  // Any reset request was asserted.
+-  assign reset_req = |reset_reqs_i;
++  // Whether the FSM may leave the reset wait state this cycle.
++  generate
++    if (WaitForExternalReset) begin : gen_WaitForExternalReset
++      // Any reset request was asserted. The internal request can clear before
++      // the external reset completes, so keep it latched while waiting for
++      // the external reset to be asserted and deasserted.
++      assign reset_req = |reset_reqs_i | int_reset_pending_q;
++
++      // Only leave reset wait after the external reset cycle is complete.
++      assign exit_reset_wait =
++          reset_valid && !reset_reqs_i[ResetMainPwrIdx] &&
++          !int_reset_req_i && !ext_reset_req_i &&
++          !int_reset_pending_q;
++    end else begin : gen_wait_for_external_reset_else
++      assign reset_req = |reset_reqs_i;
++      assign exit_reset_wait = reset_valid && !reset_reqs_i[ResetMainPwrIdx];
++    end
++  endgenerate
+ 
+   // Any peripheral triggererd hardware reset request.
+   assign hw_rst_req = |reset_reqs_i[NumRstReqs-1:0];
+@@ -175,6 +199,36 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+     end
+   end
+ 
++  // Latch the internal reset request until the external reset has completed
++  // its full assertion/deassertion cycle.
++  generate
++    if (WaitForExternalReset) begin : gen_WaitForExternalReset_ff
++      always_ff @(posedge clk_i or negedge rst_ni) begin
++        if (!rst_ni) begin
++          int_reset_pending_q <= 1'b0;
++          ext_reset_seen_q <= 1'b0;
++        end else if (int_reset_req_i) begin
++          // Latch the internal request until the external reset completes its
++          // full assertion/deassertion cycle. Capture whether the external
++          // reset is already asserted at the same time.
++          int_reset_pending_q <= 1'b1;
++          ext_reset_seen_q    <= ext_reset_req_i;
++        end else if (ext_reset_req_i) begin
++          // Keep the internal request latched until the external reset
++          // deasserts.
++          ext_reset_seen_q <= 1'b1;
++        end else if (ext_reset_seen_q) begin
++          // The external reset cycle is complete.
++          int_reset_pending_q <= 1'b0;
++          ext_reset_seen_q    <= 1'b0;
++        end
++      end
++    end else begin : gen_wait_for_external_reset_ff_else
++      assign int_reset_pending_q = 1'b0;
++      assign ext_reset_seen_q = 1'b0;
++    end
++  endgenerate
++
+   // SEC_CM: FSM.SPARSE
+   `PRIM_FLOP_SPARSE_FSM(u_state_regs, state_d, state_q, fast_pwr_state_e, FastPwrStateLowPower)
+ 
+@@ -471,7 +525,7 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+         // cleared before proceeding.  This also implies if the system is under a persistent
+         // glitch, or if someone just turned off the power before pwrmgr turns it off itself,
+         // we will stay stuck here and perpetually hold the system in reset.
+-        if (reset_valid && !reset_reqs_i[ResetMainPwrIdx]) begin
++        if (exit_reset_wait) begin
+           state_d = FastPwrStateLowPower;
+         end
+       end

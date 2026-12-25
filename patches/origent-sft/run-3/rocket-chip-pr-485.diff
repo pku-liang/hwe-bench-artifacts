@@ -1,0 +1,172 @@
+diff --git a/src/main/scala/junctions/hasti.scala b/src/main/scala/junctions/hasti.scala
+index e04d13a0..c914fa8b 100644
+--- a/src/main/scala/junctions/hasti.scala
++++ b/src/main/scala/junctions/hasti.scala
+@@ -99,9 +99,10 @@ class HastiSlaveIO(implicit p: Parameters) extends HastiBundle()(p) {
+   val hwdata = Bits(INPUT,  hastiDataBits)
+   val hrdata = Bits(OUTPUT, hastiDataBits)
+ 
+-  val hsel   = Bool(INPUT)
+-  val hready = Bool(OUTPUT)
+-  val hresp  = UInt(OUTPUT, SZ_HRESP)
++  val hsel       = Bool(INPUT)
++  val hready     = Bool(OUTPUT)
++  val hreadyout  = Bool(OUTPUT)
++  val hresp      = UInt(OUTPUT, SZ_HRESP)
+ }
+ 
+ /* A diverted master is told hready when his address phase goes nowhere.
+@@ -365,6 +366,7 @@ class HastiSlaveToMaster(implicit p: Parameters) extends HastiModule()(p) {
+   io.out.hwdata    := io.in.hwdata
+   io.in.hrdata := io.out.hrdata
+   io.in.hready := io.out.hready
++  io.in.hreadyout := io.in.hready
+   io.in.hresp  := io.out.hresp
+ }
+ 
+@@ -548,6 +550,7 @@ class HastiTestSRAM(depth: Int)(implicit p: Parameters) extends HastiModule()(p)
+   // Finally, the outputs
+   io.hrdata := outdata.asUInt
+   io.hready := ready
++  io.hreadyout := ready
+   io.hresp  := HRESP_OKAY
+ }
+ 
+diff --git a/src/main/scala/junctions/poci.scala b/src/main/scala/junctions/poci.scala
+index f566e4dd..f262adc6 100644
+--- a/src/main/scala/junctions/poci.scala
++++ b/src/main/scala/junctions/poci.scala
+@@ -56,6 +56,7 @@ class HastiToPociBridge(implicit p: Parameters) extends HastiModule()(p) {
+   io.out.pwdata := io.in.hwdata
+   io.in.hrdata := io.out.prdata
+   io.in.hready := ((state === s_access) & io.out.pready) | (state === s_idle)
++  io.in.hreadyout := io.in.hready
+   io.in.hresp := io.out.pslverr
+ }
+ 
+diff --git a/src/main/scala/uncore/converters/Ahb.scala b/src/main/scala/uncore/converters/Ahb.scala
+index 279979b8..007617e4 100644
+--- a/src/main/scala/uncore/converters/Ahb.scala
++++ b/src/main/scala/uncore/converters/Ahb.scala
+@@ -3,8 +3,10 @@
+ package uncore.converters
+ 
+ import Chisel._
++import diplomacy._
+ import junctions._
+ import uncore.tilelink._
++import uncore.tilelink2._
+ import uncore.util._
+ import uncore.constants._
+ import config._
+@@ -388,7 +390,7 @@ class AHBBusMaster(supportAtomics: Boolean = false)(implicit val p: Parameters)
+   assert(!io.ahb.hresp, "AHB hresp error detected and cannot be reported via TileLink")
+ }
+ 
+-class AHBBridge(supportAtomics: Boolean = true)(implicit val p: Parameters) extends Module
++class LegacyAHBBridge(supportAtomics: Boolean = true)(implicit val p: Parameters) extends Module
+     with HasHastiParameters
+     with HasTileLinkParameters {
+   val io = new Bundle {
+@@ -421,3 +423,30 @@ class AHBBridge(supportAtomics: Boolean = true)(implicit val p: Parameters) exte
+   pad.io.enq.bits  := bus.io.grant.bits
+   pad.io.enq.valid := bus.io.grant.valid
+ }
++
++// A diplomacy-aware TileLink-to-AHB bridge. The legacy AHB side is modeled by
++// attaching to the standard HastiMasterIO while the TileLink side participates
++// in the regular TL2 interconnect as a client.
++class AHBBridge(supportAtomics: Boolean = true)(implicit p: Parameters)
++    extends LazyModule with HasHastiParameters with HasTileLinkParameters {
++  val legacy = LazyModule(new TLLegacy(supportsHints = false))
++  val node = legacy.node
++
++  // Hasti and TileLink widths must agree at this point in the topology
++  require (tlDataBits == hastiDataBits)
++  require (p(PAddrBits) == hastiAddrBits)
++  // AHB does not permit bursts to cross a 1KB boundary
++  require (tlDataBits * tlDataBeats <= 1024*8)
++  // tlDataBytes must be a power of 2
++  require (1 << log2Ceil(tlDataBytes) == tlDataBytes)
++
++  lazy val module = new LazyModuleImp(this) {
++    val io = new Bundle {
++      val ahb = new HastiMasterIO()
++    }
++
++    val bridge = Module(new LegacyAHBBridge(supportAtomics))
++    bridge.io.tl <> legacy.module.io.legacy
++    io.ahb <> bridge.io.ahb
++  }
++}
+diff --git a/src/main/scala/uncore/devices/Bram.scala b/src/main/scala/uncore/devices/Bram.scala
+index dfaee663..5d6cb1a4 100644
+--- a/src/main/scala/uncore/devices/Bram.scala
++++ b/src/main/scala/uncore/devices/Bram.scala
+@@ -102,6 +102,7 @@ class HastiRAM(depth: Int)(implicit p: Parameters) extends HastiModule()(p) {
+   }.reverse)
+ 
+   io.hready := Bool(true)
++  io.hreadyout := Bool(true)
+   io.hresp := HRESP_OKAY
+ }
+ 
+diff --git a/src/main/scala/uncore/tilelink2/Legacy.scala b/src/main/scala/uncore/tilelink2/Legacy.scala
+index 34ef7bbd..7b309aec 100644
+--- a/src/main/scala/uncore/tilelink2/Legacy.scala
++++ b/src/main/scala/uncore/tilelink2/Legacy.scala
+@@ -8,11 +8,13 @@ import config._
+ import uncore.tilelink._
+ import uncore.constants._
+ 
+-class TLLegacy(implicit p: Parameters) extends LazyModule with HasTileLinkParameters
++class TLLegacy(supportsHints: Boolean = true)(implicit p: Parameters)
++    extends LazyModule with HasTileLinkParameters
+ {
+   // TL legacy clients don't support anything fancy
+   val node = TLClientNode(TLClientParameters(
+-    sourceId = IdRange(0, 1 << tlClientXactIdBits)))
++    sourceId = IdRange(0, 1 << tlClientXactIdBits),
++    supportsHint = if (supportsHints) TransferSizes(1, tlDataBytes*tlDataBeats) else TransferSizes.none))
+ 
+   lazy val module = new LazyModuleImp(this) with HasTileLinkParameters {
+     val io = new Bundle {
+@@ -37,8 +39,9 @@ class TLLegacy(implicit p: Parameters) extends LazyModule with HasTileLinkParame
+       // Any atomic support => must support 32-bit size
+       if (m.supportsArithmetic) { require (m.supportsArithmetic.contains(TransferSizes(4))) }
+       if (m.supportsLogical)    { require (m.supportsLogical   .contains(TransferSizes(4))) }
+-      // We straight-up require hints
+-      require (edge.manager.allSupportHint)
++      // Prefetch hints are optional; disable hint support when the rest of the
++      // bridge doesn't advertise hints.
++      if (supportsHints) { require (edge.manager.allSupportHint) }
+     }
+     // TL legacy will not generate PutFull
+     // During conversion from TL Legacy, we won't support Acquire
+@@ -57,6 +60,13 @@ class TLLegacy(implicit p: Parameters) extends LazyModule with HasTileLinkParame
+     val block = UInt(log2Ceil(tlDataBytes*tlDataBeats))
+     val size = io.legacy.acquire.bits.op_size()
+ 
++    val prefetchGet = Wire(new TLBundleA(edge.bundle))
++    val prefetchPut = Wire(new TLBundleA(edge.bundle))
++    if (supportsHints) {
++      prefetchGet := edge.Hint(source, ~(~address|blockMask), block, UInt(0))._2
++      prefetchPut := edge.Hint(source, ~(~address|blockMask), block, UInt(1))._2
++    }
++
+     // Find the operation size and offset from the wmask
+     // Returns: (any_1, size, offset)
+     def mask_helper(range: UInt): (Bool, UInt, UInt) = {
+@@ -102,9 +112,9 @@ class TLLegacy(implicit p: Parameters) extends LazyModule with HasTileLinkParame
+       Acquire.getType         -> edge.Get (source, address, size)._2,
+       Acquire.getBlockType    -> edge.Get (source, ~(~address|blockMask), block)._2,
+       Acquire.putType         -> edge.Put (source, address|wlow, wsize, data, wmask)._2,
+-      Acquire.putBlockType    -> edge.Put (source, ~(~address|blockMask), block, data, wmask)._2,
+-      Acquire.getPrefetchType -> edge.Hint(source, ~(~address|blockMask), block, UInt(0))._2,
+-      Acquire.putPrefetchType -> edge.Hint(source, ~(~address|blockMask), block, UInt(1))._2,
++      Acquire.putBlockType    -> edge.Put     (source, ~(~address|blockMask), block, data, wmask)._2,
++      Acquire.getPrefetchType -> prefetchGet,
++      Acquire.putPrefetchType -> prefetchPut,
+       Acquire.putAtomicType   -> atomics))
+ 
+     // Get rid of some unneeded muxes

@@ -1,0 +1,264 @@
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index adcc1660e..45e59dbf7 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -140,6 +140,22 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+   logic gen_out_sel;
+   logic gen_sel;
+ 
++  // The operation type is latched when the operation is accepted by the
++  // operation handling FSM and held until the operation completes.  This
++  // keeps an in-flight KMAC transaction stable when the life cycle controller
++  // withdraws en_i before the transaction has finished.
++  keymgr_ops_e op_sel_q, op_sel_d;
++  logic op_active_q, op_active_d;
++
++  // Latched operation indicators used by the operation handling FSM.  These
++  // remain asserted after en_i is withdrawn so that the in-flight request to
++  // KMAC is completed with the same command / byte strobes.
++  logic adv_active, gen_id_active, gen_out_active;
++
++  // Indicates that a KMAC operation has been accepted (or is being accepted)
++  // by the operation handling FSM and has not yet completed.
++  logic op_kmac_busy;
++
+   // states fall out of sparsely encoded range
+   logic state_intg_err_q, state_intg_err_d;
+ 
+@@ -173,6 +189,19 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+   assign disable_sel    = (op_start_i & !(gen_sel | advance_sel)) |
+                           !en_i;
+ 
++  // These are derived from the latched operation so the operation handling FSM
++  // can continue a generate operation after en_i has been withdrawn.  Before
++  // the command has been captured, the current request is used so the KMAC
++  // request starts without a bubble.
++  assign adv_active     = op_active_q & (op_sel_q == OpAdvance);
++  assign gen_id_active  = op_active_q ? op_sel_q == OpGenId    : gen_id_sel;
++  assign gen_out_active = op_active_q ? (op_sel_q == OpGenSwOut |
++                                          op_sel_q == OpGenHwOut) : gen_out_sel;
++
++  // Include the op FSM states so an operation accepted on the same cycle that
++  // en_i is withdrawn is still treated as in flight.
++  assign op_kmac_busy = op_active_q | (op_state_q inside {StAdv, StAdvAck, StWait});
++
+   // requestion from working state to operation handling FSM
+   logic adv_req, id_req, gen_req;
+   assign adv_req    = op_req & (advance_sel | disable_sel);
+@@ -201,9 +230,13 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+     if (!rst_ni) begin
+       state_intg_err_q <= '0;
+       op_state_q <= StIdle;
++      op_sel_q <= OpDisable;
++      op_active_q <= '0;
+     end else begin
+       state_intg_err_q <= state_intg_err_d;
+       op_state_q <= op_state_d;
++      op_sel_q <= op_sel_d;
++      op_active_q <= op_active_d;
+     end
+   end
+ 
+@@ -224,7 +257,9 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+   //   state.
+   // - when there are no operations, the key state also should be exposed.
+   assign key_o.valid = op_req;
+-  assign cdi_sel_o = advance_sel ? cdi_cnt : op_cdi_sel_i;
++  // An in-flight advance keeps using its internal CDI counter even after the
++  // life cycle controller has withdrawn the enable.
++  assign cdi_sel_o = (advance_sel | adv_active) ? cdi_cnt : op_cdi_sel_i;
+ 
+   for (genvar i = 0; i < Shares; i++) begin : gen_key_out_assign
+     assign key_o.key[i] = stage_sel_o == Disable ?
+@@ -498,12 +533,20 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+       end
+ 
+       // The wipe state immediately clears out the key state, but waits for any ongoing
+-      // transaction to finish before going to disabled state.
+-      // Unlike the random state, this is an immedaite shutdown request, so all parts of the
++      // transaction to finish before going to invalid state.
++      // Unlike the random state, this is an immediate shutdown request, so all parts of the
+       // key are wiped.
+       StCtrlWipe: begin
+         wipe_req = 1'b1;
+         stage_sel_o = Disable;
++
++        // An operation accepted before the wipe is allowed to finish.  New
++        // operations issued while the key is being wiped are invalid.
++        // The request is held based on the operation FSM, independent of the
++        // software start bit, so an asynchronous life cycle disable cannot
++        // truncate the in-flight KMAC transfer.  The operation still reports
++        // as failed once the transaction has actually completed.
++        op_req = op_kmac_busy;
+         invalid_op = op_start_i;
+ 
+         // If the enable is dropped during the middle of a transaction, we clear and wait for that
+@@ -512,8 +555,10 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+         // 1. the operation completed right when we started wiping, in which case the done would
+         //    clear the start.
+         // 2. the operation completed before we started wiping, or there was never an operation to
+-        //    begin with (op_start_i == 0), in this case, don't wait and immediately transition
+-        if (!op_start_i) begin
++        //    begin with (op_start_i == 0), in this case, don't wait and immediately transition.
++        // For an accepted in-flight operation, op_ack is only asserted after the KMAC response is
++        // complete, so OP_STATUS stays WIP until the transaction is actually finished.
++        if (!op_kmac_busy || op_ack) begin
+           state_d = StCtrlInvalid;
+         end
+       end
+@@ -585,6 +630,8 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+ 
+   always_comb begin
+     op_state_d = op_state_q;
++    op_sel_d = op_sel_q;
++    op_active_d = op_active_q;
+ 
+     op_update = 1'b0;
+     op_ack = 1'b0;
+@@ -600,10 +647,17 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+     unique case (op_state_q)
+       StIdle: begin
+         if (random_req) begin
++          op_active_d = 1'b0;
+           op_state_d = StRandomize;
+         end else if (adv_req) begin
++          // latch the accepted command so the in-flight transaction remains stable
++          op_active_d = 1'b1;
++          op_sel_d = advance_sel ? OpAdvance : OpDisable;
+           op_state_d = StAdv;
+         end else if (id_req || gen_req) begin
++          op_active_d = 1'b1;
++          op_sel_d = id_req                 ? OpGenId    :
++                     gen_out_hw_sel         ? OpGenHwOut : OpGenSwOut;
+           op_state_d = StWait;
+         end
+       end
+@@ -628,6 +682,7 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+ 
+         if (kmac_done_i && (cdi_cnt == CDIs-1)) begin
+           op_ack = 1'b1;
++          op_active_d = 1'b0;
+           op_state_d = StIdle;
+         end else if (kmac_done_i && (cdi_cnt < CDIs-1)) begin
+           op_update = 1'b1;
+@@ -649,11 +704,14 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+       // Not an advanced operation
+       StWait: begin
+ 
+-        id_en_o = id_req;
+-        gen_en_o = gen_req;
++        // Use the latched operation type (once captured) so a life cycle disable
++        // during the transaction does not drop the request strobes mid-transfer.
++        id_en_o = op_req & gen_id_active;
++        gen_en_o = op_req & gen_out_active;
+ 
+         if (kmac_done_i) begin
+           op_ack = 1'b1;
++          op_active_d = 1'b0;
+           op_state_d = StIdle;
+         end
+ 
+@@ -694,7 +752,9 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+     status_o = OpIdle;
+     if (op_done_o) begin
+       status_o = |error_o ? OpDoneFail : OpDoneSuccess;
+-    end else if (op_start_i) begin
++    end else if (op_start_i | op_kmac_busy) begin
++      // An accepted operation is still outstanding, keep reporting work in
++      // progress even if the life cycle controller has withdrawn the enable.
+       status_o = OpWip;
+     end
+   end
+diff --git a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+index 54ce29ff5..4cd149c79 100644
+--- a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
++++ b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+@@ -122,6 +122,13 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+ 
+   data_state_e state_q, state_d;
+ 
++  // Operation type captured when the transfer starts.  The control side may
++  // withdraw its request enables in the middle of a transaction (for example
++  // when the life cycle controller disables keymgr).  Keeping the captured
++  // operation type ensures the remaining beats, including the final one, are
++  // still driven with the correct byte strobe and data.
++  keymgr_ops_e op_q, op_d;
++
+   // 0 pad to the appropriate width
+   // this is basically for scenarios where *DataWidth % KmacDataIfWidth != 0
+   assign adv_data = KDFMaxWidth'(adv_data_i);
+@@ -153,6 +160,14 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+     end
+    end
+ 
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      op_q <= OpDisable;
++    end else begin
++      op_q <= op_d;
++    end
++  end
++
+   // This primitive is used to place a size-only constraint on the
+   // flops in order to prevent FSM state encoding optimizations.
+   logic [StateWidth-1:0] state_raw_q;
+@@ -174,10 +189,13 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+     cnt_en  = 1'b0;
+     valid   = 1'b0;
+     last    = 1'b0;
+-    strb    = '0;
++    // A valid request beat must never have an all-zero byte strobe.  The
++    // transfer states override this with the appropriate mask as needed.
++    strb    = {IfBytes{1'b1}};
+     done_o  = 1'b0;
+     state_d = state_q;
+     rounds  = '0;
++    op_d    = op_q;
+ 
+     clr_err = '0;
+     fsm_error_o = '0;
+@@ -192,10 +210,14 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+           cnt_set = 1'b1;
+           if (adv_en_i) begin
+             rounds = LastAdvRound;
++            op_d = OpAdvance;
+           end else if (id_en_i) begin
+             rounds = LastIdRound;
++            op_d = OpGenId;
+           end else if (gen_en_i) begin
+             rounds = LastGenRound;
++            // Both generate-output variants use the same data / byte mask.
++            op_d = OpGenSwOut;
+           end
+ 
+           // we are sending only 1 entry
+@@ -227,11 +249,11 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+         valid = 1'b1;
+         last = 1'b1;
+ 
+-        if (adv_en_i) begin
++        if (op_q == OpAdvance) begin
+           strb = AdvByteMask;
+-        end else if (id_en_i) begin
++        end else if (op_q == OpGenId) begin
+           strb = IdByteMask;
+-        end else if (gen_en_i) begin
++        end else if (op_q inside {OpGenSwOut, OpGenHwOut}) begin
+           strb = GenByteMask;
+         end
+ 
+@@ -315,11 +337,11 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+     kmac_data_o.data  = decoy_data;
+     if (|cmd_error_o || inputs_invalid_o || fsm_error_o) begin
+       kmac_data_o.data  = decoy_data;
+-    end else if (valid && adv_en_i) begin
++    end else if (valid && op_q == OpAdvance) begin
+       kmac_data_o.data  = adv_data[adv_sel];
+-    end else if (valid && id_en_i) begin
++    end else if (valid && op_q == OpGenId) begin
+       kmac_data_o.data  = id_data[id_sel];
+-    end else if (valid && gen_en_i) begin
++    end else if (valid && op_q inside {OpGenSwOut, OpGenHwOut}) begin
+       kmac_data_o.data  = gen_data[gen_sel];
+     end
+   end

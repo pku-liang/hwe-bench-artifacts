@@ -1,0 +1,188 @@
+diff --git a/hw/ip/hmac/doc/_index.md b/hw/ip/hmac/doc/_index.md
+index 7699d0aa..312229f4 100644
+--- a/hw/ip/hmac/doc/_index.md
++++ b/hw/ip/hmac/doc/_index.md
+@@ -210,6 +210,13 @@ It affects the performance significantly.
+ 
+ Also, the DMA engine which might not have the ability to be configured to the fixed write and incremental read may benefit from this behavior.
+ 
++The message data is accepted only after the software triggers {{< regref "CMD.hash_start" >}} and
++before it triggers {{< regref "CMD.hash_process" >}}. If the software writes a message into the
++{{< regref "MSG_FIFO" >}} outside of the window (for instance before `hash_start` is triggered), the
++write is discarded. It doesn't consume MSG_FIFO entries nor back-pressure the TL-UL bus. The IP
++reports `SwPushMsgWhenDisallowed`, `0x0005`, through the {{< regref "ERR_CODE" >}} register and
++raises the `hmac_err` interrupt so that the software can detect the misuse.
++
+ # Programmers Guide
+ 
+ This chapter shows how to use the HMAC-SHA256 IP by showing some snippets such
+diff --git a/hw/ip/hmac/rtl/hmac.sv b/hw/ip/hmac/rtl/hmac.sv
+index 24cce7e8..8984f146 100644
+--- a/hw/ip/hmac/rtl/hmac.sv
++++ b/hw/ip/hmac/rtl/hmac.sv
+@@ -87,6 +87,7 @@ module hmac
+   logic        hash_start;      // Valid hash_start_signal
+   logic        reg_hash_process;
+   logic        sha_hash_process;
++  logic        msg_push_allowed; // Msg write is allowed (in between hash_start & hash_process)
+ 
+   logic        reg_hash_done;
+   logic        sha_hash_done;
+@@ -169,6 +170,22 @@ module hmac
+       cfg_block <= 1'b 0;
+     end
+   end
++
++  // Track if the software is in the middle of the message feed. The software
++  // is allowed to push messages into MSG_FIFO only in between `hash_start` and
++  // `hash_process`. Any MSG_FIFO write outside of the window is discarded and
++  // reported as `SwPushMsgWhenDisallowed` error rather than being absorbed
++  // into the message FIFO (which could fill up the FIFO and back-pressure
++  // the TL-UL bus).
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      msg_push_allowed <= 1'b 0;
++    end else if (hash_start) begin
++      msg_push_allowed <= 1'b 1;
++    end else if (reg_hash_process) begin
++      msg_push_allowed <= 1'b 0;
++    end
++  end
+   // Hold the configuration during the process
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -231,7 +248,11 @@ module hmac
+   assign msg_fifo_rvalid = msg_fifo_req & ~msg_fifo_we;
+   assign msg_fifo_rdata  = '1;  // Return all F
+   assign msg_fifo_rerror = '1;  // Return error for read access
+-  assign msg_fifo_gnt    = msg_fifo_req & ~hmac_fifo_wsel & packer_ready;
++  // Grant the request if the packer has space, or if the msg write will be
++  // discarded anyway (msg push isn't allowed). A discarded write shall not
++  // back-pressure the TL-UL bus.
++  assign msg_fifo_gnt    = msg_fifo_req & ~hmac_fifo_wsel
++                         & (packer_ready | ~msg_push_allowed);
+ 
+   // FIFO control
+   sha_fifo_t reg_fifo_wentry;
+@@ -308,7 +329,7 @@ module hmac
+       message_length <= '0;
+     end else if (hash_start) begin
+       message_length <= '0;
+-    end else if (msg_write && sha_en && packer_ready) begin
++    end else if (msg_write && sha_en && msg_push_allowed && packer_ready) begin
+       message_length <= message_length + 64'(wmask_ones);
+     end
+   end
+@@ -334,7 +355,9 @@ module hmac
+     .clk_i,
+     .rst_ni,
+ 
+-    .valid_i      (msg_write & sha_en),
++    // Only accept msg writes while the message feed is active (in between
++    // hash_start and hash_process). Disallowed writes are dropped here.
++    .valid_i      (msg_write & sha_en & msg_push_allowed),
+     .data_i       (msg_fifo_wdata_endian),
+     .mask_i       (msg_fifo_wmask_endian),
+     .ready_o      (packer_ready),
+@@ -426,9 +449,14 @@ module hmac
+   /////////////////////////
+   logic msg_push_sha_disabled, hash_start_sha_disabled, update_seckey_inprocess;
+   logic hash_start_active;  // `reg_hash_start` set when hash already in active
++  logic msg_push_when_disallowed;
++
+   assign msg_push_sha_disabled = msg_write & ~sha_en;
+   assign hash_start_sha_disabled = reg_hash_start & ~sha_en;
+   assign hash_start_active = reg_hash_start & cfg_block;
++  // The software pushed a message into MSG_FIFO when it isn't allowed to
++  // (before `hash_start` or after `hash_process`). The write is discarded.
++  assign msg_push_when_disallowed = msg_write & ~msg_push_allowed;
+ 
+   always_comb begin
+     update_seckey_inprocess = 1'b0;
+@@ -448,15 +476,24 @@ module hmac
+   // It is recommended that the software reads ERR_CODE register when interrupt
+   // is pending to avoid any race conditions.
+   assign err_valid = ~reg2hw.intr_state.hmac_err.q &
+-                   ( msg_push_sha_disabled | hash_start_sha_disabled
+-                   | update_seckey_inprocess | hash_start_active);
++                   ( msg_push_when_disallowed | msg_push_sha_disabled
++                   | hash_start_sha_disabled | update_seckey_inprocess
++                   | hash_start_active);
+ 
+   always_comb begin
+     err_code = NoError;
+-    unique case (1'b1)
++    // The conditions below are evaluated in priority order (first match
++    // wins), mirroring the software error model: a msg push when disallowed
++    // takes precedence over the other msg push errors.
++    case (1'b1)
++      msg_push_when_disallowed: begin
++        err_code = SwPushMsgWhenDisallowed;
++      end
++
+       msg_push_sha_disabled: begin
+         err_code = SwPushMsgWhenShaDisabled;
+       end
++
+       hash_start_sha_disabled: begin
+         err_code = SwHashStartWhenShaDisabled;
+       end
+@@ -511,8 +548,8 @@ module hmac
+       assert property (wmask_bytealign_p(msg_fifo_wmask[8*i+:8], clk_i, rst_ni));
+     end
+ 
+-  // To pass FPV, this shouldn't add pragma translate_off even these two signals
+-  // are used in Assertion only
++  // To pass FPV, this shouldn't add pragma translate_off even this signal is
++  // used in Assertion only
+   logic in_process;
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni)               in_process <= 1'b0;
+@@ -520,29 +557,22 @@ module hmac
+     else if (reg_hash_done)    in_process <= 1'b0;
+   end
+ 
+-  logic initiated;
+-  always_ff @(posedge clk_i or negedge rst_ni) begin
+-    if (!rst_ni)               initiated <= 1'b0;
+-    else if (hash_start)       initiated <= 1'b1;
+-    else if (reg_hash_process) initiated <= 1'b0;
+-  end
+-
+   // the host doesn't write data after hash_process until hash_start.
+   // Same as "message_length shouldn't be changed between hash_process and done
+   `ASSERT(ValidWriteAssert, msg_fifo_req |-> !in_process)
+ 
+   // `hash_process` shall be toggle and paired with `hash_start`.
+   // Below condition is covered by the design (2020-02-19)
+-  //`ASSERT(ValidHashStartAssert, hash_start |-> !initiated)
+-  `ASSERT(ValidHashProcessAssert, reg_hash_process |-> initiated)
++  //`ASSERT(ValidHashStartAssert, hash_start |-> !msg_push_allowed)
++  `ASSERT(ValidHashProcessAssert, reg_hash_process |-> msg_push_allowed)
+ 
+   // between `hash_done` and `hash_start`, message FIFO should be empty
+   `ASSERT(MsgFifoEmptyWhenNoOpAssert,
+-          !in_process && !initiated |-> $stable(message_length))
++          !in_process && !msg_push_allowed |-> $stable(message_length))
+ 
+   // hmac_en should be modified only when the logic is Idle
+   `ASSERT(ValidHmacEnConditionAssert,
+-          hmac_en != $past(hmac_en) |-> !in_process && !initiated)
++          hmac_en != $past(hmac_en) |-> !in_process && !msg_push_allowed)
+ 
+   // All outputs should be known value after reset
+   `ASSERT_KNOWN(IntrHmacDoneOKnown, intr_hmac_done_o)
+diff --git a/hw/ip/hmac/rtl/hmac_pkg.sv b/hw/ip/hmac/rtl/hmac_pkg.sv
+index 32dd7235..c93eae2a 100644
+--- a/hw/ip/hmac/rtl/hmac_pkg.sv
++++ b/hw/ip/hmac/rtl/hmac_pkg.sv
+@@ -96,7 +96,8 @@ package hmac_pkg;
+     SwPushMsgWhenShaDisabled   = 32'h 0000_0001,
+     SwHashStartWhenShaDisabled = 32'h 0000_0002,
+     SwUpdateSecretKeyInProcess = 32'h 0000_0003,
+-    SwHashStartWhenActive      = 32'h 0000_0004
++    SwHashStartWhenActive      = 32'h 0000_0004,
++    SwPushMsgWhenDisallowed    = 32'h 0000_0005
+   } err_code_e;
+ 
+ endpackage : hmac_pkg

@@ -1,0 +1,164 @@
+diff --git a/hw/ip/aes/data/aes.hjson b/hw/ip/aes/data/aes.hjson
+index 546aa0d64..7f326fd6c 100644
+--- a/hw/ip/aes/data/aes.hjson
++++ b/hw/ip/aes/data/aes.hjson
+@@ -329,6 +329,8 @@
+       AES unit is non-idle, writes to this register are ignored.
+       This register is shadowed, meaning two subsequent write operations are required to change its content.
+       If the two write operations try to set a different value, a recoverable alert is triggered (See Status Register).
++      In this case, only the fields that mismatch between the two write operations are rejected - they keep their previously committed values.
++      Fields that match in both write operations are updated to their new values.
+       A read operation clears the internal phase tracking: The next write operation is always considered a first write operation of an update sequence.
+       Any write operation to this register will clear the status tracking required for automatic mode (See MANUAL_OPERATION field).
+       A write to the Control Register is considered the start of a new message.
+diff --git a/hw/ip/aes/rtl/aes_core.sv b/hw/ip/aes/rtl/aes_core.sv
+index 87cde5458..92f1c29b9 100644
+--- a/hw/ip/aes/rtl/aes_core.sv
++++ b/hw/ip/aes/rtl/aes_core.sv
+@@ -494,11 +494,17 @@ module aes_core
+       reg2hw.ctrl_shadowed.key_len.qe & reg2hw.ctrl_shadowed.manual_operation.qe &
+       reg2hw.ctrl_shadowed.force_zero_masks.qe;
+ 
+-  // Shadowed register primitve
++  // Shadowed register primitve. Field-wise update error handling is enabled: if the
++  // two writes of an update sequence mismatch in individual fields, only the
++  // mismatching fields are rejected - they keep their previously committed values.
++  // Fields that match in both writes are committed to their new values.
+   prim_subreg_shadow #(
+-    .DW       ( $bits(ctrl_reg_t)           ),
+-    .SwAccess ( prim_subreg_pkg::SwAccessWO ),
+-    .RESVAL   ( CTRL_RESET                  )
++    .DW            ( $bits(ctrl_reg_t)           ),
++    .SwAccess      ( prim_subreg_pkg::SwAccessWO ),
++    .RESVAL        ( CTRL_RESET                  ),
++    .EnFieldUpdate ( 1'b1                        ),
++    .NumFields     ( NumCtrlFields               ),
++    .FieldMasks    ( CtrlFieldMasks              )
+   ) u_ctrl_reg_shadowed (
+     .clk_i       ( clk_i              ),
+     .rst_ni      ( rst_ni             ),
+diff --git a/hw/ip/aes/rtl/aes_pkg.sv b/hw/ip/aes/rtl/aes_pkg.sv
+index 24e443410..24a57b90c 100644
+--- a/hw/ip/aes/rtl/aes_pkg.sv
++++ b/hw/ip/aes/rtl/aes_pkg.sv
+@@ -340,6 +340,20 @@ parameter ctrl_reg_t CTRL_RESET = '{
+   operation:        aes_op_e'(aes_reg_pkg::AES_CTRL_SHADOWED_OPERATION_RESVAL)
+ };
+ 
++// Number of fields and corresponding field masks of the control register. These are
++// used for the per-field update error handling of the shadowed control register: if
++// the two writes of an update sequence mismatch, only the mismatching fields are
++// rejected - they keep their previously committed values. Fields that match in both
++// writes are committed to their new values.
++parameter int NumCtrlFields = 5;
++parameter logic [NumCtrlFields-1:0][$bits(ctrl_reg_t)-1:0] CtrlFieldMasks = {
++  12'b1000_0000_0000,  // force_zero_masks [11]
++  12'b0100_0000_0000,  // manual_operation [10]
++  12'b0011_1000_0000,  // key_len          [9:7]
++  12'b0000_0111_1110,  // mode             [6:1]
++  12'b0000_0000_0001   // operation        [0]
++};
++
+ // Multiplication by {02} (i.e. x) on GF(2^8)
+ // with field generating polynomial {01}{1b} (9'h11b)
+ // Sometimes also denoted by xtime().
+diff --git a/hw/ip/prim/rtl/prim_subreg_shadow.sv b/hw/ip/prim/rtl/prim_subreg_shadow.sv
+index 2af8ea322..a63472c5b 100644
+--- a/hw/ip/prim/rtl/prim_subreg_shadow.sv
++++ b/hw/ip/prim/rtl/prim_subreg_shadow.sv
+@@ -9,7 +9,17 @@ module prim_subreg_shadow
+ #(
+   parameter int            DW       = 32,
+   parameter sw_access_e    SwAccess = SwAccessRW,
+-  parameter logic [DW-1:0] RESVAL   = '0    // reset value
++  parameter logic [DW-1:0] RESVAL   = '0,    // reset value
++
++  // Field-wise update error handling. If enabled and the two writes of an update
++  // sequence mismatch, only the fields that mismatch are rejected - they keep their
++  // previously committed values. All fields that match in both writes are committed
++  // to their new values. If disabled, the whole register update is discarded upon an
++  // update error. FieldMasks provides one bit mask per field. Every bit of the
++  // register needs to be covered by exactly one field mask.
++  parameter bit                           EnFieldUpdate = 0,
++  parameter int                           NumFields     = 1,
++  parameter logic [NumFields-1:0][DW-1:0] FieldMasks    = '1
+ ) (
+   input clk_i,
+   input rst_ni,
+@@ -59,6 +69,9 @@ module prim_subreg_shadow
+   logic          wr_en;
+   logic [DW-1:0] wr_data;
+ 
++  // Value to be committed to the shadow and committed registers in Phase 1.
++  logic [DW-1:0] commit_d;
++
+   prim_subreg_arb #(
+     .DW       ( DW       ),
+     .SwAccess ( SwAccess )
+@@ -114,9 +127,12 @@ module prim_subreg_shadow
+   // The shadow register:
+   // - Holds the 1's complement value.
+   // - Written in Phase 1.
+-  // - Writes are ignored in case of update errors.
+-  // - Gets the value from the staged register.
+-  assign shadow_we = we & phase_q & ~err_update;
++  // - Writes are ignored in case of update errors, unless field-wise update error
++  //   handling is enabled. In that case, the merged value containing the new values of
++  //   all fields that match in both writes is written to the shadow and committed
++  //   registers.
++  // - Gets the 1's complement of the value to be committed.
++  assign shadow_we = we & phase_q & (~err_update | EnFieldUpdate);
+   assign shadow_de = de & phase_q & ~err_update;
+   prim_subreg #(
+     .DW       ( DW               ),
+@@ -126,7 +142,7 @@ module prim_subreg_shadow
+     .clk_i    ( clk_i     ),
+     .rst_ni   ( rst_ni    ),
+     .we       ( shadow_we ),
+-    .wd       ( staged_q  ),
++    .wd       ( ~commit_d ),
+     .de       ( shadow_de ),
+     .d        ( staged_q  ),
+     .qe       ( shadow_qe ),
+@@ -136,7 +152,9 @@ module prim_subreg_shadow
+ 
+   // The committed register:
+   // - Written in Phase 1.
+-  // - Writes are ignored in case of update errors.
++  // - Writes are ignored in case of update errors, unless field-wise update error
++  //   handling is enabled. In that case, only the fields that mismatch between the two
++  //   writes are rejected - they keep their previously committed values.
+   assign committed_we = shadow_we;
+   assign committed_de = shadow_de;
+   prim_subreg #(
+@@ -147,7 +165,7 @@ module prim_subreg_shadow
+     .clk_i    ( clk_i        ),
+     .rst_ni   ( rst_ni       ),
+     .we       ( committed_we ),
+-    .wd       ( wr_data      ),
++    .wd       ( commit_d     ),
+     .de       ( committed_de ),
+     .d        ( d            ),
+     .qe       ( committed_qe ),
+@@ -159,6 +177,21 @@ module prim_subreg_shadow
+   assign err_update  = (~staged_q != wr_data) ? phase_q & wr_en : 1'b0;
+   assign err_storage = (~shadow_q != committed_q);
+ 
++  // Value to be committed to the shadow and committed registers in Phase 1:
++  // - If field-wise update error handling is disabled, this is just the effective write
++  //   data. The write is discarded in case of an update error.
++  // - If field-wise update error handling is enabled, fields that match in both writes
++  //   are updated to their new values. Mismatching fields keep the previously
++  //   committed value.
++  always_comb begin : commit_d_merge
++    commit_d = wr_data;
++    for (int i = 0; i < NumFields; i++) begin
++      if (EnFieldUpdate && ((~staged_q & FieldMasks[i]) != (wr_data & FieldMasks[i]))) begin
++        commit_d = (commit_d & ~FieldMasks[i]) | (committed_q & FieldMasks[i]);
++      end
++    end
++  end
++
+   // Remaining output assignments
+   assign qe = staged_qe | shadow_qe | committed_qe;
+   assign q  = committed_q;

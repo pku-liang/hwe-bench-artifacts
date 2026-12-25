@@ -1,0 +1,457 @@
+diff --git a/dv/lsu/.gitignore b/dv/lsu/.gitignore
+new file mode 100644
+index 0000000..84c048a
+--- /dev/null
++++ b/dv/lsu/.gitignore
+@@ -0,0 +1 @@
++/build/
+diff --git a/dv/lsu/Makefile b/dv/lsu/Makefile
+new file mode 100644
+index 0000000..9712a9d
+--- /dev/null
++++ b/dv/lsu/Makefile
+@@ -0,0 +1,14 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
++BUILD_DIR ?= $(CURDIR)/build
++VERILATOR ?= verilator
++
++.PHONY: test
++test:
++	$(VERILATOR) --cc --exe --build -Wno-fatal --top-module ibex_core \
++		--Mdir $(BUILD_DIR) -F $(ROOT)/rtl/ibex_core.f \
++		$(ROOT)/dv/uvm/tb/prim_clock_gating.sv $(ROOT)/dv/lsu/lsu_test.cc
++	$(BUILD_DIR)/Vibex_core
+diff --git a/dv/lsu/README.md b/dv/lsu/README.md
+new file mode 100644
+index 0000000..b66676e
+--- /dev/null
++++ b/dv/lsu/README.md
+@@ -0,0 +1,17 @@
++# LSU alignment regression
++
++Run with the locally installed Verilator, C++ compiler, and Make:
++
++```sh
++make -C dv/lsu test
++```
++
++Set `BUILD_DIR` to an absolute path to place generated files elsewhere.
++
++The test runs store and load instructions through the complete core, including
++the ID-stage address generation. It checks aligned bus addresses, byte enables,
++enabled write-data lanes, loaded values, and preservation of surrounding bytes.
++It covers all byte offsets for word, halfword, and byte accesses, signed and
++unsigned loads, and immediate and delayed grants and responses. The first case
++checks that a word store at offset `01` produces byte enables `1110` followed by
++`0001` at the next word address.
+diff --git a/dv/lsu/lsu_test.cc b/dv/lsu/lsu_test.cc
+new file mode 100644
+index 0000000..48dd8c6
+--- /dev/null
++++ b/dv/lsu/lsu_test.cc
+@@ -0,0 +1,253 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include "Vibex_core.h"
++#include "verilated.h"
++
++#include <array>
++#include <cstdint>
++#include <iomanip>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++#include <vector>
++
++static double simulation_time = 0;
++double sc_time_stamp() { return simulation_time; }
++
++namespace {
++
++constexpr uint32_t kBoot = 0x1000;
++constexpr uint32_t kData = 0x2000;
++
++struct Transaction {
++  bool write;
++  uint32_t address;
++  uint32_t enables;
++  uint32_t data;
++};
++
++// Describe the bytes an instruction accesses, independently of the LSU's
++// alignment and rotation logic. Consecutive bytes in one word share a transfer.
++void expect_access(std::vector<Transaction> &transactions, bool write,
++                   uint32_t address, unsigned size, uint32_t value) {
++  for (unsigned byte = 0; byte < size; ++byte) {
++    const uint32_t aligned = (address + byte) & ~3u;
++    const unsigned lane = (address + byte) & 3u;
++    if (byte == 0 || transactions.back().address != aligned) {
++      transactions.push_back({write, aligned, 0, 0});
++    }
++    transactions.back().enables |= 1u << lane;
++    transactions.back().data |= ((value >> (8 * byte)) & 0xff) << (8 * lane);
++  }
++}
++
++uint32_t store(unsigned reg, unsigned offset, unsigned funct3) {
++  // Store x[reg] at offset(x1).
++  return ((offset >> 5) << 25) | (reg << 20) | (1 << 15) |
++         (funct3 << 12) | ((offset & 31) << 7) | 0x23;
++}
++
++void check_transfer(const Vibex_core &dut, const Transaction &expected,
++                    unsigned index) {
++  uint32_t mask = 0;
++  for (unsigned lane = 0; lane < 4; ++lane) {
++    if (expected.enables & (1u << lane)) mask |= 0xffu << (8 * lane);
++  }
++  if (dut.data_we_o != expected.write || dut.data_addr_o != expected.address ||
++      dut.data_be_o != expected.enables ||
++      (expected.write && ((dut.data_wdata_o ^ expected.data) & mask))) {
++    std::ostringstream message;
++    message << "transfer " << index << std::hex << ": expected we="
++            << expected.write << " addr=0x" << expected.address << " be=0x"
++            << expected.enables << " data=0x" << (expected.data & mask)
++            << ", got we=" << unsigned(dut.data_we_o) << " addr=0x"
++            << dut.data_addr_o << " be=0x" << unsigned(dut.data_be_o)
++            << " data=0x" << (dut.data_wdata_o & mask);
++    throw std::runtime_error(message.str());
++  }
++}
++
++// Run real store/load instructions through ID, address generation, and the LSU.
++// The delays exercise both grant-wait states and the cycle where the first
++// response and second grant coincide.
++void run_case(unsigned size, unsigned offset, uint32_t value, bool sign_extend,
++              unsigned first_grant_delay, unsigned second_grant_delay,
++              unsigned response_delay) {
++  const unsigned funct3 = size == 4 ? 2 : size == 2 ? 1 : 0;
++  const unsigned load_funct3 = funct3 | (size != 4 && !sign_extend ? 4 : 0);
++  const std::vector<uint32_t> program = {
++      kData | (1 << 7) | 0x37,  // lui x1, kData >> 12
++      ((value + 0x800) & 0xfffff000) | (2 << 7) | 0x37,
++      ((value & 0xfff) << 20) | (2 << 15) | (2 << 7) | 0x13,
++      store(2, offset, funct3),
++      (offset << 20) | (1 << 15) | (load_funct3 << 12) | (3 << 7) | 0x03,
++      store(3, 16, 2),  // expose the loaded value on the bus
++      store(0, 20, 2),  // completion marker
++      0x0000006f       // jal x0, 0
++  };
++
++  uint32_t loaded = value;
++  if (size < 4) {
++    const uint32_t mask = (1u << (8 * size)) - 1;
++    loaded &= mask;
++    if (sign_extend && (loaded & (1u << (8 * size - 1)))) loaded |= ~mask;
++  }
++
++  std::vector<Transaction> expected;
++  expect_access(expected, true, kData + offset, size, value);
++  expect_access(expected, false, kData + offset, size, 0);
++  expect_access(expected, true, kData + 16, 4, loaded);
++  expect_access(expected, true, kData + 20, 4, 0);
++
++  std::array<uint8_t, 24> memory;
++  for (unsigned byte = 0; byte < memory.size(); ++byte) memory[byte] = 0x50 + byte;
++  auto expected_memory = memory;
++  for (unsigned byte = 0; byte < size; ++byte) {
++    expected_memory[offset + byte] = value >> (8 * byte);
++  }
++  for (unsigned byte = 0; byte < 4; ++byte) {
++    expected_memory[16 + byte] = loaded >> (8 * byte);
++    expected_memory[20 + byte] = 0;
++  }
++
++  Vibex_core dut;
++  dut.clk_i = 0;
++  dut.rst_ni = 0;
++  dut.test_en_i = 1;
++  dut.core_id_i = 0;
++  dut.cluster_id_i = 0;
++  dut.boot_addr_i = kBoot;
++  dut.instr_gnt_i = 0;
++  dut.instr_rvalid_i = 0;
++  dut.instr_rdata_i = 0;
++  dut.data_gnt_i = 0;
++  dut.data_rvalid_i = 0;
++  dut.data_rdata_i = 0;
++  dut.data_err_i = 0;
++  dut.irq_i = 0;
++  dut.irq_id_i = 0;
++  dut.debug_req_i = 0;
++  dut.fetch_enable_i = 0;
++  dut.eval();
++  ++simulation_time;
++  dut.clk_i = 1;
++  dut.eval();
++  ++simulation_time;
++  dut.clk_i = 0;
++  dut.eval();
++  dut.rst_ni = 1;
++  dut.fetch_enable_i = 1;
++
++  bool instruction_pending = false;
++  uint32_t instruction = 0;
++  bool response_pending = false;
++  unsigned response_cycle = 0;
++  uint32_t response_data = 0;
++  unsigned grants = 0;
++  unsigned responses = 0;
++  unsigned grant_wait = 0;
++  unsigned finished_cycles = 0;
++
++  for (unsigned cycle = 0; cycle < 2000; ++cycle) {
++    ++simulation_time;
++    dut.clk_i = 0;
++    dut.instr_gnt_i = 0;
++    dut.instr_rvalid_i = instruction_pending;
++    dut.instr_rdata_i = instruction;
++    dut.data_gnt_i = 0;
++    dut.data_rvalid_i = response_pending && cycle == response_cycle;
++    dut.data_rdata_i = response_data;
++    dut.eval();
++
++    if (dut.data_rvalid_i) {
++      response_pending = false;
++      ++responses;
++    }
++    dut.instr_gnt_i = dut.instr_req_o;
++    if (dut.data_req_o) {
++      if (grants >= expected.size()) throw std::runtime_error("extra transfer");
++      check_transfer(dut, expected[grants], grants);
++      const unsigned delay = grants % 2 ? second_grant_delay : first_grant_delay;
++      dut.data_gnt_i = grant_wait++ >= delay;
++    } else if (grant_wait != 0) {
++      throw std::runtime_error("request dropped before grant");
++    }
++    dut.eval();
++
++    instruction_pending = dut.instr_req_o && dut.instr_gnt_i;
++    if (instruction_pending) {
++      const uint32_t index = (dut.instr_addr_o - (kBoot + 0x80)) / 4;
++      instruction = index < program.size() ? program[index] : 0x00000013;
++    }
++
++    if (dut.data_req_o && dut.data_gnt_i) {
++      if (response_pending) throw std::runtime_error("multiple outstanding transfers");
++      check_transfer(dut, expected[grants], grants);
++      const unsigned address = dut.data_addr_o - kData;
++      response_data = 0;
++      for (unsigned lane = 0; lane < 4; ++lane) {
++        response_data |= uint32_t(memory.at(address + lane)) << (8 * lane);
++        if (dut.data_we_o && (dut.data_be_o & (1u << lane))) {
++          memory.at(address + lane) = dut.data_wdata_o >> (8 * lane);
++        }
++      }
++      response_pending = true;
++      response_cycle = cycle + response_delay;
++      ++grants;
++      grant_wait = 0;
++    }
++
++    ++simulation_time;
++    dut.clk_i = 1;
++    dut.eval();
++    if (responses == expected.size() && ++finished_cycles == 8) {
++      if (memory != expected_memory) throw std::runtime_error("memory bytes differ");
++      dut.final();
++      return;
++    }
++  }
++  throw std::runtime_error("timed out waiting for completion");
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  unsigned cases = 0;
++  try {
++    for (unsigned size : {4u, 2u, 1u}) {
++      // Start with the reported word-store failure at offset 01.
++      for (unsigned offset : {1u, 2u, 3u, 0u}) {
++        for (uint32_t value : {0x89abcdefu, 0x76543210u}) {
++          for (bool sign_extend : {false, true}) {
++            for (unsigned first_delay : {0u, 2u}) {
++              for (unsigned second_delay : {0u, 3u}) {
++                for (unsigned response_delay : {1u, 4u}) {
++                  try {
++                    run_case(size, offset, value, sign_extend, first_delay,
++                             second_delay, response_delay);
++                  } catch (const std::exception &error) {
++                    std::cerr << "size=" << size << " offset=" << offset
++                              << " value=0x" << std::hex << value << std::dec
++                              << " signed=" << sign_extend << " delays="
++                              << first_delay << "," << second_delay << ","
++                              << response_delay << ": " << error.what() << "\n";
++                    return 1;
++                  }
++                  ++cases;
++                }
++              }
++            }
++          }
++        }
++      }
++    }
++  } catch (const std::exception &error) {
++    std::cerr << error.what() << "\n";
++    return 1;
++  }
++  std::cout << "PASS: " << cases << " load/store alignment and handshake cases\n";
++  return 0;
++}
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index 76854ce..08619a3 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -239,7 +239,8 @@ module ibex_id_stage #(
+   // LSU Mux //
+   /////////////
+ 
+-  // Misaligned loads/stores result in two aligned loads/stores, compute second address
++  // Misaligned loads/stores result in two aligned loads/stores. Compute the
++  // second address by aligning the last address and adding one word.
+   assign alu_op_a_mux_sel = data_misaligned_i ? OP_A_FWD        : alu_op_a_mux_sel_dec;
+   assign alu_op_b_mux_sel = data_misaligned_i ? OP_B_IMM        : alu_op_b_mux_sel_dec;
+   assign imm_b_mux_sel    = data_misaligned_i ? IMM_B_INCR_ADDR : imm_b_mux_sel_dec;
+@@ -258,7 +259,7 @@ module ibex_id_stage #(
+   always_comb begin : alu_operand_a_mux
+     unique case (alu_op_a_mux_sel)
+       OP_A_REG_A:  alu_operand_a = regfile_rdata_a;
+-      OP_A_FWD:    alu_operand_a = lsu_addr_last_i;
++      OP_A_FWD:    alu_operand_a = {lsu_addr_last_i[31:2], 2'b00};
+       OP_A_CURRPC: alu_operand_a = pc_id_i;
+       OP_A_IMM:    alu_operand_a = imm_a;
+       default:     alu_operand_a = 'X;
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index a0b9531..6599aea 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -74,12 +74,13 @@ module ibex_load_store_unit (
+   logic [31:0]  data_addr_w_aligned;
+   logic [31:0]  addr_last_q, addr_last_n;
+ 
+-  // registers for data_rdata alignment and sign extension
++  // registers for data alignment and sign extension
+   logic [1:0]   data_type_q;
+   logic [1:0]   rdata_offset_q;
+   logic         data_sign_ext_q;
+   logic         data_we_q;
+ 
++  logic [1:0]   data_offset;
+   logic [1:0]   wdata_offset;   // mux control for data to be written to memory
+ 
+   logic [3:0]   data_be;
+@@ -100,37 +101,41 @@ module ibex_load_store_unit (
+   ///////////////////
+   // BE generation //
+   ///////////////////
++  // The second address is word aligned, but byte enables and data alignment
++  // must still use the byte offset of the original access.
++  assign data_offset = data_misaligned_q ? rdata_offset_q : data_addr[1:0];
++
+   always_comb begin
+     unique case (data_type_ex_i) // Data type 00 Word, 01 Half word, 11,10 byte
+       2'b00: begin // Writing a word
+         if (!misaligned_st) begin // non-misaligned case
+-          unique case (data_addr[1:0])
++          unique case (data_offset)
+             2'b00:   data_be = 4'b1111;
+             2'b01:   data_be = 4'b1110;
+             2'b10:   data_be = 4'b1100;
+             2'b11:   data_be = 4'b1000;
+             default: data_be = 'X;
+-          endcase // case (data_addr[1:0])
++          endcase // case (data_offset)
+         end else begin // misaligned case
+-          unique case (data_addr[1:0])
++          unique case (data_offset)
+             2'b00:   data_be = 4'b0000; // this is not used, but included for completeness
+             2'b01:   data_be = 4'b0001;
+             2'b10:   data_be = 4'b0011;
+             2'b11:   data_be = 4'b0111;
+             default: data_be = 'X;
+-          endcase // case (data_addr[1:0])
++          endcase // case (data_offset)
+         end
+       end
+ 
+       2'b01: begin // Writing a half word
+         if (!misaligned_st) begin // non-misaligned case
+-          unique case (data_addr[1:0])
++          unique case (data_offset)
+             2'b00:   data_be = 4'b0011;
+             2'b01:   data_be = 4'b0110;
+             2'b10:   data_be = 4'b1100;
+             2'b11:   data_be = 4'b1000;
+             default: data_be = 'X;
+-          endcase // case (data_addr[1:0])
++          endcase // case (data_offset)
+         end else begin // misaligned case
+           data_be = 4'b0001;
+         end
+@@ -138,13 +143,13 @@ module ibex_load_store_unit (
+ 
+       2'b10,
+       2'b11: begin // Writing a byte
+-        unique case (data_addr[1:0])
++        unique case (data_offset)
+           2'b00:   data_be = 4'b0001;
+           2'b01:   data_be = 4'b0010;
+           2'b10:   data_be = 4'b0100;
+           2'b11:   data_be = 4'b1000;
+           default: data_be = 'X;
+-        endcase // case (data_addr[1:0])
++        endcase // case (data_offset)
+       end
+ 
+       default:     data_be = 'X;
+@@ -154,7 +159,7 @@ module ibex_load_store_unit (
+   // prepare data to be written to the memory
+   // we handle misaligned accesses, half word and byte accesses and
+   // register offsets here
+-  assign wdata_offset = data_addr[1:0] - data_reg_offset_ex_i[1:0];
++  assign wdata_offset = data_offset - data_reg_offset_ex_i[1:0];
+   always_comb begin
+     unique case (wdata_offset)
+       2'b00:   data_wdata =  data_wdata_ex_i[31:0];
+@@ -166,7 +171,7 @@ module ibex_load_store_unit (
+   end
+ 
+ 
+-  // FF for rdata alignment and sign-extension
++  // FF for data alignment and sign-extension
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       data_type_q     <= 2'h0;
+@@ -176,7 +181,7 @@ module ibex_load_store_unit (
+     end else if (data_gnt_i) begin
+       // request was granted, we wait for rvalid and can continue to WB
+       data_type_q     <= data_type_ex_i;
+-      rdata_offset_q  <= data_addr[1:0];
++      rdata_offset_q  <= data_offset;
+       data_sign_ext_q <= data_sign_ext_ex_i;
+       data_we_q       <= data_we_ex_i;
+     end
+@@ -291,12 +296,12 @@ module ibex_load_store_unit (
+     endcase //~case(rdata_type_q)
+   end
+ 
+-  // store last output address for mtval + AGU for misaligned transactions
++  // store last byte address for mtval + AGU for misaligned transactions
+   // do not update in case of errors, mtval needs the failing address
+   always_comb begin
+     addr_last_n = addr_last_q;
+     if (data_req_o & data_gnt_i & ~(load_err_o | store_err_o)) begin
+-      addr_last_n = data_addr_o;
++      addr_last_n = data_addr;
+     end
+   end
+ 

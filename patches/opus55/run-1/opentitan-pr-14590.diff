@@ -1,0 +1,134 @@
+diff --git a/hw/ip/spi_device/doc/_index.md b/hw/ip/spi_device/doc/_index.md
+index 98c9d2a65..67dc14f9b 100644
+--- a/hw/ip/spi_device/doc/_index.md
++++ b/hw/ip/spi_device/doc/_index.md
+@@ -500,7 +500,7 @@ SW is responsible for updating the read buffer contents.
+ The HW notifies the SW to update the buffer contents when needed.
+ The HW provides a SW configurable read watermark CSR and read-only {{<regref "LAST_READ_ADDRESS">}} CSR.
+ The **LAST_READ_ADDRESS** shows the last read address from the buffer.
+-For instance, if the host system issues `0xABCD_E000` and reads 128 (or 0x80) bytes, the **LAST_READ_ADDRESS** after the transaction will show `0xABCD_E080`.
++For instance, if the host system issues `0xABCD_E000` and reads 128 (or 0x80) bytes, the **LAST_READ_ADDRESS** after the transaction will show `0xABCD_E07F`.
+ It does not show the commands falling into the mailbox region or Read SFDP command's address.
+ 
+ The read watermark address width is 1 bit smaller than the read buffer address.
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_base_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_base_vseq.sv
+index cdb3c5aab..fa03dbaf6 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_base_vseq.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_base_vseq.sv
+@@ -262,7 +262,11 @@ class spi_device_base_vseq extends cip_base_vseq #(
+                              m_spi_host_seq.rsp.payload_q.size();
+       cfg.clk_rst_vif.wait_clks(10);
+ 
+-      csr_rd_check(.ptr(ral.last_read_addr), .compare_value(cfg.read_buffer_addr));
++      // last_read_addr is the address of the last returned byte. It isn't updated if no byte
++      // is returned
++      if (m_spi_host_seq.rsp.payload_q.size() > 0) begin
++        csr_rd_check(.ptr(ral.last_read_addr), .compare_value(cfg.read_buffer_addr - 1));
++      end
+       `uvm_info(`gfn, $sformatf("Updated read_buffer_addr to 0x%0x", cfg.read_buffer_addr),
+                 UVM_MEDIUM)
+     end
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_read_buffer_direct_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_read_buffer_direct_vseq.sv
+index 33cde88aa..383b4adc9 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_read_buffer_direct_vseq.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_read_buffer_direct_vseq.sv
+@@ -8,6 +8,9 @@ class spi_device_read_buffer_direct_vseq extends spi_device_flash_mode_vseq;
+   `uvm_object_utils(spi_device_read_buffer_direct_vseq)
+   `uvm_object_new
+ 
++  // address of the last byte returned from the read buffer
++  bit [31:0] exp_last_read_addr;
++
+   task body();
+     int start_addr = 0;
+     int payload_size;
+@@ -76,6 +79,12 @@ class spi_device_read_buffer_direct_vseq extends spi_device_flash_mode_vseq;
+     `uvm_info(`gfn, "reading 1 more byte at read_threshold_val - 1 in 2nd half", UVM_MEDIUM)
+     send_read_cmd(.start_addr(start_addr), .payload_size(1));
+     check_interrupts(.interrupts((1 << ReadbufWatermark)), .check_set(1));
++
++    `uvm_info(`gfn, "reading from mailbox doesn't update last_read_addr", UVM_MEDIUM)
++    send_read_cmd(.start_addr(cfg.get_mbx_base_addr()), .payload_size(8));
++
++    `uvm_info(`gfn, "reading without any payload doesn't update last_read_addr", UVM_MEDIUM)
++    send_read_cmd(.start_addr(start_addr + 1), .payload_size(0));
+   endtask
+ 
+   task send_read_cmd(bit[31:0] start_addr, int payload_size);
+@@ -87,6 +96,9 @@ class spi_device_read_buffer_direct_vseq extends spi_device_flash_mode_vseq;
+     spi_host_xfer_flash_item(opcode, payload_size, start_addr);
+     cfg.clk_rst_vif.wait_clks(10);
+ 
+-    csr_rd_check(.ptr(ral.last_read_addr), .compare_value(start_addr + payload_size));
++    if (payload_size > 0 && !cfg.is_in_mailbox_region(start_addr)) begin
++      exp_last_read_addr = start_addr + payload_size - 1;
++    end
++    csr_rd_check(.ptr(ral.last_read_addr), .compare_value(exp_last_read_addr));
+   endtask
+ endclass : spi_device_read_buffer_direct_vseq
+diff --git a/hw/ip/spi_device/rtl/spi_readcmd.sv b/hw/ip/spi_device/rtl/spi_readcmd.sv
+index 64a453f09..164371f36 100644
+--- a/hw/ip/spi_device/rtl/spi_readcmd.sv
++++ b/hw/ip/spi_device/rtl/spi_readcmd.sv
+@@ -283,8 +283,8 @@ module spi_readcmd
+   // Read buffer access address.
+   //
+   // This differs from addr_q. addr_q is to maintain the SRAM access.
+-  // readbuf_addr is to track the Read command address which does not fall
+-  // into SFDP, Mailbox.
++  // readbuf_addr is the address of the last byte sent to the host system from
++  // the Read Buffer. It does not track SFDP, Mailbox accesses.
+   logic [31:0] readbuf_addr;
+   // Read Buffer update: addr_latch_en at the last addr beat & addr_inc
+   logic readbuf_update;
+@@ -305,7 +305,11 @@ module spi_readcmd
+   // sram address is sent.
+   logic addr_in_mailbox;
+ 
+-  logic [31:0] mailbox_masked_addr;
++  // addr_q_in_mailbox is set if the byte currently being sent (addr_q) falls
++  // into mailbox. In Output state, addr_d is the address of the next byte.
++  logic addr_q_in_mailbox;
++
++  logic [31:0] mailbox_masked_addr, mailbox_masked_addr_q;
+ 
+   // Double buffering signals
+   logic readbuf_idx; // 0 or 1
+@@ -347,12 +351,17 @@ module spi_readcmd
+     end
+   end
+ 
++  // readbuf_addr is updated only when a byte is sent to the host system
++  // (addr_inc at the last beat of the byte in Output state). At that time,
++  // addr_q is the address of the byte that has been sent, while addr_d already
++  // points to the next byte. The Address state does not update readbuf_addr,
++  // as the host system has not read any byte yet.
+   always_ff @(posedge clk_i or negedge sys_rst_ni) begin
+     if (!sys_rst_ni) begin
+       readbuf_addr <= '0;
+-    end else if (addr_latch_en && sel_dp_i == DpReadCmd
+-                 && !(mailbox_en_i && addr_in_mailbox)) begin
+-      readbuf_addr <= addr_d;
++    end else if (addr_inc && sel_dp_i == DpReadCmd
++                 && !(mailbox_en_i && addr_q_in_mailbox)) begin
++      readbuf_addr <= addr_q;
+     end
+   end
+   assign readbuf_address_o = readbuf_addr;
+@@ -476,11 +485,15 @@ module spi_readcmd
+   localparam int unsigned MailboxAw = $clog2(MailboxDepth);
+   localparam logic [31:0] MailboxMask = {{30-MailboxAw{1'b1}}, {2+MailboxAw{1'b0}}};
+ 
+-  assign mailbox_masked_addr = addr_d & MailboxMask;
++  assign mailbox_masked_addr   = addr_d & MailboxMask;
++  assign mailbox_masked_addr_q = addr_q & MailboxMask;
+ 
+   // Only valid when logic sends SRAM request
+   assign addr_in_mailbox = (mailbox_masked_addr == mailbox_addr_i);
+ 
++  // Valid in Output state. Used to check if the sent byte came from mailbox
++  assign addr_q_in_mailbox = (mailbox_masked_addr_q == mailbox_addr_i);
++
+   // internal addr is the address that the logic tracks.
+   // the first address comes from host system and then the internal logic
+   // manages the address to follow.

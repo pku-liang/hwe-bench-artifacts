@@ -1,0 +1,322 @@
+diff --git a/hw/ip/spi_device/pre_dv/spid_upload_sim_cfg.hjson b/hw/ip/spi_device/pre_dv/spid_upload_sim_cfg.hjson
+index cf65c6cc9..f26f2e437 100644
+--- a/hw/ip/spi_device/pre_dv/spid_upload_sim_cfg.hjson
++++ b/hw/ip/spi_device/pre_dv/spid_upload_sim_cfg.hjson
+@@ -16,18 +16,25 @@
+   tests: [
+     {
+       name: spid_upload_smoke
+-      //build_mode: spid_status_locality_1
++    }
++    {
++      name: spid_upload_grant_stall_1
++      run_opts: ["+fifo_stall_cycles=1"]
++    }
++    {
++      name: spid_upload_grant_stall_3
++      run_opts: ["+fifo_stall_cycles=3"]
+     }
+   ]
+ 
+   regressions: [
+     {
+       name: smoke
+-      tests: ["spid_upload_smoke"]
++      tests: ["spid_upload_smoke", "spid_upload_grant_stall_1", "spid_upload_grant_stall_3"]
+     }
+     {
+       name: nightly
+-      tests: ["spid_upload_smoke"]
++      tests: ["spid_upload_smoke", "spid_upload_grant_stall_1", "spid_upload_grant_stall_3"]
+     }
+   ]
+ }
+diff --git a/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv b/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv
+index bdeefa7de..d1be97101 100644
+--- a/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv
++++ b/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv
+@@ -2,7 +2,9 @@
+ // Licensed under the Apache License, Version 2.0, see LICENSE for details.
+ // SPDX-License-Identifier: Apache-2.0
+ //
+-// Testbench module for spid_jedec
++// Testbench module for spid_upload
++
++`include "prim_assert.sv"
+ 
+ module spid_upload_tb;
+ 
+@@ -73,7 +75,7 @@ module spid_upload_tb;
+   logic [SramDw-1:0] bus_mem_rdata;
+   logic [1:0]        bus_mem_rerror;
+ 
+-  localparam int unsigned ArbCnt = 3; // CmdAddr, Payload, Sw
++  localparam int unsigned ArbCnt = 3; // CmdFifo, AddrFifo, Sw
+   logic [ArbCnt-1:0] arb_req           ;
+   logic [ArbCnt-1:0] arb_gnt           ;
+   logic [ArbCnt-1:0] arb_write         ;
+@@ -87,6 +89,35 @@ module spid_upload_tb;
+   spi_device_pkg::sram_l2m_t arb_l2m [ArbCnt];
+   spi_device_pkg::sram_m2l_t arb_m2l [ArbCnt];
+ 
++  int unsigned fifo_stall_cycles;
++  logic [1:0] fifo_stall;
++
++  // Delay each FIFO's SRAM request independently. Masking the request at the
++  // arbiter also prevents a response before the delayed grant is returned.
++  for (genvar i = 0; i < 2; i++) begin : g_fifo_stall
++    initial begin
++      fifo_stall[i] = 1'b 1;
++      wait (rst_n);
++      if (fifo_stall_cycles == 0) begin
++        fifo_stall[i] = 1'b 0;
++      end else begin
++        forever begin
++          wait (arb_l2m[i].req);
++          repeat (fifo_stall_cycles) @(posedge clk);
++          @(negedge clk);
++          fifo_stall[i] = 1'b 0;
++          @(posedge clk iff arb_gnt[i]);
++          @(negedge clk);
++          fifo_stall[i] = 1'b 1;
++        end
++      end
++    end
++
++    `ASSERT(FifoRequestHeld_A,
++      arb_l2m[i].req && !arb_gnt[i] |=> arb_l2m[i].req && $stable(arb_l2m[i]),
++      clk, !rst_n)
++  end
++
+   spi_device_pkg::sram_l2m_t sw_l2m;
+   spi_device_pkg::sram_m2l_t sw_m2l;
+   assign arb_l2m[2] = sw_l2m;
+@@ -106,7 +137,11 @@ module spid_upload_tb;
+ 
+   // Connection arb
+   for (genvar i = 0 ; i < ArbCnt ; i++) begin: g_arb
+-    assign arb_req  [i] = arb_l2m[i].req;
++    if (i < 2) begin : g_fifo
++      assign arb_req[i] = arb_l2m[i].req && !fifo_stall[i];
++    end else begin : g_sw
++      assign arb_req[i] = arb_l2m[i].req;
++    end
+     assign arb_write[i] = arb_l2m[i].we;
+     assign arb_addr [i] = arb_l2m[i].addr;
+     assign arb_wdata[i] = arb_l2m[i].wdata;
+@@ -147,6 +182,9 @@ module spid_upload_tb;
+ 
+ 
+   initial begin
++    fifo_stall_cycles = 0;
++    void'($value$plusargs("fifo_stall_cycles=%d", fifo_stall_cycles));
++
+     sck_clk.set_period_ps(SckPeriod);
+     sck_clk.set_active();
+ 
+@@ -170,13 +208,19 @@ module spid_upload_tb;
+     fork
+       begin
+         #20us
+-        $display("TEST TIMED OUT!!");
+-        $finish();
++        $fatal(1, "TEST TIMED OUT!!");
++      end
++      begin
++        fork
++          host();
++          sw();
++        join
+       end
+-      host();
+-      sw();
+     join_any
++    disable fork;
+ 
++    $display("spid_upload test passed (FIFO grant delay: %0d cycles)", fifo_stall_cycles);
++    $display("TEST PASSED CHECKS");
+     $finish();
+   end
+ 
+@@ -223,18 +267,18 @@ module spid_upload_tb;
+     automatic logic [ 7:0] cmd;
+     automatic logic [31:0] addr;
+     automatic logic [ 7:0] payload [$];
++    automatic logic [7:0] expected_cmd [3] = '{8'h C7, 8'h 52, 8'h 02};
+ 
+-    forever begin
+-      // Check if fifo has entries inside
+-      // cmdfifo_notempty asserted when FIFO write happens.
+-      // it takes one more cycle to have valid read data
+-      // due to the latency that FIFO reads from DPSRAM.
+-      // Check cmdfifo_rvalid rather than cmdfifo_notempty
+-      @(posedge clk iff (cmdfifo_rvalid == 1'b 1));
++    foreach (expected_cmd[i]) begin
++      // Wait for the SRAM response before consuming the uploaded command.
++      do @(negedge clk); while (!cmdfifo_rvalid);
+       cmd = cmdfifo_rdata;
++      if (cmd !== expected_cmd[i]) begin
++        $fatal(1, "Command %0d: expected %x, got %x", i, expected_cmd[i], cmd);
++      end
+       $display("Cmd %x is uploaded", cmd);
+       cmdfifo_rready = 1'b 1;
+-      @(posedge clk);
++      @(negedge clk);
+       cmdfifo_rready = 1'b 0;
+ 
+       // Decode command to check if addr/payload fields
+@@ -246,11 +290,14 @@ module spid_upload_tb;
+ 
+         8'h 52, 8'h D8: begin
+           // Wait until Addr not empty
+-          @(posedge clk iff (addrfifo_notempty == 1'b 1));
++          do @(negedge clk); while (!addrfifo_rvalid);
+           addr = addrfifo_rdata;
++          if (addr !== 32'h 00DE_ADBE) begin
++            $fatal(1, "Expected erase address 00DEADBE, got %x", addr);
++          end
+           $display("Addr %x is received", addr);
+           addrfifo_rready = 1'b 1;
+-          @(posedge clk);
++          @(negedge clk);
+           addrfifo_rready = 1'b 0;
+         end
+ 
+@@ -268,11 +315,14 @@ module spid_upload_tb;
+ 
+         8'h 02, 8'h 42: begin
+           // Wait until Addr not empty
+-          @(posedge clk iff (addrfifo_notempty == 1'b 1));
++          do @(negedge clk); while (!addrfifo_rvalid);
+           addr = addrfifo_rdata;
++          if (addr !== 32'h 00AD_BEEF) begin
++            $fatal(1, "Expected program address 00ADBEEF, got %x", addr);
++          end
+           $display("Addr %x is received", addr);
+           addrfifo_rready = 1'b 1;
+-          @(posedge clk);
++          @(negedge clk);
+           addrfifo_rready = 1'b 0;
+ 
+           // Payload
+@@ -290,8 +340,10 @@ module spid_upload_tb;
+       endcase
+     end
+ 
+-
+-    forever @(posedge clk); // Wait host transaction done
++    repeat (5) @(negedge clk);
++    if (cmdfifo_rvalid || addrfifo_rvalid || cmdfifo_depth != 0 || addrfifo_depth != 0) begin
++      $fatal(1, "Upload FIFOs did not drain");
++    end
+   endtask : sw
+ 
+   // CSb pulse
+@@ -360,9 +412,11 @@ module spid_upload_tb;
+ 
+     .sys_cmdfifo_sram_o (arb_l2m[0]),
+     .sys_cmdfifo_sram_i (arb_m2l[0]),
++    .sys_cmdfifo_gnt_i  (arb_gnt[0]),
+ 
+     .sys_addrfifo_sram_o (arb_l2m[1]),
+     .sys_addrfifo_sram_i (arb_m2l[1]),
++    .sys_addrfifo_gnt_i  (arb_gnt[1]),
+ 
+     // SYS clock FIFO interface
+     .sys_cmdfifo_rvalid_o (cmdfifo_rvalid),
+@@ -497,10 +551,9 @@ module spid_upload_tb;
+   );
+ 
+   // Arbiter for bus clock
+-  // 0: cmdaddr_sram
+-  // 1: payload_sram
++  // 0: cmdfifo_sram
++  // 1: addrfifo_sram
+   // 2: sw_sram
+-  // condition, should be one-hot0 for the requests
+   prim_sram_arbiter #(
+     .N      (ArbCnt),
+     .SramDw (SramDw),
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index b5600db24..56dd704ba 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -139,6 +139,7 @@ module spi_device
+ 
+   sram_l2m_t sys_sram_l2m [SysSramEnd]; // FW, CMDFIFO, ADDRFIFO
+   sram_m2l_t sys_sram_m2l [SysSramEnd];
++  logic [SysSramEnd-1:0] sys_sram_gnt;
+ 
+   logic       cmdfifo_rvalid, cmdfifo_rready;
+   logic [7:0] cmdfifo_rdata;
+@@ -1389,9 +1390,11 @@ module spi_device
+ 
+     .sys_cmdfifo_sram_o (sys_sram_l2m[SysSramCmdFifo]),
+     .sys_cmdfifo_sram_i (sys_sram_m2l[SysSramCmdFifo]),
++    .sys_cmdfifo_gnt_i  (sys_sram_gnt[SysSramCmdFifo]),
+ 
+     .sys_addrfifo_sram_o (sys_sram_l2m[SysSramAddrFifo]),
+     .sys_addrfifo_sram_i (sys_sram_m2l[SysSramAddrFifo]),
++    .sys_addrfifo_gnt_i  (sys_sram_gnt[SysSramAddrFifo]),
+ 
+     // SYS clock FIFO interface
+     .sys_cmdfifo_rvalid_o (cmdfifo_rvalid),
+@@ -1672,7 +1675,6 @@ module spi_device
+   ////////////////////
+   // Arbiter among Upload CmdFifo/AddrFifo & FW access
+   logic [SysSramEnd-1:0] sys_sram_req                ;
+-  logic [SysSramEnd-1:0] sys_sram_gnt                ;
+   logic                  sys_sram_fw_gnt             ;
+   logic [SramAw-1:0]     sys_sram_addr   [SysSramEnd];
+   logic [SysSramEnd-1:0] sys_sram_write              ;
+@@ -1737,17 +1739,8 @@ module spi_device
+     assign sys_sram_m2l[i].rvalid = sys_sram_rvalid[i];
+     assign sys_sram_m2l[i].rdata  = sys_sram_rdata[i];
+     assign sys_sram_m2l[i].rerror = sys_sram_rerror[i];
+-
+-    // Other than SYS access (tlul), other requesters can't wait the grant.
+-    // It should be instantly available to not introduce the latency.
+-    // If prim_sram_arbiter has fixed arbitration, then FW access should be
+-    // lowest priority.
+-    `ASSERT(ReqAlwaysAccepted_A, sys_sram_req[i] |-> sys_sram_gnt[i])
+   end : g_sram_connect
+ 
+-  logic unused_sys_sram_gnt;
+-  assign unused_sys_sram_gnt = ^sys_sram_gnt;
+-
+   prim_sram_arbiter #(
+     .N      (SysSramEnd),
+     .SramDw (SramDw),
+diff --git a/hw/ip/spi_device/rtl/spid_upload.sv b/hw/ip/spi_device/rtl/spid_upload.sv
+index eae612730..abe4a02bf 100644
+--- a/hw/ip/spi_device/rtl/spid_upload.sv
++++ b/hw/ip/spi_device/rtl/spid_upload.sv
+@@ -66,8 +66,10 @@ module spid_upload
+   // Arbiter among these + SW access is in the SPID top module
+   output sram_l2m_t sys_cmdfifo_sram_o,
+   input  sram_m2l_t sys_cmdfifo_sram_i,
++  input            sys_cmdfifo_gnt_i,
+   output sram_l2m_t sys_addrfifo_sram_o,
+   input  sram_m2l_t sys_addrfifo_sram_i,
++  input            sys_addrfifo_gnt_i,
+ 
+   // FIFO access in sys_clk (CMDFIFO/ ADDRFIFO)
+   output logic       sys_cmdfifo_rvalid_o,
+@@ -451,7 +453,7 @@ module spid_upload
+   assign sys_sram_rvalid [SramCmdFifo] = sys_cmdfifo_sram_i.rvalid;
+   assign sys_sram_rdata  [SramCmdFifo] = sys_cmdfifo_sram_i.rdata ;
+   assign sys_sram_rerror [SramCmdFifo] = sys_cmdfifo_sram_i.rerror;
+-  assign sys_sram_gnt    [SramCmdFifo] = sys_sram_req[SramCmdFifo];
++  assign sys_sram_gnt    [SramCmdFifo] = sys_cmdfifo_gnt_i;
+ 
+   // AddrFifo
+   prim_fifo_async_sram_adapter #(
+@@ -511,7 +513,7 @@ module spid_upload
+   assign sys_sram_rvalid [SramAddrFifo] = sys_addrfifo_sram_i.rvalid;
+   assign sys_sram_rdata  [SramAddrFifo] = sys_addrfifo_sram_i.rdata ;
+   assign sys_sram_rerror [SramAddrFifo] = sys_addrfifo_sram_i.rerror;
+-  assign sys_sram_gnt    [SramAddrFifo] = sys_sram_req[SramAddrFifo];
++  assign sys_sram_gnt    [SramAddrFifo] = sys_addrfifo_gnt_i;
+ 
+   // Payload Buffer
+   spid_fifo2sram_adapter #(

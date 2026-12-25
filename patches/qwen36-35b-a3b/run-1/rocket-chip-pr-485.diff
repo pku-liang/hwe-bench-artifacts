@@ -1,0 +1,223 @@
+diff --git a/src/main/scala/junctions/diplomacy/AHBDiplomacy.scala b/src/main/scala/junctions/diplomacy/AHBDiplomacy.scala
+new file mode 100644
+index 00000000..07995972
+--- /dev/null
++++ b/src/main/scala/junctions/diplomacy/AHBDiplomacy.scala
+@@ -0,0 +1,93 @@
++// See LICENSE.SiFive for license details.
++// See LICENSE.Berkeley for license details.
++//
++// Diplomatic node definitions for AHB (Hasti) interface.
++// Enables the AHB slave hready handshake to be properly exposed 
++// through the diplomacy-based interconnect generator, allowing
++// TileLink masters and crossbars to connect to AHB slaves.
++
++package junctions.diplomacy
++
++import Chisel._
++import chisel3.internal.sourceinfo.SourceInfo
++import config._
++import diplomacy._
++
++// --------------------------------------------------------------------------
++// AHB negotiation parameters
++// --------------------------------------------------------------------------
++
++case class AHBSlaveParameters(
++  address:     Seq[AddressSet],
++  supportsGet: TransferSizes,
++  supportsPut: TransferSizes,
++  beatBytes:   Int) {
++  def this(address: Seq[AddressSet], beatBytes: Int) =
++    this(address, TransferSizes(1, beatBytes), TransferSizes(1, beatBytes), beatBytes)
++
++  def readable: Boolean = supportsGet.contains(1)
++  def writable: Boolean = supportsPut.contains(1)
++}
++
++case class AHBMasterParameters(
++  beatBytes:  Int,
++  aligned:    Boolean = true)
++
++case class AHBBportParameters(
++  master:    AHBMasterParameters,
++  slave:     AHBSlaveParameters)
++
++// Standard AHB/Hasti interface bundle for diplomatic use.
++// Mirrors the standard AHB slave transfer-complete handshake via hready/hresp.
++class AHBBundle(beatBytes: Int) extends Bundle {
++  val htrans    = UInt(width = 2)
++  val hmastlock = Bool()
++  val haddr     = UInt(width = 32)
++  val hwrite    = Bool()
++  val hburst    = UInt(width = 3)
++  val hsize     = UInt(width = 3)
++  val hprot     = UInt(width = 4)
++  val hwdata    = UInt(width = beatBytes * 8)
++  val hrdata    = UInt(width = beatBytes * 8)
++  val hready    = Bool()
++  val hresp     = UInt(width = 1)
++}
++
++case class AHBEdge(pd: AHBBportParameters, pu: AHBBportParameters)
++
++// NodeImp for AHB interfaces.
++// Enables AHB slaves to be connected through the diplomatic graph while
++// properly modeling the hready handshake response.
++object AHBImp extends NodeImp[AHBBportParameters, AHBBportParameters, AHBEdge, AHBBundle]
++{
++  def edgeO(pd: AHBBportParameters, pu: AHBBportParameters): AHBEdge =
++    AHBEdge(pd, pu)
++  def edgeI(pd: AHBBportParameters, pu: AHBBportParameters): AHBEdge =
++    AHBEdge(pd, pu)
++
++  def bundleO(eo: Seq[AHBEdge]): Vec[AHBBundle] = {
++    require (eo.nonEmpty, "AHBImp.bundleO needs at least one edge")
++    val beatBytes = eo.map(_.pd.master.beatBytes).reduce(max)
++    Vec(eo.size, new AHBBundle(beatBytes))
++  }
++
++  def bundleI(ei: Seq[AHBEdge]): Vec[AHBBundle] = {
++    require (ei.nonEmpty, "AHBImp.bundleI needs at least one edge")
++    val beatBytes = ei.map(_.pu.master.beatBytes).reduce(max)
++    Vec(ei.size, new AHBBundle(beatBytes))
++  }
++
++  def colour = "brown"
++
++  def connect(bo: => AHBBundle, bi: => AHBBundle, ei: => AHBEdge)
++    (implicit p: Parameters, sourceInfo: SourceInfo): (Option[LazyModule], () => Unit) = {
++    // Connect AHB bundles: master drives slave, hready comes back from slave
++    bo <> bi
++    (None, () -> {})
++  }
++
++  override def mixO(pd: AHBBportParameters, node: OutwardNode[AHBBportParameters, AHBBportParameters, AHBBundle]) =
++    pd.copy(master = pd.master.copy(nodePath = node +: pd.master.nodePath))
++  override def mixI(pu: AHBBportParameters, node: InwardNode[AHBBportParameters, AHBBportParameters, AHBBundle]) =
++    pu.copy(slave = pu.slave.copy(nodePath = node +: pu.slave.nodePath))
++}
+diff --git a/src/main/scala/uncore/converters/AHB.scala b/src/main/scala/uncore/converters/AHB.scala
+new file mode 100644
+index 00000000..d5768e93
+--- /dev/null
++++ b/src/main/scala/uncore/converters/AHB.scala
+@@ -0,0 +1,118 @@
++// See LICENSE.SiFive for license details.
++//
++// TileLink-to-AHB bridge with diplomatic interface support.
++//
++// This module wraps the existing AHBBridge hardware and exposes it
++// through a LazyModule with diplomatic node support, enabling TileLink
++// traffic to be bridged to AHB slaves with proper hready handshake
++// modeling through the interconnect.
++
++package uncore.converters
++
++import Chisel._
++import chisel3.internal.sourceinfo.SourceInfo
++import config._
++import diplomacy._
++import junctions._
++import junctions.diplomacy._
++import uncore.tilelink2._
++import uncore.util._
++
++// Diplomatic node: connects TileLink clients inward to AHB slaves outward.
++// dFn: TileLink client parameters -> AHB master parameters (outward),
++//      converting source IDs to a single AHBus address space.
++// uFn: AHB slave parameters -> TileLink client parameters (inward),
++//      exposing sources based on the slave address space.
++case class TLToAHBNode(
++  align:           Boolean = true,
++  maxMissBytes:    Int     = 256,
++  maxGrantBytes:   Int     = 256,
++  blockBytes:      Int     = 64)
++    extends MixedNode(TLImp, AHBImp)(
++      dFn = { case (1, Seq(TLClientPortParameters(clients))) =>
++        val beatBytes = clients.head.dataBytes
++        require (beatBytes > 0)
++        Seq(AHBBportParameters(
++          master = AHBMasterParameters(beatBytes = beatBytes, aligned = align),
++          slave  = AHBSlaveParameters(Seq(AddressSet(0, ~0)), beatBytes)))) },
++      uFn = { case (1, Seq(AHBBportParameters(master, slave))) =>
++        val dataBytes = slave.beatBytes
++        val nSources = max(1, log2Up(maxMissBytes / dataBytes) + 1)
++        Seq(TLClientPortParameters(
++          clients = Seq(TLClientParameters(
++            sourceId = IdRange(0, 1 << nSources))))) },
++      numPO = 1 to 1,
++      numPI = 1 to 1)
++
++// LazyModule wrapper around AHBBridge that exposes TileLink and AHB ports
++// with diplomatic node support for parameter negotiation.
++//
++// The node provides:
++// - Internal TileLink client port (for connecting to TileLink interconnect)
++// - External AHB master port (for connecting to AHB slaves/peripherals)
++//
++// The bridge handles the TileLink-to-AHB conversion with proper hready
++// handshake modeling through the diplomatic node's interface.
++class TLToAHB(val beatBytes: Int, supportAtomics: Boolean = true)
++             (implicit p: Parameters) extends LazyModule
++{
++  val node = TLToAHBNode()
++
++  lazy val module = new LazyModuleImp(this) {
++    val io = new Bundle {
++      val tile = new ClientUncachedTileLinkIO
++      val ahb  = new HastiMasterIO
++    }
++
++    // The node provides bundleOut (TileLink IO from interconnect perspective)
++    // and bundleIn (AHB IO to external Slaves perspective)
++    val tlOut = node.bundleOut(0)
++    val ahbIn = node.bundleIn(0)
++
++    // Instantiate the existing non-diplomatic AHBBridge
++    val ahbBridge = Module(new AHBBridge(supportAtomics))
++
++    // TileLink connection: bridge <-> node
++    // tlOut.a (client->manager) feeds the bridge's acquire
++    // bridge's grant feeds tlOut.d (manager->client)
++    ahbBridge.io.tl.acquire.valid := tlOut.a.valid
++    ahbBridge.io.tl.acquire.bits  := tlOut.a.bits
++    tlOut.a.ready                 := ahbBridge.io.tl.acquire.ready
++
++    tlOut.d.valid := ahbBridge.io.tl.grant.valid
++    tlOut.d.bits  := ahbBridge.io.tl.grant.bits
++    ahbBridge.io.tl.grant.ready := tlOut.d.ready
++
++    // Tie off unused TL channels
++    tlOut.b.ready := Bool(true)
++    tlOut.c.valid := Bool(false)
++    tlOut.e.valid := Bool(false)
++
++    // AHB connection: bridge <-> node
++    ahbBridge.io.ahb <> ahbIn
++
++    // Expose TileLink port for external connections
++    io.tile.acquire.valid := tlOut.a.valid
++    io.tile.acquire.bits  := tlOut.a.bits
++    tlOut.a.ready         := io.tile.acquire.ready
++
++    io.tile.grant.valid   := tlOut.d.valid
++    io.tile.grant.bits    := tlOut.d.bits
++    tlOut.d.ready         := io.tile.grant.ready
++
++    // Expose AHB port for external connections
++    io.ahb <> ahbIn
++  }
++}
++
++object TLToAHB {
++  // Convenience function to create a TLToAHB bridge.
++  // Wires a TileLink client node through the bridge to an AHB bus.
++  // Returns the bridge's LazyModule so you can access node.bundleOut for AHB.
++  def apply(beatBytes: Int, supportAtomics: Boolean = true)
++           (tl: TLClientNode)(implicit p: Parameters, sourceInfo: SourceInfo) = {
++    val bridge = LazyModule(new TLToAHB(beatBytes, supportAtomics))
++    bridge.node := tl
++    bridge
++  }
++}

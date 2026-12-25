@@ -1,0 +1,166 @@
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index e97648c09..990a39647 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -819,6 +819,10 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+ 
+ 
++  // Health test window and threshold selection by main sequencer phase:
++  //   boot phase (bypass mode)      -> bypass window and bypass thresholds
++  //   startup phase (non-bypass)    -> fips window and fips thresholds
++  //   continuous phase (non-bypass) -> fips window and fips thresholds
+   assign health_test_window = es_bypass_mode ? health_test_bypass_window : health_test_fips_window;
+ 
+   //------------------------------
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+index 14f64a5cb..cc480d33c 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+@@ -5,6 +5,15 @@
+ // Description: entropy_src main state machine module
+ //
+ //   determines when new entropy is ready to be forwarded
++//
++//   The main state machine sequences three phases of health testing:
++//   a boot-time bypass phase, a startup phase, and a continuous phase.
++//   The boot-time bypass phase runs first whenever the block is enabled
++//   in bypass mode (the default after reset). When the block runs in
++//   normal, non-bypass operation, the startup health test phase must
++//   complete before the steady-state continuous phase begins. The
++//   startup phase runs only once per enable, and uses the non-bypass
++//   (FIPS) health test window and threshold settings.
+ 
+ module entropy_src_main_sm #(
+   localparam int StateWidth = 8
+@@ -35,7 +44,7 @@ module entropy_src_main_sm #(
+ );
+ 
+ // Encoding generated with:
+-// $ ./util/design/sparse-fsm-encode.py -d 3 -m 10 -n 8 \
++// $ ./util/design/sparse-fsm-encode.py -d 3 -m 13 -n 8 \
+ //      -s 1721366211 --language=sv
+ //
+ // Hamming distance histogram:
+@@ -43,25 +52,28 @@ module entropy_src_main_sm #(
+ //  0: --
+ //  1: --
+ //  2: --
+-//  3: ||||||||||| (24.44%)
+-//  4: |||||||||||||||||||| (44.44%)
+-//  5: |||||||||| (22.22%)
+-//  6: ||| (6.67%)
+-//  7: --
+-//  8: | (2.22%)
++//  3: |||||||||||||| (26.92%)
++//  4: |||||||||||||||||||| (38.46%)
++//  5: ||||||||||| (21.79%)
++//  6: |||| (8.97%)
++//  7: | (2.56%)
++//  8:  (1.28%)
+ //
+ // Minimum Hamming distance: 3
+ // Maximum Hamming distance: 8
+ // Minimum Hamming weight: 2
+-// Maximum Hamming weight: 5
++// Maximum Hamming weight: 6
+ //
+ 
+   typedef enum logic [StateWidth-1:0] {
+     Idle              = 8'b01110110, // idle
+     BootHTRunning     = 8'b01011011, // boot mode, wait for health test done pulse
+     BootPostHTChk     = 8'b00000111, // boot mode, wait for post health test packer not empty state
+-    NormHTStart       = 8'b11100000, // normal mode, pulse the sha3 start input
+-    NormHTRunning     = 8'b01001000, // normal mode, wait for health test done pulse
++    StartupHTStart    = 8'b00011101, // startup mode, begin the startup health test phase
++    StartupHTRunning  = 8'b11111100, // startup mode, wait for health test done pulse
++    StartupPostHTChk  = 8'b10111010, // startup mode, complete the startup health test phase
++    ContHTStart       = 8'b11100000, // continuous mode, pulse the sha3 start input
++    ContHTRunning     = 8'b01001000, // continuous mode, wait for health test done pulse
+     NormSha3CSReq     = 8'b10001001, // normal mode, request csrng arb to reduce power
+     NormSha3Process   = 8'b10010000, // normal mode, pulse the sha3 process input
+     NormSha3Valid     = 8'b01100011, // normal mode, wait for sha3 valid indication
+@@ -73,6 +85,11 @@ module entropy_src_main_sm #(
+ 
+   logic [StateWidth-1:0] state_raw_q;
+ 
++  // Indicates that the startup health test phase has completed since the
++  // block was last enabled. Once set, the sequencer heads straight for the
++  // continuous phase instead of re-running the startup phase.
++  logic startup_done_q, startup_done_d;
++
+   // This primitive is used to place a size-only constraint on the
+   // flops in order to prevent FSM state encoding optimizations.
+   prim_flop #(
+@@ -88,6 +105,19 @@ module entropy_src_main_sm #(
+   assign state_q = state_e'(state_raw_q);
+   assign main_sm_state_o = state_raw_q;
+ 
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      startup_done_q <= 1'b0;
++    end else begin
++      startup_done_q <= startup_done_d;
++    end
++  end
++
++  assign startup_done_d =
++         (!enable_i) ? 1'b0 :
++         ((state_q == StartupHTRunning) && ht_done_pulse_i) ? 1'b1 :
++         startup_done_q;
++
+   always_comb begin
+     state_d = state_q;
+     rst_bypass_mode_o = 1'b0;
+@@ -106,8 +136,10 @@ module entropy_src_main_sm #(
+         if (enable_i) begin
+           if (bypass_mode_i) begin
+             state_d = BootHTRunning;
++          end else if (!startup_done_q) begin
++            state_d = StartupHTStart;
+           end else begin
+-            state_d = NormHTStart;
++            state_d = ContHTStart;
+           end
+         end
+       end
+@@ -137,15 +169,36 @@ module entropy_src_main_sm #(
+           end
+         end
+       end
+-      NormHTStart: begin
++      StartupHTStart: begin
++        if (!enable_i) begin
++          state_d = Idle;
++        end else begin
++          state_d = StartupHTRunning;
++        end
++      end
++      StartupHTRunning: begin
++        // pass or fail of HT is the same path
++        if (ht_done_pulse_i || !enable_i) begin
++          state_d = StartupPostHTChk;
++        end
++      end
++      StartupPostHTChk: begin
++        if (!enable_i) begin
++          state_d = Idle;
++        end else begin
++          rst_alert_cntr_o = 1'b1;
++          state_d = ContHTStart;
++        end
++      end
++      ContHTStart: begin
+         if (!enable_i || sfifo_esfinal_full_i) begin
+           state_d = Idle;
+         end else begin
+           sha3_start_o = 1'b1;
+-          state_d = NormHTRunning;
++          state_d = ContHTRunning;
+         end
+       end
+-      NormHTRunning: begin
++      ContHTRunning: begin
+         // pass or fail of HT is the same path
+         if (ht_done_pulse_i || !enable_i) begin
+           state_d = NormSha3CSReq;

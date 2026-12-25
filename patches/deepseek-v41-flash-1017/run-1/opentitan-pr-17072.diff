@@ -1,0 +1,82 @@
+diff --git a/hw/ip/sram_ctrl/doc/_index.md b/hw/ip/sram_ctrl/doc/_index.md
+index c1b1bc249..af36ec61d 100644
+--- a/hw/ip/sram_ctrl/doc/_index.md
++++ b/hw/ip/sram_ctrl/doc/_index.md
+@@ -117,6 +117,8 @@ If the SRAM controller runs on a significantly slower clock than OTP, an additio
+ 
+ If `lc_escalate_en_i` is set to any different value than `lc_ctrl_pkg::Off`, the current scrambling keys are discarded and reset to `RndCnstSramKey` and `RndCnstSramNonce` in the subsequent cycle.
+ Any subsequent memory request to `prim_ram_1p_scr` will then be blocked as well.
++Memory requests that have already been accepted by the controller are still completed, however.
++This is required in particular for partial writes, which are expanded into an internal read-modify-write sequence that may still be in progress when escalation is signalled.
+ This mechanism is part of the [life cycle]({{< relref "hw/ip/lc_ctrl/doc" >}}) state scrapping and secret wiping countermeasure triggered by the alert handler (global escalation).
+ 
+ Note that if any local bus integrity or counter errors are detected, the SRAM controller will locally escalate without assertion of `lc_escalate_en_i`.
+diff --git a/hw/ip/sram_ctrl/rtl/sram_ctrl.sv b/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
+index 1e7fa6014..d290cb57a 100644
+--- a/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
++++ b/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
+@@ -221,7 +221,9 @@ module sram_ctrl
+   logic init_req;
+   logic [AddrWidth-1:0] init_cnt;
+   logic key_req_pending_d, key_req_pending_q;
+-  assign init_req  = init_q & ~key_req_pending_q;
++  // Stop initialization immediately on escalation. Note that the key may still be kept valid for
++  // already accepted TL-UL transactions, see the key_valid logic further below.
++  assign init_req  = init_q & ~key_req_pending_q & ~local_esc;
+   assign init_done = (init_cnt == AddrWidth'(Depth - 1)) & init_req;
+ 
+   // We employ two redundant counters to guard against FI attacks.
+@@ -261,12 +263,19 @@ module sram_ctrl
+   assign key_req_pending_d = (key_req) ? 1'b1 :
+                              (key_ack) ? 1'b0 : key_req_pending_q;
+ 
+-  // The SRAM scrambling wrapper will not accept any transactions while
+-  // the key req is pending or if we have escalated.
++  // The SRAM scrambling wrapper will not accept any new transactions while
++  // the key req is pending or after escalation has taken effect. Note that the key remains
++  // valid until all previously accepted TL-UL transactions have drained, as explained below.
+   // Note that we're not using key_valid_q here, such that the SRAM can be used
+   // right after reset, where the keys are reset to the default netlist constant.
++  // The key validity is kept asserted for as long as there are outstanding
++  // memory TL-UL transactions. This is needed since a partial write is turned
++  // into an internal read-modify-write sequence, and the writeback may still be
++  // pending when escalation takes effect. The TL-UL gate blocks any new
++  // transactions upon escalation, so only already accepted requests can make
++  // progress here. Otherwise such a writeback would never be granted and the
++  // memory TL-UL interface would remain stuck with an outstanding transaction.
+   logic key_valid;
+-  assign key_valid = ~(key_req_pending_q | reg2hw.status.escalated.q);
+ 
+   // Clear this bit on local escalation.
+   assign hw2reg.status.scr_key_valid.d   = key_ack & ~key_req & ~local_esc;
+@@ -449,6 +458,30 @@ module sram_ctrl
+     .rerror_i    ('0)
+   );
+ 
++  // Track the number of memory TL-UL transactions that have been accepted but not yet
++  // completed. A partial write is expanded into an internal read-modify-write sequence, and
++  // its writeback may still be pending when escalation takes effect. Keep the scrambling key
++  // valid until all such requests have drained so that they can complete. The TL-UL gate
++  // prevents new requests from entering the adapter once escalation has been detected.
++  logic [1:0] mem_tl_outstanding_q;
++  logic mem_tl_a_ack, mem_tl_d_ack;
++
++  assign mem_tl_a_ack = ram_tl_in_gated.a_valid & ram_tl_out_gated.a_ready;
++  assign mem_tl_d_ack = ram_tl_out_gated.d_valid & ram_tl_in_gated.d_ready;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin : p_mem_tl_outstanding
++    if (!rst_ni) begin
++      mem_tl_outstanding_q <= '0;
++    end else if (mem_tl_a_ack && !mem_tl_d_ack) begin
++      mem_tl_outstanding_q <= mem_tl_outstanding_q + 1'b1;
++    end else if (mem_tl_d_ack && !mem_tl_a_ack) begin
++      mem_tl_outstanding_q <= mem_tl_outstanding_q - 1'b1;
++    end
++  end
++
++  assign key_valid = ~(key_req_pending_q |
++                       (reg2hw.status.escalated.q & (mem_tl_outstanding_q == '0)));
++
+   // Interposing mux logic for initialization with pseudo random data.
+   assign sram_req        = tlul_req | init_req;
+   assign tlul_gnt        = sram_gnt & ~init_req;

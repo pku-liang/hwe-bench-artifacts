@@ -1,0 +1,284 @@
+diff --git a/hw/ip/csrng/data/csrng_testplan.hjson b/hw/ip/csrng/data/csrng_testplan.hjson
+index 2b24e44154..b2de520d6d 100644
+--- a/hw/ip/csrng/data/csrng_testplan.hjson
++++ b/hw/ip/csrng/data/csrng_testplan.hjson
+@@ -43,6 +43,7 @@
+             - When an initiate or reseed command is sent where flag0 is not a valid kMultiBitBool value.
+             - The genbits bus value is equal to the prior valid value.
+             - When an illegal command is used (0x0,0x6-0xf).
++            Verify that additional data words of commands rejected due to their header are dropped and a subsequent valid command is accepted.
+             Verify that writing zeros to the recoverable alert status register resets all the status bits.
+             Verify fatal_alert asserts when:
+             - An illegal state is reached.
+diff --git a/hw/ip/csrng/doc/theory_of_operation.md b/hw/ip/csrng/doc/theory_of_operation.md
+index 5abadc8540..c64c442cc7 100644
+--- a/hw/ip/csrng/doc/theory_of_operation.md
++++ b/hw/ip/csrng/doc/theory_of_operation.md
+@@ -49,6 +49,8 @@ This provides some interleaving of commands since a generate command can be prog
+ 
+ When sending an unsupported or illegal command, `CMD_STAGE_INVALID_ACMD_ALERT` will be triggered.
+ Furthermore, CSRNG will respond with the appropriate error status response on the relevant interface.
++If a command is rejected based on its header, any additional data words of the command (as indicated by the `clen` field) are still consumed and dropped by CSRNG.
++The error status response is only returned once all of these words have been received.
+ 
+ #### Working State Values
+ The CSRNG working state data base (`state_db`) contains the current working state for a given DRBG instance.
+diff --git a/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv b/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
+index 836b10177b..18b439871e 100644
+--- a/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
++++ b/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
+@@ -214,6 +214,27 @@ class csrng_alert_vseq extends csrng_base_vseq;
+ 
+   endtask
+ 
++  // Fill the additional data of cs_item with cs_item.clen random words.
++  virtual function void randomize_cmd_data();
++    bit [31:0] cmd_data;
++    cs_item.cmd_data_q.delete();
++    for (int i = 0; i < cs_item.clen; i++) begin
++      `DV_CHECK_STD_RANDOMIZE_FATAL(cmd_data)
++      cs_item.cmd_data_q.push_back(cmd_data);
++    end
++  endfunction
++
++  // Send an uninstantiate command, which is always valid, to check that the additional data of a
++  // previously rejected command got dropped, i.e., that it is not interpreted as a new command.
++  virtual task send_uni_after_rejected_cmd();
++    csrng_item uni_item = csrng_item::type_id::create("uni_item");
++    uni_item.acmd  = csrng_pkg::UNI;
++    uni_item.clen  = 'h0;
++    uni_item.flags = MuBi4False;
++    uni_item.glen  = 'h0;
++    send_cmd_req(cfg.which_app_err_alert, uni_item);
++  endtask
++
+   // Here we send an illegal command to CSRNG to check that CMD_STAGE_INVALID_ACMD_ALERT
+   // is triggered. Sending an illegal command results in an error status response from CSRNG.
+   virtual task test_invalid_acmd_alert();
+@@ -222,10 +243,12 @@ class csrng_alert_vseq extends csrng_base_vseq;
+         cfg.which_app_err_alert), UVM_MEDIUM)
+ 
+     cs_item.acmd  = illegal_command;
+-    cs_item.clen  = 'h0;
++    cs_item.clen  = clen;
+     cs_item.flags = get_rand_mubi4_val(.t_weight(4), .f_weight(4), .other_weight(0));
+     cs_item.glen  = glen;
++    randomize_cmd_data();
+     send_cmd_req(cfg.which_app_err_alert, cs_item, .exp_sts(CMD_STS_INVALID_ACMD));
++    send_uni_after_rejected_cmd();
+ 
+     `uvm_info(`gfn, $sformatf("Waiting for alert ack to complete"), UVM_MEDIUM)
+     cfg.m_alert_agent_cfgs["recov_alert"].vif.wait_ack_complete();
+@@ -262,10 +285,12 @@ class csrng_alert_vseq extends csrng_base_vseq;
+ 
+     // Send the out of sequence command.
+     cs_item.acmd  = cfg.which_cmd_alert;
+-    cs_item.clen  = 'h0;
++    cs_item.clen  = clen;
+     cs_item.flags = get_rand_mubi4_val(.t_weight(4), .f_weight(4), .other_weight(0));
+     cs_item.glen  = 'h0;
++    randomize_cmd_data();
+     send_cmd_req(cfg.which_app_err_alert, cs_item, .exp_sts(CMD_STS_INVALID_CMD_SEQ));
++    send_uni_after_rejected_cmd();
+ 
+     `uvm_info(`gfn, $sformatf("Waiting for alert ack to complete"), UVM_MEDIUM)
+     cfg.m_alert_agent_cfgs["recov_alert"].vif.wait_ack_complete();
+diff --git a/hw/ip/csrng/rtl/csrng_cmd_stage.sv b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+index e2269a8cbf..5297ef7545 100644
+--- a/hw/ip/csrng/rtl/csrng_cmd_stage.sv
++++ b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+@@ -86,6 +86,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   logic                        cmd_gen_inc_req;
+   logic                        cmd_gen_cnt_last;
+   logic                        cmd_final_ack;
++  logic                        cmd_err;
+   logic                        cmd_err_ack;
+   logic [GenBitsCntrWidth-1:0] cmd_gen_cnt;
+   csrng_cmd_sts_e              err_sts;
+@@ -174,10 +175,11 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   assign cmd_fifo_zero = (sfifo_cmd_depth == '0);
+   assign cmd_len = sfifo_cmd_rdata[7:4];
+ 
+-  // Capture the length of csrng command.
++  // Capture the length of csrng command. This is also done for commands rejected in Idle such
++  // that their additional data words can be dropped.
+   assign cmd_len_d =
+          (!cs_enable_i) ? '0 :
+-         cmd_arb_sop_o ? cmd_len :
++         (cmd_arb_sop_o || cmd_err) ? cmd_len :
+          cmd_len_dec ? (cmd_len_q-1) :
+          cmd_len_q;
+ 
+@@ -221,7 +223,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   // state machine to process command
+   //---------------------------------------------------------
+   // Encoding generated with:
+-  // $ ./util/design/sparse-fsm-encode.py -d 3 -m 10 -n 8 \
++  // $ ./util/design/sparse-fsm-encode.py -d 3 -m 11 -n 8 \
+   //      -s 170131814 --language=sv
+   //
+   // Hamming distance histogram:
+@@ -229,30 +231,31 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   //  0: --
+   //  1: --
+   //  2: --
+-  //  3: |||||||||||||||| (28.89%)
+-  //  4: |||||||||||||||||||| (35.56%)
+-  //  5: |||||||||||| (22.22%)
+-  //  6: ||||| (8.89%)
+-  //  7: | (2.22%)
+-  //  8: | (2.22%)
++  //  3: |||||||||||| (21.82%)
++  //  4: |||||||||||||||||||| (36.36%)
++  //  5: ||||||||||||||||| (30.91%)
++  //  6: ||||| (9.09%)
++  //  7: | (1.82%)
++  //  8: --
+   //
+   // Minimum Hamming distance: 3
+-  // Maximum Hamming distance: 8
++  // Maximum Hamming distance: 7
+   // Minimum Hamming weight: 1
+-  // Maximum Hamming weight: 7
++  // Maximum Hamming weight: 6
+   //
+   localparam int StateWidth = 8;
+   typedef    enum logic [StateWidth-1:0] {
+-    Idle      = 8'b00011011, // idle
++    Idle      = 8'b01011011, // idle
+     ArbGnt    = 8'b11110101, // general arbiter request
+     SendSOP   = 8'b00011100, // send sop (start of packet)
+     SendMOP   = 8'b00000001, // send mop (middle of packet)
+     GenCmdChk = 8'b01010110, // gen cmd check
+     CmdAck    = 8'b10001101, // wait for command ack
+     GenReq    = 8'b11000000, // process gen requests
+-    GenArbGnt = 8'b11111110, // generate subsequent arb request
+-    GenSOP    = 8'b10110010, // generate subsequent request
+-    Error     = 8'b10111001  // illegal state reached and hang
++    GenArbGnt = 8'b11101110, // generate subsequent arb request
++    GenSOP    = 8'b10111010, // generate subsequent request
++    Flush     = 8'b01100111, // flush additional data of rejected command
++    Error     = 8'b10010011  // illegal state reached and hang
+   } state_e;
+ 
+   state_e state_d, state_q;
+@@ -272,6 +275,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+     cmd_arb_mop_o = 1'b0;
+     cmd_arb_eop_o = 1'b0;
+     cmd_stage_sm_err_o = 1'b0;
++    cmd_err = 1'b0;
+     cmd_err_ack = 1'b0;
+     reseed_cnt_exceeded = 1'b0;
+     invalid_cmd_seq = 1'b0;
+@@ -285,7 +289,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+       // In case local escalate is high we must transition to the error state.
+       state_d = Error;
+     end else if (!cs_enable_i && state_q inside {Idle, ArbGnt, SendSOP, SendMOP, GenCmdChk, CmdAck,
+-                                                 GenReq, GenArbGnt, GenSOP}) begin
++                                                 GenReq, GenArbGnt, GenSOP, Flush}) begin
+       // In case the module is disabled and we are in a legal state we must go into idle state.
+       state_d = Idle;
+       instantiated_d = 1'b0;
+@@ -301,7 +305,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+                 instantiated_d = 1'b1;
+               end
+               if (instantiated_q) begin
+-                cmd_err_ack = 1'b1;
++                cmd_err = 1'b1;
+                 invalid_cmd_seq = 1'b1;
+                 state_d = Idle;
+               end
+@@ -310,7 +314,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+                 state_d = ArbGnt;
+               end
+               if (!instantiated_q) begin
+-                cmd_err_ack = 1'b1;
++                cmd_err = 1'b1;
+                 invalid_cmd_seq = 1'b1;
+                 state_d = Idle;
+               end
+@@ -319,7 +323,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+                 // If the issued command is GEN and the reseed count has already been reached,
+                 // send an ack with an error status response.
+                 if ((acmd == GEN) && reseed_cnt_reached_i) begin
+-                  cmd_err_ack = 1'b1;
++                  cmd_err = 1'b1;
+                   reseed_cnt_exceeded = 1'b1;
+                   state_d = Idle;
+                 end else begin
+@@ -327,7 +331,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+                 end
+               end
+               if (!instantiated_q) begin
+-                cmd_err_ack = 1'b1;
++                cmd_err = 1'b1;
+                 invalid_cmd_seq = 1'b1;
+                 state_d = Idle;
+               end
+@@ -336,7 +340,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+                 state_d = ArbGnt;
+               end
+               if (!instantiated_q) begin
+-                cmd_err_ack = 1'b1;
++                cmd_err = 1'b1;
+                 invalid_cmd_seq = 1'b1;
+                 state_d = Idle;
+               end
+@@ -346,12 +350,22 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+               state_d = ArbGnt;
+             end else begin
+               // Command was not supported.
+-              cmd_err_ack = 1'b1;
++              cmd_err = 1'b1;
+               invalid_acmd = 1'b1;
+               state_d = Idle;
+             end
+-            // If we received an invalid command, pop it from the FIFO.
+-            cmd_fifo_pop = cmd_err_ack;
++            // If we received an invalid command, pop its header from the FIFO. In case the command
++            // carries additional data, this data has to be dropped as well before acknowledging
++            // the command. Otherwise, the additional data words would subsequently be interpreted
++            // as command headers.
++            if (cmd_err) begin
++              cmd_fifo_pop = 1'b1;
++              if (cmd_len == '0) begin
++                cmd_err_ack = 1'b1;
++              end else begin
++                state_d = Flush;
++              end
++            end
+           end
+         end
+         ArbGnt: begin
+@@ -436,6 +450,18 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+             cmd_gen_cnt_last = 1'b1;
+           end
+         end
++        Flush: begin
++          // Drop the additional data words of a command that got rejected in Idle and
++          // acknowledge the command once all of them have been dropped.
++          if (!cmd_fifo_zero) begin
++            cmd_fifo_pop = 1'b1;
++            cmd_len_dec = 1'b1;
++            if (cmd_len_q == 4'h1) begin
++              cmd_err_ack = 1'b1;
++              state_d = Idle;
++            end
++          end
++        end
+         // Error: The error state is now covered by the if statement above.
+         default: begin
+           state_d = Error;
+@@ -516,9 +542,11 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+                    invalid_cmd_seq     ? CMD_STS_INVALID_CMD_SEQ     :
+                    invalid_acmd        ? CMD_STS_INVALID_ACMD        : CMD_STS_INVALID_ACMD;
+ 
++  // The error status of a rejected command is captured when the command gets rejected in Idle,
++  // i.e., possibly before its additional data has been dropped and the command gets acked.
+   assign cmd_ack_sts_d =
+          (!cs_enable_i) ? CMD_STS_SUCCESS :
+-         cmd_err_ack ? err_sts :
++         cmd_err ? err_sts :
+          cmd_final_ack ? cmd_ack_sts_i :
+          cmd_ack_sts_q;
+ 

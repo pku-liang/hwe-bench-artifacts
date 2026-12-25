@@ -1,0 +1,362 @@
+diff --git a/core/load_store_unit.sv b/core/load_store_unit.sv
+index c1db6e1d..55f3758a 100644
+--- a/core/load_store_unit.sv
++++ b/core/load_store_unit.sv
+@@ -289,6 +289,12 @@ module load_store_unit
+     );
+ 
+   end else begin : gen_no_mmu
++    logic pmp_data_allow;
++    logic is_store_q;
++    logic ld_st_v_q;
++    logic [31:0] tinst_q;
++    exception_t misaligned_exception_q;
++    exception_t data_exception;
+ 
+     if (CVA6Cfg.VLEN > CVA6Cfg.PLEN) begin
+       assign mmu_vaddr_plen   = mmu_vaddr[CVA6Cfg.PLEN-1:0];
+@@ -317,15 +323,53 @@ module load_store_unit
+     assign dtlb_ppn                            = mmu_vaddr_plen[CVA6Cfg.PLEN-1:12];
+     assign dtlb_hit                            = 1'b1;
+ 
++    // Check the physical address returned to the load/store units in this cycle.
++    pmp #(
++        .CVA6Cfg   (CVA6Cfg),
++        .PLEN      (CVA6Cfg.PLEN),
++        .PMP_LEN   (CVA6Cfg.PLEN - 2),
++        .NR_ENTRIES(CVA6Cfg.NrPMPEntries)
++    ) i_pmp_data (
++        .addr_i       (mmu_paddr),
++        .access_type_i(is_store_q ? riscv::ACCESS_WRITE : riscv::ACCESS_READ),
++        .priv_lvl_i   (ld_st_priv_lvl_i),
++        .conf_addr_i  (pmpaddr_i),
++        .conf_i       (pmpcfg_i),
++        .allow_o      (pmp_data_allow)
++    );
++
++    always_comb begin
++      data_exception = misaligned_exception_q;
++      data_exception.valid = misaligned_exception_q.valid && translation_valid;
++      // Misalignment has priority over a PMP access fault.
++      if (translation_valid && !misaligned_exception_q.valid && !pmp_data_allow) begin
++        data_exception.valid = 1'b1;
++        data_exception.cause = is_store_q ? riscv::ST_ACCESS_FAULT : riscv::LD_ACCESS_FAULT;
++        if (CVA6Cfg.TvalEn) data_exception.tval = CVA6Cfg.XLEN'(mmu_paddr);
++        if (CVA6Cfg.RVH) begin
++          data_exception.tval2 = '0;
++          data_exception.tinst = tinst_q;
++          data_exception.gva   = ld_st_v_q;
++        end
++      end
++    end
++    assign mmu_exception = data_exception;
++
+     always_ff @(posedge clk_i or negedge rst_ni) begin
+       if (~rst_ni) begin
+-        mmu_paddr         <= '0;
+-        translation_valid <= '0;
+-        mmu_exception     <= '0;
++        mmu_paddr              <= '0;
++        translation_valid      <= 1'b0;
++        misaligned_exception_q <= '0;
++        is_store_q             <= 1'b0;
++        tinst_q                <= '0;
++        ld_st_v_q              <= 1'b0;
+       end else begin
+-        mmu_paddr         <= mmu_vaddr_plen;
+-        translation_valid <= translation_req;
+-        mmu_exception     <= misaligned_exception;
++        mmu_paddr              <= mmu_vaddr_plen;
++        translation_valid      <= translation_req;
++        misaligned_exception_q <= misaligned_exception;
++        is_store_q             <= st_translation_req;
++        tinst_q                <= mmu_tinst;
++        ld_st_v_q              <= ld_st_v_i;
+       end
+     end
+   end
+diff --git a/verif/tests/lsu_pmp_no_mmu_tb.sv b/verif/tests/lsu_pmp_no_mmu_tb.sv
+new file mode 100644
+index 00000000..e5782fbd
+--- /dev/null
++++ b/verif/tests/lsu_pmp_no_mmu_tb.sv
+@@ -0,0 +1,279 @@
++// Directed PMP regression for a CVA6 configuration without an MMU.
++// Run with TARGET_CFG=cv32a65x and the core/Flist.cva6 source list.
++
++module lsu_pmp_no_mmu_tb;
++  import ariane_pkg::*;
++
++  function automatic config_pkg::cva6_cfg_t test_config();
++    config_pkg::cva6_cfg_t cfg;
++    cfg = build_config_pkg::build_config(cva6_config_pkg::cva6_cfg);
++    cfg.TvalEn = 1'b1;
++    return cfg;
++  endfunction
++  localparam config_pkg::cva6_cfg_t CVA6Cfg = test_config();
++  localparam logic [31:0] ProtectedAddr = 32'h8000_1000;
++
++  typedef struct packed {
++    logic [CVA6Cfg.XLEN-1:0] cause;
++    logic [CVA6Cfg.XLEN-1:0] tval;
++    logic [CVA6Cfg.GPLEN-1:0] tval2;
++    logic [31:0] tinst;
++    logic gva;
++    logic valid;
++  } exception_t;
++
++  typedef struct packed {
++    logic fetch_valid;
++    logic [CVA6Cfg.PLEN-1:0] fetch_paddr;
++    exception_t fetch_exception;
++  } icache_areq_t;
++  typedef struct packed {
++    logic fetch_req;
++    logic [CVA6Cfg.VLEN-1:0] fetch_vaddr;
++  } icache_arsp_t;
++
++  typedef struct packed {
++    logic [CVA6Cfg.DCACHE_INDEX_WIDTH-1:0] address_index;
++    logic [CVA6Cfg.DCACHE_TAG_WIDTH-1:0] address_tag;
++    logic [CVA6Cfg.XLEN-1:0] data_wdata;
++    logic [CVA6Cfg.DCACHE_USER_WIDTH-1:0] data_wuser;
++    logic data_req;
++    logic data_we;
++    logic [(CVA6Cfg.XLEN/8)-1:0] data_be;
++    logic [1:0] data_size;
++    logic [CVA6Cfg.DcacheIdWidth-1:0] data_id;
++    logic kill_req;
++    logic tag_valid;
++  } dcache_req_i_t;
++  typedef struct packed {
++    logic data_gnt;
++    logic data_rvalid;
++    logic [CVA6Cfg.DcacheIdWidth-1:0] data_rid;
++    logic [CVA6Cfg.XLEN-1:0] data_rdata;
++    logic [CVA6Cfg.DCACHE_USER_WIDTH-1:0] data_ruser;
++  } dcache_req_o_t;
++
++  typedef struct packed {
++    logic valid;
++    logic [CVA6Cfg.VLEN-1:0] vaddr;
++    logic [31:0] tinst;
++    logic hs_ld_st_inst;
++    logic hlvx_inst;
++    logic overflow;
++    logic g_overflow;
++    logic [CVA6Cfg.XLEN-1:0] data;
++    logic [(CVA6Cfg.XLEN/8)-1:0] be;
++    fu_t fu;
++    fu_op operation;
++    logic [CVA6Cfg.TRANS_ID_BITS-1:0] trans_id;
++  } lsu_ctrl_t;
++  typedef struct packed {
++    fu_t fu;
++    fu_op operation;
++    logic [CVA6Cfg.XLEN-1:0] operand_a;
++    logic [CVA6Cfg.XLEN-1:0] operand_b;
++    logic [CVA6Cfg.XLEN-1:0] imm;
++    logic [CVA6Cfg.TRANS_ID_BITS-1:0] trans_id;
++  } fu_data_t;
++
++  logic clk_i = 1'b0;
++  logic rst_ni;
++  logic lsu_valid_i;
++  fu_data_t fu_data_i;
++  logic lsu_ready_o;
++  logic load_valid_o, store_valid_o;
++  exception_t load_exception_o, store_exception_o;
++  dcache_req_o_t [2:0] dcache_req_ports_i;
++  dcache_req_i_t [2:0] dcache_req_ports_o;
++  riscv::pmpcfg_t [CVA6Cfg.NrPMPEntries-1:0] pmpcfg_i;
++  logic [CVA6Cfg.NrPMPEntries-1:0][CVA6Cfg.PLEN-3:0] pmpaddr_i;
++
++  always #5 clk_i = ~clk_i;
++
++  load_store_unit #(
++      .CVA6Cfg       (CVA6Cfg),
++      .dcache_req_i_t(dcache_req_i_t),
++      .dcache_req_o_t(dcache_req_o_t),
++      .exception_t   (exception_t),
++      .fu_data_t     (fu_data_t),
++      .icache_areq_t (icache_areq_t),
++      .icache_arsp_t (icache_arsp_t),
++      .lsu_ctrl_t    (lsu_ctrl_t)
++  ) dut (
++      .clk_i,
++      .rst_ni,
++      .flush_i                   (1'b0),
++      .stall_st_pending_i        (1'b0),
++      .no_st_pending_o           (),
++      .amo_valid_commit_i        (1'b0),
++      .tinst_i                   ('0),
++      .fu_data_i,
++      .lsu_ready_o,
++      .lsu_valid_i,
++      .load_trans_id_o           (),
++      .load_result_o             (),
++      .load_valid_o,
++      .load_exception_o,
++      .store_trans_id_o          (),
++      .store_result_o            (),
++      .store_valid_o,
++      .store_exception_o,
++      .commit_i                  (1'b0),
++      .commit_ready_o            (),
++      .commit_tran_id_i          ('0),
++      .enable_translation_i      (1'b0),
++      .enable_g_translation_i    (1'b0),
++      .en_ld_st_translation_i    (1'b0),
++      .en_ld_st_g_translation_i  (1'b0),
++      .icache_areq_i             ('0),
++      .icache_areq_o             (),
++      .priv_lvl_i                (riscv::PRIV_LVL_M),
++      .v_i                       (1'b0),
++      .ld_st_priv_lvl_i          (riscv::PRIV_LVL_M),
++      .ld_st_v_i                 (1'b0),
++      .csr_hs_ld_st_inst_o       (),
++      .sum_i                     (1'b0),
++      .vs_sum_i                  (1'b0),
++      .mxr_i                     (1'b0),
++      .vmxr_i                    (1'b0),
++      .satp_ppn_i                ('0),
++      .asid_i                    ('0),
++      .vsatp_ppn_i               ('0),
++      .vs_asid_i                 ('0),
++      .hgatp_ppn_i               ('0),
++      .vmid_i                    ('0),
++      .asid_to_be_flushed_i      ('0),
++      .vmid_to_be_flushed_i      ('0),
++      .vaddr_to_be_flushed_i     ('0),
++      .gpaddr_to_be_flushed_i    ('0),
++      .flush_tlb_i               (1'b0),
++      .flush_tlb_vvma_i          (1'b0),
++      .flush_tlb_gvma_i          (1'b0),
++      .itlb_miss_o               (),
++      .dtlb_miss_o               (),
++      .dcache_req_ports_i,
++      .dcache_req_ports_o,
++      .dcache_wbuffer_empty_i    (1'b1),
++      .dcache_wbuffer_not_ni_i   (1'b1),
++      .amo_req_o                 (),
++      .amo_resp_i                ('0),
++      .pmpcfg_i,
++      .pmpaddr_i,
++      .rvfi_lsu_ctrl_o           (),
++      .rvfi_mem_paddr_o          ()
++  );
++
++  task automatic reset_dut();
++    @(negedge clk_i);
++    rst_ni = 1'b0;
++    lsu_valid_i = 1'b0;
++    dcache_req_ports_i = '0;
++    dcache_req_ports_i[1].data_gnt = 1'b1;
++    repeat (2) @(posedge clk_i);
++    @(negedge clk_i);
++    rst_ni = 1'b1;
++  endtask
++
++  task automatic configure_pmp(input logic locked, input logic allow_write);
++    pmpcfg_i = '0;
++    pmpaddr_i = '0;
++    pmpcfg_i[0].locked = locked;
++    pmpcfg_i[0].addr_mode = riscv::NA4;
++    pmpcfg_i[0].access_type.r = 1'b1;
++    pmpcfg_i[0].access_type.w = allow_write;
++    pmpaddr_i[0] = ProtectedAddr >> 2;
++  endtask
++
++  task automatic check_store(input logic [31:0] addr, input logic expected_fault,
++                             input logic [CVA6Cfg.XLEN-1:0] expected_cause);
++    @(negedge clk_i);
++    fu_data_i = '0;
++    fu_data_i.fu = STORE;
++    fu_data_i.operation = SW;
++    fu_data_i.operand_a = addr;
++    fu_data_i.operand_b = 32'h1234_5678;
++    lsu_valid_i = 1'b1;
++    #1;
++    if (!lsu_ready_o) $fatal(1, "LSU did not accept the store");
++    @(posedge clk_i);
++    #1;
++    lsu_valid_i = 1'b0;
++    #1;
++    if (!store_valid_o || store_exception_o.valid !== expected_fault)
++      $fatal(1, "Wrong store completion or exception valid bit");
++    if (expected_fault && store_exception_o.cause != expected_cause)
++      $fatal(1, "Wrong store exception cause: %0d", store_exception_o.cause);
++    if (expected_fault && store_exception_o.tval != addr)
++      $fatal(1, "Wrong store fault address: %h", store_exception_o.tval);
++    @(posedge clk_i);
++    #1;
++    if (dut.store_buffer_empty !== expected_fault)
++      $fatal(1, "Store buffer changed despite a fault, or missed an allowed store");
++  endtask
++
++  task automatic check_load(input logic expected_fault);
++    logic [CVA6Cfg.DcacheIdWidth-1:0] request_id;
++    @(negedge clk_i);
++    fu_data_i = '0;
++    fu_data_i.fu = LOAD;
++    fu_data_i.operation = LW;
++    fu_data_i.operand_a = ProtectedAddr;
++    lsu_valid_i = 1'b1;
++    #1;
++    if (!dcache_req_ports_o[1].data_req) $fatal(1, "Load request was not issued");
++    request_id = dcache_req_ports_o[1].data_id;
++    @(posedge clk_i);
++    #1;
++    lsu_valid_i = 1'b0;
++    dcache_req_ports_i[1].data_rid = request_id;
++    dcache_req_ports_i[1].data_rvalid = 1'b1;
++    #1;
++    if (!load_valid_o || load_exception_o.valid !== expected_fault ||
++        dcache_req_ports_o[1].kill_req !== expected_fault)
++      $fatal(1, "Wrong load completion, exception, or cache cancellation");
++    if (expected_fault && (load_exception_o.cause != riscv::LD_ACCESS_FAULT ||
++                           load_exception_o.tval != ProtectedAddr))
++      $fatal(1, "Wrong load access fault");
++    @(posedge clk_i);
++    #1;
++    dcache_req_ports_i[1].data_rvalid = 1'b0;
++  endtask
++
++  initial begin
++    if (CVA6Cfg.MmuPresent) $fatal(1, "This test requires a no-MMU configuration");
++    rst_ni = 1'b0;
++    lsu_valid_i = 1'b0;
++    fu_data_i = '0;
++    pmpcfg_i = '0;
++    pmpaddr_i = '0;
++    dcache_req_ports_i = '0;
++
++    reset_dut();
++    configure_pmp(1'b1, 1'b0);
++    check_store(ProtectedAddr, 1'b1, riscv::ST_ACCESS_FAULT);
++
++    reset_dut();
++    configure_pmp(1'b0, 1'b0);
++    check_store(ProtectedAddr, 1'b0, '0);
++
++    reset_dut();
++    configure_pmp(1'b1, 1'b1);
++    check_store(ProtectedAddr, 1'b0, '0);
++
++    reset_dut();
++    configure_pmp(1'b1, 1'b0);
++    check_store(ProtectedAddr + 2, 1'b1, riscv::ST_ADDR_MISALIGNED);
++
++    reset_dut();
++    configure_pmp(1'b1, 1'b0);
++    check_load(1'b0);
++
++    reset_dut();
++    configure_pmp(1'b1, 1'b0);
++    pmpcfg_i[0].access_type.r = 1'b0;
++    check_load(1'b1);
++
++    $display("No-MMU LSU PMP checks passed");
++    $finish;
++  end
++endmodule

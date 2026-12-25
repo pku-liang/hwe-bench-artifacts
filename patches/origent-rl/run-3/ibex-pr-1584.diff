@@ -1,0 +1,328 @@
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index ebf78bf2..99f9ecdf 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -57,6 +57,7 @@ module ibex_controller #(
+   // LSU
+   input  logic [31:0]           lsu_addr_last_i,         // for mtval
+   input  logic                  load_err_i,
++  input  logic                  load_intg_err_i,
+   input  logic                  store_err_i,
+   output logic                  wb_exception_o,          // Instruction in WB taking an exception
+   output logic                  id_exception_o,          // Instruction in ID taking an exception
+@@ -113,6 +114,7 @@ module ibex_controller #(
+   logic nmi_mode_q, nmi_mode_d;
+   logic debug_mode_q, debug_mode_d;
+   logic load_err_q, load_err_d;
++  logic load_intg_err_q, load_intg_err_d;
+   logic store_err_q, store_err_d;
+   logic exc_req_q, exc_req_d;
+   logic illegal_insn_q, illegal_insn_d;
+@@ -173,6 +175,8 @@ module ibex_controller #(
+   ////////////////
+ 
+   assign load_err_d  = load_err_i;
++  assign load_intg_err_d =
++      load_intg_err_i | (load_intg_err_q & ~nmi_mode_d & ~debug_mode_q);
+   assign store_err_d = store_err_i;
+ 
+   // Decoder doesn't take instr_valid into account, factor it in here.
+@@ -202,7 +206,7 @@ module ibex_controller #(
+                      (ctrl_fsm_cs != FLUSH);
+ 
+   // LSU exception requests
+-  assign exc_req_lsu = store_err_i | load_err_i;
++  assign exc_req_lsu = store_err_i | load_err_i | load_intg_err_i | load_intg_err_q;
+ 
+   assign id_exception_o = exc_req_d;
+ 
+@@ -328,7 +332,7 @@ module ibex_controller #(
+   // - while in NMI mode (nested NMIs are not supported, NMI has highest priority and
+   //   cannot be interrupted by regular interrupts).
+   assign handle_irq = ~debug_mode_q & ~nmi_mode_q &
+-      (irq_nm_i | (irq_pending_i & csr_mstatus_mie_i));
++      (irq_nm_i | load_intg_err_q | (irq_pending_i & csr_mstatus_mie_i));
+ 
+   // generate ID of fast interrupts, highest priority to lowest ID
+   always_comb begin : gen_mfip_id
+@@ -630,103 +634,116 @@ module ibex_controller #(
+         // As pc_mux and exc_pc_mux can take various values in this state they aren't set early
+         // here.
+ 
+-        // exceptions: set exception PC, save PC and exception cause
+-        // exc_req_lsu is high for one clock cycle only (in DECODE)
+-        if (exc_req_q || store_err_q || load_err_q) begin
++        // Load data integrity failures are taken as an internal NMI and do not
++        // go through the normal load access-fault exception path.
++        if (load_intg_err_q && !debug_mode_q && !nmi_mode_q) begin
+           pc_set_o         = 1'b1;
+           pc_mux_o         = PC_EXC;
+-          exc_pc_mux_o     = debug_mode_q ? EXC_PC_DBG_EXC : EXC_PC_EXC;
+-
+-          if (WritebackStage) begin : g_writeback_mepc_save
+-            // With the writeback stage present whether an instruction accessing memory will cause
+-            // an exception is only known when it is in writeback. So when taking such an exception
+-            // epc must come from writeback.
+-            csr_save_id_o  = ~(store_err_q | load_err_q);
+-            csr_save_wb_o  = store_err_q | load_err_q;
+-          end else begin : g_no_writeback_mepc_save
+-            csr_save_id_o  = 1'b0;
+-          end
+-
++          exc_pc_mux_o     = EXC_PC_IRQ;
++          exc_cause_o      = EXC_CAUSE_IRQ_NM;
+           csr_save_cause_o = 1'b1;
+-
+-          // Exception/fault prioritisation logic will have set exactly 1 X_prio signal
+-          unique case (1'b1)
+-            instr_fetch_err_prio: begin
+-              exc_cause_o = EXC_CAUSE_INSTR_ACCESS_FAULT;
+-              csr_mtval_o = instr_fetch_err_plus2_i ? (pc_id_i + 32'd2) : pc_id_i;
+-            end
+-            illegal_insn_prio: begin
+-              exc_cause_o = EXC_CAUSE_ILLEGAL_INSN;
+-              csr_mtval_o = instr_is_compressed_i ? {16'b0, instr_compressed_i} : instr_i;
+-            end
+-            ecall_insn_prio: begin
+-              exc_cause_o = (priv_mode_i == PRIV_LVL_M) ? EXC_CAUSE_ECALL_MMODE :
+-                                                          EXC_CAUSE_ECALL_UMODE;
++          csr_save_if_o    = 1'b1;
++          nmi_mode_d       = 1'b1;
++          ctrl_fsm_ns      = DECODE;
++        end else begin
++          // exceptions: set exception PC, save PC and exception cause
++          // exc_req_lsu is high for one clock cycle only (in DECODE)
++          if (exc_req_q || store_err_q || load_err_q) begin
++            pc_set_o         = 1'b1;
++            pc_mux_o         = PC_EXC;
++            exc_pc_mux_o     = debug_mode_q ? EXC_PC_DBG_EXC : EXC_PC_EXC;
++
++            if (WritebackStage) begin : g_writeback_mepc_save
++              // With the writeback stage present whether an instruction accessing memory will cause
++              // an exception is only known when it is in writeback. So when taking such an exception
++              // epc must come from writeback.
++              csr_save_id_o  = ~(store_err_q | load_err_q);
++              csr_save_wb_o  = store_err_q | load_err_q;
++            end else begin : g_no_writeback_mepc_save
++              csr_save_id_o  = 1'b0;
+             end
+-            ebrk_insn_prio: begin
+-              if (debug_mode_q | ebreak_into_debug) begin
+-                /*
+-                 * EBREAK in debug mode re-enters debug mode
+-                 *
+-                 * "The only exception is EBREAK. When that is executed in Debug
+-                 * Mode, it halts the hart again but without updating dpc or
+-                 * dcsr." [Debug Spec v0.13.2, p.39]
+-                 */
+-
+-                /*
+-                 * dcsr.ebreakm == 1:
+-                 * "EBREAK instructions in M-mode enter Debug Mode."
+-                 * [Debug Spec v0.13.2, p.42]
+-                 */
+-                pc_set_o         = 1'b0;
+-                csr_save_id_o    = 1'b0;
+-                csr_save_cause_o = 1'b0;
+-                ctrl_fsm_ns      = DBG_TAKEN_ID;
+-                flush_id         = 1'b0;
+-              end else begin
+-                /*
+-                 * "The EBREAK instruction is used by debuggers to cause control
+-                 * to be transferred back to a debugging environment. It
+-                 * generates a breakpoint exception and performs no other
+-                 * operation. [...] ECALL and EBREAK cause the receiving
+-                 * privilege mode's epc register to be set to the address of the
+-                 * ECALL or EBREAK instruction itself, not the address of the
+-                 * following instruction." [Privileged Spec v1.11, p.40]
+-                 */
+-                exc_cause_o      = EXC_CAUSE_BREAKPOINT;
++
++            csr_save_cause_o = 1'b1;
++
++            // Exception/fault prioritisation logic will have set exactly 1 X_prio signal
++            unique case (1'b1)
++              instr_fetch_err_prio: begin
++                exc_cause_o = EXC_CAUSE_INSTR_ACCESS_FAULT;
++                csr_mtval_o = instr_fetch_err_plus2_i ? (pc_id_i + 32'd2) : pc_id_i;
+               end
++              illegal_insn_prio: begin
++                exc_cause_o = EXC_CAUSE_ILLEGAL_INSN;
++                csr_mtval_o = instr_is_compressed_i ? {16'b0, instr_compressed_i} : instr_i;
++              end
++              ecall_insn_prio: begin
++                exc_cause_o = (priv_mode_i == PRIV_LVL_M) ? EXC_CAUSE_ECALL_MMODE :
++                                                            EXC_CAUSE_ECALL_UMODE;
++              end
++              ebrk_insn_prio: begin
++                if (debug_mode_q | ebreak_into_debug) begin
++                  /*
++                   * EBREAK in debug mode re-enters debug mode
++                   *
++                   * "The only exception is EBREAK. When that is executed in Debug
++                   * Mode, it halts the hart again but without updating dpc or
++                   * dcsr." [Debug Spec v0.13.2, p.39]
++                   */
++
++                  /*
++                   * dcsr.ebreakm == 1:
++                   * "EBREAK instructions in M-mode enter Debug Mode."
++                   * [Debug Spec v0.13.2, p.42]
++                   */
++                  pc_set_o         = 1'b0;
++                  csr_save_id_o    = 1'b0;
++                  csr_save_cause_o = 1'b0;
++                  ctrl_fsm_ns      = DBG_TAKEN_ID;
++                  flush_id         = 1'b0;
++                end else begin
++                  /*
++                   * "The EBREAK instruction is used by debuggers to cause control
++                   * to be transferred back to a debugging environment. It
++                   * generates a breakpoint exception and performs no other
++                   * operation. [...] ECALL and EBREAK cause the receiving
++                   * privilege mode's epc register to be set to the address of the
++                   * ECALL or EBREAK instruction itself, not the address of the
++                   * following instruction." [Privileged Spec v1.11, p.40]
++                   */
++                  exc_cause_o      = EXC_CAUSE_BREAKPOINT;
++                end
++              end
++              store_err_prio: begin
++                exc_cause_o = EXC_CAUSE_STORE_ACCESS_FAULT;
++                csr_mtval_o = lsu_addr_last_i;
++              end
++              load_err_prio: begin
++                exc_cause_o = EXC_CAUSE_LOAD_ACCESS_FAULT;
++                csr_mtval_o = lsu_addr_last_i;
++              end
++              default: ;
++            endcase
++          end else begin
++            // special instructions and pipeline flushes
++            if (mret_insn) begin
++              pc_mux_o              = PC_ERET;
++              pc_set_o              = 1'b1;
++              csr_restore_mret_id_o = 1'b1;
++              if (nmi_mode_q) begin
++                nmi_mode_d          = 1'b0; // exit NMI mode
++              end
++            end else if (dret_insn) begin
++              pc_mux_o              = PC_DRET;
++              pc_set_o              = 1'b1;
++              debug_mode_d          = 1'b0;
++              csr_restore_dret_id_o = 1'b1;
++            end else if (wfi_insn) begin
++              ctrl_fsm_ns           = WAIT_SLEEP;
++            end else if (csr_pipe_flush && handle_irq) begin
++              // start handling IRQs when doing CSR-related pipeline flushes
++              ctrl_fsm_ns           = IRQ_TAKEN;
+             end
+-            store_err_prio: begin
+-              exc_cause_o = EXC_CAUSE_STORE_ACCESS_FAULT;
+-              csr_mtval_o = lsu_addr_last_i;
+-            end
+-            load_err_prio: begin
+-              exc_cause_o = EXC_CAUSE_LOAD_ACCESS_FAULT;
+-              csr_mtval_o = lsu_addr_last_i;
+-            end
+-            default: ;
+-          endcase
+-        end else begin
+-          // special instructions and pipeline flushes
+-          if (mret_insn) begin
+-            pc_mux_o              = PC_ERET;
+-            pc_set_o              = 1'b1;
+-            csr_restore_mret_id_o = 1'b1;
+-            if (nmi_mode_q) begin
+-              nmi_mode_d          = 1'b0; // exit NMI mode
+-            end
+-          end else if (dret_insn) begin
+-            pc_mux_o              = PC_DRET;
+-            pc_set_o              = 1'b1;
+-            debug_mode_d          = 1'b0;
+-            csr_restore_dret_id_o = 1'b1;
+-          end else if (wfi_insn) begin
+-            ctrl_fsm_ns           = WAIT_SLEEP;
+-          end else if (csr_pipe_flush && handle_irq) begin
+-            // start handling IRQs when doing CSR-related pipeline flushes
+-            ctrl_fsm_ns           = IRQ_TAKEN;
+-          end
+-        end // exc_req_q
++          end // exc_req_q
++        end
+ 
+         // Entering debug mode due to either single step or debug_req. Ensure
+         // registers are set for exception but then enter debug handler rather
+@@ -785,6 +802,7 @@ module ibex_controller #(
+       debug_mode_q            <= 1'b0;
+       enter_debug_mode_prio_q <= 1'b0;
+       load_err_q              <= 1'b0;
++      load_intg_err_q         <= 1'b0;
+       store_err_q             <= 1'b0;
+       exc_req_q               <= 1'b0;
+       illegal_insn_q          <= 1'b0;
+@@ -795,6 +813,7 @@ module ibex_controller #(
+       debug_mode_q            <= debug_mode_d;
+       enter_debug_mode_prio_q <= enter_debug_mode_prio_d;
+       load_err_q              <= load_err_d;
++      load_intg_err_q         <= load_intg_err_d;
+       store_err_q             <= store_err_d;
+       exc_req_q               <= exc_req_d;
+       illegal_insn_q          <= illegal_insn_d;
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 35528b3b..916bd467 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -589,6 +589,7 @@ module ibex_core import ibex_pkg::*; #(
+     .lsu_addr_last_i    (lsu_addr_last),
+ 
+     .lsu_load_err_i (lsu_load_err),
++    .lsu_load_intg_err_i(lsu_load_intg_err),
+     .lsu_store_err_i(lsu_store_err),
+ 
+     // Interrupt Signals
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index 722789fc..a0246717 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -129,6 +129,7 @@ module ibex_id_stage #(
+   output logic                      nmi_mode_o,
+ 
+   input  logic                      lsu_load_err_i,
++  input  logic                      lsu_load_intg_err_i,
+   input  logic                      lsu_store_err_i,
+ 
+   // Debug Signal
+@@ -584,6 +585,7 @@ module ibex_id_stage #(
+     // LSU
+     .lsu_addr_last_i(lsu_addr_last_i),
+     .load_err_i     (lsu_load_err_i),
++    .load_intg_err_i(lsu_load_intg_err_i),
+     .store_err_i    (lsu_store_err_i),
+     .wb_exception_o (wb_exception),
+     .id_exception_o (id_exception),
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index 72b563d5..14f4c30a 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -508,7 +508,8 @@ module ibex_load_store_unit #(
+ 
+   assign data_or_pmp_err    = lsu_err_q | data_err | pmp_err_q;
+   assign lsu_resp_valid_o   = (data_rvalid_i | pmp_err_q) & (ls_fsm_cs == IDLE);
+-  assign lsu_rdata_valid_o  = (ls_fsm_cs == IDLE) & data_rvalid_i & ~data_or_pmp_err & ~data_we_q;
++  assign lsu_rdata_valid_o  = (ls_fsm_cs == IDLE) & data_rvalid_i & ~data_or_pmp_err &
++                              ~data_intg_err & ~data_we_q;
+ 
+   // output to register file
+   assign lsu_rdata_o = data_rdata_ext;
+@@ -539,7 +540,9 @@ module ibex_load_store_unit #(
+   assign addr_last_o   = addr_last_q;
+ 
+   // Signal a load or store error depending on the transaction type outstanding
+-  assign load_err_o      = data_or_pmp_err & ~data_we_q & lsu_resp_valid_o;
++  // Load data integrity failures are treated as an NMI instead of a load
++  // access fault, so they must not propagate through the normal error path.
++  assign load_err_o      = data_or_pmp_err & ~data_we_q & lsu_resp_valid_o & ~data_intg_err;
+   assign store_err_o     = data_or_pmp_err &  data_we_q & lsu_resp_valid_o;
+   assign load_intg_err_o = data_intg_err & data_rvalid_i;
+ 

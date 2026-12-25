@@ -1,0 +1,208 @@
+diff --git a/src/main/scala/xiangshan/frontend/BPU.scala b/src/main/scala/xiangshan/frontend/BPU.scala
+index 98bd35d2e..bef4a76f8 100644
+--- a/src/main/scala/xiangshan/frontend/BPU.scala
++++ b/src/main/scala/xiangshan/frontend/BPU.scala
+@@ -725,16 +725,11 @@ class Predictor(implicit p: Parameters) extends XSModule with HasBPUConst with H
+     )
+   }
+ 
+-  val s3_redirect_target_dup = dup_wire(UInt(VAddrBits.W))
+-  for ((((s3_redirect_target, s3_fall_thru_error), s3_fallThroughAddr), s3_target) <- s3_redirect_target_dup zip s3_redirect_on_fall_thru_error_dup zip resp.s3.fallThroughAddr zip resp.s3.getTarget){
+-    s3_redirect_target := Mux(s3_fall_thru_error, s3_fallThroughAddr, s3_target)
+-  }
+-
+   XSPerfAccumulate(f"s3_redirect_on_br_taken", s3_fire_dup(0) && s3_redirect_on_br_taken_dup(0))
+   XSPerfAccumulate(f"s3_redirect_on_jalr_target", s3_fire_dup(0) && s3_redirect_on_jalr_target_dup(0))
+   XSPerfAccumulate(f"s3_redirect_on_others", s3_redirect_dup(0) && !(s3_redirect_on_br_taken_dup(0) || s3_redirect_on_jalr_target_dup(0)))
+ 
+-  for (((npcGen, s3_redirect), s3_target) <- npcGen_dup zip s3_redirect_dup zip s3_redirect_target_dup)
++  for (((npcGen, s3_redirect), s3_target) <- npcGen_dup zip s3_redirect_dup zip resp.s3.getTarget)
+     npcGen.register(s3_redirect, s3_target, Some("s3_target"), 3)
+   for (((foldedGhGen, s3_redirect), s3_predicted_fh) <- foldedGhGen_dup zip s3_redirect_dup zip s3_predicted_fh_dup)
+     foldedGhGen.register(s3_redirect, s3_predicted_fh, Some("s3_FGH"), 3)
+diff --git a/src/main/scala/xiangshan/frontend/FrontendBundle.scala b/src/main/scala/xiangshan/frontend/FrontendBundle.scala
+index d0756c7e2..d1bb6ea29 100644
+--- a/src/main/scala/xiangshan/frontend/FrontendBundle.scala
++++ b/src/main/scala/xiangshan/frontend/FrontendBundle.scala
+@@ -692,7 +692,7 @@ class SpeculativeInfo(implicit p: Parameters) extends XSBundle
+   val topAddr = UInt(VAddrBits.W)
+ }
+ 
+-class BranchPredictionBundle(implicit p: Parameters) extends XSBundle
++class BranchPredictionBundle(val isS3: Boolean = false)(implicit p: Parameters) extends XSBundle
+   with HasBPUConst with BPUUtils {
+   val pc    = Vec(numDup, UInt(VAddrBits.W))
+   val valid = Vec(numDup, Bool())
+@@ -714,7 +714,15 @@ class BranchPredictionBundle(implicit p: Parameters) extends XSBundle
+ 
+   def taken = VecInit(cfiIndex.map(_.valid))
+ 
+-  def getTarget = targets(pc)
++  def getTarget = {
++    if (isS3) {
++      VecInit(pc.zip(full_pred).map { case (fetchPc, pred) =>
++        Mux(pred.fallThruError, fetchPc + (FetchWidth * 4).U, pred.target(fetchPc))
++      })
++    } else {
++      targets(pc)
++    }
++  }
+   def getAllTargets = allTargets(pc)
+ 
+   def display(cond: Bool): Unit = {
+@@ -726,7 +734,7 @@ class BranchPredictionBundle(implicit p: Parameters) extends XSBundle
+ class BranchPredictionResp(implicit p: Parameters) extends XSBundle with HasBPUConst {
+   val s1 = new BranchPredictionBundle
+   val s2 = new BranchPredictionBundle
+-  val s3 = new BranchPredictionBundle
++  val s3 = new BranchPredictionBundle(isS3 = true)
+ 
+   val s1_uftbHit = Bool()
+   val s1_uftbHasIndirect = Bool()
+@@ -738,21 +746,21 @@ class BranchPredictionResp(implicit p: Parameters) extends XSBundle with HasBPUC
+ 
+   val topdown_info = new FrontendTopDownBundle
+ 
+-  def selectedResp ={
+-    val res =
+-      PriorityMux(Seq(
+-        ((s3.valid(3) && s3.hasRedirect(3)) -> s3),
+-        ((s2.valid(3) && s2.hasRedirect(3)) -> s2),
+-        (s1.valid(3) -> s1)
+-      ))
+-    res
+-  }
+-  def selectedRespIdxForFtq =
++  private def selectResp[T <: Data](s1Data: T, s2Data: T, s3Data: T): T =
+     PriorityMux(Seq(
+-      ((s3.valid(3) && s3.hasRedirect(3)) -> BP_S3),
+-      ((s2.valid(3) && s2.hasRedirect(3)) -> BP_S2),
+-      (s1.valid(3) -> BP_S1)
++      ((s3.valid(3) && s3.hasRedirect(3)) -> s3Data),
++      ((s2.valid(3) && s2.hasRedirect(3)) -> s2Data),
++      (s1.valid(3) -> s1Data)
+     ))
++
++  def selectedResp = {
++    val res = Wire(new BranchPredictionBundle)
++    res := selectResp(s1, s2, s3)
++    res
++  }
++  // Select targets before merging bundles so S3's error handling stays stage-specific.
++  def selectedRespTarget = selectResp(s1.getTarget, s2.getTarget, s3.getTarget)
++  def selectedRespIdxForFtq = selectResp(BP_S1, BP_S2, BP_S3)
+   def lastStage = s3
+ }
+ 
+diff --git a/src/main/scala/xiangshan/frontend/NewFtq.scala b/src/main/scala/xiangshan/frontend/NewFtq.scala
+index 42449b48f..a79f565eb 100644
+--- a/src/main/scala/xiangshan/frontend/NewFtq.scala
++++ b/src/main/scala/xiangshan/frontend/NewFtq.scala
+@@ -660,7 +660,7 @@ class Ftq(implicit p: Parameters) extends XSModule with HasCircularQueuePtrHelpe
+   val last_cycle_bpu_in = RegNext(bpu_in_fire)
+   val last_cycle_bpu_in_ptr = RegEnable(bpu_in_resp_ptr, bpu_in_fire)
+   val last_cycle_bpu_in_idx = last_cycle_bpu_in_ptr.value
+-  val last_cycle_bpu_target = RegEnable(bpu_in_resp.getTarget(3), bpu_in_fire)
++  val last_cycle_bpu_target = RegEnable(io.fromBpu.resp.bits.selectedRespTarget(3), bpu_in_fire)
+   val last_cycle_cfiIndex = RegEnable(bpu_in_resp.cfiIndex(3), bpu_in_fire)
+   val last_cycle_bpu_in_stage = RegEnable(bpu_in_stage, bpu_in_fire)
+ 
+diff --git a/src/test/scala/xiangshan/frontend/BranchPredictionTargetTest.scala b/src/test/scala/xiangshan/frontend/BranchPredictionTargetTest.scala
+new file mode 100644
+index 000000000..bf16ba409
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/BranchPredictionTargetTest.scala
+@@ -0,0 +1,93 @@
++package xiangshan.frontend
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import xiangshan.{XSModule, XSTester}
++
++class BranchPredictionTargetTestModule(implicit p: Parameters) extends XSModule with HasBPUConst {
++  val io = IO(new Bundle {
++    val resp = Input(new BranchPredictionResp)
++    val targets = Output(Vec(3, Vec(numDup, UInt(VAddrBits.W))))
++    val selectedTarget = Output(Vec(numDup, UInt(VAddrBits.W)))
++    val selectedPc = Output(Vec(numDup, UInt(VAddrBits.W)))
++    val selectedStage = Output(UInt(2.W))
++  })
++
++  io.targets(0) := io.resp.s1.getTarget
++  io.targets(1) := io.resp.s2.getTarget
++  io.targets(2) := io.resp.s3.getTarget
++  io.selectedTarget := io.resp.selectedRespTarget
++  io.selectedPc := io.resp.selectedResp.pc
++  io.selectedStage := io.resp.selectedRespIdxForFtq
++}
++
++class BranchPredictionTargetTest extends XSTester {
++  behavior of "BranchPredictionResp targets"
++
++  it should "override erroneous S3 targets for every copy and preserve earlier-stage targets" in {
++    test(new BranchPredictionTargetTestModule) { dut =>
++      val stages = Seq(dut.io.resp.s1, dut.io.resp.s2, dut.io.resp.s3)
++      val fetchBytes = dut.FetchWidth * 4
++      // Include unaligned fetch PCs and a carry across a page boundary.
++      val copyPcs = Seq(0x1002, 0x1ff0, 0x3006, 0x4ffe)
++      def pc(stage: Int, copy: Int): Int = copyPcs(copy) + stage * 0x10000
++      def takenTarget(stage: Int, copy: Int, slot: Int): Int =
++        0x80000 + stage * 0x10000 + copy * 0x1000 + slot * 0x100
++      def fallThrough(stage: Int, copy: Int): Int = 0xc0000 + stage * 0x1000 + copy * 0x100
++
++      for ((stage, stageIdx) <- stages.zipWithIndex; copy <- 0 until dut.numDup) {
++        stage.pc(copy).poke(pc(stageIdx, copy).U)
++        stage.valid(copy).poke(true.B)
++        stage.hasRedirect(copy).poke(false.B)
++        val pred = stage.full_pred(copy)
++        pred.is_br_sharing.poke(false.B)
++        // Deliberately different from PC + fetchBytes, even when fallThroughErr is set.
++        pred.fallThroughAddr.poke(fallThrough(stageIdx, copy).U)
++        for (slot <- 0 until dut.totalSlot) {
++          pred.targets(slot).poke(takenTarget(stageIdx, copy, slot).U)
++        }
++      }
++
++      val allErrors = (1 << dut.numDup) - 1
++      val errorMasks = Seq(0, allErrors, 0x5, 0xa)
++      // No taken slot, a taken conditional branch, and a taken tail jump.
++      for (hit <- Seq(false, true); errorMask <- errorMasks; takenSlot <- Seq(-1, 0, dut.totalSlot - 1)) {
++        val expected = stages.indices.map { stageIdx =>
++          (0 until dut.numDup).map { copy =>
++            val error = (errorMask & (1 << copy)) != 0
++            val pred = stages(stageIdx).full_pred(copy)
++            pred.hit.poke(hit.B)
++            pred.fallThroughErr.poke(error.B)
++            pred.br_taken_mask.foreach(_.poke(false.B))
++            pred.slot_valids.foreach(_.poke(false.B))
++            if (takenSlot >= 0) {
++              pred.slot_valids(takenSlot).poke(true.B)
++              if (takenSlot < dut.totalSlot - 1) {
++                pred.br_taken_mask(takenSlot).poke(true.B)
++              }
++            }
++
++            val target =
++              if (!hit || (stageIdx == 2 && error)) pc(stageIdx, copy) + fetchBytes
++              else if (takenSlot >= 0) takenTarget(stageIdx, copy, takenSlot)
++              else fallThrough(stageIdx, copy)
++            dut.io.targets(stageIdx)(copy).expect(target.U)
++            target
++          }
++        }
++
++        for (selectedStage <- stages.indices) {
++          for ((stage, stageIdx) <- stages.zipWithIndex) {
++            stage.hasRedirect.foreach(_.poke((stageIdx > 0 && stageIdx <= selectedStage).B))
++          }
++          dut.io.selectedStage.expect(selectedStage.U)
++          for (copy <- 0 until dut.numDup) {
++            dut.io.selectedPc(copy).expect(pc(selectedStage, copy).U)
++            dut.io.selectedTarget(copy).expect(expected(selectedStage)(copy).U)
++          }
++        }
++      }
++    }
++  }
++}

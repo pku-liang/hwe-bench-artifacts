@@ -1,0 +1,408 @@
+diff --git a/doc/03_reference/cs_registers.rst b/doc/03_reference/cs_registers.rst
+index c73894a6..ccb77080 100644
+--- a/doc/03_reference/cs_registers.rst
++++ b/doc/03_reference/cs_registers.rst
+@@ -531,7 +531,7 @@ CSR Address: ``0x7C0``
+ 
+ Reset Value: ``0x0000_0000``
+ 
+-Custom CSR to control runtime configuration of CPU components.
++Custom CSR to control runtime configuration of CPU components and record synchronous exceptions.
+ Accessible in Machine Mode only.
+ Ibex implements the following bit fields.
+ Other bit fields read as zero.
+@@ -539,6 +539,14 @@ Other bit fields read as zero.
+ +-------+------+------------------------------------------------------------------+
+ | Bit#  | R/W  | Description                                                      |
+ +-------+------+------------------------------------------------------------------+
++| 7     | RW   | **double_fault_seen:** Set when a synchronous exception is taken |
++|       |      | while **sync_exc_seen** is already set. Remains set across       |
++|       |      | ``mret`` and subsequent exceptions until cleared by software     |
++|       |      | or reset.                                                        |
+++-------+------+------------------------------------------------------------------+
++| 6     | RW   | **sync_exc_seen:** Set when a synchronous exception is taken,    |
++|       |      | and cleared by ``mret``. Software may also write this bit.       |
+++-------+------+------------------------------------------------------------------+
+ | 5:3   | WARL | **dummy_instr_mask:** Mask to control frequency of dummy         |
+ |       |      | instruction insertion. If the core has not been configured with  |
+ |       |      | security features (SecureIbex parameter == 0), this field will   |
+@@ -559,6 +567,9 @@ Other bit fields read as zero.
+ |       |      | parameter == 0), this field will always read as zero.            |
+ +-------+------+------------------------------------------------------------------+
+ 
++Interrupts, debug entry and exceptions taken in Debug Mode do not set either exception status bit.
++Both exception status bits are implemented in all configurations.
++
+ Security Feature Seed Register (secureseed)
+ -------------------------------------------
+ 
+diff --git a/dv/cs_registers/Makefile b/dv/cs_registers/Makefile
+index 3a2f2658..07c5f66a 100644
+--- a/dv/cs_registers/Makefile
++++ b/dv/cs_registers/Makefile
+@@ -72,3 +72,27 @@ define make-depend
+         $1
+ endef
+ 
++# Directed exception-state tests, with optional CPU features and shadow CSRs off and on.
++CPUCTRL_FEATURES ?= 0
++CPUCTRL_OBJDIR = $(abspath $(BUILDDIR)/cpuctrl_$(CPUCTRL_FEATURES))
++
++.PHONY: test-cpuctrl run-cpuctrl
++test-cpuctrl:
++	$(MAKE) run-cpuctrl CPUCTRL_FEATURES=0
++	$(MAKE) run-cpuctrl CPUCTRL_FEATURES=1
++
++run-cpuctrl:
++	mkdir -p $(CPUCTRL_OBJDIR)
++	verilator --cc --exe --top-module ibex_cs_registers \
++		-Wall -Wno-PINCONNECTEMPTY --Mdir $(CPUCTRL_OBJDIR) \
++		"-GDataIndTiming=1'b$(CPUCTRL_FEATURES)" \
++		"-GDummyInstructions=1'b$(CPUCTRL_FEATURES)" \
++		"-GICache=1'b$(CPUCTRL_FEATURES)" \
++		"-GShadowCSR=1'b$(CPUCTRL_FEATURES)" \
++		"-GPMPEnable=1'b$(CPUCTRL_FEATURES)" \
++		-CFLAGS "-std=c++14 -Wall -DCPUCTRL_FEATURES=$(CPUCTRL_FEATURES)" \
++		-I../../rtl -I../../vendor/lowrisc_ip/ip/prim/rtl \
++		../../rtl/ibex_pkg.sv ../../rtl/ibex_cs_registers.sv \
++		../../rtl/ibex_csr.sv ../../rtl/ibex_counter.sv $(abspath tb/tb_cpuctrl.cc)
++	$(MAKE) -C $(CPUCTRL_OBJDIR) -f Vibex_cs_registers.mk
++	$(CPUCTRL_OBJDIR)/Vibex_cs_registers
+diff --git a/dv/cs_registers/README.md b/dv/cs_registers/README.md
+index 281ef0fe..068532a0 100644
+--- a/dv/cs_registers/README.md
++++ b/dv/cs_registers/README.md
+@@ -19,6 +19,16 @@ VCS version:
+    fusesoc --cores-root=. run --target=sim --tool=vcs lowrisc:ibex:tb_cs_registers
+    ```
+ 
++The directed `cpuctrl` exception-state regression requires only Verilator and a C++ compiler:
++
++   ```sh
++   make -C dv/cs_registers test-cpuctrl
++   ```
++
++It checks synchronous exceptions, nested handler access faults, `mret`, software CSR writes,
++interrupts and debug entry/return. It runs with optional CPU features, PMP and shadow CSRs
++both disabled and enabled, and checks that existing control fields are preserved.
++
+ Testbench file structure
+ ------------------------
+ 
+@@ -48,4 +58,3 @@ Testbench structure
+ The driver component contains one DPI "interface" to drive new random transactions into the DUT, and another to monitor issued transactions including the DUT's responses.
+ Each time a new transaction is detected by the monitor component, it is captured and sent to the model.
+ The model reads incoming transactions, updates its internal state and checks that the DUT outputs matches its own predictions.
+-
+diff --git a/dv/cs_registers/tb/tb_cpuctrl.cc b/dv/cs_registers/tb/tb_cpuctrl.cc
+new file mode 100644
+index 00000000..875ace2f
+--- /dev/null
++++ b/dv/cs_registers/tb/tb_cpuctrl.cc
+@@ -0,0 +1,212 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <cstdlib>
++#include <iostream>
++
++#include "Vibex_cs_registers.h"
++#include "verilated.h"
++
++namespace {
++constexpr uint32_t kCpuctrl = 0x7c0;
++constexpr uint32_t kSyncExcSeen = 1u << 6;
++constexpr uint32_t kDoubleFaultSeen = 1u << 7;
++constexpr uint32_t kFeatures = CPUCTRL_FEATURES ? 0x3f : 0;
++enum CsrOp { kRead, kWrite, kSet, kClear };
++
++class CpuctrlTest {
++ public:
++  void Tick() {
++    dut.clk_i = 0;
++    dut.eval();
++    dut.clk_i = 1;
++    dut.eval();
++    dut.clk_i = 0;
++    dut.eval();
++    if (dut.csr_shadow_err_o) {
++      std::cerr << "CSR shadow mismatch\n";
++      std::exit(EXIT_FAILURE);
++    }
++  }
++
++  void Reset() {
++    dut.rst_ni = 0;
++    Tick();
++    dut.rst_ni = 1;
++    Tick();
++    Check(0, "reset");
++  }
++
++  void Check(uint32_t expected, const char *context) {
++    dut.csr_access_i = 1;
++    dut.csr_addr_i = kCpuctrl;
++    dut.csr_op_i = kRead;
++    dut.eval();
++    if (dut.illegal_csr_insn_o || dut.csr_rdata_o != expected) {
++      std::cerr << context << ": cpuctrl expected 0x" << std::hex << expected
++                << ", got 0x" << dut.csr_rdata_o << ", illegal access "
++                << unsigned(dut.illegal_csr_insn_o) << '\n';
++      std::exit(EXIT_FAILURE);
++    }
++    if (dut.icache_enable_o != (expected & 1) ||
++        dut.data_ind_timing_o != ((expected >> 1) & 1) ||
++        dut.dummy_instr_en_o != ((expected >> 2) & 1) ||
++        dut.dummy_instr_mask_o != ((expected >> 3) & 7)) {
++      std::cerr << context << ": CPU control outputs changed\n";
++      std::exit(EXIT_FAILURE);
++    }
++    dut.csr_access_i = 0;
++  }
++
++  void Write(uint32_t value, CsrOp op = kWrite, uint32_t addr = kCpuctrl) {
++    dut.csr_access_i = 1;
++    dut.csr_addr_i = addr;
++    dut.csr_op_i = op;
++    dut.csr_op_en_i = 1;
++    dut.csr_wdata_i = value;
++    Tick();
++    dut.csr_access_i = 0;
++    dut.csr_op_i = kRead;
++    dut.csr_op_en_i = 0;
++  }
++
++  void Trap(unsigned cause) {
++    dut.csr_mcause_i = cause;
++    dut.csr_save_cause_i = 1;
++    dut.csr_save_if_i = (cause & 0x20) != 0;
++    dut.csr_save_wb_i = cause == 5 || cause == 7;
++    dut.csr_save_id_i = !dut.csr_save_if_i && !dut.csr_save_wb_i;
++    Tick();
++    dut.csr_save_cause_i = 0;
++    dut.csr_save_if_i = 0;
++    dut.csr_save_id_i = 0;
++    dut.csr_save_wb_i = 0;
++  }
++
++  void Mret() {
++    dut.csr_restore_mret_i = 1;
++    Tick();
++    dut.csr_restore_mret_i = 0;
++  }
++
++  Vibex_cs_registers dut;
++};
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  // Keep all unrelated inputs inactive, including interrupts and performance
++  // events.
++  Verilated::randReset(0);
++  CpuctrlTest test;
++  test.Reset();
++
++  // Check the architectural bit positions, reserved bits and software write
++  // operations.
++  test.Write(0xffffffff);
++  test.Check(kFeatures | kSyncExcSeen | kDoubleFaultSeen, "write all bits");
++  for (uint32_t bit = 1; bit <= kDoubleFaultSeen; bit <<= 1) {
++    test.Write(bit);
++    test.Check(bit & (kFeatures | kSyncExcSeen | kDoubleFaultSeen),
++               "write one bit");
++  }
++
++  // Exercise every synchronous cause, including instruction, load and store
++  // access faults.
++  for (unsigned cause : {0, 1, 2, 3, 5, 7, 8, 11}) {
++    test.Reset();
++    test.Write(kFeatures);
++    // The idle CSR write bus must not overwrite configuration on trap entry or
++    // return.
++    test.dut.csr_wdata_i = ~kFeatures;
++    test.dut.csr_mcause_i = cause;
++    test.Tick();
++    test.Check(kFeatures, "cause without a taken exception");
++    test.Trap(cause);
++    test.Check(kFeatures | kSyncExcSeen, "first synchronous exception");
++    test.Tick();
++    test.Check(kFeatures | kSyncExcSeen, "exception state retained");
++    test.Mret();
++    test.Check(kFeatures, "return from first exception");
++    test.Trap(cause);
++    test.Check(kFeatures | kSyncExcSeen,
++               "exception after mret is not a double fault");
++
++    // The first handler instruction can fail either a bus access or a PMP
++    // check. Both reach the CSR block as an instruction access fault (cause 1).
++    test.Trap(1);
++    test.Check(kFeatures | kSyncExcSeen | kDoubleFaultSeen,
++               "handler fetch fault");
++    test.Trap(1);
++    test.Check(kFeatures | kSyncExcSeen | kDoubleFaultSeen,
++               "repeated handler fetch fault");
++    test.Mret();
++    test.Check(kFeatures | kDoubleFaultSeen, "double fault survives mret");
++    test.Trap(cause);
++    test.Check(kFeatures | kSyncExcSeen | kDoubleFaultSeen,
++               "double fault remains sticky");
++    test.Mret();
++    test.Check(kFeatures | kDoubleFaultSeen,
++               "double fault survives subsequent return");
++    test.Write(kDoubleFaultSeen, kClear);
++    test.Check(kFeatures, "software clears double fault");
++    test.Write(kSyncExcSeen, kSet);
++    test.Trap(cause);
++    test.Check(kFeatures | kSyncExcSeen | kDoubleFaultSeen,
++               "software sets active exception");
++    test.Write(0x12345678, kWrite, 0x340);  // mscratch
++    test.Check(kFeatures | kSyncExcSeen | kDoubleFaultSeen,
++               "unrelated CSR write");
++    test.Write(kSyncExcSeen, kClear);
++    test.Check(kFeatures | kDoubleFaultSeen,
++               "software clears only active exception");
++    test.Reset();
++  }
++
++  // Interrupt causes have bit 5 set in the internal cause encoding, including
++  // NMI (0x3f).
++  for (unsigned cause :
++       {0x23, 0x27, 0x2b, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
++        0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f}) {
++    test.Reset();
++    test.Write(kFeatures);
++    test.Trap(cause);
++    test.Check(kFeatures, "interrupt does not set exception state");
++    test.Mret();
++    test.Check(kFeatures, "interrupt return");
++    test.Trap(2);
++    test.Trap(cause);
++    test.Check(kFeatures | kSyncExcSeen,
++               "interrupt during synchronous exception");
++    test.Trap(1);
++    test.Trap(cause);
++    test.Check(kFeatures | kSyncExcSeen | kDoubleFaultSeen,
++               "interrupt after double fault");
++  }
++
++  for (uint32_t state :
++       {0u, kSyncExcSeen, kDoubleFaultSeen, kSyncExcSeen | kDoubleFaultSeen}) {
++    test.Reset();
++    test.Write(kFeatures | state);
++    test.dut.debug_csr_save_i = 1;
++    test.Trap(0);
++    test.Check(kFeatures | state, "debug entry");
++    test.dut.debug_csr_save_i = 0;
++    test.dut.debug_mode_i = 1;
++    test.Trap(1);
++    test.Check(kFeatures | state, "exception in debug mode");
++    test.dut.csr_restore_dret_i = 1;
++    test.Tick();
++    test.dut.csr_restore_dret_i = 0;
++    test.dut.debug_mode_i = 0;
++    test.Check(kFeatures | state, "debug return");
++  }
++
++  test.Reset();
++  test.dut.final();
++  std::cout << "CPU control exception tests passed (features="
++            << CPUCTRL_FEATURES << ")\n";
++  return EXIT_SUCCESS;
++}
+diff --git a/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml b/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml
+index b8876f95..cb0b8ee9 100644
+--- a/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml
++++ b/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml
+@@ -358,6 +358,20 @@
+   address: 0x7C0
+   privilege_mode: M
+   rv32:
++    - field_name: double_fault_seen
++      description: >
++        Set on a synchronous exception while sync_exc_seen is set; preserved by mret
++      type: RW
++      reset_val: 0
++      msb: 7
++      lsb: 7
++    - field_name: sync_exc_seen
++      description: >
++        Set on a synchronous exception and cleared by mret
++      type: RW
++      reset_val: 0
++      msb: 6
++      lsb: 6
+     - field_name: dumm_instr_mask
+       description: >
+         Mask to control frequency of dummy instruction insertion
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 6779dc39..fb7521c1 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -175,6 +175,8 @@ module ibex_cs_registers #(
+ 
+   // CPU control register fields
+   typedef struct packed {
++    logic        double_fault_seen;
++    logic        sync_exc_seen;
+     logic [2:0]  dummy_instr_mask;
+     logic        dummy_instr_en;
+     logic        data_ind_timing;
+@@ -537,6 +539,7 @@ module ibex_cs_registers #(
+     mhpmcounterh_we  = '0;
+ 
+     cpuctrl_we       = 1'b0;
++    cpuctrl_wdata    = cpuctrl_q;
+ 
+     if (csr_we_int) begin
+       unique case (csr_addr_i)
+@@ -635,7 +638,10 @@ module ibex_cs_registers #(
+           mhpmcounterh_we[mhpmcounter_idx] = 1'b1;
+         end
+ 
+-        CSR_CPUCTRL: cpuctrl_we = 1'b1;
++        CSR_CPUCTRL: begin
++          cpuctrl_we    = 1'b1;
++          cpuctrl_wdata = cpu_ctrl_t'(csr_wdata_int[$bits(cpu_ctrl_t)-1:0]);
++        end
+ 
+         default:;
+       endcase
+@@ -685,6 +691,13 @@ module ibex_cs_registers #(
+           mcause_d       = {csr_mcause_i};
+           // save previous status for recoverable NMI
+           mstack_en      = 1'b1;
++
++          // The high bit of mcause distinguishes interrupts from synchronous exceptions.
++          if (!csr_mcause_i[5]) begin
++            cpuctrl_we                     = 1'b1;
++            cpuctrl_wdata.sync_exc_seen     = 1'b1;
++            cpuctrl_wdata.double_fault_seen = cpuctrl_q.double_fault_seen | cpuctrl_q.sync_exc_seen;
++          end
+         end
+       end // csr_save_cause_i
+ 
+@@ -697,6 +710,10 @@ module ibex_cs_registers #(
+         mstatus_en     = 1'b1;
+         mstatus_d.mie  = mstatus_q.mpie; // re-enable interrupts
+ 
++        // Returning from an exception clears the active state but preserves a recorded double fault.
++        cpuctrl_we                 = 1'b1;
++        cpuctrl_wdata.sync_exc_seen = 1'b0;
++
+         if (nmi_mode_i) begin
+           // when returning from an NMI restore state from mstack CSR
+           mstatus_d.mpie = mstack_q.mpie;
+@@ -1475,8 +1492,8 @@ module ibex_cs_registers #(
+   // CPU control register //
+   //////////////////////////
+ 
+-  // Cast register write data
+-  assign cpuctrl_wdata = cpu_ctrl_t'(csr_wdata_int[$bits(cpu_ctrl_t)-1:0]);
++  assign cpuctrl_d.sync_exc_seen     = cpuctrl_wdata.sync_exc_seen;
++  assign cpuctrl_d.double_fault_seen = cpuctrl_wdata.double_fault_seen;
+ 
+   // Generate fixed time execution bit
+   if (DataIndTiming) begin : gen_dit

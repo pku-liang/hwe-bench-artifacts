@@ -1,0 +1,905 @@
+diff --git a/doc/cs_registers.rst b/doc/cs_registers.rst
+index c4edb28..7c91778 100644
+--- a/doc/cs_registers.rst
++++ b/doc/cs_registers.rst
+@@ -22,10 +22,14 @@ Ibex implements all the Control and Status Registers (CSRs) listed in the follow
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x33F  | ``mhpmevent31``    | WARL   | Machine performance-monitoring event selector |
+ +---------+--------------------+--------+-----------------------------------------------+
++|  0x340  | ``mscratch``       | RW     | Machine Scratch Register                      |
+++---------+--------------------+--------+-----------------------------------------------+
+ |  0x341  | ``mepc``           | RW     | Machine Exception Program Counter             |
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x342  | ``mcause``         | RW     | Machine Trap Cause                            |
+ +---------+--------------------+--------+-----------------------------------------------+
++|  0x343  | ``mtval``          | RW     | Machine Trap Value                            |
+++---------+--------------------+--------+-----------------------------------------------+
+ |  0x7B0  | ``dcsr``           | RW     | Debug Control and Status Register             |
+ +---------+--------------------+--------+-----------------------------------------------+
+ |  0x7B1  | ``dpc``            | RW     | Debug PC                                      |
+@@ -87,7 +91,19 @@ Machine Trap-Vector Base Address (mtvec)
+ CSR Address: ``0x305``
+ 
+ When an exception is encountered, the core jumps to the corresponding handler using the content of ``mtvec`` as base address.
+-It is a read-only register which contains the boot address.
++Reads return the configured trap-vector value supplied to the CSR block through ``csr_mtvec_i``.
++The core supplies the boot address as this value; CSR writes leave it unchanged.
++
++
++Machine Scratch Register (mscratch)
++-----------------------------------
++
++CSR Address: ``0x340``
++
++Reset Value: ``0x0000_0000``
++
++This 32-bit read/write register is available for software to use during trap handling.
++Trap entry and return do not alter its value.
+ 
+ 
+ Machine Exception PC (mepc)
+@@ -118,6 +134,20 @@ Reset Value: ``0x0000_0000``
+ +-------+-----+------------------------------------------------------------------+
+ 
+ 
++Machine Trap Value (mtval)
++--------------------------
++
++CSR Address: ``0x343``
++
++Reset Value: ``0x0000_0000``
++
++This 32-bit read/write register is saved together with ``mepc`` and ``mcause`` on machine trap entry.
++It contains the faulting address for load/store access faults, the instruction address for breakpoints, or the instruction bits for illegal instructions (zero-extended for compressed instructions).
++For a split load/store, the address identifies the part of the access that faulted.
++Interrupts and ECALL set it to zero.
++Debug entry preserves the machine trap registers.
++
++
+ .. _csr-mhartid:
+ 
+ Hardware Thread ID (mhartid)
+diff --git a/dv/csr/README.md b/dv/csr/README.md
+new file mode 100644
+index 0000000..f6db01b
+--- /dev/null
++++ b/dv/csr/README.md
+@@ -0,0 +1,16 @@
++Run the directed machine trap CSR tests from the repository root:
++
++```sh
++python3 dv/csr/run_tests.py
++```
++
++The tests require the locally installed Verilator, Make, and C++ compiler. They
++build in temporary directories and need no RISC-V toolchain or external downloads.
++Pass `registers` or `core` to run either test separately.
++
++The register test covers reset, reads, writes, set/clear operations, configured
++`mtvec` readback, trap-save priority, interrupt causes, debug-state preservation,
++and compressed-instruction counting. The core test runs small programs that read
++the trap CSRs and return with `mret`. It covers illegal instructions (including
++compressed instructions and invalid CSR accesses), breakpoints, ECALL, and
++load/store faults, including both halves of split accesses and delayed responses.
+diff --git a/dv/csr/ibex_core_test.cc b/dv/csr/ibex_core_test.cc
+new file mode 100644
+index 0000000..d4351cd
+--- /dev/null
++++ b/dv/csr/ibex_core_test.cc
+@@ -0,0 +1,222 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <array>
++#include <cstdint>
++#include <cstdlib>
++#include <iostream>
++#include <map>
++
++#include "Vibex_core.h"
++#include "verilated.h"
++
++double sc_time_stamp() { return 0; }
++
++namespace {
++constexpr uint32_t kBoot = 0x80000000;
++constexpr uint32_t kSignature = 0x600;
++constexpr uint32_t kScratch = 0xfeedabcd;
++
++uint32_t Addi(unsigned rd, unsigned rs, uint32_t imm) {
++  return ((imm & 0xfff) << 20) | (rs << 15) | (rd << 7) | 0x13;
++}
++
++uint32_t CsrRead(unsigned addr) { return (addr << 20) | 0x2273; } // csrr x4, csr
++uint32_t CsrWrite(unsigned addr, unsigned rs) {
++  return (addr << 20) | (rs << 15) | 0x1073;
++}
++
++uint32_t StoreSignature(unsigned offset) { // sw x4, offset(x1)
++  return ((offset >> 5) << 25) | (4 << 20) | (1 << 15) | (2 << 12) |
++         ((offset & 31) << 7) | 0x23;
++}
++
++uint32_t Jump(uint32_t offset) { // jal x0, offset
++  return ((offset & 0x100000) << 11) | ((offset & 0x7fe) << 20) |
++         ((offset & 0x800) << 9) | (offset & 0xff000) | 0x6f;
++}
++
++struct TestCase {
++  const char *name;
++  uint32_t instruction;
++  unsigned length;
++  uint32_t cause;
++  uint32_t mtval;
++  uint32_t address = 0x400;
++  uint32_t fault_word = 0; // Only accesses to this word return a bus error.
++};
++
++class CoreTest {
++ public:
++  Vibex_core dut;
++  std::map<uint32_t, uint8_t> rom;
++  std::map<uint32_t, uint32_t> signature;
++  uint32_t pc = kBoot + 0x100;
++  uint32_t exception_pc;
++  unsigned cycles = 0;
++
++  CoreTest(const TestCase &test, unsigned latency) : test_(test), latency_(latency) {
++    dut.clk_i = 0;
++    dut.rst_ni = 0;
++    dut.test_en_i = 1;
++    dut.core_id_i = 0;
++    dut.cluster_id_i = 0;
++    dut.boot_addr_i = kBoot;
++    dut.instr_gnt_i = 0;
++    dut.instr_rvalid_i = 0;
++    dut.instr_rdata_i = 0;
++    dut.data_gnt_i = 0;
++    dut.data_rvalid_i = 0;
++    dut.data_rdata_i = 0;
++    dut.data_err_i = 0;
++    dut.irq_i = 0;
++    dut.irq_id_i = 0;
++    dut.debug_req_i = 0;
++    dut.fetch_enable_i = 0;
++
++    // Existing vector layout: reset, illegal instruction, ECALL, LSU, breakpoint.
++    Put(kBoot + 0x80, Jump(0x100 - 0x80));
++    for (unsigned offset : {0x84, 0x88, 0x8c, 0x90}) {
++      Put(kBoot + offset, Jump(0x200 - offset));
++    }
++    Emit(Addi(1, 0, kSignature));
++    LoadImmediate(3, kScratch);
++    Emit(CsrWrite(0x340, 3));
++    Emit(CsrRead(0x340));
++    Emit(StoreSignature(0));
++    Emit(CsrRead(0x305));
++    Emit(StoreSignature(4));
++    LoadImmediate(3, 0xdeadbeef);
++    Emit(CsrWrite(0x343, 3)); // Ensure every trap replaces the old mtval.
++    Emit(Addi(2, 0, test.address));
++    exception_pc = pc;
++    Emit(test.instruction, test.length);
++    Emit(Addi(4, 0, 1));
++    Emit(StoreSignature(24)); // Reached only after returning via csr_mepc_o.
++    Emit(Jump(0));
++
++    pc = kBoot + 0x200;
++    unsigned offset = 8;
++    for (unsigned addr : {0x341, 0x342, 0x343, 0x340}) {
++      Emit(CsrRead(addr));
++      Emit(StoreSignature(offset));
++      offset += 4;
++    }
++    Emit(CsrRead(0x341));
++    Emit(Addi(4, 4, test.length));
++    Emit(CsrWrite(0x341, 4));
++    Emit(0x30200073); // mret
++
++    Step();
++    Step();
++    dut.rst_ni = 1;
++    dut.fetch_enable_i = 1;
++  }
++
++  void Put(uint32_t address, uint32_t instruction, unsigned length = 4) {
++    for (unsigned i = 0; i < length; ++i) rom[address + i] = instruction >> (8 * i);
++  }
++
++  void Emit(uint32_t instruction, unsigned length = 4) {
++    Put(pc, instruction, length);
++    pc += length;
++  }
++
++  void LoadImmediate(unsigned rd, uint32_t value) {
++    Emit(((value + 0x800) & 0xfffff000) | (rd << 7) | 0x37);
++    Emit(Addi(rd, rd, value));
++  }
++
++  uint32_t Fetch(uint32_t address) {
++    uint32_t value = 0;
++    for (unsigned i = 0; i < 4; ++i) value |= uint32_t(rom[address + i]) << (8 * i);
++    return value;
++  }
++
++  void Step() {
++    dut.clk_i = 0;
++    dut.instr_rvalid_i = instr_pending_;
++    dut.instr_rdata_i = instr_data_;
++    dut.instr_gnt_i = 0;
++    dut.data_rvalid_i = data_wait_ == 1;
++    dut.data_rdata_i = 0x12345678;
++    dut.data_err_i = dut.data_rvalid_i && data_error_;
++    dut.data_gnt_i = 0;
++    dut.eval();
++    dut.instr_gnt_i = dut.instr_req_o;
++    dut.data_gnt_i = dut.data_req_o && data_wait_ <= 1;
++    dut.eval();
++
++    instr_pending_ = dut.instr_req_o && dut.instr_gnt_i;
++    instr_data_ = Fetch(dut.instr_addr_o);
++    if (data_wait_) --data_wait_;
++    if (dut.data_req_o && dut.data_gnt_i) {
++      data_wait_ = latency_;
++      data_error_ = dut.data_addr_o == test_.fault_word;
++      if (dut.data_we_o && dut.data_addr_o >= kSignature &&
++          dut.data_addr_o < kSignature + 28) {
++        signature[dut.data_addr_o] = dut.data_wdata_o;
++      }
++    }
++    dut.clk_i = 1;
++    dut.eval();
++    dut.clk_i = 0;
++    dut.eval();
++    ++cycles;
++  }
++
++  void Run() {
++    while (signature.count(kSignature + 24) == 0 && cycles < 2000) Step();
++    const uint32_t trap_value = test_.cause == 3 ? exception_pc : test_.mtval;
++    std::array<uint32_t, 7> expected = {
++        kScratch, kBoot, exception_pc, test_.cause, trap_value, kScratch, 1};
++    for (unsigned i = 0; i < expected.size(); ++i) {
++      auto actual = signature.find(kSignature + 4 * i);
++      if (actual == signature.end() || actual->second != expected[i]) {
++        std::cerr << test_.name << " (latency " << latency_ << "), signature[" << i
++                  << "]: expected 0x" << std::hex << expected[i];
++        if (actual == signature.end()) std::cerr << ", missing";
++        else std::cerr << ", got 0x" << actual->second;
++        std::cerr << std::endl;
++        std::exit(1);
++      }
++    }
++    dut.final();
++  }
++
++ private:
++  const TestCase &test_;
++  unsigned latency_;
++  bool instr_pending_ = false;
++  uint32_t instr_data_ = 0;
++  unsigned data_wait_ = 0;
++  bool data_error_ = false;
++};
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  const TestCase cases[] = {
++      {"ecall", 0x00000073, 4, 11, 0},
++      {"illegal instruction", 0xfe000033, 4, 2, 0xfe000033},
++      {"illegal CSR", 0xfff02273, 4, 2, 0xfff02273},
++      {"illegal compressed instruction", 0x2000, 2, 2, 0x2000},
++      {"ebreak", 0x00100073, 4, 3, 0},
++      {"compressed ebreak", 0x9002, 2, 3, 0},
++      {"load word", 0x00012283, 4, 5, 0x400, 0x400, 0x400},
++      {"load byte", 0x00010283, 4, 5, 0x403, 0x403, 0x400},
++      {"load halfword", 0x00011283, 4, 5, 0x402, 0x402, 0x400},
++      {"store word", 0x00312023, 4, 7, 0x400, 0x400, 0x400},
++      {"store byte", 0x00310023, 4, 7, 0x403, 0x403, 0x400},
++      {"store halfword", 0x00311023, 4, 7, 0x402, 0x402, 0x400},
++      {"split load first fault", 0x00012283, 4, 5, 0x403, 0x403, 0x400},
++      {"split load second fault", 0x00012283, 4, 5, 0x404, 0x403, 0x404},
++      {"split store first fault", 0x00312023, 4, 7, 0x403, 0x403, 0x400},
++      {"split store second fault", 0x00312023, 4, 7, 0x404, 0x403, 0x404},
++  };
++  for (const auto &test : cases) {
++    for (unsigned latency : {1, 4}) CoreTest(test, latency).Run();
++  }
++  std::cout << "Core trap CSR tests passed (32 scenarios)" << std::endl;
++}
+diff --git a/dv/csr/ibex_cs_registers_test.cc b/dv/csr/ibex_cs_registers_test.cc
+new file mode 100644
+index 0000000..c9e5357
+--- /dev/null
++++ b/dv/csr/ibex_cs_registers_test.cc
+@@ -0,0 +1,207 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <cstdlib>
++#include <iostream>
++
++#include "Vibex_cs_registers.h"
++#include "verilated.h"
++
++double sc_time_stamp() { return 0; }
++
++namespace {
++constexpr unsigned kMstatus = 0x300;
++constexpr unsigned kMtvec = 0x305;
++constexpr unsigned kMscratch = 0x340;
++constexpr unsigned kMepc = 0x341;
++constexpr unsigned kMcause = 0x342;
++constexpr unsigned kMtval = 0x343;
++constexpr unsigned kDpc = 0x7b1;
++constexpr unsigned kRead = 0, kWrite = 1, kSet = 2, kClear = 3;
++
++void Expect(uint32_t actual, uint32_t expected, const char *what) {
++  if (actual != expected) {
++    std::cerr << what << ": expected 0x" << std::hex << expected
++              << ", got 0x" << actual << std::endl;
++    std::exit(1);
++  }
++}
++
++class CsrTest {
++ public:
++  Vibex_cs_registers dut;
++
++  CsrTest() {
++    dut.clk_i = 0;
++    dut.rst_ni = 0;
++    dut.core_id_i = 0;
++    dut.cluster_id_i = 0;
++    dut.csr_mtvec_i = 0x81234501;
++    dut.csr_access_i = 0;
++    dut.csr_addr_i = kMstatus;
++    dut.csr_op_i = kRead;
++    dut.csr_wdata_i = 0;
++    dut.debug_cause_i = 0;
++    dut.debug_csr_save_i = 0;
++    dut.pc_if_i = 0x80000102;
++    dut.pc_id_i = 0x80000204;
++    dut.csr_save_if_i = 0;
++    dut.csr_save_id_i = 0;
++    dut.csr_restore_mret_i = 0;
++    dut.csr_restore_dret_i = 0;
++    dut.csr_mcause_i = 0;
++    dut.csr_mtval_i = 0;
++    dut.csr_save_cause_i = 0;
++    dut.insn_ret_i = 0;
++    dut.id_valid_i = 0;
++    dut.instr_is_compressed_i = 0;
++    dut.is_decoding_i = 0;
++    dut.imiss_i = 0;
++    dut.pc_set_i = 0;
++    dut.jump_i = 0;
++    dut.branch_i = 0;
++    dut.branch_taken_i = 0;
++    dut.mem_load_i = 0;
++    dut.mem_store_i = 0;
++    dut.lsu_busy_i = 0;
++    Tick();
++    dut.rst_ni = 1;
++  }
++
++  void Tick() {
++    dut.clk_i = 0;
++    dut.eval();
++    dut.clk_i = 1;
++    dut.eval();
++    dut.clk_i = 0;
++    dut.eval();
++  }
++
++  uint32_t Read(unsigned addr) {
++    dut.csr_access_i = 1;
++    dut.csr_addr_i = addr;
++    dut.csr_op_i = kRead;
++    dut.eval();
++    Expect(dut.illegal_csr_insn_o, 0, "legal CSR access");
++    return dut.csr_rdata_o;
++  }
++
++  void Write(unsigned addr, uint32_t value, unsigned op = kWrite) {
++    dut.csr_access_i = 1;
++    dut.csr_addr_i = addr;
++    dut.csr_wdata_i = value;
++    dut.csr_op_i = op;
++    dut.is_decoding_i = 1;
++    dut.eval();
++    Expect(dut.illegal_csr_insn_o, 0, "legal CSR write");
++    Tick();
++    dut.csr_op_i = kRead;
++    dut.is_decoding_i = 0;
++  }
++
++  void CheckTrap(uint32_t pc, uint32_t cause, uint32_t value) {
++    Expect(Read(kMepc), pc, "mepc");
++    Expect(dut.csr_mepc_o, pc, "mepc output");
++    Expect(Read(kMcause), cause, "mcause");
++    Expect(Read(kMtval), value, "mtval");
++  }
++};
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  CsrTest t;
++  for (unsigned addr : {kMscratch, kMepc, kMcause, kMtval}) {
++    Expect(t.Read(addr), 0, "reset value");
++  }
++  Expect(t.Read(kMtvec), 0x81234501, "configured mtvec");
++  t.Write(kMtvec, 0xffffffff);
++  Expect(t.Read(kMtvec), 0x81234501, "fixed mtvec ignores writes");
++  t.dut.csr_mtvec_i = 0x92345600;
++  Expect(t.Read(kMtvec), 0x92345600, "mtvec tracks configuration");
++
++  for (unsigned addr : {kMscratch, kMtval}) {
++    t.Write(addr, 0x12345678);
++    Expect(t.Read(addr), 0x12345678, "CSR write");
++    t.Write(addr, 0x8000000f, kSet);
++    Expect(t.Read(addr), 0x9234567f, "CSR set");
++    t.Write(addr, 0x0034000f, kClear);
++    Expect(t.Read(addr), 0x92005670, "CSR clear");
++    t.Write(addr, 0xffffffff, kRead);
++    Expect(t.Read(addr), 0x92005670, "read has no side effects");
++    t.dut.csr_op_i = kWrite;
++    t.dut.csr_wdata_i = 0;
++    t.Tick(); // is_decoding_i is low: a stalled instruction must not write.
++    Expect(t.Read(addr), 0x92005670, "write requires decode");
++    t.Write(addr, 0xffffffff);
++    Expect(t.Read(addr), 0xffffffff, "all bits writable");
++  }
++
++  t.Write(kMscratch, 0xfeedabcd);
++  t.Write(kMstatus, 8);
++  t.dut.csr_save_cause_i = 1;
++  t.dut.csr_save_id_i = 1;
++  t.dut.csr_mcause_i = 2;
++  t.dut.csr_mtval_i = 0xfff01073;
++  t.Write(kMtval, 0xdeadbeef); // Hardware trap save wins over a software write.
++  t.dut.csr_save_cause_i = 0;
++  t.CheckTrap(0x80000204, 2, 0xfff01073);
++  Expect(t.Read(kMstatus), 0x1880, "trap interrupt state");
++  Expect(t.Read(kMscratch), 0xfeedabcd, "trap preserves mscratch");
++
++  t.dut.csr_save_cause_i = 1;
++  t.dut.csr_save_id_i = 0;
++  t.dut.csr_save_if_i = 1;
++  t.dut.csr_mcause_i = 0x2b;
++  t.dut.csr_mtval_i = 0;
++  t.Write(kMepc, 0xdeadbeee);
++  t.dut.csr_save_cause_i = 0;
++  t.CheckTrap(0x80000102, 0x8000000b, 0);
++
++  t.dut.csr_save_cause_i = 1;
++  t.dut.csr_save_if_i = 0;
++  t.dut.csr_save_id_i = 1;
++  t.dut.csr_mcause_i = 5;
++  t.dut.csr_mtval_i = 0x98765433;
++  t.Write(kMcause, 0xffffffff);
++  t.dut.csr_save_cause_i = 0;
++  t.CheckTrap(0x80000204, 5, 0x98765433);
++  t.dut.csr_mtval_i = 0x12345678;
++  t.dut.csr_mcause_i = 7;
++  t.Tick();
++  t.CheckTrap(0x80000204, 5, 0x98765433);
++
++  // Debug entry saves DPC, leaving all machine trap CSRs intact.
++  t.dut.csr_save_cause_i = 1;
++  t.dut.debug_csr_save_i = 1;
++  t.dut.debug_cause_i = 3;
++  t.dut.pc_id_i = 0x80000306;
++  t.Tick();
++  t.dut.csr_save_cause_i = 0;
++  t.dut.debug_csr_save_i = 0;
++  t.CheckTrap(0x80000204, 5, 0x98765433);
++  Expect(t.Read(kDpc), 0x80000306, "debug PC");
++  Expect(t.Read(kMscratch), 0xfeedabcd, "debug preserves mscratch");
++  t.dut.csr_restore_mret_i = 1;
++  t.Tick();
++  t.dut.csr_restore_mret_i = 0;
++  t.CheckTrap(0x80000204, 5, 0x98765433);
++
++  // The renamed compressed-instruction input still drives its performance counter.
++  t.dut.instr_is_compressed_i = 1;
++  t.dut.id_valid_i = 1;
++  t.dut.is_decoding_i = 1;
++  t.Tick();
++  t.dut.is_decoding_i = 0;
++  t.Tick();
++  Expect(t.Read(0xb0a), 1, "compressed instruction counter");
++
++  t.dut.rst_ni = 0;
++  t.Tick();
++  t.CheckTrap(0, 0, 0);
++  Expect(t.Read(kMscratch), 0, "scratch resets after use");
++  t.dut.final();
++  std::cout << "CSR register tests passed" << std::endl;
++}
+diff --git a/dv/csr/run_tests.py b/dv/csr/run_tests.py
+new file mode 100644
+index 0000000..8606ddf
+--- /dev/null
++++ b/dv/csr/run_tests.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Run directed trap CSR simulations using only Verilator and a C++ compiler."""
++
++import argparse
++from pathlib import Path
++import subprocess
++import tempfile
++
++
++ROOT = Path(__file__).resolve().parents[2]
++TESTS = {
++    "registers": ("ibex_cs_registers", ["rtl/ibex_defines.sv", "rtl/ibex_cs_registers.sv"]),
++    "core": ("ibex_core", ["-Irtl", "-f", "rtl/ibex_core.f",
++                           "dv/uvm/tb/prim_clock_gating.sv"]),
++}
++
++
++def run(command):
++    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
++    if result.returncode:
++        raise RuntimeError(f"{' '.join(command)}\n{result.stdout}{result.stderr}")
++    if result.stderr:
++        print(result.stderr, end="", flush=True)
++    return result.stdout
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("tests", nargs="*", help="registers and/or core (default: both)")
++    args = parser.parse_args()
++    for name in args.tests or TESTS:
++        if name not in TESTS:
++            parser.error(f"unknown test: {name}")
++        top, sources = TESTS[name]
++        with tempfile.TemporaryDirectory(prefix=f"{top}_test_") as build:
++            print(f"Building {name} test", flush=True)
++            run(["verilator", "--cc", "--exe", "--assert", "-Wno-fatal",
++                 "--top-module", top, "--Mdir", build, *sources,
++                 str(ROOT / "dv" / "csr" / f"{top}_test.cc")])
++            run(["make", "-s", "-C", build, "-f", f"V{top}.mk", "-j2"])
++            print(run([str(Path(build) / f"V{top}")]), end="", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 0b4c2e4..5920396 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -110,6 +110,7 @@ module ibex_core #(
+   // IF/ID signals
+   logic        instr_valid_id;
+   logic [31:0] instr_rdata_id;    // Instruction sampled inside IF stage
++  logic [15:0] compressed_instr;  // Original encoding for compressed instruction traps
+   logic        is_compressed_id;
+   logic        illegal_c_insn_id; // Illegal compressed instruction sent to ID stage
+   logic        illegal_insn_id;   // ID stage sees an illegal instruction
+@@ -124,6 +125,8 @@ module ibex_core #(
+ 
+   logic        lsu_load_err;
+   logic        lsu_store_err;
++  logic [31:0] lsu_addr_q;
++  logic [31:0] lsu_err_addr_q;
+ 
+   // ID performance counter signals
+   logic        is_decoding;
+@@ -200,6 +203,7 @@ module ibex_core #(
+   logic        csr_save_if;
+   logic        csr_save_id;
+   exc_cause_e  csr_cause;
++  logic [31:0] csr_mtval;
+   logic        csr_restore_mret_id;
+   logic        csr_restore_dret_id;
+ 
+@@ -221,7 +225,6 @@ module ibex_core #(
+   // RISC-V Formal Interface signals
+ `ifdef RVFI
+   logic [31:0] rvfi_insn_opcode;
+-  logic [15:0] compressed_instr;
+   logic        rvfi_valid_int;
+   logic [4:0]  rvfi_rs1_addr_id;
+   logic [4:0]  rvfi_rs2_addr_id;
+@@ -316,9 +319,7 @@ module ibex_core #(
+       .instr_valid_id_o         ( instr_valid_id    ),
+       .instr_rdata_id_o         ( instr_rdata_id    ),
+       .is_compressed_id_o       ( is_compressed_id  ),
+-`ifdef RVFI
+       .instr_rdata_compressed_o ( compressed_instr  ),
+-`endif
+       .illegal_c_insn_id_o      ( illegal_c_insn_id ),
+       .pc_if_o                  ( pc_if             ),
+       .pc_id_o                  ( pc_id             ),
+@@ -550,6 +551,33 @@ module ibex_core #(
+   assign csr_op     = csr_op_ex;
+   assign csr_addr   = csr_num_e'(csr_access_ex ? alu_operand_b_ex[11:0] : 12'b0);
+ 
++  // Preserve the address of the failing transfer until the controller saves the trap.
++  // For a split access, the second transfer starts at the next word boundary.
++  always_ff @(posedge clk or negedge rst_ni) begin
++    if (!rst_ni) begin
++      lsu_addr_q     <= '0;
++      lsu_err_addr_q <= '0;
++    end else begin
++      if (data_req_o && data_gnt_i) begin
++        lsu_addr_q <= data_misaligned ? data_addr_o : alu_adder_result_ex;
++      end
++      if (lsu_load_err || lsu_store_err) begin
++        lsu_err_addr_q <= lsu_addr_q;
++      end
++    end
++  end
++
++  always_comb begin
++    unique case (csr_cause)
++      EXC_CAUSE_ILLEGAL_INSN:
++        csr_mtval = is_compressed_id ? {16'b0, compressed_instr} : instr_rdata_id;
++      EXC_CAUSE_BREAKPOINT: csr_mtval = pc_id;
++      EXC_CAUSE_LOAD_ACCESS_FAULT,
++      EXC_CAUSE_STORE_ACCESS_FAULT: csr_mtval = lsu_err_addr_q;
++      default: csr_mtval = '0; // Interrupts and ECALL do not supply a trap value.
++    endcase
++  end
++
+   assign perf_load  = data_req_o & data_gnt_i & (~data_we_o);
+   assign perf_store = data_req_o & data_gnt_i & data_we_o;
+ 
+@@ -569,8 +597,8 @@ module ibex_core #(
+       // Core and Cluster ID from outside
+       .core_id_i               ( core_id_i           ),
+       .cluster_id_i            ( cluster_id_i        ),
+-      // boot address
+-      .boot_addr_i             ( boot_addr_i         ),
++      // Configured trap-vector base address
++      .csr_mtvec_i             ( boot_addr_i         ),
+       // Interface to CSRs (SRAM like)
+       .csr_access_i            ( csr_access          ),
+       .csr_addr_i              ( csr_addr            ),
+@@ -580,7 +608,7 @@ module ibex_core #(
+ 
+       // Interrupt related control signals
+       .m_irq_enable_o          ( m_irq_enable        ),
+-      .mepc_o                  ( mepc                ),
++      .csr_mepc_o              ( mepc                ),
+ 
+       // debug
+       .debug_cause_i           ( debug_cause         ),
+@@ -596,14 +624,15 @@ module ibex_core #(
+       .csr_save_id_i           ( csr_save_id         ),
+       .csr_restore_mret_i      ( csr_restore_mret_id ),
+       .csr_restore_dret_i      ( csr_restore_dret_id ),
+-      .csr_cause_i             ( csr_cause           ),
++      .csr_mcause_i            ( csr_cause           ),
++      .csr_mtval_i             ( csr_mtval           ),
+       .csr_save_cause_i        ( csr_save_cause      ),
+       .illegal_csr_insn_o      ( illegal_csr_insn_id ),
+ 
+       // performance counter related signals
+       .insn_ret_i              ( insn_ret            ),
+       .id_valid_i              ( id_valid            ),
+-      .is_compressed_i         ( is_compressed_id    ),
++      .instr_is_compressed_i   ( is_compressed_id    ),
+       .is_decoding_i           ( is_decoding         ),
+ 
+       .imiss_i                 ( perf_imiss          ),
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 2f7f516..1c2e31f 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -39,7 +39,7 @@ module ibex_cs_registers #(
+     input  logic  [3:0]               core_id_i,
+     input  logic  [5:0]               cluster_id_i,
+ 
+-    input  logic [31:0]               boot_addr_i,
++    input  logic [31:0]               csr_mtvec_i,
+ 
+     // Interface to registers (SRAM like)
+     input  logic                      csr_access_i,
+@@ -50,7 +50,7 @@ module ibex_cs_registers #(
+ 
+     // Interrupts
+     output logic                      m_irq_enable_o,
+-    output logic [31:0]               mepc_o,
++    output logic [31:0]               csr_mepc_o,
+ 
+     // debug
+     input  ibex_defines::dbg_cause_e  debug_cause_i,
+@@ -67,7 +67,8 @@ module ibex_cs_registers #(
+     input  logic                      csr_restore_mret_i,
+     input  logic                      csr_restore_dret_i,
+ 
+-    input  ibex_defines::exc_cause_e  csr_cause_i,
++    input  ibex_defines::exc_cause_e  csr_mcause_i,
++    input  logic [31:0]               csr_mtval_i,
+     input  logic                      csr_save_cause_i,
+ 
+     output logic                      illegal_csr_insn_o, // access to non-existent CSR,
+@@ -76,7 +77,7 @@ module ibex_cs_registers #(
+     // Performance Counters
+     input  logic                      insn_ret_i,         // instr retired in ID/EX stage
+     input  logic                      id_valid_i,         // ID stage is done
+-    input  logic                      is_compressed_i,    // compressed instr in ID
++    input  logic                      instr_is_compressed_i, // compressed instr in ID
+     input  logic                      is_decoding_i,      // controller is in DECODE state
+ 
+     input  logic                      imiss_i,            // instr fetch
+@@ -168,7 +169,9 @@ module ibex_cs_registers #(
+   logic        csr_wreq;
+ 
+   // Interrupt control signals
++  logic [31:0] mscratch_q, mscratch_n;
+   logic [31:0] mepc_q, mepc_n;
++  logic [31:0] mtval_q, mtval_n;
+   Dcsr_t       dcsr_q, dcsr_n;
+   logic [31:0] depc_q, depc_n;
+   logic [31:0] dscratch0_q, dscratch0_n;
+@@ -214,7 +217,10 @@ module ibex_cs_registers #(
+       end
+ 
+       // mtvec: machine trap-handler base address
+-      CSR_MTVEC: csr_rdata_int = boot_addr_i;
++      CSR_MTVEC: csr_rdata_int = csr_mtvec_i;
++
++      // mscratch: scratch register for trap handlers
++      CSR_MSCRATCH: csr_rdata_int = mscratch_q;
+ 
+       // mepc: exception program counter
+       CSR_MEPC: csr_rdata_int = mepc_q;
+@@ -222,6 +228,9 @@ module ibex_cs_registers #(
+       // mcause: exception cause
+       CSR_MCAUSE: csr_rdata_int = {mcause_q[5], 26'b0, mcause_q[4:0]};
+ 
++      // mtval: trap-specific value
++      CSR_MTVAL: csr_rdata_int = mtval_q;
++
+       // mhartid: unique hardware thread id
+       CSR_MHARTID: csr_rdata_int = {21'b0, cluster_id_i[5:0], 1'b0, core_id_i[3:0]};
+ 
+@@ -276,7 +285,9 @@ module ibex_cs_registers #(
+ 
+   // write logic
+   always_comb begin
++    mscratch_n   = mscratch_q;
+     mepc_n       = mepc_q;
++    mtval_n      = mtval_q;
+     depc_n       = depc_q;
+     dcsr_n       = dcsr_q;
+     dscratch0_n  = dscratch0_q;
+@@ -301,10 +312,14 @@ module ibex_cs_registers #(
+         end
+       end
+ 
++      // mscratch: scratch register for trap handlers
++      CSR_MSCRATCH: if (csr_we_int) mscratch_n = csr_wdata_int;
+       // mepc: exception program counter
+       CSR_MEPC: if (csr_we_int) mepc_n = csr_wdata_int;
+       // mcause
+       CSR_MCAUSE: if (csr_we_int) mcause_n = {csr_wdata_int[31], csr_wdata_int[4:0]};
++      // mtval: trap-specific value
++      CSR_MTVAL: if (csr_we_int) mtval_n = csr_wdata_int;
+ 
+       CSR_DCSR: begin
+         if (csr_we_int) begin
+@@ -401,8 +416,7 @@ module ibex_cs_registers #(
+         endcase
+ 
+         if (debug_csr_save_i) begin
+-          // all interrupts are masked, don't update cause, epc, tval dpc and
+-          // mpstatus
++          // Debug entry updates DCSR and DPC, preserving the machine trap state.
+           dcsr_n.prv   = PRIV_LVL_M;
+           dcsr_n.cause = debug_cause_i;
+           depc_n       = exception_pc;
+@@ -411,7 +425,8 @@ module ibex_cs_registers #(
+           mstatus_n.mie  = 1'b0;
+           mstatus_n.mpp  = PRIV_LVL_M;
+           mepc_n         = exception_pc;
+-          mcause_n       = csr_cause_i;
++          mcause_n       = csr_mcause_i;
++          mtval_n        = csr_mtval_i;
+         end
+       end //csr_save_cause_i
+ 
+@@ -455,7 +470,7 @@ module ibex_cs_registers #(
+ 
+   // directly output some registers
+   assign m_irq_enable_o  = mstatus_q.mie;
+-  assign mepc_o          = mepc_q;
++  assign csr_mepc_o      = mepc_q;
+   assign depc_o          = depc_q;
+ 
+   assign debug_single_step_o  = dcsr_q.step;
+@@ -469,8 +484,10 @@ module ibex_cs_registers #(
+           mpie: 1'b0,
+           mpp:  PRIV_LVL_M
+       };
++      mscratch_q <= '0;
+       mepc_q     <= '0;
+       mcause_q   <= '0;
++      mtval_q    <= '0;
+ 
+       depc_q     <= '0;
+       dcsr_q     <= '{
+@@ -488,8 +505,10 @@ module ibex_cs_registers #(
+           mpie: mstatus_n.mpie,
+           mpp:  PRIV_LVL_M
+       };
++      mscratch_q  <= mscratch_n;
+       mepc_q      <= mepc_n;
+       mcause_q    <= mcause_n;
++      mtval_q     <= mtval_n;
+ 
+       depc_q      <= depc_n;
+       dcsr_q      <= dcsr_n;
+@@ -531,7 +550,7 @@ module ibex_cs_registers #(
+     mhpmcounter_incr[7]  = jump_i;              // num of jumps (unconditional)
+     mhpmcounter_incr[8]  = branch_i;            // num of branches (conditional)
+     mhpmcounter_incr[9]  = branch_taken_i;      // num of taken branches (conditional)
+-    mhpmcounter_incr[10] = is_compressed_i      // num of compressed instr
++    mhpmcounter_incr[10] = instr_is_compressed_i // num of compressed instr
+         & id_valid_i & is_decoding_i;
+ 
+     // inactive counters
+diff --git a/rtl/ibex_defines.sv b/rtl/ibex_defines.sv
+index ec4943c..c7c5315 100644
+--- a/rtl/ibex_defines.sv
++++ b/rtl/ibex_defines.sv
+@@ -228,8 +228,10 @@ typedef enum logic[11:0] {
+   CSR_MTVEC     = 12'h305,
+ 
+   // Machine trap handling
++  CSR_MSCRATCH  = 12'h340,
+   CSR_MEPC      = 12'h341,
+   CSR_MCAUSE    = 12'h342,
++  CSR_MTVAL     = 12'h343,
+ 
+   // Debug/trace
+   CSR_DCSR      = 12'h7b0,
+diff --git a/rtl/ibex_if_stage.sv b/rtl/ibex_if_stage.sv
+index 2149b47..8884be6 100644
+--- a/rtl/ibex_if_stage.sv
++++ b/rtl/ibex_if_stage.sv
+@@ -52,9 +52,7 @@ module ibex_if_stage #(
+                                                              // to ID stage for decoding
+     output logic                      is_compressed_id_o,    // compressed decoder thinks this is
+                                                              // a compressed instr
+-`ifdef RVFI
+     output logic [15:0]               instr_rdata_compressed_o,
+-`endif
+ 
+     output logic                      illegal_c_insn_id_o,   // compressed decoder thinks this is
+                                                              // an invalid instr
+@@ -230,9 +228,7 @@ module ibex_if_stage #(
+       instr_rdata_id_o           <= '0;
+       illegal_c_insn_id_o        <= 1'b0;
+       is_compressed_id_o         <= 1'b0;
+-`ifdef RVFI
+       instr_rdata_compressed_o   <= '0;
+-`endif
+       pc_id_o                    <= '0;
+     end else begin
+       if (if_valid_o) begin
+@@ -240,9 +236,7 @@ module ibex_if_stage #(
+         instr_rdata_id_o         <= instr_decompressed;
+         illegal_c_insn_id_o      <= illegal_c_insn;
+         is_compressed_id_o       <= instr_compressed_int;
+-`ifdef RVFI
+         instr_rdata_compressed_o <= fetch_rdata[15:0];
+-`endif
+         pc_id_o                  <= pc_if_o;
+       end else if (clear_instr_valid_i) begin
+         instr_valid_id_o         <= 1'b0;

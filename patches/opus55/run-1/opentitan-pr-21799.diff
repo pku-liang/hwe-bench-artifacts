@@ -1,0 +1,656 @@
+diff --git a/hw/ip/entropy_src/data/entropy_src_testplan.hjson b/hw/ip/entropy_src/data/entropy_src_testplan.hjson
+index fd67cda6e6..af1bb973e6 100644
+--- a/hw/ip/entropy_src/data/entropy_src_testplan.hjson
++++ b/hw/ip/entropy_src/data/entropy_src_testplan.hjson
+@@ -56,6 +56,10 @@
+       name: rng_max_rate
+       desc: '''
+             Verify RNG entropy at maximum production rate
++            - Verify that no RNG samples get dropped even while the conditioner applies
++              backpressure (e.g. while waiting for CSRNG's AES to halt).
++            - Verify that every sample gets health tested exactly once and that seeds and the
++              Observe FIFO contents match the tested entropy stream.
+             '''
+       stage: V2
+       tests: ["entropy_src_rng_max_rate"]
+diff --git a/hw/ip/entropy_src/doc/theory_of_operation.md b/hw/ip/entropy_src/doc/theory_of_operation.md
+index 9cf04f74c9..090add7f61 100644
+--- a/hw/ip/entropy_src/doc/theory_of_operation.md
++++ b/hw/ip/entropy_src/doc/theory_of_operation.md
+@@ -132,6 +132,22 @@ A full twelve 32-bit words need to be read at a time.
+ The hardware entropy interface will move entropy bits out of the ENTROPY FIFO when it is not empty, and the downstream hardware is ready.
+ If firmware is not currently reading entropy bits, all processed entropy bits will flow to the hardware entropy interface.
+ 
++### Backpressure Handling
++
++The SHA3 conditioner cannot accept new entropy bits at all times: after absorbing a full block of 832 bits and when finishing a seed, it runs the Keccak permutation.
++Before doing so, it waits for CSRNG to acknowledge that its AES core has been halted (which takes up to 48 clock cycles).
++To not lose any entropy bits, the hardware pipeline between the health tests and the conditioner buffers the arriving entropy in the meantime.
++The buffering is dimensioned such that at the highest supported entropy rate (one 4-bit RNG sample every other clock cycle), no entropy bits are dropped.
++This includes the worst case in which the last bits of a health test window complete a SHA3 block such that the Keccak permutation has to run twice before the conditioner can accept entropy for the next seed.
++
++Within this part of the pipeline, entropy bits only move to the next FIFO if that FIFO can accept them.
++Should the buffering ever be exhausted, the backpressure propagates up to the input of the health tests where RNG samples are then not accepted.
++As a result:
++- every RNG sample that is accepted gets health tested exactly once and is counted for exactly one health test window,
++- in FIPS/CC compliant mode, the conditioner only finishes a seed once all entropy bits of the last tested window have been absorbed, i.e., every seed is produced from complete health test windows,
++- the post-health test entropy bits forwarded to the Observe FIFO form a contiguous stream, independent of whether the conditioner or the bypass path is currently stalled.
++  Data is only dropped once the Observe FIFO itself overflows, which is signaled via [`FW_OV_RD_FIFO_OVERFLOW`](registers.md#fw_ov_rd_fifo_overflow).
++
+ ### Security
+ 
+ All module assets and countermeasures performed by hardware are listed in the hjson countermeasures section.
+diff --git a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_rng_vseq.sv b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_rng_vseq.sv
+index a16590edda..37f428cbea 100644
+--- a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_rng_vseq.sv
++++ b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_rng_vseq.sv
+@@ -293,9 +293,16 @@ class entropy_src_rng_vseq extends entropy_src_base_vseq;
+     // handle the Observe FIFO first as that will have no impact on other features
+     if (intr_status[ObserveFifoReady]) begin
+       int bundles_found;
++      int thresh = `gmv(ral.observe_fifo_thresh.observe_fifo_thresh);
+       `uvm_info(`gfn, "Reading observe FIFO", UVM_DEBUG)
+-      // Read all currently available data
++      // Read at most as much data as fits into the FIFO. At high entropy rates, the DUT keeps
++      // refilling the Observe FIFO with contiguous post-health test entropy about as fast as the
++      // FIFO can be read through the TL-UL interface. Reading until the FIFO no longer reaches
++      // the threshold might then take very long.
+       do_entropy_data_read(.source(TlSrcObserveFIFO),
++                           .max_bundles((thresh > 0) ?
++                                        (entropy_src_reg_pkg::ObserveFifoDepth + thresh - 1) /
++                                        thresh : -1),
+                            .bundles_found(bundles_found));
+       `uvm_info(`gfn, $sformatf("Found %d observe FIFO bundles", bundles_found), UVM_FULL)
+     end
+@@ -367,6 +374,7 @@ class entropy_src_rng_vseq extends entropy_src_base_vseq;
+     `uvm_info(`gfn, "Stopping RNG seq", UVM_LOW)
+     m_rng_push_seq.stop(.hard(0));
+     `uvm_info(`gfn, "SEQs SHUTDOWN applying CSRNG reset", UVM_MEDIUM)
++    cfg.entropy_src_assert_vif.assert_off_csrng_rst();
+     apply_reset(.kind("CSRNG_ONLY"));
+     `uvm_info(`gfn, "Waiting for SEQs finished", UVM_MEDIUM)
+     m_csrng_pull_seq.wait_for_sequence_state(UVM_FINISHED);
+diff --git a/hw/ip/entropy_src/dv/sva/entropy_src_assert_if.sv b/hw/ip/entropy_src/dv/sva/entropy_src_assert_if.sv
+index ecc59c723e..9f51a23f41 100644
+--- a/hw/ip/entropy_src/dv/sva/entropy_src_assert_if.sv
++++ b/hw/ip/entropy_src/dv/sva/entropy_src_assert_if.sv
+@@ -91,4 +91,11 @@ interface entropy_src_assert_if ();
+     $assertoff(0, `CORE.`REPCNT.ValidInImpliesValidOut_A);
+     $assertoff(0, `CORE.`BUCKET.ValidInImpliesValidOut_A);
+   endtask // assert_off_err
++
++  // Resetting the CSRNG agents also resets the CS AES Halt agent. The agent may then drop its ACK
++  // while the SHA3 engine inside the DUT is running the Keccak permutation, which violates the
++  // REQ/ACK protocol.
++  task automatic assert_off_csrng_rst ();
++    $assertoff(0, `CORE.u_sha3.KeccakIdleWhenNoRunHs_A);
++  endtask // assert_off_csrng_rst
+ endinterface
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 74d5c47493..f7b93e6022 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -67,6 +67,17 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   localparam int Clog2ObserveFifoDepth = $clog2(ObserveFifoDepth);
+   localparam int EsEnableCopies = 20;
+   localparam int EsEnPulseCopies = 1;
++  // Number of 64-bit entries in the FIFO between the precon FIFO and the SHA3 engine. This FIFO
++  // absorbs the backpressure of the SHA3 engine (e.g. while the Keccak permutation is running or
++  // while waiting for CSRNG's AES to halt) such that no entropy gets dropped even at the highest
++  // supported entropy rate. The worst case occurs if the last bits of a health test window
++  // complete a SHA3 block: the Keccak permutation then has to run twice before the SHA3 engine
++  // can be restarted for the next seed. See the conditioner section below for details.
++  localparam int Sha3MsgFifoDepth = 4;
++  // Maximum number of bits held in the pipeline between the health tests and the SHA3 engine.
++  localparam int CondPipeBits = RngBusWidth + PostHTWidth + PreCondWidth +
++                                Sha3MsgFifoDepth * PreCondWidth;
++  localparam int CondPipeBitsWidth = $clog2(CondPipeBits + 1);
+ 
+   //-----------------------
+   // SHA3parameters
+@@ -341,6 +352,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                     pfifo_esbit_push;
+   logic                     pfifo_esbit_clr;
+   logic                     pfifo_esbit_pop;
++  logic [2:0]               pfifo_esbit_depth;
+ 
+   logic [RngBusWidth-1:0]   pfifo_postht_wdata;
+   logic [PostHTWidth-1:0]   pfifo_postht_rdata;
+@@ -349,6 +361,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                     pfifo_postht_push;
+   logic                     pfifo_postht_clr;
+   logic                     pfifo_postht_pop;
++  logic [3:0]               pfifo_postht_depth;
+ 
+   logic [PreCondWidth-1:0]  pfifo_cond_wdata;
+   logic [SeedLen-1:0]       pfifo_cond_rdata;
+@@ -362,6 +375,16 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                        pfifo_precon_push;
+   logic                        pfifo_precon_clr;
+   logic                        pfifo_precon_pop;
++  logic [1:0]                  pfifo_precon_depth;
++
++  logic [PreCondWidth-1:0]  sfifo_sha3msg_wdata;
++  logic [PreCondWidth-1:0]  sfifo_sha3msg_rdata;
++  logic                     sfifo_sha3msg_push;
++  logic                     sfifo_sha3msg_pop;
++  logic                     sfifo_sha3msg_full;
++  logic                     sfifo_sha3msg_not_full;
++  logic                     sfifo_sha3msg_not_empty;
++  logic [prim_util_pkg::vbits(Sha3MsgFifoDepth+1)-1:0] sfifo_sha3msg_depth;
+ 
+   logic [PostHTWidth-1:0]   pfifo_bypass_wdata;
+   logic [SeedLen-1:0]       pfifo_bypass_rdata;
+@@ -486,6 +509,11 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic        sha3_start_mask_q, sha3_start_mask_d;
+   logic        sha3_flush_q, sha3_flush_d;
+   logic [1:0]  fw_ov_corrupted_q, fw_ov_corrupted_d;
++  logic        sha3_finalizing_q, sha3_finalizing_d;
++  logic        bypass_stage_drop_q, bypass_stage_drop_d;
++  logic [CondPipeBitsWidth-1:0] cond_pipe_bits;
++  logic [CondPipeBitsWidth-1:0] ht_window_tail_bits_q, ht_window_tail_bits_d;
++  logic                         ht_window_absorbed;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -501,6 +529,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+       sha3_start_mask_q      <= '0;
+       fw_ov_corrupted_q      <= 2'b00;
+       rng_enable_q           <= 1'b 0;
++      sha3_finalizing_q      <= 1'b0;
++      bypass_stage_drop_q    <= 1'b0;
++      ht_window_tail_bits_q  <= '0;
+     end else begin
+       ht_failed_q            <= ht_failed_d;
+       ht_done_pulse_q        <= ht_done_pulse_d;
+@@ -514,6 +545,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+       mubi_mod_en_dly_q      <= mubi_mod_en_dly_d;
+       fw_ov_corrupted_q      <= fw_ov_corrupted_d;
+       rng_enable_q           <= rng_enable_d;
++      sha3_finalizing_q      <= sha3_finalizing_d;
++      bypass_stage_drop_q    <= bypass_stage_drop_d;
++      ht_window_tail_bits_q  <= ht_window_tail_bits_d;
+     end
+   end
+ 
+@@ -606,6 +640,11 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .mubi_o(mubi_module_en_pulse_fanout)
+   );
+ 
++  // Upon disable, the enable delay logic needs to know whether the SHA3 engine is still finishing
++  // a seed, which is eventually followed by a done pulse (see sha3_finalizing below). Note that
++  // cs_aes_halt_req cannot be used for this as the SHA3 engine also requests CSRNG's AES to halt
++  // when running the Keccak permutation after absorbing a full block, which is not followed by a
++  // done pulse.
+   entropy_src_enable_delay u_enable_delay (
+     .clk_i,
+     .rst_ni,
+@@ -613,7 +652,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .esrng_fifo_not_empty_i(sfifo_esrng_not_empty),
+     .esbit_fifo_not_empty_i(pfifo_esbit_not_empty),
+     .postht_fifo_not_empty_i(pfifo_postht_not_empty),
+-    .cs_aes_halt_req_i(cs_aes_halt_req),
++    .cs_aes_halt_req_i(sha3_finalizing_q),
+     .sha3_done_i(sha3_done),
+     .bypass_mode_i(es_bypass_mode),
+     .enable_o(es_delayed_enable)
+@@ -1028,8 +1067,12 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+   assign sfifo_esrng_clr   = ~es_delayed_enable;
+   assign sfifo_esrng_wdata = es_rng_bus;
+-  assign sfifo_esrng_pop   = sfifo_esrng_not_empty & (rng_bit_en ? pfifo_esbit_not_full :
+-                                                                   pfifo_postht_not_full);
++  // Only pop a sample if the next FIFO can take it. Every popped sample gets health tested. To
++  // keep the health tests aligned with the RNG stream, don't pop in the cycle in which the window
++  // wraps: in that cycle the health tests and the window counter get restarted and they would
++  // not consider a new sample.
++  assign sfifo_esrng_pop   = sfifo_esrng_not_empty & ~health_test_done_pulse &
++                             (rng_bit_en ? pfifo_esbit_not_full : pfifo_postht_not_full);
+ 
+   // fifo err
+   // Note: for prim_fifo_sync is not an error to push to a fifo that is full.  In fact, the
+@@ -1042,7 +1085,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+   // Read the health test data from the esrng FIFO.
+   assign health_test_esbus = sfifo_esrng_rdata;
+-  // Set the valid signal to true whenever data is pushed into the next FIFO.
++  // Set the valid signal to true whenever data is pushed into the next FIFO, i.e., whenever data
++  // is popped from the esrng FIFO.
+   assign health_test_esbus_vld = rng_bit_en ? pfifo_esbit_push && !pfifo_esbit_clr :
+                                               pfifo_postht_push && !pfifo_postht_clr;
+ 
+@@ -2333,10 +2377,11 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rvalid_o   (pfifo_esbit_not_empty),
+     .rdata_o    (pfifo_esbit_rdata),
+     .rready_i   (pfifo_esbit_pop),
+-    .depth_o    ()
++    .depth_o    (pfifo_esbit_depth)
+   );
+ 
+-  assign pfifo_esbit_push = rng_bit_en && sfifo_esrng_not_empty;
++  // Only push if the FIFO can take the data. This is identical to popping the esrng FIFO.
++  assign pfifo_esbit_push = rng_bit_en && sfifo_esrng_pop;
+   assign pfifo_esbit_clr = ~es_delayed_enable;
+   assign pfifo_esbit_pop = rng_bit_en && pfifo_esbit_not_empty && pfifo_postht_not_full;
+   assign pfifo_esbit_wdata =
+@@ -2364,10 +2409,11 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rvalid_o   (pfifo_postht_not_empty),
+     .rdata_o    (pfifo_postht_rdata),
+     .rready_i   (pfifo_postht_pop),
+-    .depth_o    ()
++    .depth_o    (pfifo_postht_depth)
+   );
+ 
+-  assign pfifo_postht_push = rng_bit_en ? pfifo_esbit_not_empty : sfifo_esrng_not_empty;
++  // Only push if the FIFO can take the data, i.e., whenever the previous FIFO gets popped.
++  assign pfifo_postht_push = rng_bit_en ? pfifo_esbit_pop : sfifo_esrng_pop;
+ 
+   assign pfifo_postht_wdata = rng_bit_en ? pfifo_esbit_rdata :
+                               sfifo_esrng_rdata;
+@@ -2390,9 +2436,13 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign pfifo_postht_pop = fw_ov_mode_entropy_insert ? pfifo_postht_not_empty :
+                             // In firmware override mode (observe only) or during normal
+                             // operation, post-health test entropy bits continue to flow
+-                            // through the hardware pipeline.
+-                            es_bypass_mode ? pfifo_bypass_push :
+-                            pfifo_precon_push & pfifo_precon_not_full;
++                            // through the hardware pipeline. To not lose track of which bits
++                            // have been tested and which bits end up in a seed, the bits are
++                            // only popped if the next FIFO can take them. If it cannot, the
++                            // backpressure propagates to the esrng FIFO, i.e., to before the
++                            // health tests.
++                            es_bypass_mode ? pfifo_postht_not_empty & pfifo_bypass_not_full :
++                            pfifo_postht_not_empty & pfifo_precon_not_full;
+ 
+ 
+   //--------------------------------------------
+@@ -2481,7 +2531,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rvalid_o   (pfifo_precon_not_empty),
+     .rdata_o    (pfifo_precon_rdata),
+     .rready_i   (pfifo_precon_pop),
+-    .depth_o    ()
++    .depth_o    (pfifo_precon_depth)
+   );
+ 
+   // When bypassing the hardware conditioning - due to a) disabling FIPS mode or b) routing entropy
+@@ -2493,7 +2543,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+                              fw_ov_mode_entropy_insert ? fw_ov_fifo_wr_pulse :
+                              // Otherwise post-health test entropy bits continue to flow
+                              // downstream. This includes observe-only firmware override mode.
+-                             pfifo_postht_not_empty;
++                             pfifo_postht_pop;
+ 
+   assign pfifo_precon_wdata = fw_ov_mode_entropy_insert ? fw_ov_wr_data :
+                               pfifo_postht_rdata;
+@@ -2516,7 +2566,12 @@ module entropy_src_core import entropy_src_pkg::*; #(
+                             ~es_enable_fo[10] & ~pfifo_precon_not_empty :
+                             ~es_delayed_enable & ~pfifo_precon_not_empty;
+ 
+-  assign pfifo_precon_pop = (pfifo_cond_push && sha3_msgfifo_ready);
++  // In firmware override mode with extract & insert enabled, the SHA3 engine directly takes the
++  // bits inserted by firmware from the precon FIFO. Otherwise, the precon FIFO forwards complete
++  // 64-bit words to the sha3msg FIFO (see below).
++  assign pfifo_precon_pop = fw_ov_mode_entropy_insert ?
++                            pfifo_cond_push & !sfifo_sha3msg_not_empty & sha3_msgfifo_ready :
++                            sfifo_sha3msg_push;
+ 
+   assign es_fw_ov_wr_alert = fw_ov_mode && fw_ov_mode_entropy_insert &&
+          fw_ov_fifo_wr_pulse && fw_ov_wr_fifo_full;
+@@ -2524,6 +2579,50 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign es_fw_ov_disable_alert = fw_ov_mode && fw_ov_mode_entropy_insert &&
+          !es_bypass_mode && fw_ov_sha3_disable_pulse && fw_ov_wr_fifo_full;
+ 
++  //--------------------------------------------
++  // buffer complete 64-bit words for the SHA3 engine
++  //--------------------------------------------
++  // The SHA3 engine regularly stops accepting new data for a while: whenever a block of 832 bits
++  // has been absorbed and when finishing a seed, it runs the Keccak permutation. Before doing so,
++  // it waits for CSRNG to acknowledge that its AES core has been halted, which can take dozens of
++  // clock cycles. Finishing a seed additionally involves padding, squeezing and restarting the
++  // engine. The esrng, postht and precon FIFOs alone cannot buffer the entropy arriving in the
++  // meantime at the highest supported entropy rate (i.e., one RNG sample every other clock
++  // cycle), which would cause RNG samples to be dropped at the input of the esrng FIFO.
++  //
++  // This FIFO provides the required additional buffering. It only ever holds complete 64-bit
++  // words such that, upon disable, the entropy which has passed the health tests either fully
++  // reaches the SHA3 engine (complete words are kept) or gets dropped (incomplete words are
++  // cleared in the packer FIFOs). This FIFO is thus never cleared.
++  //
++  // The FIFO is not used for entropy inserted by firmware: this data is taken by the SHA3 engine
++  // directly from the precon FIFO, but only after this FIFO has been drained.
++  prim_fifo_sync #(
++    .Width(PreCondWidth),
++    .Pass(1),
++    .Depth(Sha3MsgFifoDepth),
++    .OutputZeroIfEmpty(1'b0)
++  ) u_prim_fifo_sync_sha3msg (
++    .clk_i      (clk_i),
++    .rst_ni     (rst_ni),
++    .clr_i      (1'b0),
++    .wvalid_i   (sfifo_sha3msg_push),
++    .wdata_i    (sfifo_sha3msg_wdata),
++    .wready_o   (sfifo_sha3msg_not_full),
++    .rvalid_o   (sfifo_sha3msg_not_empty),
++    .rdata_o    (sfifo_sha3msg_rdata),
++    .rready_i   (sfifo_sha3msg_pop),
++    .full_o     (sfifo_sha3msg_full),
++    .depth_o    (sfifo_sha3msg_depth),
++    .err_o      ()
++  );
++
++  assign sfifo_sha3msg_push  = !es_bypass_mode && !fw_ov_mode_entropy_insert &&
++                               pfifo_precon_not_empty && sfifo_sha3msg_not_full;
++  assign sfifo_sha3msg_wdata = pfifo_precon_rdata;
++  // Pop whenever the SHA3 engine takes a word from this FIFO.
++  assign sfifo_sha3msg_pop   = pfifo_cond_push && sfifo_sha3msg_not_empty && sha3_msgfifo_ready;
++
+   //--------------------------------------------
+   // entropy conditioner
+   //--------------------------------------------
+@@ -2546,20 +2645,62 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   // internally by the padding logic whenever 832 bits (= the rate or block size of SHA3-384) have
+   // been received.
+   //
++  // In FIPS/CC compliant mode, the final absorption operation must only be triggered once all the
++  // entropy of the last tested window has been absorbed by the SHA3 engine. Otherwise, any
++  // entropy still in flight between the health tests and the SHA3 engine would end up in the
++  // next seed. Since the SHA3 engine regularly applies backpressure, the time between the end of
++  // a window and the absorption of its last bits varies. Upon the end of a window, the number of
++  // bits currently held in the pipeline between the health tests and the SHA3 engine is thus
++  // captured. These bits all belong to the window that just ended (no new bits enter the
++  // pipeline in the cycle in which the window ends). The count is then decremented whenever the
++  // SHA3 engine absorbs a 64-bit word. Once fewer than 64 bits are left (or the pipeline gets
++  // cleared because of a disable), the main state machine can trigger the final absorption.
++  //
+   // Note on backpressure handling from the SHA3 engine:
+   // To avoid inferring a combo loop, the msg_valid_i input (pfifo_cond_push signal) must not
+   // depend on the msg_ready_o output (sha3_msgfifo_ready). However, we can always push into the
+-  // SHA3 engine as long as the precon FIFO contains valid data. The ready output is just used to
+-  // determine when to pop from the precon FIFO.
++  // SHA3 engine as long as the sha3msg FIFO (or in firmware override mode with extract & insert
++  // enabled, the precon FIFO) contains valid data. The ready output is just used to determine
++  // when to pop from these FIFOs.
+ 
+-  assign pfifo_cond_push  = pfifo_precon_not_empty && !es_bypass_mode;
+-  assign pfifo_cond_wdata = pfifo_precon_rdata;
++  assign pfifo_cond_push  = !es_bypass_mode &&
++                            (sfifo_sha3msg_not_empty ||
++                             (fw_ov_mode_entropy_insert && pfifo_precon_not_empty));
++  assign pfifo_cond_wdata = sfifo_sha3msg_not_empty ? sfifo_sha3msg_rdata : pfifo_precon_rdata;
+ 
+   assign msg_data[0] = pfifo_cond_wdata;
+ 
+   assign pfifo_cond_rdata = sha3_state[0][SeedLen-1:0];
+   assign pfifo_cond_not_empty = sha3_state_vld;
+ 
++  // Number of tested bits currently held in the pipeline between the health tests and the SHA3
++  // engine.
++  assign cond_pipe_bits =
++      CondPipeBitsWidth'(pfifo_esbit_depth) +
++      CondPipeBitsWidth'(pfifo_postht_depth) * CondPipeBitsWidth'(RngBusWidth) +
++      CondPipeBitsWidth'(pfifo_precon_depth) * CondPipeBitsWidth'(ObserveFifoWidth) +
++      CondPipeBitsWidth'(sfifo_sha3msg_depth) * CondPipeBitsWidth'(PreCondWidth);
++
++  // Number of bits of the last tested window which have not yet been absorbed by the SHA3 engine.
++  always_comb begin
++    ht_window_tail_bits_d = ht_window_tail_bits_q;
++    if (!es_delayed_enable) begin
++      // The pipeline gets cleared.
++      ht_window_tail_bits_d = '0;
++    end else if (health_test_done_pulse) begin
++      ht_window_tail_bits_d = cond_pipe_bits;
++    end
++    if (pfifo_cond_push && sha3_msgfifo_ready) begin
++      ht_window_tail_bits_d = (ht_window_tail_bits_d > CondPipeBitsWidth'(PreCondWidth)) ?
++          ht_window_tail_bits_d - CondPipeBitsWidth'(PreCondWidth) : '0;
++    end
++  end
++
++  // Only the bits pushed by the hardware pipeline are relevant. In firmware override mode with
++  // extract & insert enabled, the firmware is in control of the SHA3 engine.
++  assign ht_window_absorbed = fw_ov_mode_entropy_insert ||
++                              (ht_window_tail_bits_q < CondPipeBitsWidth'(PreCondWidth));
++
+   // SHA3 hashing engine
+   sha3 #(
+     .EnMasking (Sha3EnMasking)
+@@ -2647,18 +2788,28 @@ module entropy_src_core import entropy_src_pkg::*; #(
+                              fw_ov_mode_entropy_insert ? fw_ov_fifo_wr_pulse :
+                              // Otherwise post-health test entropy bits continue to flow
+                              // downstream. This includes observe-only firmware override mode.
+-                             pfifo_postht_not_empty;
++                             pfifo_postht_pop;
+ 
+   assign pfifo_bypass_wdata = fw_ov_mode_entropy_insert ? fw_ov_wr_data :
+                               pfifo_postht_rdata;
+ 
+   assign pfifo_bypass_clr = !es_enable_fo[11];
+ 
+-  // Corner case: If the main state machine encounters an alert, drain the
+-  // bypass fifo, to get rid of the seeds and let the HT stats continue.
++  // The main state machine pops the bypass FIFO to either forward a seed, to drop a seed after a
++  // failed health test, or to drain the FIFO when no more seeds are needed (e.g. after the boot
++  // phase or after an alert) to let the HT stats continue.
++  //
++  // Corner case: When dropping a seed after a failed health test, the last bits of the failed
++  // window may still be in flight. In that case, remember to drop the seed once it is complete
++  // such that the bypass FIFO stays aligned with the health test windows.
++  assign bypass_stage_drop_d = !es_enable_fo[11]                          ? 1'b0 :
++                               bypass_stage_pop && !pfifo_bypass_not_empty ? 1'b1 :
++                               pfifo_bypass_not_empty                      ? 1'b0 :
++                               bypass_stage_drop_q;
++
+   assign pfifo_bypass_pop =
+          fw_ov_mode_entropy_insert ? pfifo_bypass_not_empty :
+-         bypass_stage_pop;
++         (bypass_stage_pop || bypass_stage_drop_q) && pfifo_bypass_not_empty;
+ 
+   // mux to select between fips and bypass mode
+   assign final_es_data = es_bypass_mode ? pfifo_bypass_rdata : pfifo_cond_rdata;
+@@ -2685,6 +2836,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .main_stage_rdy_i     (pfifo_cond_not_empty),
+     .bypass_stage_rdy_i   (pfifo_bypass_not_empty),
+     .sha3_state_vld_i     (sha3_state_vld),
++    .ht_window_absorbed_i (ht_window_absorbed),
+     .main_stage_push_o    (main_stage_push_raw),
+     .bypass_stage_pop_o   (bypass_stage_pop),
+     .boot_phase_done_o    (boot_phase_done),
+@@ -2708,10 +2860,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   //--------------------------------------------
+ 
+   // When operating in RNG mode the state machine does not respond
+-  // immediately to disable requests if it processing the SHA output
+-  // (here indicated by the cs_aes_halt_req handshake).  The SHA engine
+-  // will continue to process even if the module is disabled.  These seeds
+-  // that continue to process after the disable signal are referred to as
++  // immediately to disable requests if it processing the SHA output.
++  // The SHA engine will continue to process even if the module is disabled.
++  // These seeds that continue to process after the disable signal are referred to as
+   // stale.
+   //
+   // If the SHA processing were instantaneous, stale seeds would be discarded
+@@ -2720,13 +2871,20 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   // and held back from the esfinal FIFO.
+   //
+   // There is at most one seed processing at a time so, we simply need to
+-  // detect when a stale seed has commenced processing, and mask the following
+-  // main_stage_push signal.
++  // detect when a stale seed is being processed, and mask its main_stage_push signal.
++  //
++  // Note that the SHA3 engine requests CSRNG's AES to halt whenever it runs the Keccak
++  // permutation, i.e., also after absorbing a full block. Only when finishing a seed, the
++  // processing is triggered by the main state machine and eventually followed by a done pulse.
++  // Track when the SHA3 engine is finishing a seed to identify stale seeds.
++  assign sha3_finalizing_d = sha3_process                      ? 1'b1 :
++                             mubi4_test_true_strict(sha3_done) ? 1'b0 :
++                             sha3_finalizing_q;
+ 
+   assign stale_seed_processing = ~es_bypass_mode & ~fw_ov_mode_entropy_insert &
+-                                 cs_aes_halt_req & ~es_enable_fo[12];
+-  assign sha3_flush_d = stale_seed_processing ? 1'b1 :
+-                        main_stage_push_raw ? 1'b0 :
++                                 sha3_finalizing_q & ~es_enable_fo[12];
++  assign sha3_flush_d = mubi4_test_true_strict(sha3_done) ? 1'b0 :
++                        stale_seed_processing ? 1'b1 :
+                         sha3_flush_q;
+ 
+   // If the user incorrectly disables the fw_ov SHA3 processing while
+@@ -2741,7 +2899,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign fw_ov_corrupted = (|fw_ov_corrupted_q) & !es_bypass_mode;
+ 
+ 
+-  assign main_stage_push = main_stage_push_raw & !sha3_flush_q & !fw_ov_corrupted;
++  assign main_stage_push = main_stage_push_raw & !sha3_flush_q & !stale_seed_processing &
++                           !fw_ov_corrupted;
+ 
+   // Use the delayed enable signal to keep the Main SM enabled while Data is in flight, and
+   // to make sure it receives a delayed disable pulse after finishing any final SHA processing
+@@ -2912,6 +3071,26 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   //--------------------------------------------
+   // Assertions
+   //--------------------------------------------
++
++  // In the hardware pipeline after the health tests, no FIFO gets written when full and no
++  // entropy gets dropped. Only entropy inserted by firmware may hit a full FIFO, which triggers
++  // a recoverable alert.
++  `ASSERT(PreconFifoNoWriteWhenFull_A,
++      pfifo_precon_push && !fw_ov_mode_entropy_insert |-> pfifo_precon_not_full)
++  `ASSERT(BypassFifoNoWriteWhenFull_A,
++      pfifo_bypass_push && !fw_ov_mode_entropy_insert |-> pfifo_bypass_not_full)
++  `ASSERT(Sha3MsgFifoNoWriteWhenFull_A, sfifo_sha3msg_push |-> sfifo_sha3msg_not_full)
++  `ASSERT(Sha3MsgFifoNoReadWhenEmpty_A, sfifo_sha3msg_pop |-> sfifo_sha3msg_not_empty)
++
++  // In FIPS/CC compliant mode, the final absorption of the SHA3 engine is only triggered once all
++  // entropy of the last window has been absorbed.
++  `ASSERT(Sha3ProcessAfterWindowAbsorbed_A,
++      sha3_process && !fw_ov_mode_entropy_insert |->
++      ht_window_tail_bits_q < CondPipeBitsWidth'(PreCondWidth))
++
++  // The tracking of the bits held in the pipeline must not saturate.
++  `ASSERT(CondPipeBitsInRange_A, cond_pipe_bits <= CondPipeBitsWidth'(CondPipeBits))
++
+ `ifdef INC_ASSERT
+ `include "prim_macros.svh"
+ 
+@@ -3144,12 +3323,12 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   end
+ 
+   // Track when entropy is expected to get dropped instead of pushed into the esfinal FIFO: when the
+-  // esfinal FIFO is full and either routing to SW and the SW read FIFO is full or not routing to SW
+-  // and no request on the hardware interface.
++  // esfinal FIFO is full. Note that this is also the case if the FIFO is about to get popped (by
++  // the SW read FIFO or the hardware interface) as a full FIFO does not accept a push even if it
++  // gets popped in the same cycle. Also, the hardware interface pops the FIFO only a few cycles
++  // after receiving a request.
+   logic esfinal_exp_drop;
+-  assign esfinal_exp_drop = sfifo_esfinal_full & (es_route_to_sw ?
+-                                                  ~pfifo_swread_not_full :      // SW read FIFO full
+-                                                  ~entropy_src_hw_if_i.es_req); // no HW request
++  assign esfinal_exp_drop = sfifo_esfinal_full;
+ 
+   // Count number of bits that are expected to have gotten pushed into precon FIFO and into esfinal
+   // FIFO after boot and startup checks and while bypass mode was disabled.
+@@ -3163,15 +3342,19 @@ module entropy_src_core import entropy_src_pkg::*; #(
+       // the esfinal FIFO.
+       esfinal_post_startup_exp_push_bit_cnt_d += SeedLen;
+     end
+-    if (bsc_state_q != BscStIncomplete && health_test_done_pulse) begin
++    if (bsc_state_q != BscStIncomplete && health_test_done_pulse &&
++        mubi4_test_true_strict(mubi_es_enable)) begin
+       // Once boot and startup checks have completed, (4 * health_test_window) bits are expected to
+-      // have gotten pushed into the precon FIFO.
++      // have gotten pushed into the precon FIFO. If Entropy Source is getting disabled, the
++      // expected number of bits is aligned with the actual number of bits below.
+       precon_post_startup_exp_push_bit_cnt_d += 4 * health_test_window;
+     end
+-    if (ht_state_q == HtStPassed && main_stage_push_raw && !esfinal_exp_drop) begin
++    if (ht_state_q == HtStPassed && main_stage_push_raw && !esfinal_exp_drop &&
++        mubi4_test_true_strict(mubi_es_enable)) begin
+       // If none of the health tests failed and the alert threshold has not been exceeded, SeedLen
+       // bits are expected to be pushed into the esfinal FIFO -- unless we expect them to get
+-      // dropped (see above).
++      // dropped (see above) or Entropy Source has just been disabled (the esfinal FIFO gets
++      // cleared and stale seeds are not pushed).
+       esfinal_post_startup_exp_push_bit_cnt_d += SeedLen;
+     end
+     // When Entropy Source gets disabled after boot and startup checks have been completed, add the
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_enable_delay.sv b/hw/ip/entropy_src/rtl/entropy_src_enable_delay.sv
+index dc23fbc45f..e1dfdcb071 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_enable_delay.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_enable_delay.sv
+@@ -42,6 +42,8 @@ module entropy_src_enable_delay import prim_mubi_pkg::*; (
+   input logic postht_fifo_not_empty_i,
+ 
+   // SHA3 conditioner inputs
++  // cs_aes_halt_req_i must be asserted while the SHA3 engine is finishing a seed, i.e., when it
++  // is eventually followed by sha3_done_i.
+   input logic   cs_aes_halt_req_i,
+   input mubi4_t sha3_done_i,
+ 
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+index 52d0d9f5bc..8a91f6e6a2 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+@@ -23,6 +23,7 @@ module entropy_src_main_sm
+   input logic                   main_stage_rdy_i,
+   input logic                   bypass_stage_rdy_i,
+   input logic                   sha3_state_vld_i,
++  input logic                   ht_window_absorbed_i,
+   output logic                  main_stage_push_o,
+   output logic                  bypass_stage_pop_o,
+   output logic                  boot_phase_done_o,
+@@ -84,10 +85,9 @@ module entropy_src_main_sm
+           state_d = Idle;
+         end else if (ht_done_pulse_i) begin
+           if (ht_fail_pulse_i) begin
+-            if (bypass_stage_rdy_i) begin
+-              // Remove failed data
+-              bypass_stage_pop_o = 1'b1;
+-            end
++            // Remove failed data. If the last bits of the failed window are still in flight, the
++            // bypass stage drops the seed once it is complete.
++            bypass_stage_pop_o = 1'b1;
+             if (alert_thresh_fail_i) begin
+               state_d = AlertState;
+             end else begin
+@@ -118,6 +118,11 @@ module entropy_src_main_sm
+         if (!enable_i) begin
+           state_d = Idle;
+         end
++        // No more seeds are needed from the bypass stage. Drain it such that tested entropy keeps
++        // flowing.
++        if (bypass_stage_rdy_i) begin
++          bypass_stage_pop_o = 1'b1;
++        end
+         // Even when stalled we keep monitoring for alerts and maintaining  alert statistics.
+         // However, we don't signal alerts or clear HT stats in FW_OV mode.
+         if(!fw_ov_ent_insert_i && ht_done_pulse_i) begin
+@@ -231,9 +236,13 @@ module entropy_src_main_sm
+         end
+       end
+       Sha3Process: begin
+-        // Trigger the final absorption operation of the SHA3 engine.
+-        sha3_process_o = 1'b1;
+-        state_d = Sha3Valid;
++        // Trigger the final absorption operation of the SHA3 engine, but only once all the tested
++        // entropy of the last window has been absorbed by the SHA3 engine. Otherwise, the
++        // remaining entropy of the window would end up in the next seed.
++        if (ht_window_absorbed_i) begin
++          sha3_process_o = 1'b1;
++          state_d = Sha3Valid;
++        end
+       end
+       Sha3Valid: begin
+         if (sha3_state_vld_i) begin
+@@ -274,6 +283,11 @@ module entropy_src_main_sm
+         if (!enable_i) begin
+           state_d = Idle;
+         end
++        // No more seeds are produced. Drain the bypass stage (if used) such that tested entropy
++        // keeps flowing and the health test statistics keep being maintained.
++        if (bypass_stage_rdy_i) begin
++          bypass_stage_pop_o = 1'b1;
++        end
+       end
+       Error: begin
+         main_sm_err_o = 1'b1;

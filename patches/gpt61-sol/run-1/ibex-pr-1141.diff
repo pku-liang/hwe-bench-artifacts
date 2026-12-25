@@ -1,0 +1,784 @@
+diff --git a/dv/verilator/retirement/README.md b/dv/verilator/retirement/README.md
+new file mode 100644
+index 0000000..6bd41a6
+--- /dev/null
++++ b/dv/verilator/retirement/README.md
+@@ -0,0 +1,20 @@
++# Instruction-retirement counter regression
++
++This directed test runs instruction streams through the core and checks `minstret`
++and the compressed-instruction counter. A `minstret` read immediately followed by
++a trapping instruction must differ from the first read in the trap handler by
++exactly one. Normal instructions must contribute one additional count.
++
++Run both pipeline configurations from the repository root:
++
++```sh
++fusesoc --cores-root=. run --target=sim lowrisc:ibex:ibex_retirement --WritebackStage=0
++fusesoc --cores-root=. run --target=sim lowrisc:ibex:ibex_retirement --WritebackStage=1
++```
++
++The tests cover illegal instructions and CSR accesses, ECALL, EBREAK, illegal
++DRET, instruction-fetch faults, load/store faults, normal and compressed
++instructions, counter inhibition, and delayed memory responses. Instruction
++encodings are supplied directly, so no RISC-V software toolchain is required.
++Additional checks exercise counter read/write ordering and rollover into the
++upper half of `minstret` and out of the implemented compressed-counter width.
+diff --git a/dv/verilator/retirement/ibex_retirement.cc b/dv/verilator/retirement/ibex_retirement.cc
+new file mode 100644
+index 0000000..f5e621e
+--- /dev/null
++++ b/dv/verilator/retirement/ibex_retirement.cc
+@@ -0,0 +1,335 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <array>
++#include <cstdint>
++#include <iostream>
++#include <vector>
++
++#include "Vibex_core.h"
++#include "verilated.h"
++
++double sc_time_stamp() { return 0; }
++
++namespace {
++
++constexpr uint32_t kSignature = 0x400;
++constexpr uint32_t kData = 0x500;
++constexpr uint32_t kMinstret = 0xb02;
++constexpr uint32_t kCompressedCounter = 0xb0a;
++using Signature = std::array<uint32_t, 5>;
++
++uint32_t ReadCsr(uint32_t csr, uint32_t rd) {
++  return (csr << 20) | (2 << 12) | (rd << 7) | 0x73;
++}
++
++uint32_t WriteCsr(uint32_t csr, uint32_t rs) {
++  return (csr << 20) | (rs << 15) | (1 << 12) | 0x73;
++}
++
++uint32_t AddImmediate(uint32_t rd, uint32_t rs, uint32_t imm) {
++  return (imm << 20) | (rs << 15) | (rd << 7) | 0x13;
++}
++
++uint32_t Store(uint32_t rs, uint32_t base, uint32_t offset) {
++  return ((offset >> 5) << 25) | (rs << 20) | (base << 15) | (2 << 12) |
++         ((offset & 31) << 7) | 0x23;
++}
++
++struct TestCase {
++  const char *name;
++  uint32_t instruction;
++  bool compressed;
++  uint32_t cause;  // Zero denotes normal completion.
++  bool fetch_error;
++  bool data_error;
++};
++
++class Program {
++ public:
++  Program() : bytes_(1024, 0), pc_(0) {}
++
++  void Seek(uint32_t pc) { pc_ = pc; }
++  uint32_t pc() const { return pc_; }
++
++  void Emit(uint32_t instruction, unsigned size = 4) {
++    for (unsigned i = 0; i < size; ++i) {
++      bytes_.at(pc_++) = instruction >> (8 * i);
++    }
++  }
++
++  uint32_t Read(uint32_t address) const {
++    uint32_t word = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++      if (address + i < bytes_.size()) {
++        word |= uint32_t(bytes_[address + i]) << (8 * i);
++      }
++    }
++    return word;
++  }
++
++  void EmitResult() {
++    Emit(ReadCsr(kMinstret, 6));
++    Emit(ReadCsr(kCompressedCounter, 9));
++    Emit(ReadCsr(0x342, 7));  // mcause
++    EmitSignature();
++  }
++
++  void EmitSignature() {
++    Emit(Store(5, 1, 0));
++    Emit(Store(6, 1, 4));
++    Emit(Store(7, 1, 8));
++    Emit(Store(8, 1, 12));
++    Emit(Store(9, 1, 16));
++    Emit(0x0000006f);  // jal x0, 0
++  }
++
++ private:
++  std::vector<uint8_t> bytes_;
++  uint32_t pc_;
++};
++
++bool RunSimulation(const Program &program, const TestCase &test,
++                   uint32_t test_pc, unsigned data_latency,
++                   Signature &signature) {
++  Vibex_core top;
++  top.clk_i = 0;
++  top.rst_ni = 0;
++  top.test_en_i = 1;
++  top.hart_id_i = 0;
++  top.boot_addr_i = 0;
++  top.fetch_enable_i = 1;
++  top.instr_gnt_i = 1;
++  top.instr_rvalid_i = 0;
++  top.instr_rdata_i = 0;
++  top.instr_err_i = 0;
++  top.data_gnt_i = 1;
++  top.data_rvalid_i = 0;
++  top.data_rdata_i = 0;
++  top.data_err_i = 0;
++  top.irq_software_i = 0;
++  top.irq_timer_i = 0;
++  top.irq_external_i = 0;
++  top.irq_fast_i = 0;
++  top.irq_nm_i = 0;
++  top.debug_req_i = 0;
++  for (unsigned cycle = 0; cycle < 5; ++cycle) {
++    top.clk_i = 0;
++    top.eval();
++    top.clk_i = 1;
++    top.eval();
++  }
++  top.rst_ni = 1;
++
++  bool instr_pending = false;
++  uint32_t instr_address = 0;
++  bool data_pending = false;
++  unsigned data_due = 0;
++  uint32_t data_address = 0;
++  signature.fill(0);
++  unsigned signature_writes = 0;
++  for (unsigned cycle = 0; cycle < 2000; ++cycle) {
++    top.clk_i = 0;
++    top.instr_rvalid_i = instr_pending;
++    top.instr_rdata_i = program.Read(instr_address);
++    top.instr_err_i = instr_pending && test.fetch_error &&
++                      instr_address == (test_pc & ~uint32_t(3));
++    top.data_rvalid_i = data_pending && cycle == data_due;
++    top.data_rdata_i = 0x12345678;
++    top.data_err_i =
++        top.data_rvalid_i && test.data_error && data_address == kData;
++    if (top.data_rvalid_i)
++      data_pending = false;
++    top.eval();
++
++    instr_pending = top.instr_req_o;
++    instr_address = top.instr_addr_o;
++    if (top.data_req_o) {
++      if (data_pending) {
++        std::cerr << test.name << ": overlapping data requests\n";
++        return false;
++      }
++      data_pending = true;
++      data_due = cycle + data_latency;
++      data_address = top.data_addr_o;
++      if (top.data_we_o && data_address >= kSignature &&
++          data_address < kSignature + 20) {
++        unsigned index = (data_address - kSignature) / 4;
++        signature[index] = top.data_wdata_o;
++        signature_writes |= 1 << index;
++      }
++    }
++
++    top.clk_i = 1;
++    top.eval();
++    if (signature_writes == 31) {
++      top.final();
++      return true;
++    }
++  }
++  std::cerr << test.name << ": timed out\n";
++  top.final();
++  return false;
++}
++
++bool RunTest(const TestCase &test, uint32_t inhibit, unsigned data_latency) {
++  Program program;
++  // The first instruction in the trap handler reads minstret, before the
++  // handler itself has retired any instructions.
++  program.EmitResult();
++  program.Seek(0x80);
++  program.Emit(AddImmediate(1, 0, kSignature));
++  program.Emit(AddImmediate(2, 0, kData));
++  program.Emit(AddImmediate(10, 0, kData));
++  program.Emit(WriteCsr(kMinstret, 0));
++  program.Emit(WriteCsr(kCompressedCounter, 0));
++  program.Emit(AddImmediate(3, 0, inhibit));
++  program.Emit(WriteCsr(0x320, 3));  // mcountinhibit
++  program.Emit(ReadCsr(kCompressedCounter, 8));
++  program.Emit(ReadCsr(kMinstret, 5));
++  uint32_t test_pc = program.pc();
++  program.Emit(test.instruction, test.compressed ? 2 : 4);
++  program.EmitResult();
++
++  Signature signature;
++  if (!RunSimulation(program, test, test_pc, data_latency, signature))
++    return false;
++  // Normal completion retires the first read and the test instruction.
++  // A synchronous exception retires only the first read.
++  uint32_t expected_delta = (inhibit & 4) ? 0 : (test.cause ? 1 : 2);
++  uint32_t delta = signature[1] - signature[0];
++  uint32_t compressed_delta = signature[4] - signature[3];
++  uint32_t expected_compressed =
++      test.compressed && !test.cause && !(inhibit & 0x400);
++  bool passed = delta == expected_delta && signature[2] == test.cause &&
++                compressed_delta == expected_compressed;
++  std::cout << (passed ? "PASS " : "FAIL ") << test.name << " inhibit=0x"
++            << std::hex << inhibit << std::dec
++            << " data_latency=" << data_latency << " minstret_delta=" << delta
++            << " expected=" << expected_delta
++            << " compressed_delta=" << compressed_delta
++            << " expected=" << expected_compressed << " mcause=" << signature[2]
++            << " expected=" << test.cause << '\n';
++  return passed;
++}
++
++struct CounterTest {
++  const char *name;
++  std::vector<uint32_t> instructions;
++  Signature expected;
++};
++
++bool RunCounterTest(const CounterTest &test) {
++  Program program;
++  program.Seek(0x80);
++  program.Emit(AddImmediate(1, 0, kSignature));
++  program.Emit(WriteCsr(kMinstret + 0x80, 0));
++  program.Emit(WriteCsr(kMinstret, 0));
++  for (uint32_t instruction : test.instructions) {
++    program.Emit(instruction, (instruction & 3) == 3 ? 4 : 2);
++  }
++  program.EmitSignature();
++  TestCase simulation = {test.name, 0, false, 0, false, false};
++  Signature signature;
++  if (!RunSimulation(program, simulation, 0, 1, signature))
++    return false;
++  bool passed = signature == test.expected;
++  std::cout << (passed ? "PASS " : "FAIL ") << test.name;
++  if (!passed) {
++    for (unsigned i = 0; i < signature.size(); ++i) {
++      std::cout << " signature[" << i << "]=0x" << std::hex << signature[i]
++                << " expected=0x" << test.expected[i] << std::dec;
++    }
++  }
++  std::cout << '\n';
++  return passed;
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  const TestCase tests[] = {
++      {"illegal", 0xffffffff, false, 2, false, false},
++      {"ecall", 0x00000073, false, 11, false, false},
++      {"ebreak", 0x00100073, false, 3, false, false},
++      {"illegal_csr", ReadCsr(0xfff, 4), false, 2, false, false},
++      {"illegal_dret", 0x7b200073, false, 2, false, false},
++      {"illegal_compressed", 0x0000, true, 2, false, false},
++      {"compressed_ebreak", 0x9002, true, 3, false, false},
++      {"fetch_fault", 0x00000013, false, 1, true, false},
++      {"load_fault", 0x00012203, false, 5, false, true},
++      {"store_fault", Store(0, 2, 0), false, 7, false, true},
++      {"compressed_load_fault", 0x4104, true, 5, false, true},
++      {"compressed_store_fault", 0xc104, true, 7, false, true},
++      {"nop", 0x00000013, false, 0, false, false},
++      {"compressed_nop", 0x0001, true, 0, false, false},
++      {"multiply", 0x02210233, false, 0, false, false},
++      {"load", 0x00012203, false, 0, false, false},
++      {"store", Store(0, 2, 0), false, 0, false, false},
++      {"compressed_load", 0x4104, true, 0, false, false},
++      {"compressed_store", 0xc104, true, 0, false, false},
++  };
++  bool passed = true;
++  for (const auto &test : tests) {
++    for (uint32_t inhibit : {0, 4, 0x404}) {
++      for (unsigned latency : {1, 4}) {
++        passed = RunTest(test, inhibit, latency) && passed;
++      }
++    }
++  }
++  const CounterTest counter_tests[] = {
++      {"rewrite_minstret_low",
++       {ReadCsr(kMinstret, 5), WriteCsr(kMinstret, 5), ReadCsr(kMinstret, 6),
++        ReadCsr(kMinstret + 0x80, 7), ReadCsr(kMinstret, 8),
++        ReadCsr(kMinstret, 9)},
++       {{0, 0, 0, 2, 3}}},
++      {"write_minstret_high",
++       {ReadCsr(kMinstret, 5), WriteCsr(kMinstret + 0x80, 0),
++        ReadCsr(kMinstret, 6), ReadCsr(kMinstret + 0x80, 7),
++        ReadCsr(kMinstret, 8), ReadCsr(kMinstret, 9)},
++       {{0, 1, 0, 3, 4}}},
++      {"read_minstret_rollover",
++       {AddImmediate(2, 0, 0xfff), WriteCsr(kMinstret, 2),
++        ReadCsr(kMinstret, 5), ReadCsr(kMinstret + 0x80, 6),
++        ReadCsr(kMinstret, 7), ReadCsr(kMinstret + 0x80, 8),
++        ReadCsr(kMinstret, 9)},
++       {{0xffffffff, 1, 1, 1, 3}}},
++      {"write_minstret_high_at_rollover",
++       {AddImmediate(2, 0, 0xfff), WriteCsr(kMinstret, 2),
++        ReadCsr(kMinstret, 5), WriteCsr(kMinstret + 0x80, 0),
++        ReadCsr(kMinstret, 6), ReadCsr(kMinstret + 0x80, 7),
++        ReadCsr(kMinstret, 8), ReadCsr(kMinstret, 9)},
++       {{0xffffffff, 0, 0, 2, 3}}},
++      {"write_minstret_low_at_rollover",
++       {AddImmediate(2, 0, 0xfff), WriteCsr(kMinstret, 2),
++        ReadCsr(kMinstret, 5), WriteCsr(kMinstret, 0), ReadCsr(kMinstret, 6),
++        ReadCsr(kMinstret + 0x80, 7), ReadCsr(kMinstret, 8),
++        ReadCsr(kMinstret, 9)},
++       {{0xffffffff, 0, 1, 2, 3}}},
++      {"compressed_counter_rollover",
++       {AddImmediate(2, 0, 0xff), AddImmediate(3, 0, 0xfff),
++        WriteCsr(kCompressedCounter + 0x80, 2), WriteCsr(kCompressedCounter, 3),
++        ReadCsr(kCompressedCounter, 5), 0x0001,
++        ReadCsr(kCompressedCounter + 0x80, 6), ReadCsr(kCompressedCounter, 7),
++        ReadCsr(kCompressedCounter + 0x80, 8), ReadCsr(kCompressedCounter, 9)},
++       {{0xffffffff, 0, 0, 0, 0}}},
++      {"write_compressed_counter_high",
++       {ReadCsr(kCompressedCounter, 5), 0x0001,
++        WriteCsr(kCompressedCounter + 0x80, 0), ReadCsr(kCompressedCounter, 6),
++        ReadCsr(kCompressedCounter + 0x80, 7), ReadCsr(kCompressedCounter, 8),
++        ReadCsr(kCompressedCounter, 9)},
++       {{0, 1, 0, 1, 1}}},
++      {"set_clear_minstret",
++       {AddImmediate(2, 0, 0x10), ReadCsr(kMinstret, 5),
++        WriteCsr(kMinstret, 2) + (1 << 12), ReadCsr(kMinstret, 6),
++        WriteCsr(kMinstret, 2) + (2 << 12), ReadCsr(kMinstret, 7),
++        ReadCsr(kMinstret + 0x80, 8), ReadCsr(kMinstret, 9)},
++       {{1, 0x12, 3, 0, 5}}},
++  };
++  for (const auto &test : counter_tests) {
++    passed = RunCounterTest(test) && passed;
++  }
++  return passed ? 0 : 1;
++}
+diff --git a/dv/verilator/retirement/ibex_retirement.core b/dv/verilator/retirement/ibex_retirement.core
+new file mode 100644
+index 0000000..dc986d6
+--- /dev/null
++++ b/dv/verilator/retirement/ibex_retirement.core
+@@ -0,0 +1,41 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++name: "lowrisc:ibex:ibex_retirement"
++description: "Directed instruction-retirement counter regression"
++
++filesets:
++  files_sim:
++    depend:
++      - lowrisc:ibex:ibex_core
++    files:
++      - ibex_retirement.cc: {file_type: cppSource}
++      - verilator_waiver.vlt: {file_type: vlt}
++
++parameters:
++  WritebackStage:
++    datatype: int
++    paramtype: vlogparam
++    default: 0
++  MHPMCounterNum:
++    datatype: int
++    paramtype: vlogparam
++    default: 8
++
++targets:
++  sim:
++    default_tool: verilator
++    toplevel: ibex_core
++    filesets:
++      - files_sim
++    parameters:
++      - WritebackStage
++      - MHPMCounterNum
++    tools:
++      verilator:
++        mode: cc
++        verilator_options:
++          - '-CFLAGS "-std=c++11 -Wall -Wextra"'
++          - '-Wall'
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index b59833d..403483d 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -58,6 +58,7 @@ module ibex_controller #(
+     input  logic [31:0]           lsu_addr_last_i,         // for mtval
+     input  logic                  load_err_i,
+     input  logic                  store_err_i,
++    output logic                  exc_req_o,               // Exception request in ID/EX or LSU
+     output logic                  wb_exception_o,          // Instruction in WB taking an exception
+ 
+     // jump/branch signals
+@@ -215,6 +216,8 @@ module ibex_controller #(
+   // LSU exception requests
+   assign exc_req_lsu = store_err_i | load_err_i;
+ 
++  assign exc_req_o = exc_req_d | exc_req_lsu;
++
+ 
+   // special requests: special instructions, pipeline flushes, exceptions...
+ 
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 4ea3cd0..8ade5bd 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -297,9 +297,12 @@ module ibex_core #(
+ 
+   // signals relating to instruction movements between pipeline stages
+   // used by performance counters and RVFI
+-  logic        instr_id_done;
+-  logic        instr_id_done_compressed;
++  logic        instr_id_done, unused_instr_id_done;
+   logic        instr_done_wb;
++  logic        instr_perf_count_id;
++  logic        instr_perf_count;
++  logic        instr_perf_count_compressed;
++  logic        minstret_write;
+ 
+   logic        perf_iside_wait;
+   logic        perf_dside_wait;
+@@ -628,11 +631,12 @@ module ibex_core #(
+       .perf_mul_wait_o              ( perf_mul_wait            ),
+       .perf_div_wait_o              ( perf_div_wait            ),
+       .instr_id_done_o              ( instr_id_done            ),
+-      .instr_id_done_compressed_o   ( instr_id_done_compressed )
++      .instr_perf_count_o           ( instr_perf_count_id      )
+   );
+ 
+   // for RVFI only
+   assign unused_illegal_insn_id = illegal_insn_id;
++  assign unused_instr_id_done   = instr_id_done;
+ 
+   ibex_ex_block #(
+       .RV32M                    ( RV32M                    ),
+@@ -737,6 +741,8 @@ module ibex_core #(
+     .clk_i                      ( clk                      ),
+     .rst_ni                     ( rst_ni                   ),
+     .en_wb_i                    ( en_wb                    ),
++    .instr_perf_count_id_i      ( instr_perf_count_id & ~minstret_write ),
++    .instr_is_compressed_id_i   ( instr_is_compressed_id   ),
+     .instr_type_wb_i            ( instr_type_wb            ),
+     .pc_id_i                    ( pc_id                    ),
+ 
+@@ -760,10 +766,18 @@ module ibex_core #(
+     .rf_we_wb_o                 ( rf_we_wb                 ),
+ 
+     .lsu_resp_valid_i           ( lsu_resp_valid           ),
++    .lsu_err_i                  ( lsu_load_err | lsu_store_err ),
+ 
+-    .instr_done_wb_o            ( instr_done_wb            )
++    .instr_done_wb_o            ( instr_done_wb            ),
++    .instr_perf_count_o         ( instr_perf_count         ),
++    .instr_perf_count_compressed_o ( instr_perf_count_compressed )
+   );
+ 
++  // Writing minstret takes precedence over counting the writing instruction.
++  // This also applies when that instruction completes in a later WB cycle.
++  assign minstret_write = csr_op_en & (csr_op != CSR_OP_READ) &
++                         ((csr_addr == CSR_MINSTRET) | (csr_addr == CSR_MINSTRETH));
++
+   ///////////////////////
+   // Register file ECC //
+   ///////////////////////
+@@ -962,6 +976,7 @@ module ibex_core #(
+       .DummyInstructions ( DummyInstructions ),
+       .ShadowCSR         ( ShadowCSR         ),
+       .ICache            ( ICache            ),
++      .WritebackStage    ( WritebackStage    ),
+       .MHPMCounterNum    ( MHPMCounterNum    ),
+       .MHPMCounterWidth  ( MHPMCounterWidth  ),
+       .PMPEnable         ( PMPEnable         ),
+@@ -1041,8 +1056,8 @@ module ibex_core #(
+       .illegal_csr_insn_o      ( illegal_csr_insn_id      ),
+ 
+       // performance counter related signals
+-      .instr_ret_i             ( instr_id_done            ),
+-      .instr_ret_compressed_i  ( instr_id_done_compressed ),
++      .instr_ret_i             ( instr_perf_count         ),
++      .instr_ret_compressed_i  ( instr_perf_count_compressed ),
+       .iside_wait_i            ( perf_iside_wait          ),
+       .jump_i                  ( perf_jump                ),
+       .branch_i                ( perf_branch              ),
+diff --git a/rtl/ibex_counter.sv b/rtl/ibex_counter.sv
+index 0091d5a..d1fd1af 100644
+--- a/rtl/ibex_counter.sv
++++ b/rtl/ibex_counter.sv
+@@ -1,5 +1,6 @@
+ module ibex_counter #(
+-  parameter int CounterWidth = 32
++  parameter int CounterWidth = 32,
++  parameter bit CounterIncBeforeWrite = 1'b0
+ ) (
+   input  logic        clk_i,
+   input  logic        rst_ni,
+@@ -14,24 +15,30 @@ module ibex_counter #(
+   logic [63:0]             counter;
+   logic [CounterWidth-1:0] counter_upd;
+   logic [63:0]             counter_load;
++  logic [63:0]             counter_before_write;
+   logic                    we;
+   logic [CounterWidth-1:0] counter_d;
+ 
+   // Update
+   always_comb begin
+ 
++    // A retirement in WB precedes a CSR write by a younger instruction in ID.
++    // Preserve that increment in the half of the counter which is not written.
++    counter_upd = counter[CounterWidth-1:0] + {{CounterWidth-1{1'b0}},1'b1};
++    counter_before_write = counter;
++    if (CounterIncBeforeWrite && counter_inc_i) begin
++      counter_before_write = 64'(counter_upd);
++    end
++
+     // Write
+     we = counter_we_i | counterh_we_i;
+-    counter_load[63:32] = counter[63:32];
++    counter_load[63:32] = counter_before_write[63:32];
+     counter_load[31:0]  = counter_val_i;
+     if (counterh_we_i) begin
+       counter_load[63:32] = counter_val_i;
+-      counter_load[31:0]  = counter[31:0];
++      counter_load[31:0]  = counter_before_write[31:0];
+     end
+ 
+-    // Increment
+-    counter_upd = counter[CounterWidth-1:0] + {{CounterWidth-1{1'b0}},1'b1};
+-
+     // Next value logic
+     if (we) begin
+       counter_d = counter_load[CounterWidth-1:0];
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 16a8acd..ff8b735 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -19,6 +19,7 @@ module ibex_cs_registers #(
+     parameter bit               DummyInstructions = 1'b0,
+     parameter bit               ShadowCSR         = 1'b0,
+     parameter bit               ICache            = 1'b0,
++    parameter bit               WritebackStage    = 1'b0,
+     parameter int unsigned      MHPMCounterNum    = 10,
+     parameter int unsigned      MHPMCounterWidth  = 40,
+     parameter bit               PMPEnable         = 0,
+@@ -104,7 +105,7 @@ module ibex_cs_registers #(
+                                                          // with wrong priviledge level, or
+                                                          // missing write permissions
+     // Performance Counters
+-    input  logic                 instr_ret_i,            // instr retired in ID/EX stage
++    input  logic                 instr_ret_i,            // instr retired without an exception
+     input  logic                 instr_ret_compressed_i, // compressed instr retired
+     input  logic                 iside_wait_i,           // core waiting for the iside
+     input  logic                 jump_i,                 // jump instr seen (j, jr, jal, jalr)
+@@ -228,6 +229,7 @@ module ibex_cs_registers #(
+   // on MHPMCounterNum/MHPMCounterWidth. This signal connects to the Q output of these flops
+   // where they exist and is otherwise 0.
+   logic [63:0] mhpmcounter [32];
++  logic [63:0] mhpmcounter_rdata [32];
+   logic [31:0] mhpmcounter_we;
+   logic [31:0] mhpmcounterh_we;
+   logic [31:0] mhpmcounter_incr;
+@@ -403,7 +405,7 @@ module ibex_cs_registers #(
+       CSR_MHPMCOUNTER20, CSR_MHPMCOUNTER21, CSR_MHPMCOUNTER22, CSR_MHPMCOUNTER23,
+       CSR_MHPMCOUNTER24, CSR_MHPMCOUNTER25, CSR_MHPMCOUNTER26, CSR_MHPMCOUNTER27,
+       CSR_MHPMCOUNTER28, CSR_MHPMCOUNTER29, CSR_MHPMCOUNTER30, CSR_MHPMCOUNTER31: begin
+-        csr_rdata_int = mhpmcounter[mhpmcounter_idx][31:0];
++        csr_rdata_int = mhpmcounter_rdata[mhpmcounter_idx][31:0];
+       end
+ 
+       CSR_MCYCLEH,
+@@ -416,7 +418,7 @@ module ibex_cs_registers #(
+       CSR_MHPMCOUNTER20H, CSR_MHPMCOUNTER21H, CSR_MHPMCOUNTER22H, CSR_MHPMCOUNTER23H,
+       CSR_MHPMCOUNTER24H, CSR_MHPMCOUNTER25H, CSR_MHPMCOUNTER26H, CSR_MHPMCOUNTER27H,
+       CSR_MHPMCOUNTER28H, CSR_MHPMCOUNTER29H, CSR_MHPMCOUNTER30H, CSR_MHPMCOUNTER31H: begin
+-        csr_rdata_int = mhpmcounter[mhpmcounter_idx][63:32];
++        csr_rdata_int = mhpmcounter_rdata[mhpmcounter_idx][63:32];
+       end
+ 
+       // Debug triggers
+@@ -1159,7 +1161,8 @@ module ibex_cs_registers #(
+ 
+   // minstret
+   ibex_counter #(
+-    .CounterWidth(64)
++    .CounterWidth(64),
++    .CounterIncBeforeWrite(WritebackStage)
+   ) minstret_counter_i (
+     .clk_i(clk_i),
+     .rst_ni(rst_ni),
+@@ -1179,7 +1182,8 @@ module ibex_cs_registers #(
+   for (genvar cnt=0; cnt < 29; cnt++) begin : gen_cntrs
+     if (cnt < MHPMCounterNum) begin : gen_imp
+       ibex_counter #(
+-        .CounterWidth(MHPMCounterWidth)
++        .CounterWidth(MHPMCounterWidth),
++        .CounterIncBeforeWrite(WritebackStage && (cnt + 3 == 10))
+       ) mcounters_variable_i (
+         .clk_i(clk_i),
+         .rst_ni(rst_ni),
+@@ -1194,6 +1198,20 @@ module ibex_cs_registers #(
+     end
+   end
+ 
++  // CSR reads happen in ID/EX. Include an older instruction retiring in WB
++  // this cycle so reads see every preceding retirement, including carry into
++  // the upper half of the counter. In the two-stage core the event belongs to
++  // the reading instruction itself and must not be included.
++  for (genvar cnt = 0; cnt < 32; cnt++) begin : gen_counter_rdata
++    if (WritebackStage && ((cnt == 2) || (cnt == 10))) begin : gen_retiring
++      localparam int CounterWidth = (cnt == 2) ? 64 : MHPMCounterWidth;
++      assign mhpmcounter_rdata[cnt] = 64'(CounterWidth'(mhpmcounter[cnt] +
++          {63'b0, mhpmcounter_incr[cnt] & ~mcountinhibit[cnt]}));
++    end else begin : gen_current
++      assign mhpmcounter_rdata[cnt] = mhpmcounter[cnt];
++    end
++  end
++
+   if(MHPMCounterNum < 29) begin : g_mcountinhibit_reduced
+     logic [29-MHPMCounterNum-1:0] unused_mhphcounter_we;
+     logic [29-MHPMCounterNum-1:0] unused_mhphcounterh_we;
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index fb65298..4d087a9 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -180,7 +180,7 @@ module ibex_id_stage #(
+     output logic                      perf_mul_wait_o,
+     output logic                      perf_div_wait_o,
+     output logic                      instr_id_done_o,
+-    output logic                      instr_id_done_compressed_o
++    output logic                      instr_perf_count_o
+ );
+ 
+   import ibex_pkg::*;
+@@ -194,6 +194,7 @@ module ibex_id_stage #(
+   logic        wfi_insn_dec;
+ 
+   logic        wb_exception;
++  logic        exc_req;
+ 
+   logic        branch_in_dec;
+   logic        branch_spec, branch_set_spec;
+@@ -568,6 +569,7 @@ module ibex_id_stage #(
+       .lsu_addr_last_i                ( lsu_addr_last_i         ),
+       .load_err_i                     ( lsu_load_err_i          ),
+       .store_err_i                    ( lsu_store_err_i         ),
++      .exc_req_o                      ( exc_req                 ),
+       .wb_exception_o                 ( wb_exception            ),
+ 
+       // jump/branch control
+@@ -984,7 +986,10 @@ module ibex_id_stage #(
+   assign perf_mul_wait_o = stall_multdiv & mult_en_dec;
+   assign perf_div_wait_o = stall_multdiv & div_en_dec;
+ 
+-  assign instr_id_done_compressed_o = instr_id_done_o & instr_is_compressed_i;
++  // Trapping instructions still leave ID/EX for pipeline control and RVFI, but
++  // must not count as retired instructions. With a writeback stage LSU faults
++  // are only known later and are additionally excluded there.
++  assign instr_perf_count_o = instr_id_done_o & ~exc_req;
+ 
+   ////////////////
+   // Assertions //
+diff --git a/rtl/ibex_wb_stage.sv b/rtl/ibex_wb_stage.sv
+index ffe380f..7ce89d9 100644
+--- a/rtl/ibex_wb_stage.sv
++++ b/rtl/ibex_wb_stage.sv
+@@ -20,6 +20,8 @@ module ibex_wb_stage #(
+   input  logic                     rst_ni,
+ 
+   input  logic                     en_wb_i,
++  input  logic                     instr_perf_count_id_i,
++  input  logic                     instr_is_compressed_id_i,
+   input  ibex_pkg::wb_instr_type_e instr_type_wb_i,
+   input  logic [31:0]              pc_id_i,
+ 
+@@ -43,8 +45,11 @@ module ibex_wb_stage #(
+   output logic                     rf_we_wb_o,
+ 
+   input logic                      lsu_resp_valid_i,
++  input logic                      lsu_err_i,
+ 
+-  output logic                     instr_done_wb_o
++  output logic                     instr_done_wb_o,
++  output logic                     instr_perf_count_o,
++  output logic                     instr_perf_count_compressed_o
+ );
+ 
+   import ibex_pkg::*;
+@@ -66,6 +71,8 @@ module ibex_wb_stage #(
+     wb_instr_type_e wb_instr_type_q;
+ 
+     logic           wb_valid_d;
++    logic           instr_perf_count_q;
++    logic           instr_is_compressed_q;
+ 
+     // Stage becomes valid if an instruction enters for ID/EX and valid is cleared when instruction
+     // is done
+@@ -86,11 +93,13 @@ module ibex_wb_stage #(
+ 
+     always_ff @(posedge clk_i) begin
+       if(en_wb_i) begin
+-        rf_we_wb_q      <= rf_we_id_i;
+-        rf_waddr_wb_q   <= rf_waddr_id_i;
+-        rf_wdata_wb_q   <= rf_wdata_id_i;
+-        wb_instr_type_q <= instr_type_wb_i;
+-        wb_pc_q         <= pc_id_i;
++        instr_perf_count_q    <= instr_perf_count_id_i;
++        instr_is_compressed_q <= instr_is_compressed_id_i;
++        rf_we_wb_q             <= rf_we_id_i;
++        rf_waddr_wb_q          <= rf_waddr_id_i;
++        rf_wdata_wb_q          <= rf_wdata_id_i;
++        wb_instr_type_q        <= instr_type_wb_i;
++        wb_pc_q                <= pc_id_i;
+       end
+     end
+ 
+@@ -111,6 +120,11 @@ module ibex_wb_stage #(
+ 
+     assign instr_done_wb_o = wb_valid_q & wb_done;
+ 
++    // Count instructions only once they complete successfully. Load/store
++    // exceptions can arise after the instruction has left ID/EX.
++    assign instr_perf_count_o = instr_done_wb_o & instr_perf_count_q & ~lsu_err_i;
++    assign instr_perf_count_compressed_o = instr_perf_count_o & instr_is_compressed_q;
++
+     // Forward data that will be written to the RF back to ID to resolve data hazards. The flopped
+     // rf_wdata_wb_q is used rather than rf_wdata_wb_o as the latter includes read data from memory
+     // that returns too late to be used on the forwarding path.
+@@ -133,6 +147,7 @@ module ibex_wb_stage #(
+     wb_instr_type_e unused_instr_type_wb;
+     logic [31:0]    unused_pc_id;
+     logic           unused_lsu_resp_valid;
++    logic           unused_lsu_err;
+ 
+     assign unused_clk            = clk_i;
+     assign unused_rst            = rst_ni;
+@@ -140,6 +155,7 @@ module ibex_wb_stage #(
+     assign unused_instr_type_wb  = instr_type_wb_i;
+     assign unused_pc_id          = pc_id_i;
+     assign unused_lsu_resp_valid = lsu_resp_valid_i;
++    assign unused_lsu_err        = lsu_err_i;
+ 
+     assign outstanding_load_wb_o  = 1'b0;
+     assign outstanding_store_wb_o = 1'b0;
+@@ -147,6 +163,8 @@ module ibex_wb_stage #(
+     assign rf_write_wb_o          = 1'b0;
+     assign rf_wdata_fwd_wb_o      = 32'b0;
+     assign instr_done_wb_o        = 1'b0;
++    assign instr_perf_count_o     = instr_perf_count_id_i;
++    assign instr_perf_count_compressed_o = instr_perf_count_o & instr_is_compressed_id_i;
+   end
+ 
+   assign rf_wdata_wb_mux[1]    = rf_wdata_lsu_i;

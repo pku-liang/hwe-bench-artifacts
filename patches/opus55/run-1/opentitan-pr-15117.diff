@@ -1,0 +1,143 @@
+diff --git a/hw/ip/i2c/doc/_index.md b/hw/ip/i2c/doc/_index.md
+index 887dccac6..2ea524510 100644
+--- a/hw/ip/i2c/doc/_index.md
++++ b/hw/ip/i2c/doc/_index.md
+@@ -290,6 +290,7 @@ If should be noted that the `scl_interference` interrupt is not raised in the ca
+ (However, it may be raised if the target allows SCL to go high and then pulls SCL down before the end of the current clock cycle.)
+ 
+ A target device should never assert 0 on the SDA lines, and in the absence of multi-host support, the `sda_interference` interrupt is raised whenever the host IP detects that another device is pulling SDA low.
++Since SDA needs time to rise after it is released, the line is only checked for interference once it has been released for {{< regref TIMING1.T_R >}} clock cycles plus the latency of the input synchronizer.
+ 
+ On the other hand, it is legal for the a target device to assert SCL low for clock stretching purposes.
+ With clock stretching, the target can delay the start of the following SCL pulse by holding SCL low between clock pulses.
+diff --git a/hw/ip/i2c/rtl/i2c_fsm.sv b/hw/ip/i2c/rtl/i2c_fsm.sv
+index e01a24148..c4f11b21f 100644
+--- a/hw/ip/i2c/rtl/i2c_fsm.sv
++++ b/hw/ip/i2c/rtl/i2c_fsm.sv
+@@ -109,6 +109,9 @@ module i2c_fsm (
+   logic        log_start;     // indicates start is been issued
+   logic        log_stop;      // indicates stop is been issued
+   logic        restart;       // indicates repeated start state is entered into
++  logic [19:0] sda_rel_cnt;   // counter for SDA being released and expected to be high
++  logic        sda_tgt_drv;   // indicates target is allowed to pull SDA low (ACK and read data)
++  logic        sda_chk_en;    // indicates SDA was released long enough to check interference
+ 
+   // Target specific variables
+   logic        start_det;     // indicates start or repeated start is detected on the bus
+@@ -370,6 +373,28 @@ module i2c_fsm (
+ 
+   state_e state_q, state_d;
+ 
++  // SDA release counter
++  // When SDA is released, either by the host or by the target at the end of an ACK or read data
++  // bit, the line takes up to t_r to rise and the new value then has to propagate through the
++  // input synchronizer. Until then sda_i may still be low without any device interfering, so
++  // SDA interference is only checked once SDA has been released for that long.
++  localparam int unsigned SdaSyncCycles = 2;
++
++  assign sda_tgt_drv = state_q inside {SetupDevAck, ClockPulseAck, HoldDevAck,
++                                       ReadClockLow, ReadSetupBit, ReadClockPulse, ReadHoldBit};
++
++  always_ff @ (posedge clk_i or negedge rst_ni) begin : sda_release_counter
++    if (!rst_ni) begin
++      sda_rel_cnt <= '0;
++    end else if (!sda_temp || sda_tgt_drv) begin
++      sda_rel_cnt <= '0;
++    end else if (!sda_chk_en) begin
++      sda_rel_cnt <= sda_rel_cnt + 1'b1;
++    end
++  end
++
++  assign sda_chk_en = (sda_rel_cnt >= 20'(t_r_i) + 20'(SdaSyncCycles));
++
+   // Outputs for each state
+   always_comb begin : state_outputs
+     host_idle_o = 1'b1;
+@@ -397,14 +422,14 @@ module i2c_fsm (
+         host_idle_o = 1'b1;
+         sda_temp = 1'b1;
+         scl_temp = 1'b1;
+-        if (host_enable_i && !sda_i) event_sda_interference_o = 1'b1;
++        if (host_enable_i && sda_chk_en && !sda_i) event_sda_interference_o = 1'b1;
+       end
+       // SetupStart: SDA and SCL are released
+       SetupStart : begin
+         host_idle_o = 1'b0;
+         sda_temp = 1'b1;
+         scl_temp = 1'b1;
+-        if (!sda_i) event_sda_interference_o = 1'b1;
++        if (sda_chk_en && !sda_i) event_sda_interference_o = 1'b1;
+         if (restart) event_trans_complete_o = 1'b1;
+       end
+       // HoldStart: SDA is pulled low, SCL is released
+@@ -424,14 +449,14 @@ module i2c_fsm (
+         host_idle_o = 1'b0;
+         sda_temp = fmt_byte_i[bit_index];
+         scl_temp = 1'b0;
+-        if (sda_temp && !sda_i) event_sda_interference_o = 1'b1;
++        if (sda_temp && sda_chk_en && !sda_i) event_sda_interference_o = 1'b1;
+       end
+       // SetupBit: Shift indexed bit onto SDA, SCL stays low
+       SetupBit : begin
+         host_idle_o = 1'b0;
+         sda_temp = fmt_byte_i[bit_index];
+         scl_temp = 1'b0;
+-        if (sda_temp && !sda_i) event_sda_interference_o = 1'b1;
++        if (sda_temp && sda_chk_en && !sda_i) event_sda_interference_o = 1'b1;
+       end
+       // ClockPulse: SCL is released, SDA keeps the indexed bit value
+       ClockPulse : begin
+@@ -442,7 +467,7 @@ module i2c_fsm (
+           event_stretch_timeout_o = 1'b1;
+         end
+         if (scl_i_q && !scl_i)  event_scl_interference_o = 1'b1;
+-        if (sda_temp && !sda_i) event_sda_interference_o = 1'b1;
++        if (sda_temp && sda_chk_en && !sda_i) event_sda_interference_o = 1'b1;
+         if (sda_i_q != sda_i)   event_sda_unstable_o = 1'b1;
+       end
+       // HoldBit: SCL is pulled low
+@@ -450,7 +475,7 @@ module i2c_fsm (
+         host_idle_o = 1'b0;
+         sda_temp = fmt_byte_i[bit_index];
+         scl_temp = 1'b0;
+-        if (sda_temp && !sda_i) event_sda_interference_o = 1'b1;
++        if (sda_temp && sda_chk_en && !sda_i) event_sda_interference_o = 1'b1;
+       end
+       // ClockLowAck: SCL and SDA are pulled low
+       ClockLowAck : begin
+@@ -525,7 +550,7 @@ module i2c_fsm (
+         else if (byte_index == 9'd1) sda_temp = 1'b1;
+         else sda_temp = 1'b0;
+         scl_temp = 1'b0;
+-        if (sda_temp && !sda_i) event_sda_interference_o = 1'b1;
++        if (sda_temp && sda_chk_en && !sda_i) event_sda_interference_o = 1'b1;
+       end
+       // HostClockPulseAck: SCL is released
+       HostClockPulseAck : begin
+@@ -538,7 +563,7 @@ module i2c_fsm (
+           event_stretch_timeout_o = 1'b1;
+         end
+         if (scl_i_q && !scl_i)  event_scl_interference_o = 1'b1;
+-        if (sda_temp && !sda_i) event_sda_interference_o = 1'b1;
++        if (sda_temp && sda_chk_en && !sda_i) event_sda_interference_o = 1'b1;
+         if (sda_i_q != sda_i)   event_sda_unstable_o = 1'b1;
+       end
+       // HostHoldBitAck: SCL is pulled low
+@@ -548,7 +573,7 @@ module i2c_fsm (
+         else if (byte_index == 9'd1) sda_temp = 1'b1;
+         else sda_temp = 1'b0;
+         scl_temp = 1'b0;
+-        if (sda_temp && !sda_i) event_sda_interference_o = 1'b1;
++        if (sda_temp && sda_chk_en && !sda_i) event_sda_interference_o = 1'b1;
+       end
+       // ClockStop: SCL is pulled low, SDA stays low
+       ClockStop : begin
+@@ -567,7 +592,7 @@ module i2c_fsm (
+         host_idle_o = 1'b0;
+         sda_temp = 1'b1;
+         scl_temp = 1'b1;
+-        if (!sda_i) event_sda_interference_o = 1'b1;
++        if (sda_chk_en && !sda_i) event_sda_interference_o = 1'b1;
+         event_trans_complete_o = 1'b1;
+       end
+       // Active: continue while keeping SCL low

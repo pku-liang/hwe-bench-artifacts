@@ -1,0 +1,132 @@
+diff --git a/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson b/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson
+index 33c588e39..2b0d33c9b 100644
+--- a/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson
++++ b/hw/ip/prim/dv/prim_alert/data/prim_alert_testplan.hjson
+@@ -58,6 +58,9 @@
+ 
+              - Send a ping request by driving `ping_req` pin to 1.
+              - Verify that `ping_ok` signal is set and ping handshake completes.
++             - Sweep ping requests across initialization after reset and after `init_trig` is
++               deasserted. Hold each request until `ping_ok` to verify that requests arriving
++               before the channel returns to idle are not lost.
+              Because ping reqeust is level trigger, in order to cover toggle coverage for
+              `alert_tx.ping_p/n` the above sequence will run twice.
+             '''
+diff --git a/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv b/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv
+index f7ddac1ea..1c916ca64 100644
+--- a/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv
++++ b/hw/ip/prim/dv/prim_alert/tb/prim_alert_tb.sv
+@@ -11,6 +11,8 @@
+ // 4). `Ack_p/n` integrity check sequence.
+ // 5). `Ping_p/n` integrity check sequence.
+ //
++// Before these sequences, sweep ping request timing across alert-channel initialization.
++//
+ // This direct sequence did not drive `ack_p/n` to trigger integrity error because this sequence is
+ // covered in alert_handler IP level test.
+ 
+@@ -116,6 +118,35 @@ module prim_alert_tb;
+   //////////////////////////////////////////////////////
+   logic error = 0;
+ 
++  // Sweep the request timing across initialization, including InitAckWait and the pause cycles.
++  // Keep the request asserted until it is acknowledged, as the ping timer does.
++  task automatic ping_during_init(bit use_reset, int delay_clks);
++    bit ping_seen = 0;
++    if (use_reset) begin
++      main_clk.apply_reset();
++    end else begin
++      init_trig = prim_mubi_pkg::MuBi4True;
++      main_clk.wait_clks(WaitAlertInitDone);
++      init_trig = prim_mubi_pkg::MuBi4False;
++    end
++
++    main_clk.wait_n_clks(delay_clks + 1);
++    ping_req = 1;
++    repeat (WaitAlertInitDone + WaitAlertHandshakeDone) begin
++      main_clk.wait_n_clks(1);
++      if (ping_ok) begin
++        ping_seen = 1;
++        break;
++      end
++    end
++    if (!ping_seen) begin
++      $error("Ping lost during init: use_reset=%0b delay_clks=%0d", use_reset, delay_clks);
++      error = 1;
++    end
++    ping_req = 0;
++    main_clk.wait_clks(WaitAlertHandshakeDone);
++  endtask
++
+   //////////////////////////////////////////////////////
+   // Stimuli Application / Response Checking
+   //////////////////////////////////////////////////////
+@@ -142,6 +173,13 @@ module prim_alert_tb;
+     main_clk.wait_clks(WaitAlertInitDone);
+     $display("Init sequence finish");
+ 
++    for (int use_reset = 0; use_reset < 2; use_reset++) begin
++      for (int delay_clks = 0; delay_clks < WaitAlertInitDone; delay_clks++) begin
++        ping_during_init(use_reset, delay_clks);
++      end
++    end
++    $display("[prim_alert_seq] Ping during initialization sequence finished!");
++
+     // Sequence 1). Alert request sequence.
+     for (int num_trans = 1; num_trans <= 10; num_trans++) begin
+       automatic int rand_wait_init_trig = $urandom_range(2, WaitAlertHandshakeDone + 10);
+diff --git a/hw/ip/prim/rtl/prim_alert_receiver.sv b/hw/ip/prim/rtl/prim_alert_receiver.sv
+index b4f7f7fb4..9c19bc788 100644
+--- a/hw/ip/prim/rtl/prim_alert_receiver.sv
++++ b/hw/ip/prim/rtl/prim_alert_receiver.sv
+@@ -97,12 +97,18 @@ module prim_alert_receiver
+   logic ack_pd, ack_pq, ack_dn, ack_nq;
+   logic ping_req_d, ping_req_q;
+   logic ping_pending_d, ping_pending_q;
++  logic init_done_d, init_done_q;
+   logic send_init;
+ 
++  // Initialization is only complete once the FSM returns to Idle, including the pause cycles.
++  assign init_done_d = !send_init && ((state_d == Idle) || init_done_q);
++
+   // signal ping request upon positive transition on ping_req_i
+   // signalling is performed by a level change event on the diff output
+-  assign ping_req_d  = ping_req_i;
+-  assign ping_rise   = ping_req_i && !ping_req_q;
++  // Keep accepting requests for the InitReq bypass, but defer requests during the rest of
++  // initialization until the sender can respond. Otherwise a held request can be lost.
++  assign ping_req_d  = ping_req_i && (send_init || init_done_q);
++  assign ping_rise   = ping_req_d && !ping_req_q;
+   assign ping_tog_pd = (send_init) ? 1'b0         :
+                        (ping_rise) ? ~ping_tog_pq : ping_tog_pq;
+ 
+@@ -243,10 +249,12 @@ module prim_alert_receiver
+       // Reset into the init request so that an alert handler reset implicitly
+       // triggers an in-band reset of all alert channels.
+       state_q        <= InitReq;
++      init_done_q    <= 1'b0;
+       ping_req_q     <= 1'b0;
+       ping_pending_q <= 1'b0;
+     end else begin
+       state_q        <= state_d;
++      init_done_q    <= init_done_d;
+       ping_req_q     <= ping_req_d;
+       ping_pending_q <= ping_pending_d;
+     end
+@@ -275,12 +283,12 @@ module prim_alert_receiver
+   `ASSERT(InitReq_A, mubi4_test_true_strict(init_trig_i) &&
+           !(state_q inside {InitReq, InitAckWait}) |=> send_init)
+ 
+-  // ping request at input -> need to see encoded ping request
+-  `ASSERT(PingRequest0_A, ##1 $rose(ping_req_i) && !send_init |=> $changed(alert_rx_o.ping_p))
++  // accepted ping request -> need to see encoded ping request
++  `ASSERT(PingRequest0_A, ##1 $rose(ping_req_d) && !send_init |=> $changed(alert_rx_o.ping_p))
+   // ping response implies it has been requested
+   `ASSERT(PingResponse0_A, ping_ok_o |-> ping_pending_q)
+-  // correctly latch ping request
+-  `ASSERT(PingPending_A, ##1 $rose(ping_req_i) |=> ping_pending_q)
++  // correctly latch accepted ping request
++  `ASSERT(PingPending_A, ##1 $rose(ping_req_d) |=> ping_pending_q)
+ 
+   if (AsyncOn) begin : gen_async_assert
+     // signal integrity check propagation

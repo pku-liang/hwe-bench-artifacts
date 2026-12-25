@@ -1,0 +1,318 @@
+diff --git a/doc/03_reference/cs_registers.rst b/doc/03_reference/cs_registers.rst
+index 1a85aabc..91c55d90 100644
+--- a/doc/03_reference/cs_registers.rst
++++ b/doc/03_reference/cs_registers.rst
+@@ -291,7 +291,8 @@ The configuration fields for each region are as follows:
+ 
+ Details of these configuration bits can be found in the RISC-V Privileged Specification, version 1.11 (see Physical Memory Protection CSRs, Section 3.6.1).
+ 
+-Note that the combination of Write permission = 1, Read permission = 0 is reserved, and will be treated by the core as Read/Write permission = 0.
++When ``mseccfg.MML`` is clear, the combination of Write permission = 1, Read permission = 0 is reserved, and will be treated by the core as Read/Write permission = 0.
++When ``mseccfg.MML`` is set and ``mseccfg.RLB`` is clear, a write that would set Lock = 1, Execute = 1, and Write = 0 is ignored for that PMP entry. Other entries in the same ``pmpcfgx`` CSR can still update, and the write does not raise an illegal-instruction exception.
+ 
+ PMP Address Register (pmpaddrx)
+ -------------------------------
+diff --git a/dv/cs_registers/README.md b/dv/cs_registers/README.md
+index 281ef0fe..246718e2 100644
+--- a/dv/cs_registers/README.md
++++ b/dv/cs_registers/README.md
+@@ -19,6 +19,12 @@ VCS version:
+    fusesoc --cores-root=. run --target=sim --tool=vcs lowrisc:ibex:tb_cs_registers
+    ```
+ 
++The directed PMP MML CSR write regression uses the local Verilator installation:
++
++   ```sh
++   dv/cs_registers/test_pmp_mml.sh
++   ```
++
+ Testbench file structure
+ ------------------------
+ 
+diff --git a/dv/cs_registers/model/base_register.cc b/dv/cs_registers/model/base_register.cc
+index a0716f5d..68894bc4 100644
+--- a/dv/cs_registers/model/base_register.cc
++++ b/dv/cs_registers/model/base_register.cc
+@@ -152,7 +152,7 @@ uint32_t PmpCfgRegister::GetLockMask() {
+ }
+ 
+ uint32_t PmpCfgRegister::RegisterWrite(uint32_t newval) {
+-  uint32_t lock_mask = GetLockMask();
++  uint32_t lock_mask = GetLockMask() | GetMmlExecLockMask(newval);
+   uint32_t read_value = register_value_;
+ 
+   register_value_ &= lock_mask;
+@@ -163,7 +163,7 @@ uint32_t PmpCfgRegister::RegisterWrite(uint32_t newval) {
+ }
+ 
+ uint32_t PmpCfgRegister::RegisterSet(uint32_t newval) {
+-  uint32_t lock_mask = GetLockMask();
++  uint32_t lock_mask = GetLockMask() | GetMmlExecLockMask(register_value_ | newval);
+   uint32_t read_value = register_value_;
+ 
+   register_value_ |= (newval & ~lock_mask);
+@@ -173,7 +173,7 @@ uint32_t PmpCfgRegister::RegisterSet(uint32_t newval) {
+ }
+ 
+ uint32_t PmpCfgRegister::RegisterClear(uint32_t newval) {
+-  uint32_t lock_mask = GetLockMask();
++  uint32_t lock_mask = GetLockMask() | GetMmlExecLockMask(register_value_ & ~newval);
+   uint32_t read_value = register_value_;
+ 
+   register_value_ &= (~newval | lock_mask);
+@@ -182,6 +182,25 @@ uint32_t PmpCfgRegister::RegisterClear(uint32_t newval) {
+   return read_value;
+ }
+ 
++uint32_t PmpCfgRegister::GetMmlExecLockMask(uint32_t cfg_val) {
++  BaseRegister *mseccfg = GetRegisterFromMap(kCSRMSeccfg);
++  assert(mseccfg);
++
++  uint32_t mseccfg_val = mseccfg->RegisterRead();
++  if (!(mseccfg_val & kMSeccfgMml) || (mseccfg_val & kMSeccfgRlb)) {
++    return 0;
++  }
++
++  uint32_t lock_mask = 0;
++  for (int i = 0; i < 4; i++) {
++    // L=1, X=1, W=0 grants execute permission only to M-mode.
++    if (((cfg_val >> (8 * i)) & 0x86) == 0x84) {
++      lock_mask |= 0xFFu << (8 * i);
++    }
++  }
++  return lock_mask;
++}
++
+ uint32_t PmpCfgRegister::HandleReservedVals(uint32_t cfg_val) {
+   BaseRegister *mseccfg = GetRegisterFromMap(kCSRMSeccfg);
+   assert(mseccfg);
+diff --git a/dv/cs_registers/model/base_register.h b/dv/cs_registers/model/base_register.h
+index ac30beac..96e710e8 100644
+--- a/dv/cs_registers/model/base_register.h
++++ b/dv/cs_registers/model/base_register.h
+@@ -65,6 +65,7 @@ class PmpCfgRegister : public BaseRegister {
+   uint32_t RegisterClear(uint32_t newval);
+ 
+  private:
++  uint32_t GetMmlExecLockMask(uint32_t cfg_val);
+   uint32_t HandleReservedVals(uint32_t cfg_val);
+   const uint32_t raz_mask_ = 0x9F9F9F9F;
+ };
+diff --git a/dv/cs_registers/tb/tb_pmp_mml.cc b/dv/cs_registers/tb/tb_pmp_mml.cc
+new file mode 100644
+index 00000000..c6344be5
+--- /dev/null
++++ b/dv/cs_registers/tb/tb_pmp_mml.cc
+@@ -0,0 +1,97 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see also CREDITS.md.
++// SPDX-License-Identifier: Apache-2.0
++
++#include "Vtb_pmp_mml.h"
++#include "verilated.h"
++
++#include <cstdint>
++#include <cstdio>
++
++static void Tick(Vtb_pmp_mml &dut) {
++  dut.clk_i = 0;
++  dut.eval();
++  dut.clk_i = 1;
++  dut.eval();
++  dut.clk_i = 0;
++  dut.eval();
++}
++
++static void Reset(Vtb_pmp_mml &dut) {
++  dut.csr_access_i = 0;
++  dut.rst_ni = 0;
++  Tick(dut);
++  Tick(dut);
++  dut.rst_ni = 1;
++  Tick(dut);
++}
++
++static bool Write(Vtb_pmp_mml &dut, uint32_t addr, uint32_t value, uint32_t op = 1) {
++  dut.csr_addr_i = addr;
++  dut.csr_wdata_i = value;
++  dut.csr_op_i = op;
++  dut.csr_access_i = 1;
++  dut.eval();
++  if (dut.illegal_csr_insn_o) {
++    std::fprintf(stderr, "Unexpected illegal CSR write at 0x%03x\n", addr);
++    return false;
++  }
++  Tick(dut);
++  dut.csr_access_i = 0;
++  dut.eval();
++  return true;
++}
++
++static bool Expect(Vtb_pmp_mml &dut, uint32_t addr, uint32_t expected) {
++  dut.csr_addr_i = addr;
++  dut.csr_op_i = 0;
++  dut.csr_access_i = 1;
++  dut.eval();
++  uint32_t actual = dut.csr_rdata_o;
++  bool legal = !dut.illegal_csr_insn_o;
++  dut.csr_access_i = 0;
++  dut.eval();
++  if (!legal || actual != expected) {
++    std::fprintf(stderr, "CSR 0x%03x: got 0x%08x, expected 0x%08x, illegal=%d\n",
++                 addr, actual, expected, !legal);
++    return false;
++  }
++  return true;
++}
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  Vtb_pmp_mml dut;
++  constexpr uint32_t pmpcfg0 = 0x3a0;
++  constexpr uint32_t mseccfg = 0x747;
++
++  Reset(dut);
++  // Preserve entry 0 while accepting the legal update to entry 1 in the same CSR write.
++  if (!Write(dut, pmpcfg0, 0x0000000b) || !Write(dut, mseccfg, 1) ||
++      !Expect(dut, mseccfg, 1) ||
++      !Write(dut, pmpcfg0, 0x00001f8c) || !Expect(dut, pmpcfg0, 0x00001f0b) ||
++      !Write(dut, pmpcfg0, 0x008d1f0b) || !Expect(dut, pmpcfg0, 0x00001f0b) ||
++      !Write(dut, pmpcfg0, 0x008c0000, 2) || !Expect(dut, pmpcfg0, 0x00001f0b) ||
++      !Write(dut, pmpcfg0, 0x8e001f0b) || !Expect(dut, pmpcfg0, 0x8e001f0b)) {
++    return 1;
++  }
++
++  Reset(dut);
++  // RLB permits creation of the same locked M-mode executable configuration.
++  if (!Write(dut, mseccfg, 5) || !Write(dut, pmpcfg0, 0x0000008c) ||
++      !Expect(dut, pmpcfg0, 0x0000008c) || !Write(dut, mseccfg, 1) ||
++      !Expect(dut, mseccfg, 1) || !Write(dut, pmpcfg0, 0) ||
++      !Expect(dut, pmpcfg0, 0x0000008c)) {
++    return 1;
++  }
++
++  Reset(dut);
++  // Legacy PMP behavior accepts the configuration while MML is clear.
++  if (!Write(dut, pmpcfg0, 0x0000008c) || !Expect(dut, pmpcfg0, 0x0000008c)) {
++    return 1;
++  }
++
++  std::puts("PMP MML CSR write regression passed");
++  dut.final();
++  return 0;
++}
+diff --git a/dv/cs_registers/tb/tb_pmp_mml.sv b/dv/cs_registers/tb/tb_pmp_mml.sv
+new file mode 100644
+index 00000000..944227c2
+--- /dev/null
++++ b/dv/cs_registers/tb/tb_pmp_mml.sv
+@@ -0,0 +1,68 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see also CREDITS.md.
++// SPDX-License-Identifier: Apache-2.0
++
++module tb_pmp_mml (
++  input  logic        clk_i,
++  input  logic        rst_ni,
++  input  logic        csr_access_i,
++  input  logic [11:0] csr_addr_i,
++  input  logic [31:0] csr_wdata_i,
++  input  logic [1:0]  csr_op_i,
++  output logic [31:0] csr_rdata_o,
++  output logic        illegal_csr_insn_o
++);
++  import ibex_pkg::*;
++
++  /* verilator lint_off PINMISSING */
++  ibex_cs_registers #(
++    .PMPEnable    (1'b1),
++    .PMPNumRegions(4)
++  ) dut (
++    .clk_i                 (clk_i),
++    .rst_ni                (rst_ni),
++    .hart_id_i             ('0),
++    .csr_mtvec_init_i      (1'b0),
++    .boot_addr_i           ('0),
++    .csr_access_i          (csr_access_i),
++    .csr_addr_i            (csr_num_e'(csr_addr_i)),
++    .csr_wdata_i           (csr_wdata_i),
++    .csr_op_i              (csr_op_e'(csr_op_i)),
++    .csr_op_en_i           (csr_access_i),
++    .csr_rdata_o           (csr_rdata_o),
++    .irq_software_i        (1'b0),
++    .irq_timer_i           (1'b0),
++    .irq_external_i        (1'b0),
++    .irq_fast_i            ('0),
++    .nmi_mode_i            (1'b0),
++    .debug_mode_i          (1'b0),
++    .debug_cause_i         (dbg_cause_e'('0)),
++    .debug_csr_save_i      (1'b0),
++    .pc_if_i               ('0),
++    .pc_id_i               ('0),
++    .pc_wb_i               ('0),
++    .csr_save_if_i         (1'b0),
++    .csr_save_id_i         (1'b0),
++    .csr_save_wb_i         (1'b0),
++    .csr_restore_mret_i    (1'b0),
++    .csr_restore_dret_i    (1'b0),
++    .csr_save_cause_i      (1'b0),
++    .csr_mcause_i          (exc_cause_t'('0)),
++    .csr_mtval_i           ('0),
++    .illegal_csr_insn_o    (illegal_csr_insn_o),
++    .instr_ret_i           (1'b0),
++    .instr_ret_compressed_i(1'b0),
++    .instr_ret_spec_i      (1'b0),
++    .instr_ret_compressed_spec_i(1'b0),
++    .iside_wait_i          (1'b0),
++    .jump_i                (1'b0),
++    .branch_i              (1'b0),
++    .branch_taken_i        (1'b0),
++    .mem_load_i            (1'b0),
++    .mem_store_i           (1'b0),
++    .dside_wait_i          (1'b0),
++    .mul_wait_i            (1'b0),
++    .div_wait_i            (1'b0)
++  );
++  /* verilator lint_on PINMISSING */
++endmodule
+diff --git a/dv/cs_registers/test_pmp_mml.sh b/dv/cs_registers/test_pmp_mml.sh
+new file mode 100644
+index 00000000..84e24769
+--- /dev/null
++++ b/dv/cs_registers/test_pmp_mml.sh
+@@ -0,0 +1,18 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
++test_build_dir="$(mktemp -d)"
++trap 'rm -rf "$test_build_dir"' EXIT
++
++verilator --cc --exe --build -j 4 -Wno-fatal \
++  --top-module tb_pmp_mml --Mdir "$test_build_dir" \
++  -I"$repo_root/rtl" -I"$repo_root/vendor/lowrisc_ip/ip/prim/rtl" \
++  "$repo_root/rtl/ibex_pkg.sv" \
++  "$repo_root/rtl/ibex_csr.sv" \
++  "$repo_root/rtl/ibex_counter.sv" \
++  "$repo_root/rtl/ibex_cs_registers.sv" \
++  "$repo_root/dv/cs_registers/tb/tb_pmp_mml.sv" \
++  "$repo_root/dv/cs_registers/tb/tb_pmp_mml.cc"
++
++"$test_build_dir/Vtb_pmp_mml"
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index d1d791ae..b27a0c5e 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -1100,7 +1100,12 @@ module ibex_cs_registers #(
+       // -------------------------
+       // Instantiate cfg registers
+       // -------------------------
++      // With MML enabled, RLB must be set before adding a locked region that grants execute
++      // permission only to M-mode (L=1, X=1, W=0). Ignore the affected configuration byte.
+       assign pmp_cfg_we[i] = csr_we_int & ~pmp_cfg_locked[i] &
++                             ~(pmp_mseccfg_q.mml & ~pmp_mseccfg_q.rlb &
++                               pmp_cfg_wdata[i].lock & pmp_cfg_wdata[i].exec &
++                               ~pmp_cfg_wdata[i].write) &
+                              (csr_addr == (CSR_OFF_PMP_CFG + (i[11:0] >> 2)));
+ 
+       // Select the correct WDATA (each CSR contains 4 CFG fields, each with 2 RES bits)

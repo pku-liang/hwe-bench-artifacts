@@ -1,0 +1,139 @@
+diff --git a/src/main/scala/xiangshan/mem/prefetch/FDP.scala b/src/main/scala/xiangshan/mem/prefetch/FDP.scala
+index 6cad0b035..1e15b5dfd 100644
+--- a/src/main/scala/xiangshan/mem/prefetch/FDP.scala
++++ b/src/main/scala/xiangshan/mem/prefetch/FDP.scala
+@@ -97,6 +97,19 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+   val canAlloc = Wire(Vec(enqLen, Bool()))
+   val last3CycleAlloc = RegInit(0.U(log2Ceil(LduCnt + 1).W))
+ 
++  // deq
++  // entries allocated LduStages cycles ago leave in this cycle, so enq can reuse their slots in the same cycle.
++  // deq is connected before enq, so that enq wins when it writes the valid of a slot being released
++  for(i <- (0 until deqLen)) {
++    when(i.U < last3CycleAlloc) {
++      valids(deqPtrExt(i).value) := false.B
++    }
++  }
++  val deqPtrNext = deqPtrExt(0) + last3CycleAlloc
++
++  deqPtrExt.foreach{case x => x := x + last3CycleAlloc}
++
++  // enq
+   for(i <- (0 until enqLen)) {
+     val req = reqs_l(i)
+     val req_v = reqs_vl(i)
+@@ -104,14 +117,14 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+     val allocPtr = enqPtrExt(index)
+ 
+     needAlloc(i) := req_v
+-    canAlloc(i) := needAlloc(i) && allocPtr >= deqPtrExt(0)
++    canAlloc(i) := needAlloc(i) && allocPtr >= deqPtrNext
+ 
+     when(canAlloc(i)) {
+       valids(allocPtr.value) := true.B
+       entries(allocPtr.value) := req
+     }
+ 
+-    assert(!needAlloc(i) || canAlloc(i), s"port${i} can not accept CounterFilter enq request, check if SIZE >= (Ldu stages - 2) * LduCnt")
++    assert(!needAlloc(i) || canAlloc(i), s"port${i} can not accept CounterFilter enq request, check if SIZE >= LduStages * LduCnt")
+   }
+   val allocNum = PopCount(canAlloc)
+ 
+@@ -120,16 +133,8 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+       x := x + allocNum
+     }
+   }
+-  last3CycleAlloc := RegNext(RegNext(RegNext(allocNum)))
+-
+-  // deq
+-  for(i <- (0 until deqLen)) {
+-    when(i.U < last3CycleAlloc) {
+-      valids(deqPtrExt(i).value) := false.B
+-    }
+-  }
+-
+-  deqPtrExt.foreach{case x => x := x + last3CycleAlloc}
++  // each entry stays in the filter for LduStages cycles
++  last3CycleAlloc := RegNextN(allocNum, LduStages - 1, Some(0.U))
+ 
+   // query
+   val querys_l = io.query.map(_.req.bits)
+diff --git a/src/test/scala/xiangshan/mem/prefetch/CounterFilterTest.scala b/src/test/scala/xiangshan/mem/prefetch/CounterFilterTest.scala
+new file mode 100644
+index 000000000..62ff797d3
+--- /dev/null
++++ b/src/test/scala/xiangshan/mem/prefetch/CounterFilterTest.scala
+@@ -0,0 +1,73 @@
++package xiangshan.mem.prefetch
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import scala.util.Random
++import top.ArgParser
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++
++class CounterFilterTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "CounterFilter"
++
++  private implicit val p: Parameters = {
++    val (config, _, _) = ArgParser.parse(Array.empty)
++    config.alterPartial({ case XSCoreParamsKey => config(XSTileKey).head })
++  }
++
++  // a load enqueued in cycle t is visible to queries in cycles t+1 .. t+LifeTime
++  private val LifeTime = 4
++
++  private case class Entry(idx: Int, way: Int)
++
++  private def runFilter(cycles: Int, seed: Int, nKeys: Int, enqProb: Double): Unit = {
++    test(new CounterFilter()) { c =>
++      val rand = new Random(seed)
++      val width = c.io.ld_in.length
++      val nIdx = 1 << c.io.ld_in.head.bits.idx.getWidth
++      val nWay = 1 << c.io.ld_in.head.bits.way.getWidth
++      def key2entry(key: Int): Entry = Entry(key % nIdx, (key / nIdx) % nWay)
++
++      // history(n) holds the loads enqueued in cycle n
++      val history = scala.collection.mutable.ArrayBuffer[Seq[Entry]]()
++
++      for (cycle <- 0 until cycles) {
++        val enqs = (0 until width).map { i =>
++          if (rand.nextDouble() < enqProb) Some(key2entry(rand.nextInt(nKeys))) else None
++        }
++        enqs.zip(c.io.ld_in).foreach { case (e, port) =>
++          port.valid.poke(e.isDefined.B)
++          port.bits.idx.poke(e.map(_.idx).getOrElse(0).U)
++          port.bits.way.poke(e.map(_.way).getOrElse(0).U)
++        }
++
++        val live = history.takeRight(LifeTime).flatten.toSet
++        c.io.query.foreach { q =>
++          // query recently enqueued loads half of the time, so that both hits and misses are covered
++          val recent = history.takeRight(LifeTime + 2).flatten
++          val e = if (recent.nonEmpty && rand.nextBoolean()) recent(rand.nextInt(recent.size))
++                  else key2entry(rand.nextInt(nKeys))
++          val valid = rand.nextInt(8) != 0
++          q.req.valid.poke(valid.B)
++          q.req.bits.idx.poke(e.idx.U)
++          q.req.bits.way.poke(e.way.U)
++          q.resp.expect((valid && live.contains(e)).B, s"cycle $cycle query $e")
++        }
++
++        c.clock.step()
++        history += enqs.flatten
++      }
++    }
++  }
++
++  it should "accept back-to-back loads on every load pipeline" in {
++    runFilter(cycles = 64, seed = 0, nKeys = 1 << 16, enqProb = 1.0)
++  }
++
++  it should "keep every load for exactly LifeTime cycles under random traffic" in {
++    for (seed <- 1 to 4) {
++      runFilter(cycles = 500, seed = seed, nKeys = 32, enqProb = 0.7)
++    }
++  }
++}

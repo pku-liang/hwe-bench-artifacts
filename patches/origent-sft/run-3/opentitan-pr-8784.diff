@@ -1,0 +1,114 @@
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index c2752e19a..f99dad159 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -122,6 +122,7 @@ module tlul_adapter_sram
+     logic                       error ;
+     logic [top_pkg::TL_SZW-1:0] size ;
+     logic [top_pkg::TL_AIW-1:0] source ;
++    logic                       rmw_internal ;
+   } req_t ;
+ 
+   typedef struct packed {
+@@ -339,12 +340,13 @@ module tlul_adapter_sram
+ 
+   assign reqfifo_wvalid = a_ack ; // Push to FIFO only when granted
+   assign reqfifo_wdata  = '{
+-    op:     (tl_i_int.a_opcode != Get) ? OpWrite : OpRead, // To return AccessAck for opcode error
+-    error:  error_internal,
+-    size:   tl_i_int.a_size,
+-    source: tl_i_int.a_source
++    op:           (tl_i_int.a_opcode != Get) ? OpWrite : OpRead, // To return AccessAck for opcode error
++    error:        error_internal,
++    size:         tl_i_int.a_size,
++    source:       tl_i_int.a_source,
++    rmw_internal: |tl_i_int.a_user.rsvd
+   }; // Store the request only. Doesn't have to store data
+-  assign reqfifo_rready = d_ack ;
++  assign reqfifo_rready = d_ack | (rvalid_i & reqfifo_rvalid & reqfifo_rdata.rmw_internal);
+ 
+   // push together with ReqFIFO, pop upon returning read
+   assign sramreqfifo_wdata = '{
+@@ -354,7 +356,7 @@ module tlul_adapter_sram
+   assign sramreqfifo_wvalid = sram_ack & ~we_o;
+   assign sramreqfifo_rready = rspfifo_wvalid;
+ 
+-  assign rspfifo_wvalid = rvalid_i & reqfifo_rvalid;
++  assign rspfifo_wvalid = rvalid_i & reqfifo_rvalid & ~reqfifo_rdata.rmw_internal;
+ 
+   // Make sure only requested bytes are forwarded
+   logic [WidthMult-1:0][DataWidth-1:0] rdata;
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index 8cb8409bf..4844890f4 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -71,6 +71,21 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   logic byte_req_ack;
+   logic a_ack_q;
+ 
++  // Record the original host request and keep its response.  The internal
++  // read used for the read-modify-write must not produce a host response.
++  logic rmw_rvalid_q;
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      rmw_rvalid_q <= 1'b0;
++    end else begin
++      if (byte_req_ack) begin
++        rmw_rvalid_q <= 1'b1;
++      end else if (state_q == StWriteCmd && sram_a_ack) begin
++        rmw_rvalid_q <= 1'b0;
++      end
++    end
++  end
++
+   assign a_ack = tl_i.a_valid & tl_o.a_ready;
+   assign sram_a_ack = tl_sram_o.a_valid & tl_sram_i.a_ready;
+   assign sram_d_ack = tl_sram_i.d_valid & tl_sram_o.d_ready;
+@@ -216,6 +231,10 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     end
+   end
+ 
++  logic [4:0] internal_rsvd;
++  assign internal_rsvd = {{4{1'b0}}, (sel_int == SelInt && !wr_phase &&
++                                      tl_i.a_valid & ~stall_host)};
++
+   // Since we are performing a read-modify-write operation,
+   // we always access the entire word.
+   localparam int AccessSize = $clog2(top_pkg::TL_DBW);
+@@ -223,17 +242,18 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     // use incoming valid as long as we are not stalling the host
+     // otherwise look at whether there is a pending write.
+     a_valid:   (tl_i.a_valid & ~stall_host) | wr_phase,
+-    a_opcode:  wr_phase ? PutFullData         : Get,
++    a_opcode:  wr_phase ? PutPartialData      : Get,
+     a_param:   wr_phase ? held_data.a_param   : tl_i.a_param,  // registered param
+-    a_size:    top_pkg::TL_SZW'(AccessSize),                   // we always access all bytes
++    a_size:    wr_phase ? top_pkg::TL_SZW'(held_data.a_size) : AccessSize, // original size at RMW commit
+     a_source:  wr_phase ? held_data.a_source  : tl_i.a_source, // registered source
+     // registered address, need to use word aligned addresses here.
+     a_address: wr_phase ? {held_data.a_address[top_pkg::TL_AW-1:AccessSize], {AccessSize{1'b0}}} :
+                           {tl_i.a_address[top_pkg::TL_AW-1:AccessSize], {AccessSize{1'b0}}},
+     a_mask:    '{default: '1},
+     a_data:    wr_phase ? combined_data       : tl_i.a_data,   // registered data
+-    a_user:    wr_phase ? held_data.a_user    : tl_i.a_user,   // registered user
+-    // TODO(#7461): this can be set constantly to 1'b1, once this issue has been addressed.
++    a_user:    '{default: wr_phase ? held_data.a_user : tl_i.a_user,
++                 rsvd: internal_rsvd},                        // reserved user bits
++    // TODO(#7461): this can be set constantly to 1'b1, once this issue is addressed.
+     d_ready:   tl_i.d_ready | rd_wait
+   };
+ 
+@@ -278,10 +298,10 @@ module tlul_sram_byte import tlul_pkg::*; #(
+       // pass a_ready through directly if we are not stalling
+       tl_o.a_ready = tl_sram_i.a_ready & ~stall_host & fifo_rdy;
+ 
+-      // when internal logic has taken over, do not show response to host during
+-      // read phase.  During write phase, allow the host to see the completion.
++      // while internal logic has taken over, do not show responses to host;
++      // only the final response after the internal write completes is valid.
+       // TODO(#7461): change rd_wait back to stall_host once the issue is resolved.
+-      tl_o.d_valid = tl_sram_i.d_valid & ~rd_wait;
++      tl_o.d_valid = tl_sram_i.d_valid & ~rd_wait & ~rmw_rvalid_q;
+ 
+       // the size returned by tl_sram_i does not always correspond to the actual
+       // transaction size in cases where a read modify write operation is

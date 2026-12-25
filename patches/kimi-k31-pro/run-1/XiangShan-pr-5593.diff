@@ -1,0 +1,170 @@
+diff --git a/src/main/scala/xiangshan/cache/dcache/Uncache.scala b/src/main/scala/xiangshan/cache/dcache/Uncache.scala
+index e27534062..594287fef 100644
+--- a/src/main/scala/xiangshan/cache/dcache/Uncache.scala
++++ b/src/main/scala/xiangshan/cache/dcache/Uncache.scala
+@@ -340,6 +340,7 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+   val e0_req_valid = req.valid
+   val e0_req = req.bits
+ 
++  val e0_rejectVec = Wire(Vec(UncacheBufferSize, Bool()))
+   val e0_mergeVec = Wire(Vec(UncacheBufferSize, Bool()))
+   val e0_allocWaitSameVec = Wire(Vec(UncacheBufferSize, Bool()))
+   sizeForeach(i => {
+@@ -347,6 +348,7 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+     val isAddrMatch = addrMatch(e0_req, entries(i))
+     val canMerge1 = canMergePrimary(e0_req, entries(i), i.U)
+     val canMerge2 = canMergeSecondary(i.U)
++    e0_rejectVec(i) := valid && isAddrMatch && !canMerge1
+     e0_mergeVec(i) := valid && isAddrMatch && canMerge1 && canMerge2
+     e0_allocWaitSameVec(i) := valid && isAddrMatch && canMerge1 && !canMerge2
+   })
+@@ -357,7 +359,7 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+   val (e0_allocIdx, e0_canAlloc) = PriorityEncoderWithFlag(e0_invalidVec)
+   val e0_allocWaitSame = e0_allocWaitSameVec.reduce(_ || _)
+   val e0_sid = Mux(e0_canMerge, e0_mergeIdx, e0_allocIdx)
+-  val e0_reject = do_uarch_drain || (!e0_canMerge && !e0_canAlloc)
++  val e0_reject = do_uarch_drain || (!e0_canMerge && (!e0_canAlloc || e0_rejectVec.reduce(_ || _)))
+ 
+   // e0_fire is used to guarantee that it will not be rejected
+   when(e0_canMerge && e0_fire){
+diff --git a/src/test/scala/xiangshan/cache/dcache/UncacheTest.scala b/src/test/scala/xiangshan/cache/dcache/UncacheTest.scala
+new file mode 100644
+index 000000000..76024f6ba
+--- /dev/null
++++ b/src/test/scala/xiangshan/cache/dcache/UncacheTest.scala
+@@ -0,0 +1,135 @@
++package xiangshan.cache
++
++import chisel3._
++import chiseltest._
++import freechips.rocketchip.diplomacy.{AddressSet, LazyModule, LazyModuleImp, RegionType, TransferSizes}
++import freechips.rocketchip.tilelink.{TLBundle, TLManagerNode, TLMessages, TLSlaveParameters, TLSlavePortParameters}
++import org.chipsalliance.cde.config.Parameters
++import utility.{LogUtilsOptions, LogUtilsOptionsKey, PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{DebugOptionsKey, XSTester}
++
++class UncacheTestHarness(implicit p: Parameters) extends LazyModule {
++  val uncache = LazyModule(new Uncache)
++  val manager = TLManagerNode(Seq(TLSlavePortParameters.v1(
++    managers = Seq(TLSlaveParameters.v1(
++      address = Seq(AddressSet(0, 0xffffffffL)),
++      regionType = RegionType.UNCACHED,
++      executable = true,
++      supportsGet = TransferSizes(1, 8),
++      supportsPutPartial = TransferSizes(1, 8),
++      supportsPutFull = TransferSizes(1, 8),
++      fifoId = Some(0)
++    )),
++    beatBytes = 8
++  )))
++  manager := uncache.clientNode
++
++  lazy val module = new UncacheTestHarnessModule(this)
++}
++
++class UncacheTestHarnessModule(outer: UncacheTestHarness)(implicit p: Parameters) extends LazyModuleImp(outer) {
++  val io = IO(new UncacheIO {
++    override val hartId = Input(UInt(64.W))
++  })
++  val bus = IO(new TLBundle(outer.manager.in.head._2.bundle))
++  io <> outer.uncache.module.io
++  bus <> outer.manager.in.head._1
++}
++
++class UncacheTest extends XSTester {
++  val testConfig = config.alter((site, here, up) => {
++    case LogUtilsOptionsKey => LogUtilsOptions(
++      here(DebugOptionsKey).EnableDebug,
++      here(DebugOptionsKey).EnablePerfDebug,
++      here(DebugOptionsKey).FPGAPlatform,
++      here(DebugOptionsKey).EnableXMR
++    )
++    case PerfCounterOptionsKey => PerfCounterOptions(
++      enablePerfPrint = false,
++      enablePerfDB = false,
++      perfLevel = XSPerfLevel.VERBOSE,
++      perfDBHartID = 0
++    )
++  })
++
++  it should "backpressure a non-mergeable store to an outstanding word" in {
++    test(LazyModule(new UncacheTestHarness()(testConfig)).module)
++      .withAnnotations(Seq(VerilatorBackendAnnotation)) { c =>
++        c.io.hartId.poke(0.U)
++        c.io.enableOutstanding.poke(true.B)
++        c.io.flush.valid.poke(false.B)
++        c.io.wfi.wfiReq.poke(false.B)
++        c.io.lsq.req.valid.poke(false.B)
++        c.io.lsq.resp.ready.poke(false.B)
++        c.io.forward.foreach { forward =>
++          forward.valid.poke(false.B)
++          forward.vaddr.poke(0.U)
++          forward.paddr.poke(0.U)
++        }
++        c.bus.a.ready.poke(true.B)
++        c.bus.d.valid.poke(false.B)
++
++        c.reset.poke(true.B)
++        c.clock.step(2)
++        c.reset.poke(false.B)
++        c.clock.step()
++
++        def driveStore(mask: BigInt, id: BigInt): Unit = {
++          c.io.lsq.req.bits.cmd.poke(MemoryOpConstants.M_XWR)
++          c.io.lsq.req.bits.addr.poke(0x1000.U)
++          c.io.lsq.req.bits.vaddr.poke(0x1000.U)
++          c.io.lsq.req.bits.data.poke(BigInt("1122334455667788", 16).U)
++          c.io.lsq.req.bits.mask.poke(mask.U)
++          c.io.lsq.req.bits.id.poke(id.U)
++          c.io.lsq.req.bits.nc.poke(true.B)
++          c.io.lsq.req.bits.memBackTypeMM.poke(false.B)
++        }
++
++        driveStore(0x03, 1)
++        c.io.lsq.req.valid.poke(true.B)
++        c.io.lsq.req.ready.expect(true.B)
++        c.clock.step()
++        c.io.lsq.idResp.valid.expect(true.B)
++        c.io.lsq.idResp.bits.mid.expect(1.U)
++        c.io.lsq.req.valid.poke(false.B)
++
++        c.bus.a.valid.expect(true.B)
++        val source = c.bus.a.bits.source.peek().litValue
++        val size = c.bus.a.bits.size.peek().litValue
++        c.clock.step()
++        c.io.lsq.idResp.valid.expect(false.B)
++
++        driveStore(0x30, 2)
++        c.io.lsq.req.valid.poke(true.B)
++        c.io.lsq.req.ready.expect(false.B)
++        c.clock.step()
++        c.io.lsq.req.ready.expect(false.B)
++        c.io.lsq.idResp.valid.expect(false.B)
++        c.bus.a.valid.expect(false.B)
++
++        c.bus.d.bits.opcode.poke(TLMessages.AccessAck)
++        c.bus.d.bits.param.poke(0.U)
++        c.bus.d.bits.size.poke(size.U)
++        c.bus.d.bits.source.poke(source.U)
++        c.bus.d.bits.sink.poke(0.U)
++        c.bus.d.bits.denied.poke(false.B)
++        c.bus.d.bits.data.poke(0.U)
++        c.bus.d.bits.corrupt.poke(false.B)
++        c.bus.d.valid.poke(true.B)
++        c.io.lsq.resp.ready.poke(true.B)
++        c.clock.step()
++        c.bus.d.valid.poke(false.B)
++        c.io.lsq.resp.valid.expect(true.B)
++        c.io.lsq.req.ready.expect(false.B)
++        c.io.lsq.idResp.valid.expect(false.B)
++
++        c.clock.step()
++        c.io.lsq.resp.valid.expect(false.B)
++        c.io.lsq.req.ready.expect(true.B)
++        c.clock.step()
++        c.io.lsq.idResp.valid.expect(true.B)
++        c.io.lsq.idResp.bits.mid.expect(2.U)
++        c.io.lsq.req.valid.poke(false.B)
++      }
++  }
++}

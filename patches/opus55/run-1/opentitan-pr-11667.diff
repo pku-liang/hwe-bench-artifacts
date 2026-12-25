@@ -1,0 +1,127 @@
+diff --git a/hw/ip/aes/data/aes_testplan.hjson b/hw/ip/aes/data/aes_testplan.hjson
+index 8dddfcf8f..c04309463 100644
+--- a/hw/ip/aes/data/aes_testplan.hjson
++++ b/hw/ip/aes/data/aes_testplan.hjson
+@@ -120,7 +120,10 @@
+     {
+       name: deinitialization
+       desc: '''
+-            Make sure that there is no residual data from latest operation. '''
++            Make sure that there is no residual data from latest operation.
++            After clearing the key, IV and input data registers, make sure that the AES unit in
++            automatic mode only starts once all input data registers have been written again.
++            Input data registers written before the clear must not count towards the next block.'''
+       milestone: V2
+       tests: ["aes_deinit"]
+     }
+diff --git a/hw/ip/aes/dv/env/seq_lib/aes_deinit_vseq.sv b/hw/ip/aes/dv/env/seq_lib/aes_deinit_vseq.sv
+index 72b30d6e9..cd49db075 100644
+--- a/hw/ip/aes/dv/env/seq_lib/aes_deinit_vseq.sv
++++ b/hw/ip/aes/dv/env/seq_lib/aes_deinit_vseq.sv
+@@ -80,5 +80,84 @@ class aes_deinit_vseq extends aes_base_vseq;
+ 
+         cfg.clk_rst_vif.wait_clks(25);
+       end
++
++    // make sure input data written before a clear doesn't count towards the next input data block
++    clear_data_in_check();
+   endtask : body
++
++  // Write DATA_IN_3, clear key/iv/data and then provide key, iv and DATA_IN_0 - DATA_IN_2 only.
++  // In automatic mode, the DUT must not start before DATA_IN_3 has been written again after the
++  // clear. Once all input data registers have been written, the DUT must start and produce the
++  // expected output.
++  task clear_data_in_check();
++    bit [7:0][31:0] key [2];
++    bit [3:0][31:0] iv;
++    bit [3:0][31:0] data_in;
++    bit [3:0][31:0] data_out;
++    bit [3:0][31:0] exp_data_out;
++    bit       [7:0] msg_in[];
++    bit       [7:0] msg_out[];
++
++    `DV_CHECK_STD_RANDOMIZE_FATAL(key)
++    `DV_CHECK_STD_RANDOMIZE_FATAL(iv)
++    `DV_CHECK_STD_RANDOMIZE_FATAL(data_in)
++
++    // automatic CFB encryption with 128-bit key
++    csr_spinwait(.ptr(ral.status.idle), .exp_data(1'b1));
++    ral.ctrl_shadowed.operation.set(AES_ENC);
++    ral.ctrl_shadowed.mode.set(AES_CFB);
++    ral.ctrl_shadowed.key_len.set(AES_128);
++    ral.ctrl_shadowed.sideload.set(1'b0);
++    ral.ctrl_shadowed.manual_operation.set(1'b0);
++    csr_update(.csr(ral.ctrl_shadowed), .en_shadow_wr(1'b1), .blocking(1));
++    csr_spinwait(.ptr(ral.status.idle), .exp_data(1'b1));
++
++    // write DATA_IN_3 and then clear key/iv/data
++    csr_wr(.ptr(ral.data_in[3]), .value($urandom()), .blocking(1));
++    clear                = 2'b00;
++    clear.key_iv_data_in = 1'b1;
++    clear_regs(clear);
++    csr_spinwait(.ptr(ral.status.idle), .exp_data(1'b1));
++
++    // provide key, iv and DATA_IN_0 - DATA_IN_2 but not DATA_IN_3
++    write_key(key, back2back);
++    // writing the key may trigger a reseed, wait for it to finish before writing the iv
++    csr_spinwait(.ptr(ral.status.idle), .exp_data(1'b1));
++    write_iv(iv, back2back);
++    for (int i = 0; i < 3; i++) begin
++      csr_wr(.ptr(ral.data_in[i]), .value(data_in[i]), .blocking(1));
++    end
++
++    for (int nn = 0; nn < 10; nn++) begin
++      csr_rd(.ptr(ral.status), .value(status), .blocking(1));
++      if (!status.idle || status.output_valid || !status.input_ready) begin
++        `uvm_fatal(`gfn, "WAS ABLE TO START OPERATION WITHOUT WRITING DATA_IN_3 AFTER CLEAR")
++      end
++      cfg.clk_rst_vif.wait_clks(25);
++    end
++
++    // complete the input data block, now the DUT must start
++    csr_wr(.ptr(ral.data_in[3]), .value(data_in[3]), .blocking(1));
++    csr_spinwait(.ptr(ral.status.output_valid), .exp_data(1'b1));
++    read_data(data_out, back2back);
++
++    // get expected output from the reference model (OpenSSL/BoringSSL)
++    msg_in  = new[16];
++    msg_out = new[16];
++    foreach (data_in[i]) begin
++      for (int j = 0; j < 4; j++) msg_in[4 * i + j] = data_in[i][8 * j +: 8];
++    end
++    aes_model_dpi_pkg::c_dpi_aes_crypt_message(1'b1, 1'b0, AES_CFB, iv, AES_128,
++                                               key[0] ^ key[1], msg_in, msg_out);
++    foreach (exp_data_out[i]) begin
++      for (int j = 0; j < 4; j++) exp_data_out[i][8 * j +: 8] = msg_out[4 * i + j];
++    end
++
++    if (data_out != exp_data_out) begin
++      txt = "\n Output data ERROR: output after clearing the input data registers did not match";
++      txt = {txt, $sformatf("\n read data \t 0x%0h", data_out) };
++      txt = {txt, $sformatf("\n exp data  \t 0x%0h", exp_data_out) };
++      `uvm_fatal(`gfn, $sformatf("%s", txt))
++    end
++  endtask : clear_data_in_check
+ endclass
+diff --git a/hw/ip/aes/rtl/aes_control_fsm.sv b/hw/ip/aes/rtl/aes_control_fsm.sv
+index 2cc7279ee..1ea9e2194 100644
+--- a/hw/ip/aes/rtl/aes_control_fsm.sv
++++ b/hw/ip/aes/rtl/aes_control_fsm.sv
+@@ -741,10 +741,14 @@ module aes_control_fsm
+ 
+   // Collect writes to data input registers. Cleared if:
+   // - data is loaded into cipher core,
+-  // - clearing data input registers with random data,
++  // - clearing data input registers with random data (all data_in_qe_i bits high in next cycle),
+   // - clearing the status tracking.
+-  assign data_in_new_d = data_in_load || data_in_we_o || clear_in_out_status ? '0 :
+-      data_in_new_q | data_in_qe_i;
++  // Clearing the data input registers is a hardware write which causes all data_in_qe_i bits to be
++  // high in the next cycle. As software can only write one register at a time, this can only be
++  // caused by clearing and must not be collected. Otherwise, a complete new data input block would
++  // be considered available before software has actually written all data input registers.
++  assign data_in_new_d = data_in_load || data_in_we_o || &data_in_qe_i || clear_in_out_status ?
++      '0 : data_in_new_q | data_in_qe_i;
+   assign data_in_new   = &data_in_new_d;
+ 
+   // Collect reads of data output registers. data_out_read is high for one clock cycle only and

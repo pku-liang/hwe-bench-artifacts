@@ -1,0 +1,179 @@
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index 963bb1a8a..7e3550474 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -106,6 +106,7 @@ module tlul_adapter_sram
+   );
+ 
+   // byte handling for integrity
++  logic protocol_error;  // protocol error on the original incoming request
+   tlul_sram_byte #(
+     .EnableIntg(ByteAccess & CmdIntgCheck & !ErrOnWrite),
+     .Outstanding(Outstanding)
+@@ -116,7 +117,9 @@ module tlul_adapter_sram
+     .tl_o(tl_out),
+     .tl_sram_o(tl_i_int),
+     .tl_sram_i(tl_o_int),
+-    .error_i(intg_error)
++    .error_i(intg_error),
++    .tl_perr_i(protocol_error),
++    .tl_perr_o()
+   );
+ 
+   typedef struct packed {
+@@ -310,37 +313,45 @@ module tlul_adapter_sram
+   // wr_attr_error: Check if the request size,mask are permitted.
+   //    Basic check of size, mask, addr align is done in tlul_err module.
+   //    Here it checks any partial write if ByteAccess isn't allowed.
+-  assign wr_attr_error = (tl_i_int.a_opcode == PutFullData || tl_i_int.a_opcode == PutPartialData)
+-                         ? ((ByteAccess == 0) ?
+-                           (tl_i_int.a_mask != '1 || tl_i_int.a_size != 2'h2) : 1'b0)
+-                           : 1'b0;
++  //    NOTE: Check ORIGINAL request tl_i, not tl_i_int which may be from
++  //    an RMW-transformed request. See bug: malformed sub-word writes that
++  //    enter the integrity byte-write path are transformed into word-sized
++  //    PutFullData with full mask before the error decision is made.
++  assign wr_attr_error = (tl_i.a_opcode == PutFullData || tl_i.a_opcode == PutPartialData)
++                          ? ((ByteAccess == 0) ?
++                            (tl_i.a_mask != '1 || tl_i.a_size != 2'h2) : 1'b0)
++                            : 1'b0;
+ 
+   // An instruction type transaction is only valid if en_ifetch is enabled
+-  assign instr_error = prim_mubi_pkg::mubi4_test_true_strict(tl_i_int.a_user.instr_type) &
+-                       prim_mubi_pkg::mubi4_test_false_loose(en_ifetch_i);
++  assign instr_error = prim_mubi_pkg::mubi4_test_true_strict(tl_i.a_user.instr_type) &
++                        prim_mubi_pkg::mubi4_test_false_loose(en_ifetch_i);
+ 
+   if (ErrOnWrite == 1) begin : gen_no_writes
+-    assign wr_vld_error = tl_i_int.a_opcode != Get;
++    assign wr_vld_error = tl_i.a_opcode != Get;
+   end else begin : gen_writes_allowed
+     assign wr_vld_error = 1'b0;
+   end
+ 
+   if (ErrOnRead == 1) begin: gen_no_reads
+-    assign rd_vld_error = tl_i_int.a_opcode == Get;
++    assign rd_vld_error = tl_i.a_opcode == Get;
+   end else begin : gen_reads_allowed
+     assign rd_vld_error = 1'b0;
+   end
+ 
++  // Protocol error checker: evaluate against the ORIGINAL incoming request.
++  // This ensures protocol violations in partial writes are detected before
++  // tlul_sram_byte can normalize them into valid word accesses via RMW.
++  assign protocol_error = wr_attr_error | instr_error | wr_vld_error | rd_vld_error;
++
+   tlul_err u_err (
+     .clk_i,
+     .rst_ni,
+-    .tl_i(tl_i_int),
++    .tl_i(tl_i),
+     .err_o (tlul_error)
+   );
+ 
+   // error return is transactional and thus does not used the "latched" intg_err signal
+-  assign error_internal = wr_attr_error | wr_vld_error | rd_vld_error | instr_error |
+-                          tlul_error    | intg_error;
++  assign error_internal = protocol_error | tlul_error | intg_error;
+   // End: Request Error Detection
+ 
+   assign reqfifo_wvalid = a_ack ; // Push to FIFO only when granted
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index 937c21dc6..c2cd278e9 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -31,7 +31,15 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   // if incoming transaction already has an integrity error, do not
+   // attempt to handle the byte-write access.  Instead treat as
+   // feedthrough and allow the system to directly error back
+-  input error_i
++  input error_i,
++
++  // protocol error indication from upstream adapter. When asserted, the
++  // incoming request has a TL-UL protocol error (illegal size, mask, or
++  // address/size mismatch). Do not transform this request via RMW.
++  input tl_perr_i,
++
++  // output: the original incoming request had a protocol error
++  output logic tl_perr_o
+ );
+ 
+   // state enumeration
+@@ -78,7 +86,20 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   assign sram_a_ack = tl_sram_o.a_valid & tl_sram_i.a_ready;
+   assign sram_d_ack = tl_sram_i.d_valid & tl_sram_o.d_ready;
+   assign wr_txn = (tl_i.a_opcode == PutFullData) | (tl_i.a_opcode == PutPartialData);
+-  assign byte_req_ack = byte_wr_txn & a_ack & ~error_i;
++  assign byte_req_ack = byte_wr_txn & a_ack & ~error_i & ~tl_perr_i;
++
++  // register protocol error: assert when a protocol-error transaction
++  // is detected. This is latched one cycle after a_ack to ensure the
++  // adapter's error detection has stabilized.
++  logic tl_perr_q;
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      tl_perr_q <= 1'b0;
++    end else if (a_ack) begin
++      tl_perr_q <= tl_perr_i;
++    end
++  end
++  assign tl_perr_o = tl_perr_q;
+ 
+   logic [3:0] txn_cnt;
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -107,6 +128,9 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     assign byte_wr_txn = '0;
+     assign sel_int = SelPassThru;
+     assign a_ack_q = 1'b0;
++    // when integrity is not enabled, there's no RMW transformation
++    // so the original request's protocol error is passed through directly
++    assign tl_perr_o = tl_perr_q;
+   end
+ 
+   // state machine handling
+@@ -281,8 +305,12 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   };
+ 
+   logic unused_held_data;
++  // When held_data is captured (byte_req_ack), the original transaction's
++  // address and size should be aligned for the byte-level read-modify-write.
++  // If they are not, that's a protocol violation already caught by tl_perr_i,
++  // and held_data won't be populated. Tie off unused fields for lint.
+   assign unused_held_data = ^{held_data.a_address[AccessSize-1:0],
+-                              held_data.a_size};
++                               held_data.a_size};
+ 
+   // outgoing tlul transactions
+   tlul_cmd_intg_gen #(
+@@ -318,8 +346,9 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     always_comb begin
+       tl_o = tl_sram_i;
+ 
+-      // pass a_ready through directly if we are not stalling
+-      tl_o.a_ready = tl_sram_i.a_ready & ~stall_host & fifo_rdy;
++      // pass a_ready through directly if we are not stalling or if
++      // the original request has a protocol error (reject it)
++      tl_o.a_ready = tl_sram_i.a_ready & ~stall_host & fifo_rdy & ~tl_perr_i;
+ 
+       // when internal logic has taken over, do not show response to host during
+       // read phase.  During write phase, allow the host to see the completion.
+@@ -338,15 +367,16 @@ module tlul_sram_byte import tlul_pkg::*; #(
+                            fifo_rdy,
+                            byte_req_ack,
+                            wr_txn,
+-                           error_i};
++                           error_i,
++                           tl_perr_i};
+     assign tl_sram_o = tl_i;
+     assign tl_o = tl_sram_i;
+   end
+ 
+   // byte access should trigger state change
+   if (EnableIntg) begin : gen_intg_asserts
+-    // when byte access detected, go to wait read
+-    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask |=>
++    // when byte access detected (and no protocol error), go to wait read
++    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask & ~tl_perr_i |=>
+       state_q inside {StWaitRd, StFlush})
+ 
+     // when in wait for read, a successful response should move to write phase

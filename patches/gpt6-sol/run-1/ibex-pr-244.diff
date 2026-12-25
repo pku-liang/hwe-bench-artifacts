@@ -1,0 +1,192 @@
+diff --git a/dv/verilator/irq_csr_test.cc b/dv/verilator/irq_csr_test.cc
+new file mode 100644
+index 0000000..f1a06c5
+--- /dev/null
++++ b/dv/verilator/irq_csr_test.cc
+@@ -0,0 +1,116 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <cstdio>
++#include <vector>
++
++#include "Vibex_core.h"
++#include "verilated.h"
++
++namespace {
++
++constexpr uint32_t kNop = 0x00000013;
++constexpr uint32_t kBootPc = 0x80;
++constexpr uint32_t kClearPc = kBootPc + 12;
++constexpr uint32_t kHandlerPc = 11 * 4;  // External interrupt vector.
++
++constexpr uint32_t Csrrs(uint32_t csr, uint32_t rs1, uint32_t rd) {
++  return (csr << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x73;
++}
++
++constexpr uint32_t Csrsi(uint32_t csr, uint32_t imm) {
++  return (csr << 20) | (imm << 15) | (6 << 12) | 0x73;
++}
++
++constexpr uint32_t Csrci(uint32_t csr, uint32_t imm) {
++  return (csr << 20) | (imm << 15) | (7 << 12) | 0x73;
++}
++
++bool RunCase(bool mie_first) {
++  const char *name = mie_first ? "mie then mstatus" : "mstatus then mie";
++  uint32_t program[128];
++  for (uint32_t &instruction : program) instruction = kNop;
++
++  // x1 has bit 11 set, which enables the external interrupt in mie.
++  program[kBootPc / 4] = 0x80000093;  // addi x1, x0, -2048
++  program[(kBootPc + 4) / 4] = mie_first ? Csrrs(0x304, 1, 0) : Csrsi(0x300, 8);
++  program[(kBootPc + 8) / 4] = mie_first ? Csrsi(0x300, 8) : Csrrs(0x304, 1, 0);
++  program[kClearPc / 4] = Csrci(0x300, 8);
++  program[(kClearPc + 4) / 4] = 0x00100113;  // addi x2, x0, 1
++  program[kHandlerPc / 4] = Csrrs(0x341, 0, 4);  // csrrs x4, mepc, x0
++
++  Vibex_core top;
++  top.clk_i = 0;
++  top.rst_ni = 0;
++  top.test_en_i = 0;
++  top.core_id_i = 0;
++  top.cluster_id_i = 0;
++  top.boot_addr_i = 0;
++  top.instr_gnt_i = 1;
++  top.instr_err_i = 0;
++  top.data_gnt_i = 1;
++  top.data_rvalid_i = 0;
++  top.data_rdata_i = 0;
++  top.data_err_i = 0;
++  top.irq_software_i = 0;
++  top.irq_timer_i = 0;
++  top.irq_external_i = 1;  // Pending before either CSR is enabled.
++  top.irq_fast_i = 0;
++  top.irq_nm_i = 0;
++  top.debug_req_i = 0;
++  top.fetch_enable_i = 1;
++
++  bool response_valid = false;
++  uint32_t response_addr = 0;
++  std::vector<uint32_t> retired;
++
++  for (int cycle = 0; cycle < 200; ++cycle) {
++    top.clk_i = 0;
++    top.rst_ni = cycle >= 3;
++    top.instr_rvalid_i = response_valid;
++    top.instr_rdata_i = response_addr / 4 < 128 ? program[response_addr / 4] : kNop;
++    top.eval();
++
++    // The instruction memory grants each request and responds one cycle later.
++    const bool next_response_valid = top.instr_req_o;
++    const uint32_t next_response_addr = top.instr_addr_o;
++    top.clk_i = 1;
++    top.eval();
++    response_valid = next_response_valid;
++    response_addr = next_response_addr;
++
++    if (!top.rst_ni || !top.rvfi_valid) continue;
++    const uint32_t pc = top.rvfi_pc_rdata;
++    retired.push_back(pc);
++    if (pc == kClearPc || pc == kClearPc + 4) {
++      std::fprintf(stderr, "%s: instruction at 0x%08x retired before interrupt\n", name, pc);
++      return false;
++    }
++    if (pc == kHandlerPc) {
++      if (top.rvfi_rd_wdata != kClearPc) {
++        std::fprintf(stderr, "%s: mepc is 0x%08x, expected 0x%08x\n", name,
++                     top.rvfi_rd_wdata, kClearPc);
++        return false;
++      }
++      std::printf("%s: interrupt taken before clear, mepc=0x%08x\n", name,
++                  top.rvfi_rd_wdata);
++      top.final();
++      return true;
++    }
++  }
++
++  std::fprintf(stderr, "%s: timed out; retired PCs:", name);
++  for (uint32_t pc : retired) std::fprintf(stderr, " 0x%08x", pc);
++  std::fprintf(stderr, "\n");
++  top.final();
++  return false;
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  return RunCase(true) && RunCase(false) ? 0 : 1;
++}
+diff --git a/dv/verilator/run_irq_csr_test.sh b/dv/verilator/run_irq_csr_test.sh
+new file mode 100644
+index 0000000..8a60b4d
+--- /dev/null
++++ b/dv/verilator/run_irq_csr_test.sh
+@@ -0,0 +1,15 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
++build_dir="$(mktemp -d)"
++trap 'rm -rf "$build_dir"' EXIT
++
++verilator --cc --exe --build --top-module ibex_core \
++  -DSYNTHESIS -DRVFI -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT \
++  --Mdir "$build_dir" \
++  -F "$repo_dir/rtl/ibex_core.f" \
++  "$repo_dir/examples/sim/rtl/prim_clock_gating.sv" \
++  "$repo_dir/dv/verilator/irq_csr_test.cc"
++
++"$build_dir/Vibex_core"
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index 1e03adf..fb2afee 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -38,7 +38,7 @@ module ibex_controller (
+     input  logic                  dret_insn_i,           // decoder has DRET instr
+     input  logic                  wfi_insn_i,            // decoder has WFI instr
+     input  logic                  ebrk_insn_i,           // decoder has EBREAK instr
+-    input  logic                  csr_status_i,          // decoder has CSR status instr
++    input  logic                  csr_status_i,          // decoder has CSR requiring a flush
+ 
+     // from IF-ID pipeline stage
+     input  logic                  instr_valid_i,         // instr from IF-ID reg is valid
+@@ -526,6 +526,11 @@ module ibex_controller (
+             debug_mode_d          = 1'b0;
+           end else if (wfi_insn_i) begin
+             ctrl_fsm_ns           = WAIT_SLEEP;
++          end else if (csr_status_i && handle_irq && !enter_debug_mode) begin
++            // A CSR update can enable a pending interrupt while the pipeline is
++            // flushed. Take it before decoding the next instruction, which could
++            // disable interrupts again.
++            ctrl_fsm_ns           = IRQ_TAKEN;
+           end
+         end // exc_req
+ 
+diff --git a/rtl/ibex_decoder.sv b/rtl/ibex_decoder.sv
+index d472c50..660054f 100644
+--- a/rtl/ibex_decoder.sv
++++ b/rtl/ibex_decoder.sv
+@@ -82,7 +82,7 @@ module ibex_decoder #(
+     // CSRs
+     output logic                 csr_access_o,          // access to CSR
+     output ibex_pkg::csr_op_e    csr_op_o,              // operation to perform on CSR
+-    output logic                 csr_status_o,          // access to xstatus CSR
++    output logic                 csr_status_o,          // CSR access requiring a pipeline flush
+ 
+     // LSU
+     output logic                 data_req_o,            // start transaction to data memory
+@@ -556,8 +556,9 @@ module ibex_decoder #(
+           endcase
+ 
+           if (!csr_illegal) begin
+-            // flush pipeline on access to mstatus or debug CSRs
++            // flush pipeline on access to interrupt enable or debug CSRs
+             if (csr_num_e'(instr[31:20]) == CSR_MSTATUS   ||
++                csr_num_e'(instr[31:20]) == CSR_MIE       ||
+                 csr_num_e'(instr[31:20]) == CSR_DCSR      ||
+                 csr_num_e'(instr[31:20]) == CSR_DPC       ||
+                 csr_num_e'(instr[31:20]) == CSR_DSCRATCH0 ||

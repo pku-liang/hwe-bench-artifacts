@@ -1,0 +1,219 @@
+diff --git a/hw/ip/keymgr/data/keymgr_testplan.hjson b/hw/ip/keymgr/data/keymgr_testplan.hjson
+index c69735dc5..d7f2b5abb 100644
+--- a/hw/ip/keymgr/data/keymgr_testplan.hjson
++++ b/hw/ip/keymgr/data/keymgr_testplan.hjson
+@@ -107,12 +107,14 @@
+             Checks:
+             - If keymgr is not initialized, check it can't be initialized until life cycle enables
+               keymgr.
++            - If LC disables keymgr during the first advance, check the operation fails and the
++              working state becomes `StInvalid`.
+             - If keymgr is in a valid state after `StReset`, key output to KMAC is wiped immediately
+               and SW output will be invalid after OP is done.
+             - If keymgr in disabled state, check the behavior is consistent with normal behavior.
+             '''
+       stage: V2
+-      tests: ["keymgr_lc_disable"]
++      tests: ["keymgr_lc_disable", "keymgr_lc_disable_init"]
+     }
+     {
+       name: kmac_error_response
+diff --git a/hw/ip/keymgr/dv/env/keymgr_env.core b/hw/ip/keymgr/dv/env/keymgr_env.core
+index 6007bba8b..5fbda46fc 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_env.core
++++ b/hw/ip/keymgr/dv/env/keymgr_env.core
+@@ -30,6 +30,7 @@ filesets:
+       - seq_lib/keymgr_cfg_regwen_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_direct_to_disabled_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_lc_disable_vseq.sv: {is_include_file: true}
++      - seq_lib/keymgr_lc_disable_init_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_sw_invalid_input_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_hwsw_invalid_input_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_kmac_rsp_err_vseq.sv: {is_include_file: true}
+diff --git a/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv b/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
+index 6104b3c51..2d28affb9 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
+@@ -666,9 +666,11 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+               current_state = get_next_state(current_state);
+               void'(ral.intr_state.predict(.value(1 << int'(IntrOpDone))));
+ 
+-              // keymgr should request 2 EDN data during advancing from StReset
+-              // function `used` returns the number of entries put into the FIFO
+-              `DV_CHECK_EQ(edn_fifos[0].used(), 2)
++              // A completed initialization requests two EDN words. An aborted advance may
++              // stop before both arrive.
++              if (current_op_status == keymgr_pkg::OpDoneSuccess) begin
++                `DV_CHECK_EQ(edn_fifos[0].used(), 2)
++              end
+             end
+           end else begin
+             `DV_CHECK_EQ(item.d_data, addr_phase_op_status)
+@@ -1196,21 +1198,22 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+   virtual function void wipe_hw_keys();
+     fork
+       begin
+-        uvm_reg_data_t current_design_state;
++        uvm_reg_data_t start_val;
+         cfg.clk_rst_vif.wait_n_clks(1);
+         // When LC disables keymgr across with an operation, will have InvalidOp error.
+         // If no operation at that time, no error.
+-        // Need to know the actual state in design, in order to predict correctly
+         // And we will check that hw key is wiped no matter whether InvalidOp is set or not.
+-        csr_rd(.ptr(ral.working_state), .value(current_design_state), .backdoor(1'b1));
+-
+-        // LC-disable happens during advancing to StInit
++        // LC-disable happens during the first advance, before it completes. The design may
++        // already report StInit while loading the root key. Check START to distinguish this
++        // from an advance that completed before LC disable reached keymgr.
+         // If LC-disable happens during an operation in other states, KDF will occur.
+         // err_code/alert is updated when KDF is done
+-        if (current_design_state == keymgr_pkg::StReset) begin
++        csr_rd(.ptr(ral.start), .value(start_val), .backdoor(1'b1));
++        if (current_state == keymgr_pkg::StReset &&
++            current_op_status == keymgr_pkg::OpWip && start_val[0]) begin
+           bit [TL_DW-1:0] err_code = get_err_code();
+           err_code[keymgr_pkg::ErrInvalidOp] = 1;
+-          // if it's StReset, the Advance OP is ongoing. alert will be sent after the OP
++          // The advance is ongoing. The alert will be sent after it completes.
+           set_exp_alert("recov_operation_err", .max_delay(RESET_ADV_CYCLES));
+           void'(ral.err_code.predict(err_code));
+           `uvm_info(`gfn,
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_init_vseq.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_init_vseq.sv
+new file mode 100644
+index 000000000..803bc8995
+--- /dev/null
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_init_vseq.sv
+@@ -0,0 +1,32 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Disable keymgr while the first advance is waiting for entropy.
++class keymgr_lc_disable_init_vseq extends keymgr_base_vseq;
++  `uvm_object_utils(keymgr_lc_disable_init_vseq)
++  `uvm_object_new
++
++  constraint no_ops_before_init_c {
++    do_op_before_init == 0;
++  }
++
++  task body();
++    bit [TL_DW-1:0] err_code;
++
++    fork
++      begin
++        wait (cfg.keymgr_vif.edn_req);
++        cfg.keymgr_vif.keymgr_en = lc_ctrl_pkg::Off;
++      end
++      begin
++        keymgr_advance(.wait_done(0));
++      end
++    join
++
++    csr_spinwait(.ptr(ral.op_status.status), .exp_data(keymgr_pkg::OpDoneFail));
++    csr_spinwait(.ptr(ral.working_state), .exp_data(keymgr_pkg::StInvalid));
++    csr_rd(.ptr(ral.err_code), .value(err_code));
++    `DV_CHECK_EQ(err_code[keymgr_pkg::ErrInvalidOp], 1)
++  endtask
++endclass : keymgr_lc_disable_init_vseq
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+index 170a21c8a..0fd061e0f 100644
+--- a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+@@ -11,6 +11,7 @@
+ `include "keymgr_cfg_regwen_vseq.sv"
+ `include "keymgr_direct_to_disabled_vseq.sv"
+ `include "keymgr_lc_disable_vseq.sv"
++`include "keymgr_lc_disable_init_vseq.sv"
+ `include "keymgr_sw_invalid_input_vseq.sv"
+ `include "keymgr_hwsw_invalid_input_vseq.sv"
+ `include "keymgr_kmac_rsp_err_vseq.sv"
+diff --git a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+index 9ba2cd190..4e7f04455 100644
+--- a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
++++ b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+@@ -103,6 +103,11 @@
+       uvm_test_seq: keymgr_lc_disable_vseq
+     }
+ 
++    {
++      name: keymgr_lc_disable_init
++      uvm_test_seq: keymgr_lc_disable_init_vseq
++    }
++
+     {
+       name: keymgr_sw_invalid_input
+       uvm_test_seq: keymgr_sw_invalid_input_vseq
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index e424275a0..b922a6afa 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -472,32 +472,43 @@ module keymgr_ctrl
+         end
+       end
+ 
+-      // reseed entropy
++      // Abort the first advance if LC disables keymgr before initialization completes.
+       StCtrlEntropyReseed: begin
+-        prng_reseed_req_o = 1'b1;
+-
+-        if (prng_reseed_ack_i) begin
+-          state_d = StCtrlRandom;
++        if (!en_i || inv_state) begin
++          state_d = StCtrlWipe;
++        end else begin
++          prng_reseed_req_o = 1'b1;
++          if (prng_reseed_ack_i) state_d = StCtrlRandom;
+         end
+       end
+ 
+       // This state does not accept any command.
+       StCtrlRandom: begin
+-        random_req = 1'b1;
+-
+-        // when mask population is complete, xor the root_key into the zero share
+-        // if in the future the root key is updated to 2 shares, it will direclty overwrite
+-        // the values here
+-        if (int'(cnt) == EntropyRounds-1) begin
++        if (!en_i || inv_state) begin
++          // Discard the partial random fill before operations are accepted in Invalid.
+           random_ack = 1'b1;
+-          state_d = StCtrlRootKey;
++          state_d = StCtrlWipe;
++        end else begin
++          random_req = 1'b1;
++
++          // when mask population is complete, xor the root_key into the zero share
++          // if in the future the root key is updated to 2 shares, it will direclty overwrite
++          // the values here
++          if (int'(cnt) == EntropyRounds-1) begin
++            random_ack = 1'b1;
++            state_d = StCtrlRootKey;
++          end
+         end
+       end
+ 
+       // load the root key.
+       StCtrlRootKey: begin
+-        init_o = 1'b1;
+-        state_d = inv_state ? StCtrlWipe : StCtrlInit;
++        if (!en_i || inv_state) begin
++          state_d = StCtrlWipe;
++        end else begin
++          init_o = 1'b1;
++          state_d = StCtrlInit;
++        end
+       end
+ 
+       // Beginning from the Init state, operations are accepted.
+@@ -831,6 +842,9 @@ module keymgr_ctrl
+   // stage select should always be Disable whenever it is not enabled
+   `ASSERT(StageDisableSel_A, !en_i |-> stage_sel_o == Disable)
+ 
++  // Loading the root key also completes the first advance, so it requires LC enable.
++  `ASSERT(InitRequiresEnable_A, init_o |-> en_i)
++
+   // Unless it is a legal command, only select disable
+   `ASSERT(InitLegalCommands_A, op_start_i & en_i & state_q inside {StCtrlInit} &
+                                !(op_i inside {OpAdvance}) |-> stage_sel_o == Disable)

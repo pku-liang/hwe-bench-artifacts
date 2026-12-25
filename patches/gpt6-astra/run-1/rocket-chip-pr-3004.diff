@@ -1,0 +1,230 @@
+diff --git a/src/main/scala/rocket/Frontend.scala b/src/main/scala/rocket/Frontend.scala
+index b290dcd3..091f422b 100644
+--- a/src/main/scala/rocket/Frontend.scala
++++ b/src/main/scala/rocket/Frontend.scala
+@@ -47,6 +47,7 @@ class FrontendPerfEvents extends Bundle {
+ 
+ class FrontendIO(implicit p: Parameters) extends CoreBundle()(p) {
+   val might_request = Bool(OUTPUT)
++  val progress = Bool(OUTPUT)
+   val clock_enabled = Bool(INPUT)
+   val req = Valid(new FrontendReq)
+   val sfence = Valid(new SFenceReq)
+@@ -138,6 +139,14 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+     else Bool(true)
+   s1_speculative := Mux(io.cpu.req.valid, io.cpu.req.bits.speculative, Mux(s2_replay, s2_speculative, s0_speculative))
+ 
++  // Limit speculative guest translations after repeated replays without retirement.
++  val recent_progress = RegInit(3.U(2.W))
++  when (fq.io.enq.fire() && fq.io.enq.bits.replay && recent_progress =/= 0.U) {
++    recent_progress := recent_progress - 1.U
++  }
++  when (io.cpu.progress) { recent_progress := 3.U }
++  val s2_kill_speculative_tlb_refill = usingHypervisor && io.ptw.status.v && s2_speculative && recent_progress === 0.U
++
+   val s2_redirect = Wire(init = io.cpu.req.valid)
+   s2_valid := false
+   when (!s2_replay) {
+@@ -155,7 +164,7 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   tlb.io.req.bits.prv := io.ptw.status.prv
+   tlb.io.req.bits.v := io.ptw.status.v
+   tlb.io.sfence := io.cpu.sfence
+-  tlb.io.kill := !s2_valid
++  tlb.io.kill := !s2_valid || s2_kill_speculative_tlb_refill
+ 
+   icache.io.req.valid := s0_valid
+   icache.io.req.bits.addr := io.cpu.npc
+@@ -168,13 +177,15 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   icache.io.s2_cacheable := s2_tlb_resp.cacheable
+   icache.io.s2_prefetch := s2_tlb_resp.prefetchable && !io.ptw.customCSRs.asInstanceOf[RocketCustomCSRs].disableICachePrefetch
+ 
+-  fq.io.enq.valid := RegNext(s1_valid) && s2_valid && (icache.io.resp.valid || !s2_tlb_resp.miss && icache.io.s2_kill)
++  // Send suppressed translations to the core for a non-speculative retry.
++  fq.io.enq.valid := RegNext(s1_valid) && s2_valid &&
++    (icache.io.resp.valid || !s2_tlb_resp.miss && icache.io.s2_kill || s2_tlb_resp.miss && s2_kill_speculative_tlb_refill)
+   fq.io.enq.bits.pc := s2_pc
+   io.cpu.npc := alignPC(Mux(io.cpu.req.valid, io.cpu.req.bits.pc, npc))
+ 
+   fq.io.enq.bits.data := icache.io.resp.bits.data
+   fq.io.enq.bits.mask := UInt((1 << fetchWidth)-1) << s2_pc.extract(log2Ceil(fetchWidth)+log2Ceil(coreInstBytes)-1, log2Ceil(coreInstBytes))
+-  fq.io.enq.bits.replay := icache.io.resp.bits.replay || icache.io.s2_kill && !icache.io.resp.valid && !s2_xcpt
++  fq.io.enq.bits.replay := icache.io.resp.bits.replay || s2_tlb_resp.miss || icache.io.s2_kill && !icache.io.resp.valid && !s2_xcpt
+   fq.io.enq.bits.btb := s2_btb_resp_bits
+   fq.io.enq.bits.btb.taken := s2_btb_taken
+   fq.io.enq.bits.xcpt := s2_tlb_resp
+diff --git a/src/main/scala/rocket/RocketCore.scala b/src/main/scala/rocket/RocketCore.scala
+index 6b81f047..f3a95b27 100644
+--- a/src/main/scala/rocket/RocketCore.scala
++++ b/src/main/scala/rocket/RocketCore.scala
+@@ -828,6 +828,7 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
+     io.traceStall
+   ctrl_killd := !ibuf.io.inst(0).valid || ibuf.io.inst(0).bits.replay || take_pc_mem_wb || ctrl_stalld || csr.io.interrupt
+ 
++  io.imem.progress := wb_valid
+   io.imem.req.valid := take_pc
+   io.imem.req.bits.speculative := !take_pc_wb
+   io.imem.req.bits.pc :=
+diff --git a/src/test/scala/rocket/FrontendSpec.scala b/src/test/scala/rocket/FrontendSpec.scala
+new file mode 100644
+index 00000000..9c9fceef
+--- /dev/null
++++ b/src/test/scala/rocket/FrontendSpec.scala
+@@ -0,0 +1,158 @@
++// See LICENSE.SiFive for license details.
++
++package freechips.rocketchip.rocket
++
++import chisel3._
++import chisel3.testers.{BasicTester, TesterDriver}
++import chisel3.util.RegEnable
++import freechips.rocketchip.config.Parameters
++import freechips.rocketchip.diplomacy._
++import freechips.rocketchip.system.BaseConfig
++import freechips.rocketchip.tile._
++import freechips.rocketchip.tilelink._
++import org.scalatest.flatspec.AnyFlatSpec
++
++class FrontendTestHarness(hypervisor: Boolean)(implicit p: Parameters) extends LazyModule {
++  val visibility = TLEphemeralNode()
++  val params = RocketTileParams(
++    core = RocketCoreParams(useHypervisor = hypervisor, nPMPs = 0),
++    icache = Some(ICacheParams(nSets = 4, nWays = 1, rowBits = 64)),
++    btb = None)
++  val frontend = LazyModule(new Frontend(params.icache.get, 0)(p.alterMap(Map(
++    TileKey -> params, TileVisibilityNodeKey -> visibility, MaxHartIdBits -> 1))))
++  val resetVector = BundleBridgeSource(() => UInt(32.W))
++  frontend.resetVectorSinkNode := resetVector
++
++  // Uncacheable instruction fetches produce replay responses for speculation.
++  val memory = TLManagerNode(Seq(TLSlavePortParameters.v1(
++    Seq(TLSlaveParameters.v1(
++      address = Seq(AddressSet(0, BigInt("ffffffff", 16))),
++      regionType = RegionType.IDEMPOTENT,
++      executable = true,
++      supportsGet = TransferSizes(1, 64))),
++    beatBytes = 8, minLatency = 1)))
++  memory := visibility := frontend.masterNode
++
++  lazy val module = new LazyModuleImp(this) {
++    val io = IO(new FrontendBundle(frontend))
++    io <> frontend.module.io
++    resetVector.bundle := "h80000000".U
++
++    // The test observes translations; no instruction-cache refill need complete.
++    val (mem, _) = memory.in.head
++    mem.a.ready := false.B
++    mem.b.valid := false.B
++    mem.b.bits := 0.U.asTypeOf(mem.b.bits)
++    mem.c.ready := true.B
++    mem.d.valid := false.B
++    mem.d.bits := 0.U.asTypeOf(mem.d.bits)
++    mem.e.ready := true.B
++  }
++}
++
++class FrontendProgressTester(hypervisor: Boolean) extends BasicTester {
++  implicit val p: Parameters = new BaseConfig
++  val dut = Module(LazyModule(new FrontendTestHarness(hypervisor)).module)
++  val cpu = dut.io.cpu
++  val ptw = dut.io.ptw
++  val cycle = RegInit(0.U(10.W))
++  cycle := cycle + 1.U
++
++  cpu.might_request := true.B
++  cpu.progress := cycle === 128.U || cycle >= 192.U && cycle < 224.U
++  // Repeated speculative redirects to distinct pages ensure fresh ITLB misses.
++  cpu.req.valid := cycle(3, 0) === 0.U
++  cpu.req.bits.pc := "h80000000".U + ((cycle >> 4) << 12)
++  cpu.req.bits.speculative := cycle =/= 256.U
++  cpu.resp.ready := !(cycle >= 80.U && cycle < 112.U)
++  cpu.sfence.valid := false.B
++  cpu.sfence.bits := 0.U.asTypeOf(cpu.sfence.bits)
++  cpu.btb_update.valid := false.B
++  cpu.btb_update.bits := 0.U.asTypeOf(cpu.btb_update.bits)
++  cpu.bht_update.valid := false.B
++  cpu.bht_update.bits := 0.U.asTypeOf(cpu.bht_update.bits)
++  cpu.ras_update.valid := false.B
++  cpu.ras_update.bits := 0.U.asTypeOf(cpu.ras_update.bits)
++  cpu.flush_icache := false.B
++
++  ptw.status := 0.U.asTypeOf(ptw.status)
++  ptw.status.prv := 1.U
++  ptw.status.v := cycle < 384.U
++  ptw.gstatus := 0.U.asTypeOf(ptw.gstatus)
++  ptw.hstatus := 0.U.asTypeOf(ptw.hstatus)
++  ptw.ptbr := 0.U.asTypeOf(ptw.ptbr)
++  ptw.ptbr.mode := 8.U
++  ptw.vsatp := 0.U.asTypeOf(ptw.vsatp)
++  ptw.vsatp.mode := 8.U
++  ptw.hgatp := 0.U.asTypeOf(ptw.hgatp)
++  ptw.hgatp.mode := 8.U
++  ptw.pmp := 0.U.asTypeOf(ptw.pmp)
++  ptw.customCSRs := 0.U.asTypeOf(ptw.customCSRs)
++  ptw.req.ready := !(cycle >= 64.U && cycle < 80.U)
++
++  // Complete each accepted walk with an executable, identity-mapped 4 KiB page.
++  val walk = ptw.req.fire && ptw.req.bits.valid
++  ptw.resp.valid := RegNext(walk, false.B)
++  ptw.resp.bits := 0.U.asTypeOf(ptw.resp.bits)
++  ptw.resp.bits.pte.ppn := RegEnable(ptw.req.bits.bits.addr, walk)
++  ptw.resp.bits.pte.v := true.B
++  ptw.resp.bits.pte.r := true.B
++  ptw.resp.bits.pte.w := true.B
++  ptw.resp.bits.pte.x := true.B
++  ptw.resp.bits.pte.a := true.B
++  ptw.resp.bits.pte.d := true.B
++  ptw.resp.bits.hr := true.B
++  ptw.resp.bits.hw := true.B
++  ptw.resp.bits.hx := true.B
++  ptw.resp.bits.level := 2.U
++  ptw.resp.bits.homogeneous := true.B
++
++  val walks = RegInit(0.U(10.W))
++  val replays = RegInit(0.U(10.W))
++  when (walk) { walks := walks + 1.U }
++  when (cpu.resp.fire && cpu.resp.bits.replay) { replays := replays + 1.U }
++  when (cycle === 64.U) {
++    assert(walks > 0.U && replays >= 3.U, "must exercise ITLB misses and repeated fetch replays")
++  }
++
++  if (hypervisor) {
++    when (cycle >= 64.U && cycle < 128.U ||
++          cycle >= 160.U && cycle < 192.U ||
++          cycle >= 240.U && cycle < 256.U ||
++          cycle >= 304.U && cycle < 384.U) {
++      assert(!(ptw.req.valid && ptw.req.bits.valid), "speculative guest walks must quiesce without retirement")
++    }
++  } else {
++    when (cycle === 128.U) {
++      assert(walks >= 4.U, "cores without hypervisor support must keep translating")
++    }
++  }
++
++  val beforeResume = RegEnable(walks, cycle === 128.U)
++  when (cycle === 152.U) {
++    assert(walks > beforeResume, "retirement must reenable speculative walks")
++  }
++  val beforeProgress = RegEnable(walks, cycle === 192.U)
++  when (cycle === 224.U) {
++    assert(walks >= beforeProgress + 2.U, "retirement must take precedence over concurrent replays")
++  }
++  val beforeDemand = RegEnable(walks, cycle === 256.U)
++  when (cycle === 280.U) {
++    assert(walks > beforeDemand, "non-speculative fetches must still translate without retirement")
++  }
++  val beforeHost = RegEnable(walks, cycle === 384.U)
++  when (cycle === 448.U) {
++    assert(walks >= beforeHost + 2.U, "host fetches must still translate without retirement")
++    stop()
++  }
++}
++
++class FrontendSpec extends AnyFlatSpec {
++  "Frontend" should "quiesce speculative guest walks until retirement resumes" in {
++    assert(TesterDriver.execute(() => new FrontendProgressTester(hypervisor = true)))
++  }
++
++  it should "preserve translations without hypervisor support" in {
++    assert(TesterDriver.execute(() => new FrontendProgressTester(hypervisor = false)))
++  }
++}

@@ -1,0 +1,169 @@
+diff --git a/hw/ip/entropy_src/doc/_index.md b/hw/ip/entropy_src/doc/_index.md
+index 7618b2eaa..de4c8405c 100644
+--- a/hw/ip/entropy_src/doc/_index.md
++++ b/hw/ip/entropy_src/doc/_index.md
+@@ -229,6 +229,10 @@ Bus integrity checking is performed for the final seed delivery to CSRNG.
+ This is done to make sure repeated values are not occurring.
+ Only 64 bits (out of 384 bits) are checked, since this is statistically significant, and more checking would cost more silicon.
+ 
++All multi-bit (MuBi) encoded control fields are checked for invalid encodings.
++If such a field is programmed to an invalid value, the corresponding bit in the {{< regref "RECOV_ALERT_STS" >}} register is set and a single recoverable alert is signaled.
++The alert is not repeated while the invalid value remains programmed; it is only signaled again if the field returns to a valid value and is then programmed to an invalid value once more.
++
+ 
+ 
+ ### Interrupts
+diff --git a/hw/ip/entropy_src/dv/env/entropy_src_dut_cfg.sv b/hw/ip/entropy_src/dv/env/entropy_src_dut_cfg.sv
+index 5780fc164..7f5f78c1a 100644
+--- a/hw/ip/entropy_src/dv/env/entropy_src_dut_cfg.sv
++++ b/hw/ip/entropy_src/dv/env/entropy_src_dut_cfg.sv
+@@ -130,6 +130,12 @@ class entropy_src_dut_cfg extends uvm_object;
+       1 :/ default_ht_thresholds_pct,
+       0 :/ (100 - default_ht_thresholds_pct)};}
+ 
++  // Only the fields handled in post_randomize() can be set to an invalid value
++  constraint which_invalid_mubi_c {which_invalid_mubi inside {
++      invalid_fips_enable, invalid_entropy_data_reg_enable, invalid_module_enable,
++      invalid_threshold_scope, invalid_rng_bit_enable, invalid_fw_ov_mode,
++      invalid_fw_ov_entropy_insert, invalid_es_route, invalid_es_type};}
++
+   // TODO: Is zero a valid value for this register?
+   // What does the DUT do with a value of zero?
+   constraint observe_fifo_thresh_c {observe_fifo_thresh dist {
+diff --git a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_alert_vseq.sv b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_alert_vseq.sv
+index 8ff3dca25..d45833e1d 100644
+--- a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_alert_vseq.sv
++++ b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_alert_vseq.sv
+@@ -15,6 +15,18 @@ class entropy_src_alert_vseq extends entropy_src_base_vseq;
+ 
+   bit [31:0] exp_recov_alert_sts;
+ 
++  // Recoverable alerts are signaled once per event. Check that recov_alert does not fire again
++  // while the condition that caused it (e.g. an invalid MuBi value) is still present.
++  task check_recov_alert_not_retriggered(int num_clks = 1000);
++    for (int i = 0; i < num_clks; i++) begin
++      cfg.clk_rst_vif.wait_clks(1);
++      if (cfg.m_alert_agent_cfg["recov_alert"].vif.get_alert()) begin
++        `uvm_error(`gfn, "recov_alert retriggered while the alert condition is still present")
++        break;
++      end
++    end
++  endtask // check_recov_alert_not_retriggered
++
+   task test_es_thresh_cfg_alert();
+     bit [15:0] alert_thresh;
+     bit [15:0] alert_thresh_inv;
+@@ -202,19 +214,26 @@ class entropy_src_alert_vseq extends entropy_src_base_vseq;
+     fld_name = cfg.dut_cfg.which_invalid_mubi.name();
+ 
+     first_index = find_index("_", fld_name, "first");
++    fld_name = fld_name.substr(first_index+1, fld_name.len()-1);
++    // The status bit of the ENTROPY_DATA_REG_ENABLE field uses an abbreviated name
++    if (fld_name == "entropy_data_reg_enable") fld_name = "entropy_data_reg_en";
+ 
+     csr = ral.get_reg_by_name(reg_name);
+-    fld = csr.get_field_by_name({fld_name.substr(first_index+1, fld_name.len()-1), "_field_alert"});
++    fld = csr.get_field_by_name({fld_name, "_field_alert"});
+ 
+     exp_recov_alert_sts = 32'b0;
+     exp_recov_alert_sts[fld.get_lsb_pos()] = 1;
+     csr_rd_check(.ptr(ral.recov_alert_sts), .compare_value(exp_recov_alert_sts));
+ 
++    // The invalid value is still present, but its alert has already been signaled
++    check_recov_alert_not_retriggered();
++
+     cfg.clk_rst_vif.wait_clks(100);
+ 
+     // write back valid values
+     csr_wr(.ptr(ral.module_enable), .value(prim_mubi_pkg::MuBi4False));
+-    csr_wr(.ptr(ral.entropy_control), .value(8'h55));
++    csr_wr(.ptr(ral.entropy_control),
++           .value({prim_mubi_pkg::MuBi4False, prim_mubi_pkg::MuBi4False}));
+     ral.conf.fips_enable.set(prim_mubi_pkg::MuBi4True);
+     ral.conf.entropy_data_reg_enable.set(prim_mubi_pkg::MuBi4True);
+     ral.conf.threshold_scope.set(prim_mubi_pkg::MuBi4False);
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 5f7350695..550226fe7 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -63,6 +63,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   localparam int PreCondWidth = 64;
+   localparam int Clog2ObserveFifoDepth = $clog2(ObserveFifoDepth);
+   localparam int EsEnableCopies = 36;
++  localparam int NumRecovAlertEvents = 13;
+ 
+   //-----------------------
+   // SHA3parameters
+@@ -378,6 +379,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                     es_main_sm_alert;
+   logic                     es_bus_cmp_alert;
+   logic                     es_thresh_cfg_alert;
++  logic [NumRecovAlertEvents-1:0] recov_alert_event;
+   logic                     es_main_sm_idle;
+   logic [8:0]               es_main_sm_state;
+   logic                     fifo_write_err_sum;
+@@ -438,6 +440,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic        cs_aes_halt_q, cs_aes_halt_d;
+   logic [63:0] es_rdata_capt_q, es_rdata_capt_d;
+   logic        es_rdata_capt_vld_q, es_rdata_capt_vld_d;
++  logic [NumRecovAlertEvents-1:0] recov_alert_event_q, recov_alert_event_d;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni)
+     if (!rst_ni) begin
+@@ -451,6 +454,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+       cs_aes_halt_q         <= '0;
+       es_rdata_capt_q       <= '0;
+       es_rdata_capt_vld_q   <= '0;
++      recov_alert_event_q   <= '0;
+     end else begin
+       ht_failed_q           <= ht_failed_d;
+       ht_done_pulse_q       <= ht_done_pulse_d;
+@@ -462,6 +466,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+       cs_aes_halt_q         <= cs_aes_halt_d;
+       es_rdata_capt_q       <= es_rdata_capt_d;
+       es_rdata_capt_vld_q   <= es_rdata_capt_vld_d;
++      recov_alert_event_q   <= recov_alert_event_d;
+     end
+ 
+   import prim_mubi_pkg::mubi4_t;
+@@ -1962,19 +1967,27 @@ module entropy_src_core import entropy_src_pkg::*; #(
+          ((any_fail_count >= ~alert_threshold_inv) && (~alert_threshold_inv != '0)) ||
+          (any_fail_count >= alert_threshold) && (alert_threshold != '0);
+ 
+-  assign recov_alert_o =
+-         es_enable_pfa ||
+-         fips_enable_pfa ||
+-         entropy_data_reg_en_pfa ||
+-         threshold_scope_pfa ||
+-         rng_bit_enable_pfa ||
+-         fw_ov_mode_pfa ||
+-         fw_ov_entropy_insert_pfa ||
+-         es_route_pfa ||
+-         es_type_pfa ||
+-         es_main_sm_alert ||
+-         es_bus_cmp_alert ||
+-         es_thresh_cfg_alert;
++  // Most recoverable alert sources (e.g. the MuBi field checks) are levels that stay asserted for
++  // as long as the offending register value is present. To send a single alert per event
++  // instead of continuously retriggering the alert sender, only signal the rising edges. These
++  // are detected per source, such that a persisting alert condition cannot mask a new one.
++  assign recov_alert_event = {
++         es_enable_pfa,
++         fips_enable_pfa,
++         entropy_data_reg_en_pfa,
++         threshold_scope_pfa,
++         rng_bit_enable_pfa,
++         fw_ov_mode_pfa,
++         fw_ov_entropy_insert_pfa,
++         fw_ov_sha3_start_pfa,
++         es_route_pfa,
++         es_type_pfa,
++         es_main_sm_alert,
++         es_bus_cmp_alert,
++         es_thresh_cfg_alert};
++
++  assign recov_alert_event_d = recov_alert_event;
++  assign recov_alert_o = |(recov_alert_event & ~recov_alert_event_q);
+ 
+   assign hw2reg.recov_alert_sts.es_main_sm_alert.de = es_main_sm_alert;
+   assign hw2reg.recov_alert_sts.es_main_sm_alert.d  = es_main_sm_alert;

@@ -1,0 +1,384 @@
+diff --git a/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+index a3cb743a0a..96322947a7 100644
+--- a/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
++++ b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+@@ -37,9 +37,9 @@ class flash_ctrl_common_vseq extends flash_ctrl_otf_base_vseq;
+   virtual task body();
+     string path[] = {
+       {"tb.dut.u_eflash.gen_flash_cores[0].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       {"tb.dut.u_eflash.gen_flash_cores[1].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       "tb.dut.u_to_rd_fifo.u_rspfifo.gen_normal_fifo.storage_rdata[39:0]"
+     };
+     if (common_seq_type == "") void'($value$plusargs("run_%0s", common_seq_type));
+diff --git a/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv b/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv
+index 64c9304267..44fae58f41 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv
+@@ -367,8 +367,15 @@ module flash_phy_rd
+     end
+   end
+ 
++  // The mask calculation is performed by a scrambling module that is shared among all banks,
++  // hence a calculation request may have to wait for arbitration. Since only one calculation
++  // can be outstanding and its address is taken from rd_attrs, a new flash read cannot start
++  // until the mask calculation of the previous read has been accepted.
++  logic calc_rdy;
++  assign calc_rdy = ~calc_req_o | calc_ack_i;
++
+   // flash is ready to accept another transaction
+-  assign flash_rdy = ~rd_busy | rd_done;
++  assign flash_rdy = (~rd_busy | rd_done) & calc_rdy;
+ 
+   // read stages are ready when both the response fifo and the
+   // data / mask fifos have space for new entries
+@@ -465,15 +472,22 @@ module flash_phy_rd
+   logic hint_descram;
+   logic data_err_q;
+   logic [NumBuf-1:0] alloc_q2;
++  logic mask_req_q;
++  logic mask_rdy;
+ 
+   assign scramble_stage_rdy = data_fifo_rdy & mask_fifo_rdy;
+ 
++  // An entry that requested a mask cannot leave the read storage before its mask is available.
++  // Since the scrambling module is shared among banks, the mask may arrive after the read data
++  // (e.g. when erased data is forwarded without descrambling).
++  assign mask_rdy = ~mask_req_q | mask_valid;
++
+   // data is consumed when:
+   // 1. When descrambling completes
+-  // 2. Immediately consumed when descrambling not required
++  // 2. When descrambling not required, as soon as the mask (if requested) is available
+   // 3. In both cases, when data has not already been forwarded
+   assign fifo_data_ready = hint_descram ? descramble_req_o & descramble_ack_i :
+-                                          fifo_data_valid;
++                                          fifo_data_valid & mask_rdy;
+ 
+   // descramble is only required if the location is scramble enabled AND it is not erased.
+   assign descram = rd_done & rd_attrs.descramble & ~data_erased;
+@@ -490,14 +504,15 @@ module flash_phy_rd
+   //
+   // In addition to potential different completion times, the mask storage may also
+   // be pushed even if it is not required (erase case). The solution for this issue
+-  // is that the mask / data are always pushed, it is then selectively popped based
+-  // on the forward / de-scrambling hints.
++  // is that each data entry records whether a mask was requested for it. Such entries
++  // are only popped together with their mask, all other entries leave the mask storage
++  // untouched.
+   //
+   // All these problems could be resolved if the timings matched exactly, however
+   // the user would need to correctly setup constraints on either flash / gf_mult
+   // timing change.
+   logic fifo_forward_pop;
+-  assign fifo_forward_pop = hint_forward & fifo_data_valid;
++  assign fifo_forward_pop = hint_forward & fifo_data_valid & mask_rdy;
+ 
+   logic [1:0] unused_rd_depth, unused_mask_depth;
+   logic rd_and_mask_fifo_pop;
+@@ -510,7 +525,7 @@ module flash_phy_rd
+   // See comment above on how FIFO popping can be improved in the future
+   logic rd_stage_fifo_err;
+   prim_fifo_sync #(
+-    .Width   (PlainDataWidth + 3 + NumBuf),
++    .Width   (PlainDataWidth + 4 + NumBuf),
+     .Pass    (0),
+     .Depth   (2),
+     .OutputZeroIfEmpty (1),
+@@ -521,12 +536,12 @@ module flash_phy_rd
+     .clr_i   (1'b0),
+     .wvalid_i(rd_done),
+     .wready_o(data_fifo_rdy),
+-    .wdata_i ({alloc_q, descram, forward, data_err, data_int}),
++    .wdata_i ({alloc_q, rd_attrs.descramble, descram, forward, data_err, data_int}),
+     .depth_o (unused_rd_depth),
+     .full_o (),
+     .rvalid_o(fifo_data_valid),
+     .rready_i(rd_and_mask_fifo_pop),
+-    .rdata_o ({alloc_q2, descram_q, forward_q, data_err_q, fifo_data}),
++    .rdata_o ({alloc_q2, mask_req_q, descram_q, forward_q, data_err_q, fifo_data}),
+     .err_o   (rd_stage_fifo_err)
+   );
+ 
+@@ -546,7 +561,8 @@ module flash_phy_rd
+     .depth_o (unused_mask_depth),
+     .full_o (),
+     .rvalid_o(mask_valid),
+-    .rready_i(rd_and_mask_fifo_pop),
++    // only pop the mask together with the read entry that requested it
++    .rready_i(rd_and_mask_fifo_pop & mask_req_q),
+     .rdata_o (mask),
+     .err_o   ()
+   );
+@@ -740,6 +756,12 @@ module flash_phy_rd
+   // The read storage depth and mask depth should always be the same after popping
+   //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> unused_rd_depth == unused_mask_depth)
+ 
++  // The mask calculation address must be held while waiting for the shared scrambling module
++  `ASSERT(CalcAddrStable_A, calc_req_o && !calc_ack_i |=> $stable(calc_addr_o))
++
++  // An entry that requested a mask is only popped together with its mask
++  `ASSERT(MaskPopAligned_A, rd_and_mask_fifo_pop && mask_req_q |-> mask_valid)
++
+   /////////////////////////////////
+   // Functional coverage points to add
+   /////////////////////////////////
+diff --git a/hw/ip_templates/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv b/hw/ip_templates/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+index a3cb743a0a..96322947a7 100644
+--- a/hw/ip_templates/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
++++ b/hw/ip_templates/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+@@ -37,9 +37,9 @@ class flash_ctrl_common_vseq extends flash_ctrl_otf_base_vseq;
+   virtual task body();
+     string path[] = {
+       {"tb.dut.u_eflash.gen_flash_cores[0].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       {"tb.dut.u_eflash.gen_flash_cores[1].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       "tb.dut.u_to_rd_fifo.u_rspfifo.gen_normal_fifo.storage_rdata[39:0]"
+     };
+     if (common_seq_type == "") void'($value$plusargs("run_%0s", common_seq_type));
+diff --git a/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv b/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv
+index 64c9304267..44fae58f41 100644
+--- a/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv
++++ b/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv
+@@ -367,8 +367,15 @@ module flash_phy_rd
+     end
+   end
+ 
++  // The mask calculation is performed by a scrambling module that is shared among all banks,
++  // hence a calculation request may have to wait for arbitration. Since only one calculation
++  // can be outstanding and its address is taken from rd_attrs, a new flash read cannot start
++  // until the mask calculation of the previous read has been accepted.
++  logic calc_rdy;
++  assign calc_rdy = ~calc_req_o | calc_ack_i;
++
+   // flash is ready to accept another transaction
+-  assign flash_rdy = ~rd_busy | rd_done;
++  assign flash_rdy = (~rd_busy | rd_done) & calc_rdy;
+ 
+   // read stages are ready when both the response fifo and the
+   // data / mask fifos have space for new entries
+@@ -465,15 +472,22 @@ module flash_phy_rd
+   logic hint_descram;
+   logic data_err_q;
+   logic [NumBuf-1:0] alloc_q2;
++  logic mask_req_q;
++  logic mask_rdy;
+ 
+   assign scramble_stage_rdy = data_fifo_rdy & mask_fifo_rdy;
+ 
++  // An entry that requested a mask cannot leave the read storage before its mask is available.
++  // Since the scrambling module is shared among banks, the mask may arrive after the read data
++  // (e.g. when erased data is forwarded without descrambling).
++  assign mask_rdy = ~mask_req_q | mask_valid;
++
+   // data is consumed when:
+   // 1. When descrambling completes
+-  // 2. Immediately consumed when descrambling not required
++  // 2. When descrambling not required, as soon as the mask (if requested) is available
+   // 3. In both cases, when data has not already been forwarded
+   assign fifo_data_ready = hint_descram ? descramble_req_o & descramble_ack_i :
+-                                          fifo_data_valid;
++                                          fifo_data_valid & mask_rdy;
+ 
+   // descramble is only required if the location is scramble enabled AND it is not erased.
+   assign descram = rd_done & rd_attrs.descramble & ~data_erased;
+@@ -490,14 +504,15 @@ module flash_phy_rd
+   //
+   // In addition to potential different completion times, the mask storage may also
+   // be pushed even if it is not required (erase case). The solution for this issue
+-  // is that the mask / data are always pushed, it is then selectively popped based
+-  // on the forward / de-scrambling hints.
++  // is that each data entry records whether a mask was requested for it. Such entries
++  // are only popped together with their mask, all other entries leave the mask storage
++  // untouched.
+   //
+   // All these problems could be resolved if the timings matched exactly, however
+   // the user would need to correctly setup constraints on either flash / gf_mult
+   // timing change.
+   logic fifo_forward_pop;
+-  assign fifo_forward_pop = hint_forward & fifo_data_valid;
++  assign fifo_forward_pop = hint_forward & fifo_data_valid & mask_rdy;
+ 
+   logic [1:0] unused_rd_depth, unused_mask_depth;
+   logic rd_and_mask_fifo_pop;
+@@ -510,7 +525,7 @@ module flash_phy_rd
+   // See comment above on how FIFO popping can be improved in the future
+   logic rd_stage_fifo_err;
+   prim_fifo_sync #(
+-    .Width   (PlainDataWidth + 3 + NumBuf),
++    .Width   (PlainDataWidth + 4 + NumBuf),
+     .Pass    (0),
+     .Depth   (2),
+     .OutputZeroIfEmpty (1),
+@@ -521,12 +536,12 @@ module flash_phy_rd
+     .clr_i   (1'b0),
+     .wvalid_i(rd_done),
+     .wready_o(data_fifo_rdy),
+-    .wdata_i ({alloc_q, descram, forward, data_err, data_int}),
++    .wdata_i ({alloc_q, rd_attrs.descramble, descram, forward, data_err, data_int}),
+     .depth_o (unused_rd_depth),
+     .full_o (),
+     .rvalid_o(fifo_data_valid),
+     .rready_i(rd_and_mask_fifo_pop),
+-    .rdata_o ({alloc_q2, descram_q, forward_q, data_err_q, fifo_data}),
++    .rdata_o ({alloc_q2, mask_req_q, descram_q, forward_q, data_err_q, fifo_data}),
+     .err_o   (rd_stage_fifo_err)
+   );
+ 
+@@ -546,7 +561,8 @@ module flash_phy_rd
+     .depth_o (unused_mask_depth),
+     .full_o (),
+     .rvalid_o(mask_valid),
+-    .rready_i(rd_and_mask_fifo_pop),
++    // only pop the mask together with the read entry that requested it
++    .rready_i(rd_and_mask_fifo_pop & mask_req_q),
+     .rdata_o (mask),
+     .err_o   ()
+   );
+@@ -740,6 +756,12 @@ module flash_phy_rd
+   // The read storage depth and mask depth should always be the same after popping
+   //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> unused_rd_depth == unused_mask_depth)
+ 
++  // The mask calculation address must be held while waiting for the shared scrambling module
++  `ASSERT(CalcAddrStable_A, calc_req_o && !calc_ack_i |=> $stable(calc_addr_o))
++
++  // An entry that requested a mask is only popped together with its mask
++  `ASSERT(MaskPopAligned_A, rd_and_mask_fifo_pop && mask_req_q |-> mask_valid)
++
+   /////////////////////////////////
+   // Functional coverage points to add
+   /////////////////////////////////
+diff --git a/hw/top_earlgrey/ip_autogen/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv b/hw/top_earlgrey/ip_autogen/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+index a3cb743a0a..96322947a7 100644
+--- a/hw/top_earlgrey/ip_autogen/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
++++ b/hw/top_earlgrey/ip_autogen/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+@@ -37,9 +37,9 @@ class flash_ctrl_common_vseq extends flash_ctrl_otf_base_vseq;
+   virtual task body();
+     string path[] = {
+       {"tb.dut.u_eflash.gen_flash_cores[0].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       {"tb.dut.u_eflash.gen_flash_cores[1].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       "tb.dut.u_to_rd_fifo.u_rspfifo.gen_normal_fifo.storage_rdata[39:0]"
+     };
+     if (common_seq_type == "") void'($value$plusargs("run_%0s", common_seq_type));
+diff --git a/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv b/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv
+index 64c9304267..44fae58f41 100644
+--- a/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv
++++ b/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv
+@@ -367,8 +367,15 @@ module flash_phy_rd
+     end
+   end
+ 
++  // The mask calculation is performed by a scrambling module that is shared among all banks,
++  // hence a calculation request may have to wait for arbitration. Since only one calculation
++  // can be outstanding and its address is taken from rd_attrs, a new flash read cannot start
++  // until the mask calculation of the previous read has been accepted.
++  logic calc_rdy;
++  assign calc_rdy = ~calc_req_o | calc_ack_i;
++
+   // flash is ready to accept another transaction
+-  assign flash_rdy = ~rd_busy | rd_done;
++  assign flash_rdy = (~rd_busy | rd_done) & calc_rdy;
+ 
+   // read stages are ready when both the response fifo and the
+   // data / mask fifos have space for new entries
+@@ -465,15 +472,22 @@ module flash_phy_rd
+   logic hint_descram;
+   logic data_err_q;
+   logic [NumBuf-1:0] alloc_q2;
++  logic mask_req_q;
++  logic mask_rdy;
+ 
+   assign scramble_stage_rdy = data_fifo_rdy & mask_fifo_rdy;
+ 
++  // An entry that requested a mask cannot leave the read storage before its mask is available.
++  // Since the scrambling module is shared among banks, the mask may arrive after the read data
++  // (e.g. when erased data is forwarded without descrambling).
++  assign mask_rdy = ~mask_req_q | mask_valid;
++
+   // data is consumed when:
+   // 1. When descrambling completes
+-  // 2. Immediately consumed when descrambling not required
++  // 2. When descrambling not required, as soon as the mask (if requested) is available
+   // 3. In both cases, when data has not already been forwarded
+   assign fifo_data_ready = hint_descram ? descramble_req_o & descramble_ack_i :
+-                                          fifo_data_valid;
++                                          fifo_data_valid & mask_rdy;
+ 
+   // descramble is only required if the location is scramble enabled AND it is not erased.
+   assign descram = rd_done & rd_attrs.descramble & ~data_erased;
+@@ -490,14 +504,15 @@ module flash_phy_rd
+   //
+   // In addition to potential different completion times, the mask storage may also
+   // be pushed even if it is not required (erase case). The solution for this issue
+-  // is that the mask / data are always pushed, it is then selectively popped based
+-  // on the forward / de-scrambling hints.
++  // is that each data entry records whether a mask was requested for it. Such entries
++  // are only popped together with their mask, all other entries leave the mask storage
++  // untouched.
+   //
+   // All these problems could be resolved if the timings matched exactly, however
+   // the user would need to correctly setup constraints on either flash / gf_mult
+   // timing change.
+   logic fifo_forward_pop;
+-  assign fifo_forward_pop = hint_forward & fifo_data_valid;
++  assign fifo_forward_pop = hint_forward & fifo_data_valid & mask_rdy;
+ 
+   logic [1:0] unused_rd_depth, unused_mask_depth;
+   logic rd_and_mask_fifo_pop;
+@@ -510,7 +525,7 @@ module flash_phy_rd
+   // See comment above on how FIFO popping can be improved in the future
+   logic rd_stage_fifo_err;
+   prim_fifo_sync #(
+-    .Width   (PlainDataWidth + 3 + NumBuf),
++    .Width   (PlainDataWidth + 4 + NumBuf),
+     .Pass    (0),
+     .Depth   (2),
+     .OutputZeroIfEmpty (1),
+@@ -521,12 +536,12 @@ module flash_phy_rd
+     .clr_i   (1'b0),
+     .wvalid_i(rd_done),
+     .wready_o(data_fifo_rdy),
+-    .wdata_i ({alloc_q, descram, forward, data_err, data_int}),
++    .wdata_i ({alloc_q, rd_attrs.descramble, descram, forward, data_err, data_int}),
+     .depth_o (unused_rd_depth),
+     .full_o (),
+     .rvalid_o(fifo_data_valid),
+     .rready_i(rd_and_mask_fifo_pop),
+-    .rdata_o ({alloc_q2, descram_q, forward_q, data_err_q, fifo_data}),
++    .rdata_o ({alloc_q2, mask_req_q, descram_q, forward_q, data_err_q, fifo_data}),
+     .err_o   (rd_stage_fifo_err)
+   );
+ 
+@@ -546,7 +561,8 @@ module flash_phy_rd
+     .depth_o (unused_mask_depth),
+     .full_o (),
+     .rvalid_o(mask_valid),
+-    .rready_i(rd_and_mask_fifo_pop),
++    // only pop the mask together with the read entry that requested it
++    .rready_i(rd_and_mask_fifo_pop & mask_req_q),
+     .rdata_o (mask),
+     .err_o   ()
+   );
+@@ -740,6 +756,12 @@ module flash_phy_rd
+   // The read storage depth and mask depth should always be the same after popping
+   //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> unused_rd_depth == unused_mask_depth)
+ 
++  // The mask calculation address must be held while waiting for the shared scrambling module
++  `ASSERT(CalcAddrStable_A, calc_req_o && !calc_ack_i |=> $stable(calc_addr_o))
++
++  // An entry that requested a mask is only popped together with its mask
++  `ASSERT(MaskPopAligned_A, rd_and_mask_fifo_pop && mask_req_q |-> mask_valid)
++
+   /////////////////////////////////
+   // Functional coverage points to add
+   /////////////////////////////////

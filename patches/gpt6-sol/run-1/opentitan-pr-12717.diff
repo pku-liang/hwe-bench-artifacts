@@ -1,0 +1,148 @@
+diff --git a/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv b/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
+index c0388a813..677a9fb15 100644
+--- a/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
++++ b/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
+@@ -255,6 +255,16 @@ program prog_passthrough_sw
+     // Wait Upload Command FIFO
+     wait(intr.upload_cmdfifo_not_empty);
+ 
++    // The interrupt marks transaction completion; wait for the SRAM-backed
++    // FIFO read data to become valid before consuming the opcode.
++    do begin
++      tlul_read(
++        clk, h2d, d2h,
++        32'(spi_device_reg_pkg::SPI_DEVICE_UPLOAD_STATUS_OFFSET),
++        tl_rdata
++      );
++    end while (tl_rdata[7] !== 1'b 1);
++
+     // Fetch CMDFIFO
+     tlul_read(
+       clk, h2d, d2h,
+@@ -266,8 +276,8 @@ program prog_passthrough_sw
+ 
+     $display("SW: Received Command: %2Xh", opcode);
+ 
+-    if (opcode != spi_device_pkg::CmdChipErase) begin
+-      $display("SW: Unexpected Command: %2Xh / EXP(%2Xh)",
++    if (opcode !== spi_device_pkg::CmdChipErase) begin
++      $fatal(1, "SW: Unexpected Command: %2Xh / EXP(%2Xh)",
+         opcode,
+         spi_device_pkg::CmdChipErase);
+     end
+@@ -289,8 +299,8 @@ program prog_passthrough_sw
+       tl_rdata
+     );
+ 
+-    if (tl_rdata[4:0] != 0) begin
+-      $display("SW: CMDFIFO not empty after fetching: %2d", tl_rdata[4:0]);
++    if (tl_rdata[4:0] !== 0) begin
++      $fatal(1, "SW: CMDFIFO not empty after fetching: %2d", tl_rdata[4:0]);
+     end
+ 
+     // Will have two or more Read Status
+@@ -298,6 +308,9 @@ program prog_passthrough_sw
+     #($urandom_range(5,2) * 1us);
+ 
+     @(negedge clk);
++    if (intr.upload_cmdfifo_not_empty) begin
++      $fatal(1, "SW: Read Status raised a command upload interrupt");
++    end
+ 
+     // Clear BUSY
+     tlul_rmw(
+@@ -310,6 +323,16 @@ program prog_passthrough_sw
+     // Wait for Page Program
+     wait(intr.upload_cmdfifo_not_empty);
+ 
++    // A status poll must not replay the Chip Erase upload event.
++    tlul_read(
++      clk, h2d, d2h,
++      32'(spi_device_reg_pkg::SPI_DEVICE_UPLOAD_STATUS_OFFSET),
++      tl_rdata
++    );
++    if (tl_rdata[7] !== 1'b 1 || tl_rdata[4:0] !== 5'd 1) begin
++      $fatal(1, "SW: Unexpected CMDFIFO status at Page Program interrupt: %8Xh", tl_rdata);
++    end
++
+     // Fetch CMDFIFO
+     tlul_read(
+       clk, h2d, d2h,
+@@ -321,10 +344,10 @@ program prog_passthrough_sw
+ 
+     $display("SW: Received Command: %2Xh", opcode);
+ 
+-    if (opcode != spi_device_pkg::CmdPageProgram) begin
+-      $display("SW: Unexpected Command: %2Xh / EXP(%2Xh)",
++    if (opcode !== spi_device_pkg::CmdPageProgram) begin
++      $fatal(1, "SW: Unexpected Command: %2Xh / EXP(%2Xh)",
+         opcode,
+-        spi_device_pkg::CmdChipErase);
++        spi_device_pkg::CmdPageProgram);
+     end
+ 
+   endtask : test_upload
+diff --git a/hw/ip/spi_device/rtl/spid_upload.sv b/hw/ip/spi_device/rtl/spid_upload.sv
+index 64fcee6f3..f3c7db105 100644
+--- a/hw/ip/spi_device/rtl/spid_upload.sv
++++ b/hw/ip/spi_device/rtl/spid_upload.sv
+@@ -221,10 +221,6 @@ module spid_upload
+   logic [4:0]  addrcnt;
+ 
+ 
+-  // unused
+-  logic unused_s2p_bitcnt;
+-  assign unused_s2p_bitcnt = ^s2p_bitcnt_i;
+-
+   logic unused_cmdinfo_idx;
+   assign unused_cmdinfo_idx = ^cmd_info_idx_i;
+ 
+@@ -265,39 +261,21 @@ module spid_upload
+ 
+   // sys_cmdfifo_not_empty_o -> sys_cmdfifo_set_o
+   //
+-  // The signal is generated from SCK domain write fifo depth signal. The
+-  // reason is to delay the interrupt. If the notempty interrupt comes from
+-  // the CMDFIFO directly, then SW waits the SPI transaction to be completed
+-  // in order to get the correct address and payload.
+-  //
+-  // cmdfifo_depth (SCK) is a registered signal. So, it becomes notempty after
+-  // 8th beat of the SCK. The CSb as a clock latches the signal to be != 0,
+-  // then sys_csb_deasserted_pulse_i signal let SYS_CLK latch the notemtpy
+-  // signal. as CSb as a clock is synced clock to the SCK, there is no CDC
+-  // issue here. Please check the chip Synopsys Design Constraints (SDC) file.
+-  //
+-  // The case to be considered: If two commands are back-to-back and uploaded
+-  // into the CMDFIFO. Then, if SW pops the first one, the notempty keeps
+-  // high. The edge detector could not catch the change.
+-  //
+-  // To resolve the issue describe above, the notempty interrupt @ SCK catches
+-  // the current transaction only. It means that the notempty becomes one if
+-  // the FIFO is empty and becomes notempty. If the FIFO is not empty and
+-  // the logic pushes one more to the FIFO, it does not generate event
+-  // signal.
+-  //
+-  // In the SYS_CLK, logics see the event. If it is high, the logic generates
+-  // a pulse to set the interrupt (along with the status). So that the SW can
+-  // get the event.
++  // Delay the upload event until CSb deasserts so that the address and payload
++  // are complete when SW handles the command. Keep the event through the end
++  // of an opcode-only transaction, which has no SCK after the FIFO write.
++  // Clear it on the first SCK of the next transaction, independently of FIFO
++  // depth: the previous command may have been popped while the read pointer
++  // is still crossing into the SCK domain. Using depth here can report that
++  // old command again when a non-upload transaction ends.
++  // The SCK-to-CSb path is constrained in the chip SDC.
+ 
+   logic sck_cmdfifo_set;
+   always_ff @(posedge clk_i or negedge sys_rst_ni) begin
+     // Can't use rst_ni, as it is basically CSb. conflict to @posedge CSb
+     if (!sys_rst_ni)                           sck_cmdfifo_set <= 1'b 0;
+-    // Can't use cmdfifo_depth != '0 as cmdfifo_depth is latched by SCK
+-    // CmdOnly SPI transaction cannot catch
+     else if (cmdfifo_wvalid && cmdfifo_wready) sck_cmdfifo_set <= 1'b 1;
+-    else if (cmdfifo_depth == '0)              sck_cmdfifo_set <= 1'b 0;
++    else if (st_q == StIdle && s2p_bitcnt_i == '0) sck_cmdfifo_set <= 1'b 0;
+   end
+   `ASSERT(CmdFifoPush_A,
+           cmdfifo_wvalid && cmdfifo_wready |=> cmdfifo_depth != 0,

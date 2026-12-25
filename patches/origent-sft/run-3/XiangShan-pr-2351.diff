@@ -1,0 +1,132 @@
+diff --git a/src/main/scala/xiangshan/backend/Scheduler.scala b/src/main/scala/xiangshan/backend/Scheduler.scala
+index 7f6f1d01b..fd2e5a6ca 100644
+--- a/src/main/scala/xiangshan/backend/Scheduler.scala
++++ b/src/main/scala/xiangshan/backend/Scheduler.scala
+@@ -463,12 +463,21 @@ class SchedulerImp(outer: Scheduler) extends LazyModuleImp(outer) with HasXSPara
+     val innerFpUop = outer.innerFpFastSources(i).map(_._2).map(rs_all(_).module.io.fastWakeup.get).fold(Seq())(_ ++ _)
+     val innerUop = innerIntUop ++ innerFpUop
+     val innerData = outer.innerFastPorts(i).map(io.writeback(_).bits.data)
+-    node.connectFastWakeup(innerUop, innerData)
++    val innerValid = outer.innerFastPorts(i).map(io.writeback(_).valid)
++    node.connectFastWakeup(innerUop, innerData, innerValid)
+     require(innerUop.length == innerData.length)
+-
+-    val outerUop = outer.outFastPorts(i).map(io.fastUopIn(_))
+-    val outerData = outer.outFastPorts(i).map(io.writeback(_).bits.data)
+-    node.connectFastWakeup(outerUop, outerData)
++    require(innerUop.length == innerValid.length)
++
++    val outerUop = outer.outFastPorts(i).map { idx =>
++      val u = io.fastUopIn(idx)
++      val wb = io.writeback(idx)
++      val uValid = WireInit(u)
++      uValid.valid := u.valid && wb.valid
++      uValid
++    }
++    val outerData = outer.outFastPorts(i).map(idx => io.writeback(idx).bits.data)
++    val outerValid = outer.outFastPorts(i).map(idx => io.writeback(idx).valid)
++    node.connectFastWakeup(outerUop, outerData, outerValid)
+     require(outerUop.length == outerData.length)
+   }
+   require(issueIdx == io.issue.length)
+diff --git a/src/main/scala/xiangshan/backend/issue/ReservationStation.scala b/src/main/scala/xiangshan/backend/issue/ReservationStation.scala
+index 7c387819d..54032be81 100644
+--- a/src/main/scala/xiangshan/backend/issue/ReservationStation.scala
++++ b/src/main/scala/xiangshan/backend/issue/ReservationStation.scala
+@@ -178,6 +178,7 @@ class ReservationStationWrapper(implicit p: Parameters) extends LazyModule with
+     io.deq <> rs.flatMap(_.io.deq)
+     rs.foreach(_.io.fastUopsIn <> io.fastUopsIn)
+     rs.foreach(_.io.fastDatas <> io.fastDatas)
++    rs.foreach(_.io.fastWakeupValid <> io.fastWakeupValid)
+     rs.foreach(_.io.slowPorts <> io.slowPorts)
+     if (io.fastWakeup.isDefined) {
+       io.fastWakeup.get <> rs.flatMap(_.io.fastWakeup.get)
+@@ -205,14 +206,26 @@ class ReservationStationWrapper(implicit p: Parameters) extends LazyModule with
+   lazy val module = new RSWrapperImp(this)
+ 
+   var fastWakeupIdx = 0
+-  def connectFastWakeup(uop: ValidIO[MicroOp], data: UInt): Unit = {
+-    module.io.fastUopsIn(fastWakeupIdx) := uop
++  def connectFastWakeup(uop: ValidIO[MicroOp], data: UInt, valid: Bool): Unit = {
++    module.io.fastUopsIn(fastWakeupIdx).valid := uop.valid && valid
++    module.io.fastUopsIn(fastWakeupIdx).bits := uop.bits
+     module.io.fastDatas(fastWakeupIdx) := data
++    module.io.fastWakeupValid(fastWakeupIdx) := valid
+     fastWakeupIdx += 1
+   }
++  def connectFastWakeup(uop: ValidIO[MicroOp], data: UInt): Unit = {
++    connectFastWakeup(uop, data, uop.valid)
++  }
++  def connectFastWakeup(uop: Seq[ValidIO[MicroOp]], data: Seq[UInt], valid: Seq[Bool]): Unit = {
++    require(uop.length == data.length)
++    require(uop.length == valid.length)
++    for (((u, d), v) <- uop.zip(data).zip(valid)) {
++      connectFastWakeup(u, d, v)
++    }
++  }
+   def connectFastWakeup(uop: Seq[ValidIO[MicroOp]], data: Seq[UInt]): Unit = {
+     for ((u, d) <- uop.zip(data)) {
+-      connectFastWakeup(u, d)
++      connectFastWakeup(u, d, u.valid)
+     }
+   }
+ }
+@@ -228,6 +241,7 @@ class ReservationStationIO(params: RSParams)(implicit p: Parameters) extends XSB
+   // wakeup
+   val fastUopsIn = Vec(params.numFastWakeup, Flipped(ValidIO(new MicroOp)))
+   val fastDatas = Vec(params.numFastWakeup, Input(UInt(params.dataBits.W)))
++  val fastWakeupValid = Vec(params.numFastWakeup, Input(Bool()))
+   val slowPorts = Vec(params.numWakeup, Flipped(ValidIO(new ExuOutput)))
+   // extra
+   val fastWakeup = if (params.fixedLatency >= 0) Some(Vec(params.numDeq, ValidIO(new MicroOp))) else None
+@@ -337,17 +351,18 @@ class ReservationStation(params: RSParams)(implicit p: Parameters) extends XSMod
+     s0_doEnqueue(i) := io.fromDispatch(i).fire && !s0_enqFlushed(i)
+     val slowWakeup = io.slowPorts.map(_.bits.uop.wakeup(io.fromDispatch(i).bits, params.exuCfg.get))
+     val fastWakeup = io.fastUopsIn.map(_.bits.wakeup(io.fromDispatch(i).bits, params.exuCfg.get))
++    val fastWakeupValid = io.fastUopsIn.zip(io.fastWakeupValid).map(x => x._1.valid && x._2)
+     for (j <- 0 until params.numSrc) {
+       val (slowStateMatch, slowDataMatch) = slowWakeup.map(_(j)).unzip
+       s0_enqWakeup(i)(j) := VecInit(io.slowPorts.zip(slowStateMatch).map(x => x._1.valid && x._2)).asUInt
+       s0_enqDataCapture(i)(j) := VecInit(io.slowPorts.zip(slowDataMatch).map(x => x._1.valid && x._2)).asUInt
+       val (_, fastDataMatch) = fastWakeup.map(_(j)).unzip
+-      s0_fastWakeup(i)(j) := io.fastUopsIn.zip(fastDataMatch).map(x => x._1.valid && x._2)
++      s0_fastWakeup(i)(j) := fastWakeupValid.zip(fastDataMatch).map(x => x._1 && x._2)
+     }
+   }
+ 
+   // Wakeup: uop from fastPort and exuOutput from slowPorts
+-  val wakeupValid = io.fastUopsIn.map(_.valid) ++ io.slowPorts.map(_.valid)
++  val wakeupValid = io.fastUopsIn.zip(io.fastWakeupValid).map(x => x._1.valid && x._2) ++ io.slowPorts.map(_.valid)
+   val wakeupDest = io.fastUopsIn.map(_.bits) ++ io.slowPorts.map(_.bits.uop)
+   for ((wakeup, (valid, dest)) <- statusArray.io.wakeup.zip(wakeupValid.zip(wakeupDest))) {
+     wakeup.valid := valid
+@@ -719,7 +734,8 @@ class ReservationStation(params: RSParams)(implicit p: Parameters) extends XSMod
+   val fastWakeupMatch = Reg(Vec(params.numEntries, Vec(params.numSrc, Vec(params.numFastWakeup, Bool()))))
+   for (i <- 0 until params.numEntries) {
+     for (j <- 0 until params.numSrc) {
+-      fastWakeupMatch(i)(j) := statusArray.io.wakeupMatch(i)(j).asBools.take(params.numFastWakeup)
++      val fastWakeupMatchBits = statusArray.io.wakeupMatch(i)(j).asBools.take(params.numFastWakeup)
++      fastWakeupMatch(i)(j) := fastWakeupMatchBits.zip(io.fastWakeupValid).map(x => x._1 && x._2)
+     }
+   }
+ 
+@@ -758,8 +774,9 @@ class ReservationStation(params: RSParams)(implicit p: Parameters) extends XSMod
+       val normalFastWakeupMatch = Mux1H(normalIssuePtrOH, fastWakeupMatch)
+       val wakeupBypassMask = Wire(Vec(params.numFastWakeup, Vec(params.numSrc, Bool())))
+       for (j <- 0 until params.numFastWakeup) {
++        val fastWakeupValid = io.fastWakeupValid(j)
+         for (k <- 0 until params.numSrc) {
+-          wakeupBypassMask(j)(k) := Mux(isNormalIssue, normalFastWakeupMatch(k)(j), s1_fastWakeup(i)(k)(j))
++          wakeupBypassMask(j)(k) := Mux(isNormalIssue, normalFastWakeupMatch(k)(j), s1_fastWakeup(i)(k)(j)) && fastWakeupValid
+         }
+       }
+ 
+@@ -779,6 +796,8 @@ class ReservationStation(params: RSParams)(implicit p: Parameters) extends XSMod
+         // Condition: wakeup by load (to select load wakeup bits)
+         io.load.get(i).fastMatch := Mux(s1_issuePtrOH(i).valid, VecInit(
+           wakeupBypassMask.drop(exuParameters.AluCnt).take(exuParameters.LduCnt).map(_.asUInt.orR)
++        ).asUInt & VecInit(
++          io.fastWakeupValid.drop(exuParameters.AluCnt).take(exuParameters.LduCnt).map(_.asUInt.orR)
+         ).asUInt, 0.U)
+         io.load.get(i).fastFuOpType := s1_out(i).bits.uop.ctrl.fuOpType
+         io.load.get(i).fastImm := s1_out(i).bits.uop.ctrl.imm

@@ -1,0 +1,176 @@
+diff --git a/hw/ip/aes/data/aes_testplan.hjson b/hw/ip/aes/data/aes_testplan.hjson
+index 8dddfcf8f..41becbcc4 100644
+--- a/hw/ip/aes/data/aes_testplan.hjson
++++ b/hw/ip/aes/data/aes_testplan.hjson
+@@ -84,9 +84,11 @@
+       name: trigger_clear_test
+       desc: '''
+             Exercise trigger and clear registers at random times to make sure we handle the different cornercases correctly.
+-            Example of a cornercases clearing data input or data output before the data is consumed or the DUT finishes an operation.'''
++            Example of a cornercases clearing data input or data output before the data is consumed or the DUT finishes an operation.
++            After clearing a partial input block, automatic operation must wait for all four input
++            words to be rewritten, then complete normally.'''
+       milestone: V2
+-      tests: ["aes_clear"]
++      tests: ["aes_clear", "aes_data_in_clear"]
+     }
+     {
+       name: nist_test_vectors
+diff --git a/hw/ip/aes/dv/aes_base_sim_cfg.hjson b/hw/ip/aes/dv/aes_base_sim_cfg.hjson
+index 2eabdbb11..a6f810773 100644
+--- a/hw/ip/aes/dv/aes_base_sim_cfg.hjson
++++ b/hw/ip/aes/dv/aes_base_sim_cfg.hjson
+@@ -126,6 +126,12 @@
+       uvm_test: aes_clear_test
+       uvm_test_seq: aes_stress_vseq
+     }
++    {
++      name: aes_data_in_clear
++      uvm_test: aes_wake_up_test
++      uvm_test_seq: aes_data_in_clear_vseq
++      reseed: 1
++    }
+     {
+       name: aes_alert_reset
+       uvm_test: aes_alert_reset_test
+@@ -161,7 +167,7 @@
+     {
+       name: stress
+       tests: ["aes_stress","aes_b2b", "aes_clear", "aes_config_error", "aes_smoke",
+-              "aes_alert_reset"]
++              "aes_alert_reset", "aes_data_in_clear"]
+     }
+   ]
+ }
+diff --git a/hw/ip/aes/dv/env/aes_env.core b/hw/ip/aes/dv/env/aes_env.core
+index 51cd4078f..db1ebc657 100644
+--- a/hw/ip/aes/dv/env/aes_env.core
++++ b/hw/ip/aes/dv/env/aes_env.core
+@@ -35,6 +35,7 @@ filesets:
+       - seq_lib/aes_alert_reset_vseq.sv: {is_include_file: true}
+       - seq_lib/aes_nist_vectors_vseq.sv: {is_include_file: true}
+       - seq_lib/aes_deinit_vseq.sv: {is_include_file: true}
++      - seq_lib/aes_data_in_clear_vseq.sv: {is_include_file: true}
+       - seq_lib/aes_manual_config_err_vseq.sv: {is_include_file: true}
+     file_type: systemVerilogSource
+ 
+diff --git a/hw/ip/aes/dv/env/seq_lib/aes_data_in_clear_vseq.sv b/hw/ip/aes/dv/env/seq_lib/aes_data_in_clear_vseq.sv
+new file mode 100644
+index 000000000..a05d93761
+--- /dev/null
++++ b/hw/ip/aes/dv/env/seq_lib/aes_data_in_clear_vseq.sv
+@@ -0,0 +1,59 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Clearing input registers must invalidate every word of a partially written block.
++class aes_data_in_clear_vseq extends aes_base_vseq;
++  `uvm_object_utils(aes_data_in_clear_vseq)
++  `uvm_object_new
++
++  task body();
++    bit [7:0][31:0] key[2] = '{default: '0};
++    bit [3:0][31:0] iv = '0;
++    bit [3:0][31:0] output_data;
++    bit do_b2b = 1'b0;
++    clear_t clear = '{key_iv_data_in: 1'b1, dataout: 1'b0};
++    status_t status;
++
++    // Use automatic CFB encryption without key-triggered PRNG reseeds, so an
++    // incomplete input block must leave the core idle throughout the checks below.
++    csr_wr(.ptr(ral.ctrl_aux_shadowed), .value(0), .en_shadow_wr(1'b1));
++    set_mode(AES_CFB);
++
++    // Start with DATA_IN_3, then cover each of the other words as the missing word.
++    for (int missing_word = 3; missing_word >= 0; missing_word--) begin
++      csr_spinwait(.ptr(ral.status.idle), .exp_data(1'b1));
++      csr_wr(.ptr(ral.data_in[missing_word]), .value(32'hfeedface));
++      clear_regs(clear);
++      csr_spinwait(.ptr(ral.trigger.key_iv_data_in_clear), .exp_data(1'b0));
++      csr_spinwait(.ptr(ral.status.idle), .exp_data(1'b1));
++
++      // Do not rewrite CTRL_SHADOWED here: that would independently reset the
++      // input-write tracking and hide a failure to reset it during clearing.
++      write_key(key, do_b2b);
++      write_iv(iv, do_b2b);
++      for (int word_idx = 0; word_idx < 4; word_idx++) begin
++        if (word_idx != missing_word) begin
++          csr_wr(.ptr(ral.data_in[word_idx]), .value(0));
++        end
++      end
++
++      // Allow enough time for an incorrectly started encryption to produce output.
++      repeat (10) begin
++        csr_rd(.ptr(ral.status), .value(status));
++        `DV_CHECK_EQ(status.idle, 1'b1, "Incomplete input block started after clear")
++        `DV_CHECK_EQ(status.output_valid, 1'b0, "Incomplete input block produced output")
++        `DV_CHECK_EQ(status.input_ready, 1'b1)
++        `DV_CHECK_EQ(status.alert_fatal_fault, 1'b0)
++        cfg.clk_rst_vif.wait_clks(25);
++      end
++
++      // Rewriting the last word must allow the transaction to finish normally.
++      csr_wr(.ptr(ral.data_in[missing_word]), .value(0));
++      csr_spinwait(.ptr(ral.status.output_valid), .exp_data(1'b1));
++      read_data(output_data, do_b2b);
++      // AES-128 CFB with an all-zero key, IV and input, in register byte order.
++      `DV_CHECK_EQ(output_data, 128'h2e2b34ca59fa4c883b2c8aefd44be966)
++    end
++  endtask
++endclass
+diff --git a/hw/ip/aes/dv/env/seq_lib/aes_vseq_list.sv b/hw/ip/aes/dv/env/seq_lib/aes_vseq_list.sv
+index 53fce8f95..9f6a27283 100644
+--- a/hw/ip/aes/dv/env/seq_lib/aes_vseq_list.sv
++++ b/hw/ip/aes/dv/env/seq_lib/aes_vseq_list.sv
+@@ -9,4 +9,5 @@
+ `include "aes_stress_vseq.sv"
+ `include "aes_alert_reset_vseq.sv"
+ `include "aes_deinit_vseq.sv"
++`include "aes_data_in_clear_vseq.sv"
+ `include "aes_manual_config_err_vseq.sv"
+diff --git a/hw/ip/aes/rtl/aes_control_fsm.sv b/hw/ip/aes/rtl/aes_control_fsm.sv
+index 2cc7279ee..94de3c112 100644
+--- a/hw/ip/aes/rtl/aes_control_fsm.sv
++++ b/hw/ip/aes/rtl/aes_control_fsm.sv
+@@ -165,6 +165,7 @@ module aes_control_fsm
+   logic   [NumRegsData-1:0] data_in_new_d, data_in_new_q;
+   logic                     data_in_new;
+   logic                     data_in_load;
++  logic                     data_in_we_q;
+ 
+   logic   [NumRegsData-1:0] data_out_read_d, data_out_read_q;
+   logic                     data_out_read;
+@@ -739,11 +740,21 @@ module aes_control_fsm
+   end
+   assign clear_in_out_status = ctrl_we_q;
+ 
++  // Hardware clearing also produces data_in_qe_i strobes one cycle later. Keep the
++  // input status cleared through that cycle so these writes cannot mark a new block as complete.
++  always_ff @(posedge clk_i or negedge rst_ni) begin : reg_data_in_we
++    if (!rst_ni) begin
++      data_in_we_q <= 1'b0;
++    end else begin
++      data_in_we_q <= data_in_we_o;
++    end
++  end
++
+   // Collect writes to data input registers. Cleared if:
+   // - data is loaded into cipher core,
+   // - clearing data input registers with random data,
+   // - clearing the status tracking.
+-  assign data_in_new_d = data_in_load || data_in_we_o || clear_in_out_status ? '0 :
++  assign data_in_new_d = data_in_load || data_in_we_o || data_in_we_q || clear_in_out_status ? '0 :
+       data_in_new_q | data_in_qe_i;
+   assign data_in_new   = &data_in_new_d;
+ 
+@@ -771,7 +782,8 @@ module aes_control_fsm
+   // - clearing data input registers with random data,
+   // - clearing the status tracking.
+   assign input_ready    = ~data_in_new;
+-  assign input_ready_we =  data_in_new | data_in_load | data_in_we_o | clear_in_out_status;
++  assign input_ready_we =  data_in_new | data_in_load | data_in_we_o | data_in_we_q |
++      clear_in_out_status;
+ 
+   // Cleared if:
+   // - all data output registers have been read (unless new output is written in the same cycle),

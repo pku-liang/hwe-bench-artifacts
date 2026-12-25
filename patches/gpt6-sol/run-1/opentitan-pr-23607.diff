@@ -1,0 +1,170 @@
+diff --git a/hw/ip/edn/dv/env/seq_lib/edn_alert_vseq.sv b/hw/ip/edn/dv/env/seq_lib/edn_alert_vseq.sv
+index f5c785fbcc..fcbcb90a32 100644
+--- a/hw/ip/edn/dv/env/seq_lib/edn_alert_vseq.sv
++++ b/hw/ip/edn/dv/env/seq_lib/edn_alert_vseq.sv
+@@ -315,6 +315,66 @@ class edn_alert_vseq extends edn_base_vseq;
+     csr_wr(.ptr(ral.ctrl), .value(value));
+   endtask // test_edn_cs_sw_sts_alert
+ 
++  task test_edn_cs_hw_stalled_ack_alert();
++    string ready_path = "tb.csrng_if.cmd_push_if.ready";
++    bit [csrng_pkg::CSRNG_CMD_WIDTH-1:0] held_cmd;
++
++    // Start a boot instantiate command while CSRNG is backpressuring the command interface.
++    csr_wr(.ptr(ral.recov_alert_sts), .value(0));
++    csr_wr(.ptr(ral.boot_ins_cmd), .value(edn_reg_pkg::EdnBootInsCmdResval));
++    `DV_CHECK(uvm_hdl_force(ready_path, 1'b0))
++    ral.ctrl.edn_enable.set(MuBi4True);
++    ral.ctrl.boot_req_mode.set(MuBi4True);
++    ral.ctrl.auto_req_mode.set(MuBi4False);
++    ral.ctrl.cmd_fifo_rst.set(MuBi4False);
++    csr_update(.csr(ral.ctrl));
++
++    `DV_SPINWAIT(
++      forever begin
++        cfg.clk_rst_vif.wait_n_clks(1);
++        if (cfg.m_csrng_agent_cfg.vif.mon_cb.cmd_req.csrng_req_valid) break;
++      end
++    )
++    held_cmd = cfg.m_csrng_agent_cfg.vif.mon_cb.cmd_req.csrng_req_bus;
++    `DV_CHECK_EQ(cfg.m_csrng_agent_cfg.vif.mon_cb.cmd_rsp.csrng_req_ready, 1'b0)
++
++    // Pulse a CSRNG error response before the pending request has been accepted.
++    cfg.m_csrng_agent_cfg.rsp_sts_err = csrng_pkg::CMD_STS_INVALID_ACMD;
++    cfg.m_csrng_agent_cfg.cmd_force_ack = 1;
++    `DV_SPINWAIT(
++      forever begin
++        cfg.clk_rst_vif.wait_n_clks(1);
++        if (cfg.m_csrng_agent_cfg.vif.mon_cb.cmd_rsp.csrng_rsp_ack) break;
++      end
++    )
++    cfg.clk_rst_vif.wait_n_clks(1);
++    cfg.m_csrng_agent_cfg.cmd_force_ack = 0;
++    cfg.m_csrng_agent_cfg.rsp_sts_err = csrng_pkg::CMD_STS_SUCCESS;
++    cfg.clk_rst_vif.wait_clks(3);
++
++    `DV_CHECK_EQ(cfg.m_csrng_agent_cfg.vif.mon_cb.cmd_req.csrng_req_valid, 1'b1)
++    `DV_CHECK_EQ(cfg.m_csrng_agent_cfg.vif.mon_cb.cmd_rsp.csrng_req_ready, 1'b0)
++    `DV_CHECK_EQ(cfg.m_csrng_agent_cfg.vif.mon_cb.cmd_req.csrng_req_bus, held_cmd)
++    csr_rd_check(.ptr(ral.main_sm_state), .compare_value(edn_pkg::BootInsAckWait));
++    csr_rd_check(.ptr(ral.hw_cmd_sts.cmd_sts),
++                 .compare_value(csrng_pkg::CMD_STS_SUCCESS));
++    csr_rd_check(.ptr(ral.hw_cmd_sts.cmd_ack), .compare_value(0));
++    csr_rd_check(.ptr(ral.recov_alert_sts.csrng_ack_err), .compare_value(0));
++
++    // Allow the handshake and then check that the saved error is reported.
++    `DV_CHECK(uvm_hdl_release(ready_path))
++    csr_spinwait(.ptr(ral.main_sm_state), .exp_data(edn_pkg::RejectCsrngEntropy),
++                 .backdoor(1'b1));
++    csr_rd_check(.ptr(ral.hw_cmd_sts.cmd_sts),
++                 .compare_value(csrng_pkg::CMD_STS_INVALID_ACMD));
++    csr_rd_check(.ptr(ral.hw_cmd_sts.cmd_ack), .compare_value(1));
++    csr_rd_check(.ptr(ral.recov_alert_sts.csrng_ack_err), .compare_value(1));
++
++    ral.ctrl.edn_enable.set(MuBi4False);
++    ral.ctrl.boot_req_mode.set(MuBi4False);
++    csr_update(.csr(ral.ctrl));
++  endtask // test_edn_cs_hw_stalled_ack_alert
++
+   task test_edn_bus_cmp_alert();
+     `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(endpoint_port,
+                                        endpoint_port inside { [0:cfg.num_endpoints - 1] };)
+@@ -442,6 +502,7 @@ class edn_alert_vseq extends edn_base_vseq;
+     // Start the CSRNG error status response alert test.
+     test_edn_cs_hw_sts_alert();
+     test_edn_cs_sw_sts_alert();
++    test_edn_cs_hw_stalled_ack_alert();
+ 
+     // Disable the EDN and clear the FIFOs.
+     ral.ctrl.edn_enable.set(prim_mubi_pkg::MuBi4False);
+diff --git a/hw/ip/edn/rtl/edn_core.sv b/hw/ip/edn/rtl/edn_core.sv
+index 3c2ed80506..f3c9468388 100644
+--- a/hw/ip/edn/rtl/edn_core.sv
++++ b/hw/ip/edn/rtl/edn_core.sv
+@@ -169,6 +169,11 @@ module edn_core import edn_pkg::*;
+   logic [8:0]                         edn_main_sm_state;
+   logic                               edn_main_sm_err;
+   logic                               csrng_ack_err;
++  logic                               csrng_hw_cmd_stalled;
++  logic                               csrng_hw_rsp_ack;
++  logic                               csrng_hw_rsp_pending_q;
++  csrng_pkg::csrng_cmd_sts_e          csrng_hw_rsp_sts;
++  csrng_pkg::csrng_cmd_sts_e          csrng_hw_rsp_sts_q;
+   logic                               reject_csrng_entropy;
+   logic [30:0]                        err_code_test_bit;
+   logic                               fifo_write_err_sum;
+@@ -231,6 +236,8 @@ module edn_core import edn_pkg::*;
+       csrng_cmd_sts_q   <= csrng_pkg::CMD_STS_SUCCESS;
+       csrng_sw_cmd_ack_q   <= '0;
+       csrng_hw_cmd_sts_q   <= csrng_pkg::CMD_STS_SUCCESS;
++      csrng_hw_rsp_pending_q <= 1'b0;
++      csrng_hw_rsp_sts_q <= csrng_pkg::CMD_STS_SUCCESS;
+       boot_mode_q   <= '0;
+       auto_mode_q   <= '0;
+       cmd_type_q   <= {1'b0, csrng_pkg::INV};
+@@ -250,6 +257,13 @@ module edn_core import edn_pkg::*;
+       csrng_sw_cmd_ack_q   <= csrng_sw_cmd_ack_d;
+       csrng_hw_cmd_ack_q   <= csrng_hw_cmd_ack_d;
+       csrng_hw_cmd_sts_q   <= csrng_hw_cmd_sts_d;
++      if (!edn_enable_fo[MainFsmEn] || cs_hw_cmd_handshake) begin
++        csrng_hw_rsp_pending_q <= 1'b0;
++      end else if (csrng_hw_cmd_stalled && csrng_cmd_i.csrng_rsp_ack &&
++                   !csrng_hw_rsp_pending_q) begin
++        csrng_hw_rsp_pending_q <= 1'b1;
++        csrng_hw_rsp_sts_q <= csrng_cmd_i.csrng_rsp_sts;
++      end
+       boot_mode_q   <= boot_mode_d;
+       auto_mode_q   <= auto_mode_d;
+       cmd_type_q   <= cmd_type_d;
+@@ -371,9 +385,21 @@ module edn_core import edn_pkg::*;
+     assign err_code_test_bit[i] = (reg2hw.err_code_test.q == i) && reg2hw.err_code_test.qe;
+   end : gen_err_code_test_bit
+ 
++  // An early response must not cancel a hardware command while CSRNG is backpressuring it.
++  // Hold the response until the outstanding command word has completed its handshake.
++  assign csrng_hw_cmd_stalled = !sw_cmd_mode && csrng_cmd_o.csrng_req_valid &&
++                                !csrng_cmd_i.csrng_req_ready;
++  assign csrng_hw_rsp_ack = csrng_hw_rsp_pending_q ? cs_hw_cmd_handshake :
++                            csrng_cmd_i.csrng_rsp_ack && !csrng_hw_cmd_stalled;
++  assign csrng_hw_rsp_sts = csrng_hw_rsp_pending_q ? csrng_hw_rsp_sts_q :
++                            csrng_cmd_i.csrng_rsp_sts;
++
+   // CSRNG acknowledgement error status
+   assign csrng_ack_err = edn_enable_fo[CsrngAckErr] &&
+-      csrng_cmd_i.csrng_rsp_ack && (csrng_cmd_i.csrng_rsp_sts != csrng_pkg::CMD_STS_SUCCESS);
++      ((sw_cmd_mode && csrng_cmd_i.csrng_rsp_ack &&
++        csrng_cmd_i.csrng_rsp_sts != csrng_pkg::CMD_STS_SUCCESS) ||
++       (!sw_cmd_mode && csrng_hw_rsp_ack &&
++        csrng_hw_rsp_sts != csrng_pkg::CMD_STS_SUCCESS));
+   assign hw2reg.recov_alert_sts.csrng_ack_err.de = csrng_ack_err;
+   assign hw2reg.recov_alert_sts.csrng_ack_err.d  = csrng_ack_err;
+ 
+@@ -615,8 +641,8 @@ module edn_core import edn_pkg::*;
+   assign hw2reg.hw_cmd_sts.cmd_sts.d = csrng_hw_cmd_sts_d;
+   assign csrng_hw_cmd_sts_d =
+          !edn_enable_fo[HwCmdSts] ? csrng_pkg::CMD_STS_SUCCESS :
+-         csrng_cmd_i.csrng_rsp_ack && !sw_cmd_mode &&
+-            !reject_csrng_entropy ? csrng_cmd_i.csrng_rsp_sts :
++         csrng_hw_rsp_ack && !sw_cmd_mode &&
++            !reject_csrng_entropy ? csrng_hw_rsp_sts :
+          cs_hw_cmd_handshake ? csrng_pkg::CMD_STS_SUCCESS :
+          csrng_hw_cmd_sts_q;
+   // Set the cmd_ack signal to high whenever a hardware command is acknowledged and set it
+@@ -625,7 +651,7 @@ module edn_core import edn_pkg::*;
+   assign hw2reg.hw_cmd_sts.cmd_ack.d = csrng_hw_cmd_ack_d;
+   assign csrng_hw_cmd_ack_d =
+          !edn_enable_fo[HwCmdSts] ? 1'b0 :
+-         csrng_cmd_i.csrng_rsp_ack && !sw_cmd_mode && !reject_csrng_entropy ? 1'b1 :
++         csrng_hw_rsp_ack && !sw_cmd_mode && !reject_csrng_entropy ? 1'b1 :
+          cs_hw_cmd_handshake ? 1'b0 :
+          csrng_hw_cmd_ack_q;
+   // Set the cmd_type to the application command type value of the hardware controlled
+@@ -739,7 +765,7 @@ module edn_core import edn_pkg::*;
+     .boot_wr_uni_cmd_o      (boot_wr_uni_cmd),
+     .accept_sw_cmds_pulse_o (accept_sw_cmds_pulse),
+     .main_sm_done_pulse_o   (main_sm_done_pulse),
+-    .csrng_cmd_ack_i        (csrng_cmd_i.csrng_rsp_ack),
++    .csrng_cmd_ack_i        (sw_cmd_mode ? csrng_cmd_i.csrng_rsp_ack : csrng_hw_rsp_ack),
+     .capt_gencmd_fifo_cnt_o (capt_gencmd_fifo_cnt),
+     .send_gencmd_o          (send_gencmd),
+     .max_reqs_cnt_zero_i    (max_reqs_cnt_zero),

@@ -1,0 +1,239 @@
+diff --git a/src/main/scala/xiangshan/frontend/NewFtq.scala b/src/main/scala/xiangshan/frontend/NewFtq.scala
+index d5d0536f6..74068478e 100644
+--- a/src/main/scala/xiangshan/frontend/NewFtq.scala
++++ b/src/main/scala/xiangshan/frontend/NewFtq.scala
+@@ -557,7 +557,7 @@ class Ftq(implicit p: Parameters) extends XSModule with HasCircularQueuePtrHelpe
+   val mispredict_vec = Reg(Vec(FtqSize, Vec(PredictWidth, Bool())))
+   val pred_stage = Reg(Vec(FtqSize, UInt(2.W)))
+ 
+-  val c_invalid :: c_valid :: c_commited :: c_flushed :: Nil = Enum(4)
++  val c_invalid :: c_valid :: c_commited :: Nil = Enum(3)
+   val commitStateQueue = RegInit(VecInit(Seq.fill(FtqSize) {
+     VecInit(Seq.fill(PredictWidth)(c_invalid))
+   }))
+@@ -994,7 +994,7 @@ class Ftq(implicit p: Parameters) extends XSModule with HasCircularQueuePtrHelpe
+     when (RegNext(notIfu)) {
+       commitStateQueue(RegNext(idx.value)).zipWithIndex.foreach({ case (s, i) =>
+         when(i.U > RegNext(offset) || i.U === RegNext(offset) && RegNext(flushItSelf)){
+-          s := c_flushed
++          s := c_invalid
+         }
+       })
+     }
+@@ -1034,17 +1034,18 @@ class Ftq(implicit p: Parameters) extends XSModule with HasCircularQueuePtrHelpe
+   val may_have_stall_from_bpu = Wire(Bool())
+   val bpu_ftb_update_stall = RegInit(0.U(2.W)) // 2-cycle stall, so we need 3 states
+   may_have_stall_from_bpu := bpu_ftb_update_stall =/= 0.U
++  val commEntryIsEmpty = Cat(commitStateQueue(commPtr.value).map(_ === c_invalid)).andR()
+   val canCommit = !may_have_stall_from_bpu &&
+     Cat(commitStateQueue(commPtr.value).map(s => {
+-      s === c_invalid || s === c_flushed || s === c_commited
+-    })).andR() &&
+-    !(Cat(commitStateQueue(commPtr.value).map(s => {
+-      s === c_invalid
+-    })).andR())
++      s === c_invalid || s === c_commited
++    })).andR() && !commEntryIsEmpty
++  // Redirect recovery can leave an entry with no surviving instructions. Skip it
++  // without a BPU update, but never pass an entry still awaiting IFU writeback.
++  val canSkip = commEntryIsEmpty && isBefore(commPtr, ifuWbPtr)
+ 
+   val mmioReadPtr = io.mmioCommitRead.mmioFtqPtr
+   val mmioLastCommit = isBefore(commPtr, mmioReadPtr) && (isAfter(ifuPtr,mmioReadPtr)  ||  mmioReadPtr ===   ifuPtr) &&
+-                       Cat(commitStateQueue(mmioReadPtr.value).map(s => { s === c_invalid || s === c_flushed || s === c_commited})).andR()
++                       Cat(commitStateQueue(mmioReadPtr.value).map(s => { s === c_invalid || s === c_commited})).andR()
+   io.mmioCommitRead.mmioLastCommit := RegNext(mmioLastCommit)
+ 
+   // commit reads
+@@ -1067,7 +1068,7 @@ class Ftq(implicit p: Parameters) extends XSModule with HasCircularQueuePtrHelpe
+   // need one cycle to read mem and srams
+   val do_commit_ptr = RegNext(commPtr)
+   val do_commit = RegNext(canCommit, init=false.B)
+-  when (canCommit) {
++  when (canCommit || canSkip) {
+     commPtr_write := commPtrPlus1
+     commPtrPlus1_write := commPtrPlus1 + 1.U
+   }
+diff --git a/src/test/scala/xiangshan/FtqCommitTest.scala b/src/test/scala/xiangshan/FtqCommitTest.scala
+new file mode 100644
+index 000000000..5b39f8e64
+--- /dev/null
++++ b/src/test/scala/xiangshan/FtqCommitTest.scala
+@@ -0,0 +1,177 @@
++package xiangshan
++
++import chisel3._
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import top.MinimalConfig
++import xiangshan.frontend.{BrType, Ftq, FtqPtr}
++
++class FtqCommitTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "FTQ commit after redirect recovery"
++
++  it should "skip empty entries and update following taken entries without skipping live instructions" in {
++    val baseConfig = new MinimalConfig
++    implicit val config = baseConfig.alterPartial {
++      case XSCoreParamsKey => baseConfig(XSTileKey).head
++      case DebugOptionsKey => DebugOptions(FPGAPlatform = true, EnablePerfDebug = false)
++    }
++    val ftqSize = config(XSCoreParamsKey).FtqSize
++
++    test(new Ftq) { dut =>
++      def clear(data: Data): Unit = data match {
++        case b: Bool => b.poke(false.B)
++        case u: UInt => u.poke(0.U)
++        case v: Vec[_] => v.foreach(clear)
++        case r: Record => r.elements.values.foreach(clear)
++        case _ => throw new IllegalArgumentException(s"Unexpected input: $data")
++      }
++
++      def setPtr(ptr: FtqPtr, entry: Int): Unit = {
++        ptr.value.poke((entry % ftqSize).U)
++        ptr.flag.poke(((entry / ftqSize) % 2 == 1).B)
++      }
++
++      def pc(entry: Int): BigInt = BigInt(0x80000000L) + entry * 16
++
++      def stepWithoutUpdate(cycles: Int): Unit = {
++        for (_ <- 0 until cycles) {
++          dut.io.toBpu.update.valid.expect(false.B)
++          dut.clock.step()
++        }
++      }
++
++      clear(dut.io.fromBpu.resp.bits)
++      dut.io.fromBpu.resp.valid.poke(false.B)
++      clear(dut.io.fromIfu)
++      clear(dut.io.fromBackend)
++      clear(dut.io.mmioCommitRead.mmioFtqPtr)
++      dut.io.toIfu.req.ready.poke(true.B)
++      dut.io.toICache.req.ready.poke(true.B)
++      dut.io.toPrefetch.req.ready.poke(true.B)
++      dut.reset.poke(true.B)
++      dut.clock.step(3)
++      dut.reset.poke(false.B)
++      stepWithoutUpdate(4)
++
++      def enqueue(entry: Int): Unit = {
++        val resp = dut.io.fromBpu.resp
++        clear(resp.bits)
++        resp.ready.expect(true.B)
++        // A predictor miss is corrected by IFU writeback for taken entries.
++        for ((stage, index) <- Seq(resp.bits.s1, resp.bits.s2, resp.bits.s3).zipWithIndex) {
++          setPtr(stage.ftq_idx, entry)
++          stage.pc.poke(pc(entry).U)
++          stage.valid.poke(true.B)
++          resp.valid.poke((index == 0).B)
++          stepWithoutUpdate(1)
++          stage.valid.poke(false.B)
++        }
++        resp.valid.poke(false.B)
++        // Leave the entry awaiting writeback long enough to catch premature skips.
++        stepWithoutUpdate(4)
++      }
++
++      def writeback(entry: Int, offsets: Seq[Int], taken: Boolean = false,
++                    jump: Boolean = false, emptyRedirect: Boolean = false): Unit = {
++        val wb = dut.io.fromIfu.pdWb
++        clear(wb.bits)
++        setPtr(wb.bits.ftqIdx, entry)
++        for (i <- wb.bits.pd.indices) {
++          wb.bits.pc(i).poke((pc(entry) + 2 * i).U)
++          wb.bits.pd(i).valid.poke(offsets.contains(i).B)
++          wb.bits.pd(i).isRVC.poke(true.B)
++          wb.bits.instrRange(i).poke(offsets.contains(i).B)
++        }
++        if (taken) {
++          wb.bits.pd(0).brType.poke(if (jump) BrType.jal else BrType.branch)
++        }
++        wb.bits.misOffset.valid.poke((taken || emptyRedirect).B)
++        wb.bits.misOffset.bits.poke(0.U)
++        wb.bits.cfiOffset.valid.poke(taken.B)
++        wb.bits.cfiOffset.bits.poke(0.U)
++        wb.bits.target.poke(pc(entry + 1).U)
++        wb.bits.jalTarget.poke(pc(entry + 1).U)
++        wb.valid.poke(true.B)
++        stepWithoutUpdate(1)
++        wb.valid.poke(false.B)
++        stepWithoutUpdate(4)
++      }
++
++      def redirect(entry: Int, offset: Int): Unit = {
++        val r = dut.io.fromBackend.redirect
++        clear(r.bits)
++        setPtr(r.bits.ftqIdx, entry)
++        r.bits.ftqOffset.poke(offset.U)
++        r.bits.level.poke(RedirectLevel.flush)
++        r.bits.cfiUpdate.target.poke(pc(entry + 1).U)
++        r.valid.poke(true.B)
++        stepWithoutUpdate(1)
++        r.valid.poke(false.B)
++        stepWithoutUpdate(4)
++      }
++
++      def commit(entry: Int): Unit = {
++        val c = dut.io.fromBackend.rob_commits(0)
++        clear(c.bits)
++        setPtr(c.bits.ftqIdx, entry)
++        c.bits.ftqOffset.poke(0.U)
++        c.valid.poke(true.B)
++        stepWithoutUpdate(1)
++        c.valid.poke(false.B)
++      }
++
++      def expectTakenUpdate(entry: Int, jump: Boolean): Unit = {
++        val update = dut.io.toBpu.update
++        var cycles = 0
++        while (!update.valid.peek().litToBoolean && cycles < 12) {
++          dut.clock.step()
++          cycles += 1
++        }
++        update.valid.expect(true.B)
++        update.bits.pc.expect(pc(entry).U)
++        update.bits.full_target.expect(pc(entry + 1).U)
++        update.bits.cfi_idx.valid.expect(true.B)
++        update.bits.cfi_idx.bits.expect(0.U)
++        update.bits.jmp_taken.expect(jump.B)
++        if (!jump) update.bits.br_taken_mask(0).expect(true.B)
++        dut.clock.step()
++        stepWithoutUpdate(4)
++      }
++
++      // IFU redirect recovery advances writeback beyond an all-invalid entry.
++      // Exercise both CFI kinds and the FTQ pointer wrap bit.
++      for (entry <- 0 until ftqSize + 2 by 2) {
++        enqueue(entry)
++        writeback(entry, Seq.empty, emptyRedirect = true)
++        enqueue(entry + 1)
++        val jump = (entry / 2) % 2 == 1
++        writeback(entry + 1, Seq(0), taken = true, jump = jump)
++        commit(entry + 1)
++        expectTakenUpdate(entry + 1, jump)
++      }
++
++      // A backend redirect can flush every instruction out of the head entry.
++      val emptied = ftqSize + 2
++      enqueue(emptied)
++      writeback(emptied, Seq(0))
++      redirect(emptied, 0)
++      enqueue(emptied + 1)
++      writeback(emptied + 1, Seq(0), taken = true, jump = true)
++      commit(emptied + 1)
++      expectTakenUpdate(emptied + 1, jump = true)
++
++      // A partially flushed entry must still wait for its surviving instruction,
++      // even if the following taken branch has already committed in the ROB.
++      val partial = emptied + 2
++      enqueue(partial)
++      writeback(partial, Seq(0, 1))
++      redirect(partial, 1)
++      enqueue(partial + 1)
++      writeback(partial + 1, Seq(0), taken = true)
++      commit(partial + 1)
++      stepWithoutUpdate(6)
++      commit(partial)
++      expectTakenUpdate(partial + 1, jump = false)
++    }
++  }
++}

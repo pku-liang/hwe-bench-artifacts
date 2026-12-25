@@ -1,0 +1,194 @@
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index d182155..ff0a343 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -45,6 +45,7 @@ module ibex_controller (
+     input  logic [31:0]               instr_i,               // instr from IF-ID reg, for mtval
+     input  logic [15:0]               instr_compressed_i,    // instr from IF-ID reg, for mtval
+     input  logic                      instr_is_compressed_i, // instr from IF-ID reg is compressed
++    input  logic [31:0]               pc_id_i,               // pc of instr in ID stage
+ 
+     // to IF-ID pipeline stage
+     output logic                      instr_valid_clear_o,   // kill instr in IF-ID reg
+@@ -66,6 +67,9 @@ module ibex_controller (
+     input  logic                      branch_set_i,          // branch taken set signal
+     input  logic                      jump_set_i,            // jump taken set signal
+ 
++    // PC to save in dpc when entering debug mode via the ID stage
++    input  logic [31:0]               pc_if_i,
++
+     // External Interrupt Req Signals, used to wake up from wfi even if the interrupt is not taken
+     input  logic                      irq_i,
+     // Interrupt Controller Signals
+@@ -90,6 +94,8 @@ module ibex_controller (
+ 
+     output logic                      csr_save_if_o,
+     output logic                      csr_save_id_o,
++    output logic                      csr_save_id_next_o,
++    output logic [31:0]               csr_save_id_next_pc_o,
+     output logic                      csr_restore_mret_id_o,
+     output logic                      csr_restore_dret_id_o,
+     output logic                      csr_save_cause_o,
+@@ -129,6 +135,29 @@ module ibex_controller (
+   logic special_req;
+   logic enter_debug_mode;
+   logic handle_irq;
++  logic [31:0] debug_next_pc;
++
++  always_comb begin : debug_next_pc_calc
++    debug_next_pc = pc_id_i;
++
++    if (!instr_is_compressed_i) begin
++      unique case (instr_i[6:0])
++        OPCODE_BRANCH, OPCODE_JALR, OPCODE_JAL: debug_next_pc = pc_if_i;
++        default: ;
++      endcase
++    end else begin
++      unique case (instr_compressed_i[15:13])
++        3'b001, 3'b101: debug_next_pc = pc_if_i; // c.jal, c.j
++        3'b110, 3'b111: debug_next_pc = pc_if_i; // c.beqz, c.bnez
++        default: begin
++          if (instr_compressed_i[15:13] == 3'b100 && instr_compressed_i[6:2] == '0) begin
++            // c.jr, c.jalr
++            debug_next_pc = pc_if_i;
++          end
++        end
++      endcase
++    end
++  end
+ 
+ `ifndef SYNTHESIS
+   // synopsys translate_off
+@@ -183,6 +212,8 @@ module ibex_controller (
+ 
+     csr_save_if_o         = 1'b0;
+     csr_save_id_o         = 1'b0;
++    csr_save_id_next_o    = 1'b0;
++    csr_save_id_next_pc_o = '0;
+     csr_restore_mret_id_o = 1'b0;
+     csr_restore_dret_id_o = 1'b0;
+     csr_save_cause_o      = 1'b0;
+@@ -396,9 +427,12 @@ module ibex_controller (
+           if ((ebrk_insn_i && debug_ebreakm_i && !debug_mode_q) || // ebreak with forced entry
+               (enter_debug_mode)) begin // halt request
+ 
+-            // dpc (set to the address of the EBREAK, i.e. set to PC in ID stage)
++            // dpc for an EBREAK: set to the EBREAK. For a halt request: set to the
++            // next instruction to execute, accounting for a branch or jump in ID.
+             csr_save_cause_o = 1'b1;
+-            csr_save_id_o    = 1'b1;
++            csr_save_id_o    = (ebrk_insn_i && !debug_mode_q) ? 1'b1 : 1'b0;
++            csr_save_id_next_o = enter_debug_mode && !ebrk_insn_i ? 1'b1 : 1'b0;
++            csr_save_id_next_pc_o = debug_next_pc;
+ 
+             // dcsr
+             debug_csr_save_o = 1'b1;
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 962d5c5..e1f985f 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -192,6 +192,8 @@ module ibex_core #(
+ 
+   logic        csr_save_if;
+   logic        csr_save_id;
++  logic        csr_save_id_next;
++  logic [31:0] csr_save_id_next_pc;
+   logic        csr_restore_mret_id;
+   logic        csr_restore_dret_id;
+   logic        csr_save_cause;
+@@ -375,6 +377,7 @@ module ibex_core #(
+       .illegal_c_insn_i             ( illegal_c_insn_id      ),
+ 
+       .pc_id_i                      ( pc_id                  ),
++      .pc_if_i                      ( pc_if                  ),
+ 
+       // Stalls
+       .ex_valid_i                   ( ex_valid               ),
+@@ -396,6 +399,8 @@ module ibex_core #(
+       .csr_op_o                     ( csr_op                 ),
+       .csr_save_if_o                ( csr_save_if            ), // control signal to save pc
+       .csr_save_id_o                ( csr_save_id            ), // control signal to save pc
++      .csr_save_id_next_o           ( csr_save_id_next       ), // control signal to save next pc
++      .csr_save_id_next_pc_o        ( csr_save_id_next_pc    ), // next pc
+       .csr_restore_mret_id_o        ( csr_restore_mret_id    ), // control signal to restore pc
+       .csr_restore_dret_id_o        ( csr_restore_dret_id    ), // control signal to restore pc
+       .csr_save_cause_o             ( csr_save_cause         ),
+@@ -572,9 +577,11 @@ module ibex_core #(
+ 
+       .pc_if_i                 ( pc_if                  ),
+       .pc_id_i                 ( pc_id                  ),
++      .pc_id_next_i            ( csr_save_id_next_pc    ),
+ 
+       .csr_save_if_i           ( csr_save_if            ),
+       .csr_save_id_i           ( csr_save_id            ),
++      .csr_save_id_next_i      ( csr_save_id_next       ),
+       .csr_restore_mret_i      ( csr_restore_mret_id    ),
+       .csr_restore_dret_i      ( csr_restore_dret_id    ),
+       .csr_save_cause_i        ( csr_save_cause         ),
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 861a345..cc6c5aa 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -59,9 +59,11 @@ module ibex_cs_registers #(
+ 
+     input  logic [31:0]              pc_if_i,
+     input  logic [31:0]              pc_id_i,
++    input  logic [31:0]              pc_id_next_i,
+ 
+     input  logic                     csr_save_if_i,
+     input  logic                     csr_save_id_i,
++    input  logic                     csr_save_id_next_i,
+     input  logic                     csr_restore_mret_i,
+     input  logic                     csr_restore_dret_i,
+     input  logic                     csr_save_cause_i,
+@@ -408,6 +410,9 @@ module ibex_cs_registers #(
+           csr_save_if_i: begin
+             exception_pc = pc_if_i;
+           end
++          csr_save_id_next_i: begin
++            exception_pc = pc_id_next_i;
++          end
+           csr_save_id_i: begin
+             exception_pc = pc_id_i;
+           end
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index 668a56a..c31e61b 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -51,6 +51,7 @@ module ibex_id_stage #(
+     input  logic [31:0]               instr_rdata_i,         // from IF-ID pipeline registers
+     input  logic [15:0]               instr_rdata_c_i,       // from IF-ID pipeline registers
+     input  logic                      instr_is_compressed_i,
++    input  logic [31:0]               pc_if_i,
+     output logic                      instr_req_o,
+     output logic                      instr_valid_clear_o,   // kill instr in IF-ID reg
+     output logic                      id_in_ready_o,         // ID stage is ready for next instr
+@@ -88,6 +89,8 @@ module ibex_id_stage #(
+     output ibex_defines::csr_op_e     csr_op_o,
+     output logic                      csr_save_if_o,
+     output logic                      csr_save_id_o,
++    output logic                      csr_save_id_next_o,
++    output logic [31:0]               csr_save_id_next_pc_o,
+     output logic                      csr_restore_mret_id_o,
+     output logic                      csr_restore_dret_id_o,
+     output logic                      csr_save_cause_o,
+@@ -422,6 +425,8 @@ module ibex_id_stage #(
+       .instr_i                        ( instr_rdata_i          ),
+       .instr_compressed_i             ( instr_rdata_c_i        ),
+       .instr_is_compressed_i          ( instr_is_compressed_i  ),
++      .pc_id_i                        ( pc_id_i                ),
++      .pc_if_i                        ( pc_if_i                ),
+ 
+       // to IF-ID pipeline
+       .instr_valid_clear_o            ( instr_valid_clear_o    ),
+@@ -460,7 +465,9 @@ module ibex_id_stage #(
+       // CSR Controller Signals
+       .csr_save_if_o                  ( csr_save_if_o          ),
+       .csr_save_id_o                  ( csr_save_id_o          ),
+-      .csr_restore_mret_id_o          ( csr_restore_mret_id_o  ),
++      .csr_save_id_next_o             ( csr_save_id_next_o     ),
++      .csr_save_id_next_pc_o          ( csr_save_id_next_pc_o  ),
++      .csr_restore_mret_id_o          ( csr_restore_mret_id_o    ),
+       .csr_restore_dret_id_o          ( csr_restore_dret_id_o  ),
+       .csr_save_cause_o               ( csr_save_cause_o       ),
+       .csr_mtval_o                    ( csr_mtval_o            ),

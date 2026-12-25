@@ -1,0 +1,302 @@
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_if.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_if.sv
+index fd517c8fa..9e21b3606 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_if.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_if.sv
+@@ -34,6 +34,11 @@ interface otp_ctrl_if(input clk_i, input rst_ni);
+   bit                  lc_check_byp_en = 1;
+   bit [1:0]            force_sw_parts_ecc_reg;
+ 
++  // A fatal_check_error locally escalates all partition controllers into their terminal
++  // error state. Hence all buffered outputs are invalidated once this bit is set (until the
++  // next reset).
++  bit fatal_check_error;
++
+   // Lc_err could trigger during LC program, so check intr and status after lc_req is finished.
+   // Lc_err takes one clock cycle to propogate to intr signal. So avoid intr check if it happens
+   // during the transition.
+@@ -44,6 +49,7 @@ interface otp_ctrl_if(input clk_i, input rst_ni);
+       lc_esc_dly2       <= lc_ctrl_pkg::Off;
+       lc_check_byp_en_i <= lc_ctrl_pkg::Off;
+       lc_esc_on         <= 0;
++      fatal_check_error <= 0;
+     end else begin
+       lc_prog_err_dly1 <= lc_prog_err;
+       lc_esc_dly1      <= lc_escalate_en_i;
+@@ -54,6 +60,9 @@ interface otp_ctrl_if(input clk_i, input rst_ni);
+       if (lc_esc_dly2 == lc_ctrl_pkg::On && !lc_esc_on) begin
+         lc_esc_on <= 1;
+       end
++      if (tb.dut.fatal_check_error_q) begin
++        fatal_check_error <= 1;
++      end
+     end
+   end
+ 
+@@ -116,7 +125,7 @@ interface otp_ctrl_if(input clk_i, input rst_ni);
+   endtask
+ 
+   `define OTP_ASSERT_WO_LC_ESC(NAME, SEQ) \
+-    `ASSERT(NAME, SEQ, clk_i, !rst_ni || lc_esc_on)
++    `ASSERT(NAME, SEQ, clk_i, !rst_ni || lc_esc_on || fatal_check_error)
+ 
+   // If pwr_otp_idle is set only if pwr_otp init is done
+   `OTP_ASSERT_WO_LC_ESC(OtpPwrDoneWhenIdle_A, pwr_otp_idle_o |-> pwr_otp_done_o)
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+index 3705788a0..a6dcd3fdf 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+@@ -28,6 +28,9 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+   bit [TL_DW-1:0] exp_status, status_mask;
+ 
+   bit macro_alert_triggered;
++  // Set upon a fatal_check_error. This locally escalates all partition controllers into
++  // their terminal error state (similar to lc_escalate_en for the partitions).
++  bit fatal_check_error_triggered;
+ 
+   // TLM agent fifos
+   uvm_tlm_analysis_fifo #(push_pull_item#(.DeviceDataWidth(SRAM_DATA_SIZE)))
+@@ -65,6 +68,7 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+     fork
+       process_otp_power_up();
+       process_lc_esc();
++      process_fatal_check_error();
+       process_lc_token_req();
+       process_lc_prog_req();
+       process_edn_req();
+@@ -197,6 +201,25 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+     end
+   endtask
+ 
++  // A fatal_check_error locally escalates all partition controllers into their terminal
++  // error state, similar to an lc_escalate_en. This task updates the scoreboard
++  // expectations accordingly.
++  virtual task process_fatal_check_error();
++    forever begin
++      wait(cfg.otp_ctrl_vif.fatal_check_error == 1);
++      if (!cfg.otp_ctrl_vif.lc_esc_on) begin
++        fatal_check_error_triggered = 1;
++        // Wait until the local escalation has propagated to all partitions.
++        cfg.clk_rst_vif.wait_clks(12);
++
++        // All pending checks are aborted since the partitions are locked down.
++        under_chk = 0;
++        exp_status[OtpCheckPendingIdx] = 0;
++      end
++      wait(cfg.otp_ctrl_vif.fatal_check_error == 0);
++    end
++  endtask
++
+   virtual task process_lc_prog_req();
+     forever begin
+       push_pull_item#(.DeviceDataWidth(1), .HostDataWidth(LC_PROG_DATA_SIZE)) rcv_item;
+@@ -512,6 +535,11 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+           if (part_idx == LifeCycleIdx) begin
+             predict_err(OtpDaiErrIdx, OtpAccessError);
+             if (item.a_data == DaiRead) predict_rdata(is_secret(dai_addr), 0, 0);
++          // After a fatal_check_error, all partitions are locked down in their terminal error
++          // state, hence all DAI accesses return an access error and no data.
++          end else if (fatal_check_error_triggered) begin
++            predict_err(OtpDaiErrIdx, OtpAccessError);
++            predict_rdata(is_secret(dai_addr) || is_digest(dai_addr), 0, 0);
+           end else begin
+             case (item.a_data)
+               DaiDigest: cal_digest_val(part_idx);
+@@ -638,6 +666,11 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+           // Check failure can trigger all kinds of errors.
+           if (under_chk) status_mask = '1;
+ 
++          // A fatal_check_error locally escalates all partition controllers into their terminal
++          // error state. The exact error codes depend on which check actually failed, hence
++          // they are not predicted here and status checking is masked out.
++          if (fatal_check_error_triggered) status_mask = '1;
++
+           // Mask out otp_dai access related field - we do not know how long it takes to finish
+           // DAI access.
+           if (under_dai_access) begin
+@@ -703,8 +736,11 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+       end
+       "err_code": begin
+         // If lc_prog in progress, err_code might update anytime in DUT. Ignore checking until req
+-        // is acknowledged.
+-        if (cfg.m_lc_prog_pull_agent_cfg.vif.req) do_read_check = 0;
++        // is acknowledged. Also ignore checking after a fatal_check_error, since the error codes
++        // of the locked down FSMs depend on which check actually failed.
++        if (cfg.m_lc_prog_pull_agent_cfg.vif.req || fatal_check_error_triggered) begin
++          do_read_check = 0;
++        end
+       end
+       "hw_cfg_digest_0", "hw_cfg_digest_1", "secret0_digest_0", "secret0_digest_1",
+       "secret1_digest_0", "secret1_digest_1", "secret2_digest_0", "secret2_digest_1",
+@@ -767,6 +803,7 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+     under_chk             = 0;
+     under_dai_access      = 0;
+     macro_alert_triggered = 0;
++    fatal_check_error_triggered = 0;
+     exp_status            = `gmv(ral.status);
+ 
+     edn_data_q.delete();
+@@ -867,7 +904,7 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+     real              key_factor  = SCRAMBLE_KEY_SIZE / TL_DW;
+     bit [TL_DW*2-1:0] digest, prev_digest;
+ 
+-    if (cfg.otp_ctrl_vif.lc_esc_on) return;
++    if (cfg.otp_ctrl_vif.lc_esc_on || fatal_check_error_triggered) return;
+ 
+     if (get_digest_reg_val(part_idx) != 0 ||
+         part_idx inside {CreatorSwCfgIdx, OwnerSwCfgIdx, LifeCycleIdx}) begin
+@@ -1084,19 +1121,24 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+   virtual function bit is_tl_mem_access_allowed(tl_seq_item item, string ral_name);
+     // If sw partition is read locked, then access policy changes from RO to no access
+     uvm_reg_addr_t addr = ral.get_word_aligned_addr(item.a_addr);
+-    if (`gmv(ral.creator_sw_cfg_read_lock) == 0 || cfg.otp_ctrl_vif.lc_esc_on == 1) begin
++    // SW partitions return bus errors once a fatal_check_error has moved all partition
++    // controllers into their terminal error state. Note that no additional error interrupt
++    // is predicted in that case, since the partition error status bits are already latched.
++    if (`gmv(ral.creator_sw_cfg_read_lock) == 0 || cfg.otp_ctrl_vif.lc_esc_on == 1 ||
++        fatal_check_error_triggered) begin
+       if (addr inside {[cfg.mem_ranges[ral_name][0].start_addr :
+                        cfg.mem_ranges[ral_name][0].start_addr + CreatorSwCfgSize - 1]}) begin
+-        predict_err(OtpCreatorSwCfgErrIdx, OtpAccessError);
++        if (!fatal_check_error_triggered) predict_err(OtpCreatorSwCfgErrIdx, OtpAccessError);
+         `DV_CHECK_EQ(item.d_data, 0,
+                      $sformatf("locked mem read mismatch at TLUL addr %0h in CreatorSwCfg", addr))
+         return 0;
+       end
+     end
+-    if (`gmv(ral.owner_sw_cfg_read_lock) == 0 ||  cfg.otp_ctrl_vif.lc_esc_on == 1) begin
++    if (`gmv(ral.owner_sw_cfg_read_lock) == 0 ||  cfg.otp_ctrl_vif.lc_esc_on == 1 ||
++        fatal_check_error_triggered) begin
+       if (addr inside {[cfg.mem_ranges[ral_name][0].start_addr + OwnerSwCfgOffset :
+           cfg.mem_ranges[ral_name][0].start_addr + OwnerSwCfgSize + OwnerSwCfgOffset - 1]}) begin
+-        predict_err(OtpOwnerSwCfgErrIdx, OtpAccessError);
++        if (!fatal_check_error_triggered) predict_err(OtpOwnerSwCfgErrIdx, OtpAccessError);
+         `DV_CHECK_EQ(item.d_data, 0,
+                      $sformatf("locked mem read mismatch at TLUL addr %0h in OwnerSwCfg", addr))
+         return 0;
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_background_chks_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_background_chks_vseq.sv
+index 8631589b2..c5e4a6ebc 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_background_chks_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_background_chks_vseq.sv
+@@ -55,6 +55,31 @@ class otp_ctrl_background_chks_vseq extends otp_ctrl_dai_errs_vseq;
+     cfg.clk_rst_vif.wait_clks($urandom_range(50, 1000));
+     csr_rd_check(.ptr(ral.status.timeout_error), .compare_value(1));
+     csr_rd_check(.ptr(ral.status.dai_idle),      .compare_value(1));
++
++    // Check that all buffered outputs are invalidated and return to their default values.
++    check_invalidated_outputs();
++  endtask
++
++  // A fatal_check_error moves all partition controllers into their terminal error state.
++  // All buffered outputs that expose partition contents stop reporting valid data and return
++  // to their RTL-default (invalid) state.
++  virtual task check_invalidated_outputs();
++    otp_hw_cfg_data_t exp_hwcfg_data = PartInvDefault[HwCfgOffset*8 +: HwCfgSize*8];
++    lc_ctrl_state_pkg::lc_state_e exp_lc_state = lc_ctrl_state_pkg::lc_state_e'(
++        PartInvDefault[LcStateOffset*8 +: LcStateSize*8]);
++    lc_ctrl_state_pkg::lc_cnt_e exp_lc_cnt = lc_ctrl_state_pkg::lc_cnt_e'(
++        PartInvDefault[LcTransitionCntOffset*8 +: LcTransitionCntSize*8]);
++
++    `DV_CHECK_EQ(cfg.otp_ctrl_vif.otp_hw_cfg_o.valid, lc_ctrl_pkg::Off,
++                 "otp_hw_cfg_o.valid is not invalidated upon fatal_check_error")
++    `DV_CHECK_EQ(cfg.otp_ctrl_vif.otp_hw_cfg_o.data, exp_hwcfg_data,
++                 "otp_hw_cfg_o.data is not invalidated upon fatal_check_error")
++    `DV_CHECK_EQ(cfg.otp_ctrl_vif.lc_data_o.valid, 0,
++                 "lc_data_o.valid is not invalidated upon fatal_check_error")
++    `DV_CHECK_EQ(cfg.otp_ctrl_vif.lc_data_o.state, exp_lc_state,
++                 "lc_data_o.state is not invalidated upon fatal_check_error")
++    `DV_CHECK_EQ(cfg.otp_ctrl_vif.lc_data_o.count, exp_lc_cnt,
++                 "lc_data_o.count is not invalidated upon fatal_check_error")
+   endtask
+ 
+   virtual task post_start();
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_check_fail_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_check_fail_vseq.sv
+index cac877486..63a613c85 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_check_fail_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_check_fail_vseq.sv
+@@ -25,4 +25,11 @@ class otp_ctrl_check_fail_vseq extends otp_ctrl_dai_errs_vseq;
+     $countones(ecc_chk_err_mask) == 1 -> check_timeout_val inside {[100_000 :'1]};
+   }
+ 
++  // A fatal_check_error moves all partition controllers into their terminal error state,
++  // which invalidates all buffered outputs. Since the key derivation is fed by the buffered
++  // (and now invalidated) key seeds, key requests are not checked in this test.
++  constraint fatal_check_error_invalidates_key_seeds_c {
++    do_req_keys == 0;
++  }
++
+ endclass
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_init_fail_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_init_fail_vseq.sv
+index 82cf1813a..12b2218b1 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_init_fail_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_init_fail_vseq.sv
+@@ -162,6 +162,12 @@ class otp_ctrl_init_fail_vseq extends otp_ctrl_smoke_vseq;
+     // Wait until all partitions finish initialization
+     cfg.clk_rst_vif.wait_clks($urandom_range(2000, 4000));
+ 
++    // A fatal_check_error moves all partition controllers into their terminal error state,
++    // hence all partition error bits are set.
++    if (alert_name == "fatal_check_error") begin
++      exp_status[NumPart-1:0] = '1;
++    end
++
+     csr_rd_check(.ptr(ral.status), .compare_value(exp_status));
+ 
+     if (is_init) begin
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl.sv
+index cf30f8fe6..c3446b1b5 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl.sv
+@@ -413,6 +413,26 @@ module otp_ctrl
+     end
+   end
+ 
++  //////////////////////////////////////////////
++  // Local Fatal Check Error Escalation       //
++  //////////////////////////////////////////////
++
++  // If a fatal check error is detected, we locally escalate and move all
++  // partition controllers into their terminal error state. This makes sure that
++  // all buffered outputs that expose partition contents are invalidated and
++  // return to their RTL-default (invalid) state, instead of remaining valid
++  // until an external escalation or a system reset occurs. Note that the
++  // partition controllers are the FSMs that keep buffered partition data on
++  // the hardware-facing outputs of this block.
++  lc_ctrl_pkg::lc_tx_t [NumPart-1:0] part_escalate_en;
++
++  always_comb begin : p_part_escalate
++    for (int k = 0; k < NumPart; k++) begin
++      part_escalate_en[k] = (fatal_check_error_q) ? lc_ctrl_pkg::On :
++                                                    lc_escalate_en[k];
++    end
++  end
++
+   //////////////////////////////////
+   // Interrupts and Alert Senders //
+   //////////////////////////////////
+@@ -945,7 +965,7 @@ module otp_ctrl
+         .rst_ni,
+         .init_req_i    ( part_init_req                ),
+         .init_done_o   ( part_init_done[k]            ),
+-        .escalate_en_i ( lc_escalate_en[k]            ),
++        .escalate_en_i ( part_escalate_en[k]          ),
+         .error_o       ( part_error[k]                ),
+         .access_i      ( part_access_csrs[k]          ),
+         .access_o      ( part_access_dai[k]           ),
+@@ -1000,7 +1020,7 @@ module otp_ctrl
+         .integ_chk_ack_o   ( integ_chk_ack[k]                ),
+         .cnsty_chk_req_i   ( cnsty_chk_req[k]                ),
+         .cnsty_chk_ack_o   ( cnsty_chk_ack[k]                ),
+-        .escalate_en_i     ( lc_escalate_en[k]               ),
++        .escalate_en_i     ( part_escalate_en[k]             ),
+         // Only supported by life cycle partition (see further below).
+         .check_byp_en_i ( lc_ctrl_pkg::Off                ),
+         .error_o           ( part_error[k]                   ),
+@@ -1049,7 +1069,7 @@ module otp_ctrl
+         .integ_chk_ack_o   ( integ_chk_ack[k]                ),
+         .cnsty_chk_req_i   ( cnsty_chk_req[k]                ),
+         .cnsty_chk_ack_o   ( cnsty_chk_ack[k]                ),
+-        .escalate_en_i     ( lc_escalate_en[k]               ),
++        .escalate_en_i     ( part_escalate_en[k]             ),
+         // This is only supported by the life cycle partition. We need to prevent this partition
+         // from escalating once the life cycle state in memory is being updated (and hence not
+         // consistent with the values in the buffer regs anymore).

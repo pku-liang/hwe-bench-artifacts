@@ -1,0 +1,428 @@
+diff --git a/hw/ip/keymgr_dpe/dv/README.md b/hw/ip/keymgr_dpe/dv/README.md
+index 37c4ff7fcf..3e457a56fd 100644
+--- a/hw/ip/keymgr_dpe/dv/README.md
++++ b/hw/ip/keymgr_dpe/dv/README.md
+@@ -104,5 +104,15 @@ Here's how to run a smoke test:
+ $ $REPO_TOP/util/dvsim/dvsim.py $REPO_TOP/hw/ip/keymgr_dpe/dv/keymgr_dpe_sim_cfg.hjson -i keymgr_dpe_smoke
+ ```
+ 
++The focused disable regression exercises the controller with the START and OP_STATUS register
++handshake. It populates all internal slots, disables the block with several unused KMAC output
++values, and checks successful completion, slot erasure, and rejection of subsequent commands.
++It also checks that generated-key wipe controls remain inactive and that invalid KMAC output is
++still detected during an advance operation. Run it from the repository root with the local VCS
++installation:
++```console
++$ fusesoc --cores-root=. run --target=sim lowrisc:dv:keymgr_dpe_disable_sim:0.1
++```
++
+ ## Testplan
+ [Testplan](../data/keymgr_dpe_testplan.hjson)
+diff --git a/hw/ip/keymgr_dpe/dv/keymgr_dpe_disable_sim.core b/hw/ip/keymgr_dpe/dv/keymgr_dpe_disable_sim.core
+new file mode 100644
+index 0000000000..e413a1ff97
+--- /dev/null
++++ b/hw/ip/keymgr_dpe/dv/keymgr_dpe_disable_sim.core
+@@ -0,0 +1,37 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:keymgr_dpe_disable_sim:0.1"
++description: "Key Manager DPE disable-command regression"
++
++filesets:
++  files_rtl:
++    depend:
++      - lowrisc:ip:keymgr_dpe_pkg
++      - lowrisc:prim:count
++      - lowrisc:prim:mubi
++      - lowrisc:prim:sparse_fsm
++    files:
++      - ../../prim/rtl/prim_flop_macros.sv
++      - ../../keymgr/rtl/keymgr_data_en_state.sv
++      - ../../keymgr/rtl/keymgr_err.sv
++      - ../rtl/keymgr_dpe_ctrl.sv
++      - ../rtl/keymgr_dpe_op_state_ctrl.sv
++    file_type: systemVerilogSource
++
++  files_dv:
++    files:
++      - keymgr_dpe_disable_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    toplevel: keymgr_dpe_disable_tb
++    filesets:
++      - files_rtl
++      - files_dv
++    default_tool: vcs
++    tools:
++      vcs:
++        vcs_options: ["-full64", "-sverilog", "-timescale=1ns/1ps", "-assert", "svaext"]
+diff --git a/hw/ip/keymgr_dpe/dv/keymgr_dpe_disable_tb.sv b/hw/ip/keymgr_dpe/dv/keymgr_dpe_disable_tb.sv
+new file mode 100644
+index 0000000000..2769bdeea0
+--- /dev/null
++++ b/hw/ip/keymgr_dpe/dv/keymgr_dpe_disable_tb.sv
+@@ -0,0 +1,259 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++`include "prim_assert.sv"
++
++module keymgr_dpe_disable_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import keymgr_pkg::*;
++  import keymgr_dpe_pkg::*;
++
++  bit clk_i = 0;
++  always #5ns clk_i = ~clk_i;
++
++  bit rst_ni = 0;
++  bit en_i = 1;
++  bit start_write = 0;
++  logic op_start;
++  keymgr_dpe_ops_e operation = OpDpeAdvance;
++  keymgr_dpe_slot_idx_e src_slot = '0, dst_slot = '0;
++  keymgr_dpe_policy_t policy = DEFAULT_UDS_POLICY;
++  hw_key_req_t root_key;
++  logic [Shares-1:0][KeyWidth-1:0] kmac_data;
++  logic [Shares-1:0][RandWidth-1:0] entropy;
++  logic kmac_done, adv_en, gen_en, op_done, wipe_key, data_valid;
++  keymgr_op_status_e status, csr_status;
++  keymgr_dpe_exposed_working_state_e working_state;
++  logic [ErrLastPos-1:0] error_code, csr_error;
++  logic [FaultLastPos-1:0] fault_code, csr_fault;
++  int kmac_cycles, kmac_transactions;
++  bit kmac_active_q;
++  bit checking_disable = 0;
++
++  keymgr_dpe_ctrl dut (
++    .clk_i,
++    .rst_ni,
++    .en_i,
++    .regfile_intg_err_i(1'b0),
++    .shadowed_update_err_i(1'b0),
++    .shadowed_storage_err_i(1'b0),
++    .reseed_cnt_err_i(1'b0),
++    .sideload_sel_err_i(1'b0),
++    .sideload_fsm_err_i(1'b0),
++    .op_start_i(op_start),
++    .op_i(operation),
++    .slot_src_sel_i(src_slot),
++    .slot_dst_sel_i(dst_slot),
++    .slot_policy_i(policy),
++    .max_key_version_i(32'h76543210),
++    .key_version_i('0),
++    .key_version_vld_o(),
++    .op_done_o(op_done),
++    .status_o(status),
++    .error_o(error_code),
++    .fault_o(fault_code),
++    .data_hw_en_o(),
++    .data_sw_en_o(),
++    .data_valid_o(data_valid),
++    .wipe_key_o(wipe_key),
++    .working_state_o(working_state),
++    .unlock_after_advance_o(),
++    .init_o(),
++    .root_key_i(root_key),
++    .hw_sel_o(),
++    .adv_en_o(adv_en),
++    .gen_en_o(gen_en),
++    .key_o(),
++    .active_key_slot_o(),
++    .invalid_advance_o(),
++    .kmac_done_i(kmac_done),
++    .kmac_input_invalid_i(1'b0),
++    .kmac_fsm_err_i(1'b0),
++    .kmac_op_err_i(1'b0),
++    .kmac_done_err_i(1'b0),
++    .kmac_cmd_err_i(1'b0),
++    .kmac_data_i(kmac_data),
++    .entropy_i(entropy),
++    .prng_reseed_ack_i(1'b1),
++    .prng_reseed_req_o(),
++    .prng_en_o()
++  );
++
++  // Model START clearing and OP_STATUS sampling as in the register interface.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      op_start <= 1'b0;
++      csr_status <= OpIdle;
++      csr_error <= '0;
++      csr_fault <= '0;
++    end else begin
++      if (start_write) op_start <= 1'b1;
++      else if (op_done) op_start <= 1'b0;
++      if (op_start) csr_status <= status;
++      if (op_done) begin
++        csr_error <= error_code;
++        csr_fault <= fault_code;
++      end
++    end
++  end
++
++  // Return a digest after a few cycles for advance/generate operations only.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      kmac_cycles <= 0;
++      kmac_done <= 1'b0;
++      kmac_active_q <= 1'b0;
++      kmac_transactions <= 0;
++    end else begin
++      kmac_active_q <= adv_en | gen_en;
++      if ((adv_en | gen_en) && !kmac_active_q) kmac_transactions <= kmac_transactions + 1;
++      if (adv_en | gen_en) begin
++        kmac_cycles <= kmac_cycles + 1;
++        kmac_done <= kmac_cycles == 2;
++      end else begin
++        kmac_cycles <= 0;
++        kmac_done <= 1'b0;
++      end
++    end
++  end
++
++  always @(negedge clk_i) begin
++    if (checking_disable && (adv_en || gen_en || data_valid || wipe_key)) begin
++      $fatal(1, "Disable must preserve generated keys and must not invoke KMAC");
++    end
++  end
++
++  `ASSERT_PRIM_FSM_ERROR_TRIGGER_ERR(CtrlFsmErr_A, dut.u_state_regs,
++                                    fault_code[FaultCtrlFsm])
++  `ASSERT_PRIM_FSM_ERROR_TRIGGER_ERR(OpFsmErr_A, dut.u_op_state.u_state_regs,
++                                    fault_code[FaultCtrlFsm])
++  `ASSERT_PRIM_FSM_ERROR_TRIGGER_ERR(DataFsmErr_A, dut.u_data_en.u_state_regs,
++                                    fault_code[FaultCtrlFsm])
++  `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ERR(CntErr_A, dut.u_cnt, fault_code[FaultCtrlCnt])
++
++  task automatic reset_dut();
++    @(negedge clk_i);
++    checking_disable = 0;
++    rst_ni = 0;
++    en_i = 1;
++    start_write = 0;
++    operation = OpDpeAdvance;
++    policy = DEFAULT_UDS_POLICY;
++    root_key = '{valid: 1'b1, key: {KeyWidth'(32'h13579bdf), KeyWidth'(32'h2468ace0)}};
++    kmac_data = {{KeyWidth/RandWidth{32'h01234567}}, {KeyWidth/RandWidth{32'h89abcdef}}};
++    entropy = {32'h5a5a3c3c, 32'ha5a5c3c3};
++    repeat (3) @(negedge clk_i);
++    rst_ni = 1;
++    repeat (2) @(negedge clk_i);
++  endtask
++
++  task automatic run_op(keymgr_dpe_ops_e op, keymgr_op_status_e expected_status);
++    @(negedge clk_i);
++    operation = op;
++    start_write = 1;
++    @(negedge clk_i);
++    start_write = 0;
++    for (int cycles = 0; cycles < 40; cycles++) begin
++      @(negedge clk_i);
++      if (!op_start) begin
++        if (csr_status !== expected_status) begin
++          $fatal(1, "%s completed with %s, expected %s", op.name(),
++                 csr_status.name(), expected_status.name());
++        end
++        repeat (2) @(negedge clk_i);
++        return;
++      end
++    end
++    $fatal(1, "%s did not complete", op.name());
++  endtask
++
++  task automatic check_wiped_slots();
++    for (int slot = 0; slot < DpeNumSlots; slot++) begin
++      if (dut.key_slots_q[slot].valid !== 1'b0 ||
++          dut.key_slots_q[slot].boot_stage !== '0 ||
++          dut.key_slots_q[slot].max_key_version !== '0 ||
++          dut.key_slots_q[slot].key_policy !== '0) begin
++        $fatal(1, "Disable left slot %0d metadata uncleared", slot);
++      end
++      for (int share = 0; share < Shares; share++) begin
++        if (dut.key_slots_q[slot].key[share] !== {KeyWidth/RandWidth{entropy[share]}}) begin
++          $fatal(1, "Disable left slot %0d share %0d unerased", slot, share);
++        end
++      end
++    end
++  endtask
++
++  initial begin
++    int transactions_before_disable;
++
++    // Populate every slot, varying the root slot and stale KMAC output at disable.
++    for (int root_slot = 0; root_slot < DpeNumSlots; root_slot++) begin
++      reset_dut();
++      src_slot = keymgr_dpe_slot_idx_e'(root_slot);
++      dst_slot = src_slot;
++      run_op(OpDpeAdvance, OpDoneSuccess);
++      if (working_state !== StWorkDpeAvailable || !dut.key_slots_q[root_slot].valid) begin
++        $fatal(1, "Initialization did not create a valid slot in Available");
++      end
++
++      // Advance in place once to enable retention, then create child contexts.
++      policy.retain_parent = 1;
++      run_op(OpDpeAdvance, OpDoneSuccess);
++      for (int slot = 0; slot < DpeNumSlots; slot++) begin
++        if (slot == root_slot) continue;
++        dst_slot = keymgr_dpe_slot_idx_e'(slot);
++        run_op(OpDpeAdvance, OpDoneSuccess);
++      end
++      for (int slot = 0; slot < DpeNumSlots; slot++) begin
++        if (!dut.key_slots_q[slot].valid) $fatal(1, "Slot %0d was not populated", slot);
++      end
++
++      transactions_before_disable = kmac_transactions;
++      case (root_slot)
++        0: kmac_data = '0;
++        1: kmac_data = '1;
++        2: kmac_data[0] = '0;
++        default: ; // Leave a valid stale digest on the unused KMAC output.
++      endcase
++      checking_disable = 1;
++      run_op(OpDpeDisable, OpDoneSuccess);
++      if (working_state !== StWorkDpeDisabled || csr_error !== '0 || csr_fault !== '0) begin
++        $fatal(1, "Disable did not enter Disabled without errors or faults");
++      end
++      if (kmac_transactions != transactions_before_disable) $fatal(1, "Disable invoked KMAC");
++      check_wiped_slots();
++
++      // Once disabled, all commands are rejected and the slots remain erased.
++      run_op(OpDpeDisable, OpDoneFail);
++      run_op(OpDpeAdvance, OpDoneFail);
++      run_op(OpDpeErase, OpDoneFail);
++      run_op(OpDpeGenSwOut, OpDoneFail);
++      run_op(OpDpeGenHwOut, OpDoneFail);
++      if (working_state !== StWorkDpeDisabled) $fatal(1, "Disabled state changed");
++      check_wiped_slots();
++    end
++
++    reset_dut();
++    src_slot = '0;
++    dst_slot = '0;
++    run_op(OpDpeDisable, OpDoneFail);
++    if (working_state !== StWorkDpeReset) $fatal(1, "Disable was accepted at Reset");
++
++    // Keep invalid-digest checking active for commands that actually use KMAC.
++    run_op(OpDpeAdvance, OpDoneSuccess);
++    kmac_data = '0;
++    run_op(OpDpeAdvance, OpDoneFail);
++    if (!csr_fault[FaultKmacOut]) $fatal(1, "Invalid KMAC digest was not detected");
++
++    $display("PASS: keymgr_dpe disable completion, slot erasure and terminal-state checks");
++    $finish;
++  end
++
++  initial begin
++    #100us;
++    $fatal(1, "Test timed out");
++  end
++endmodule
+diff --git a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv
+index 10167ec739..e65e1ce15c 100644
+--- a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv
++++ b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv
+@@ -134,10 +134,11 @@ module keymgr_dpe_ctrl
+   logic fsm_at_disabled;
+   logic fsm_at_invalid;
+ 
+-  logic adv_req, gen_req, erase_req;
++  logic adv_req, gen_req, erase_req, dis_req;
+   assign adv_req   = op_req & (op_i == OpDpeAdvance);
+   assign gen_req   = op_req & gen_key_op;
+   assign erase_req = op_req & (op_i == OpDpeErase);
++  assign dis_req   = op_req & (op_i == OpDpeDisable);
+ 
+   ///////////////////////////
+   //  interaction between operation fsm and software
+@@ -156,7 +157,7 @@ module keymgr_dpe_ctrl
+   // error definition
+   // check incoming kmac data validity
+   // Only check during the periods when there is actual kmac output
+-  assign invalid_kmac_out = (op_update | op_ack) &
++  assign invalid_kmac_out = (adv_req | gen_req) & (op_update | op_ack) &
+                             (~valid_data_chk(kmac_data_i[0]) |
+                             ~valid_data_chk(kmac_data_i[1]));
+ 
+@@ -180,6 +181,7 @@ module keymgr_dpe_ctrl
+ 
+   // wipe and initialize take precedence
+   assign update_sel = wipe_req                         ? SlotQuickWipeAll   :
++                      dis_req                         ? SlotWipeAll        :
+                       (state_q == StCtrlDpeRandom)     ? SlotDestRandomize  :
+                       init_o & en_i & root_key_i.valid ? SlotLoadRoot       : op_update_sel;
+ 
+@@ -307,9 +309,9 @@ module keymgr_dpe_ctrl
+         end
+       end
+ 
+-      // `SlotQuickWipeAll` is used in a panic/terminal state where keymgr_dpe won't be reused until
+-      // next reboot. This is triggered by detection of a fault attack.
+-      SlotQuickWipeAll: begin
++      // Disable wipes all internal slots while preserving generated SW and sideload keys.
++      // `SlotQuickWipeAll` also wipes those outputs when a fault or lifecycle disable occurs.
++      SlotWipeAll, SlotQuickWipeAll: begin
+         for (int i = 0; i < DpeNumSlots; i++) begin
+           // Note that '0 for `key_policy` is a safe default, as it is the most restrictive policy
+           key_slots_d[i] = '0;
+@@ -479,7 +481,7 @@ module keymgr_dpe_ctrl
+         // clearing the sensitive root key.
+         if (!en_i | inv_state) begin
+           state_d = StCtrlDpeWipe;
+-        end else if (disable_cmd) begin
++        end else if (disable_cmd & op_ack) begin
+           state_d = StCtrlDpeDisabled;
+         end
+       end
+@@ -558,6 +560,7 @@ module keymgr_dpe_ctrl
+     .adv_req_i(adv_req),
+     .gen_req_i(gen_req),
+     .erase_req_i(erase_req),
++    .dis_req_i(dis_req),
+     .op_ack_o(op_ack),
+     .op_busy_o(op_busy),
+     .op_update_o(op_update),
+diff --git a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_op_state_ctrl.sv b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_op_state_ctrl.sv
+index c781de9046..e20aa0fe32 100644
+--- a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_op_state_ctrl.sv
++++ b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_op_state_ctrl.sv
+@@ -17,6 +17,7 @@ module keymgr_dpe_op_state_ctrl
+   input adv_req_i,
+   input gen_req_i,
+   input erase_req_i,
++  input dis_req_i,
+ 
+   // `op_ack_o` signals to the top module that the requested operation is completed
+   output logic op_ack_o,
+@@ -66,6 +67,9 @@ module keymgr_dpe_op_state_ctrl
+           state_d = StWait;
+         end else if (erase_req_i) begin
+           state_d = StErase;
++        end else if (dis_req_i) begin
++          // Disable needs no KMAC transaction or destination-slot update.
++          op_ack_o = 1'b1;
+         end
+       end
+ 
+diff --git a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_pkg.sv b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_pkg.sv
+index f8705549f8..dce469df37 100644
+--- a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_pkg.sv
++++ b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_pkg.sv
+@@ -89,7 +89,8 @@ package keymgr_dpe_pkg;
+     SlotLoadRoot,
+     SlotLoadFromKmac,
+     SlotErase,
+-    SlotQuickWipeAll
++    SlotQuickWipeAll,
++    SlotWipeAll
+   } keymgr_dpe_key_update_e;
+ 
+   localparam keymgr_dpe_policy_t DEFAULT_UDS_POLICY = '{

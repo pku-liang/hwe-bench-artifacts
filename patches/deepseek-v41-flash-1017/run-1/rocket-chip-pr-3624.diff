@@ -1,0 +1,143 @@
+diff --git a/src/main/scala/rocket/CSR.scala b/src/main/scala/rocket/CSR.scala
+index 953852518..64d583a6b 100644
+--- a/src/main/scala/rocket/CSR.scala
++++ b/src/main/scala/rocket/CSR.scala
+@@ -286,6 +286,9 @@ class CSRFileIO(hasBeu: Boolean)(implicit p: Parameters) extends CoreBundle
+   val pc = Input(UInt(vaddrBitsExtended.W))
+   val tval = Input(UInt(vaddrBitsExtended.W))
+   val htval = Input(UInt(((maxSVAddrBits + 1) min xLen).W))
++  // Transformed instruction to record in mtinst/htinst on trap entry.
++  // Rocket only ever reports the implicit VS-stage page-table read pseudoinstruction.
++  val htinst = Input(UInt(xLen.W))
+   val gva = Input(Bool())
+   val time = Output(UInt(xLen.W))
+   val fcsr_rm = Output(Bits(FPConstants.RM_SZ.W))
+@@ -504,6 +507,12 @@ class CSRFile(
+   val reg_mcause = RegInit(0.U(xLen.W))
+   val reg_mtval = Reg(UInt(vaddrBitsExtended.W))
+   val reg_mtval2 = Reg(UInt(((maxSVAddrBits + 1) min xLen).W))
++  // mtinst/htinst are WARL.  Rocket does not report transformed instructions,
++  // so the only legal nonzero value is the pseudoinstruction for an implicit
++  // read made during VS-stage address translation.
++  val tinstPseudo = (if (xLen == 32) 0x2000 else 0x3000).U(xLen.W)
++  def legalizeTinst(x: UInt) = Mux(x === tinstPseudo, tinstPseudo, 0.U(xLen.W))
++  val reg_mtinst = RegInit(0.U(xLen.W))
+   val reg_mscratch = Reg(Bits(xLen.W))
+   val mtvecWidth = paddrBits min xLen
+   val reg_mtvec = mtvecInit match {
+@@ -550,6 +559,7 @@ class CSRFile(
+   val reg_hstatus = RegInit(0.U.asTypeOf(new HStatus))
+   val reg_hgatp = Reg(new PTBR)
+   val reg_htval = Reg(reg_mtval2.cloneType)
++  val reg_htinst = RegInit(0.U(xLen.W))
+   val read_hvip = reg_mip.asUInt & hs_delegable_interrupts
+   val read_hie = reg_mie & hs_delegable_interrupts
+ 
+@@ -798,7 +808,7 @@ class CSRFile(
+   val reg_rocc = roccCSRs.zip(io.roccCSRs).map(t => generateCustomCSR(t._1, t._2))
+ 
+   if (usingHypervisor) {
+-    read_mapping += CSRs.mtinst -> 0.U
++    read_mapping += CSRs.mtinst -> reg_mtinst
+     read_mapping += CSRs.mtval2 -> reg_mtval2
+ 
+     val read_hstatus = io.hstatus.asUInt.extract(xLen-1,0)
+@@ -814,7 +824,7 @@ class CSRFile(
+     read_mapping += CSRs.hgeie -> 0.U
+     read_mapping += CSRs.hgeip -> 0.U
+     read_mapping += CSRs.htval -> reg_htval
+-    read_mapping += CSRs.htinst -> 0.U
++    read_mapping += CSRs.htinst -> reg_htinst
+     read_mapping += CSRs.henvcfg -> reg_henvcfg.asUInt
+     if (xLen == 32)
+       read_mapping += CSRs.henvcfgh -> (reg_henvcfg.asUInt >> 32)
+@@ -1061,6 +1071,7 @@ class CSRFile(
+       reg_scause := cause
+       reg_stval := tval
+       reg_htval := io.htval
++      reg_htinst := legalizeTinst(io.htinst)
+       reg_mstatus.spie := reg_mstatus.sie
+       reg_mstatus.spp := reg_mstatus.prv
+       reg_mstatus.sie := false.B
+@@ -1073,6 +1084,7 @@ class CSRFile(
+       reg_mcause := cause
+       reg_mtval := tval
+       reg_mtval2 := io.htval
++      reg_mtinst := legalizeTinst(io.htinst)
+       reg_mstatus.mpie := reg_mstatus.mie
+       reg_mstatus.mpp := trimPrivilege(reg_mstatus.prv)
+       reg_mstatus.mie := false.B
+@@ -1397,6 +1409,8 @@ class CSRFile(
+       when (decoded_addr(CSRs.hcounteren)) { reg_hcounteren := wdata }
+       when (decoded_addr(CSRs.htval))      { reg_htval := wdata }
+       when (decoded_addr(CSRs.mtval2))     { reg_mtval2 := wdata }
++      when (decoded_addr(CSRs.mtinst))     { reg_mtinst := legalizeTinst(wdata) }
++      when (decoded_addr(CSRs.htinst))     { reg_htinst := legalizeTinst(wdata) }
+ 
+       when (decoded_addr(CSRs.vsstatus)) {
+         val new_vsstatus = wdata.asTypeOf(new MStatus())
+diff --git a/src/main/scala/rocket/Frontend.scala b/src/main/scala/rocket/Frontend.scala
+index 031ae65fd..97ec65fa1 100644
+--- a/src/main/scala/rocket/Frontend.scala
++++ b/src/main/scala/rocket/Frontend.scala
+@@ -55,6 +55,7 @@ class FrontendIO(implicit p: Parameters) extends CoreBundle()(p) {
+   val sfence = Valid(new SFenceReq)
+   val resp = Flipped(Decoupled(new FrontendResp))
+   val gpa = Flipped(Valid(UInt(vaddrBitsExtended.W)))
++  val gpa_is_pte = Flipped(Bool())
+   val btb_update = Valid(new BTBUpdate)
+   val bht_update = Valid(new BHTUpdate)
+   val ras_update = Valid(new RASUpdate)
+@@ -351,9 +352,11 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   // supply guest physical address to commit stage
+   val gpa_valid = Reg(Bool())
+   val gpa = Reg(UInt(vaddrBitsExtended.W))
++  val gpa_is_pte = RegInit(false.B)
+   when (fq.io.enq.fire && s2_tlb_resp.gf.inst) {
+     when (!gpa_valid) {
+       gpa := s2_tlb_resp.gpa
++      gpa_is_pte := s2_tlb_resp.gpa_is_pte
+     }
+     gpa_valid := true.B
+   }
+@@ -362,6 +365,7 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   }
+   io.cpu.gpa.valid := gpa_valid
+   io.cpu.gpa.bits := gpa
++  io.cpu.gpa_is_pte := gpa_is_pte
+ 
+   // performance events
+   io.cpu.perf.acquire := icache.io.perf.acquire
+diff --git a/src/main/scala/rocket/NBDcache.scala b/src/main/scala/rocket/NBDcache.scala
+index dfe6e9ac5..e2235b861 100644
+--- a/src/main/scala/rocket/NBDcache.scala
++++ b/src/main/scala/rocket/NBDcache.scala
+@@ -1055,7 +1055,10 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
+ 
+   val s1_xcpt_valid = dtlb.io.req.valid && !s1_nack
+   val s1_xcpt = dtlb.io.resp
+-  io.cpu.s2_xcpt := Mux(RegNext(s1_xcpt_valid), RegEnable(s1_xcpt, s1_clk_en), 0.U.asTypeOf(s1_xcpt))
++  val s2_xcpt_valid = RegNext(s1_xcpt_valid)
++  io.cpu.s2_xcpt := Mux(s2_xcpt_valid, RegEnable(s1_xcpt, s1_clk_en), 0.U.asTypeOf(s1_xcpt))
++  io.cpu.s2_gpa := Mux(s2_xcpt_valid, RegEnable(s1_xcpt.gpa, s1_clk_en), 0.U)
++  io.cpu.s2_gpa_is_pte := Mux(s2_xcpt_valid, RegEnable(s1_xcpt.gpa_is_pte, s1_clk_en), false.B)
+   io.cpu.s2_uncached := false.B
+   io.cpu.s2_paddr := s2_req.addr
+ 
+diff --git a/src/main/scala/rocket/RocketCore.scala b/src/main/scala/rocket/RocketCore.scala
+index 00d231a82..70d85d4ad 100644
+--- a/src/main/scala/rocket/RocketCore.scala
++++ b/src/main/scala/rocket/RocketCore.scala
+@@ -748,6 +748,12 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
+ 
+     (htval_dmem | htval_imem) >> hypervisorExtraAddrBits
+   }
++  csr.io.htinst := {
++    val tinst_implicit = (if (xLen == 32) 0x2000 else 0x3000).U(xLen.W)
++    val tinst_valid_imem = wb_reg_xcpt && wb_reg_cause === Causes.fetch_guest_page_fault.U && io.imem.gpa.valid && io.imem.gpa_is_pte
++    val tinst_valid_dmem = wb_xcpt && tval_dmem_addr && io.dmem.s2_xcpt.gf.asUInt.orR && !io.dmem.s2_xcpt.pf.asUInt.orR && io.dmem.s2_gpa_is_pte
++    Mux(tinst_valid_imem || tinst_valid_dmem, tinst_implicit, 0.U)
++  }
+   io.ptw.ptbr := csr.io.ptbr
+   io.ptw.hgatp := csr.io.hgatp
+   io.ptw.vsatp := csr.io.vsatp

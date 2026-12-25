@@ -1,0 +1,424 @@
+diff --git a/doc/load_store_unit.rst b/doc/load_store_unit.rst
+index 55b7737..1d487da 100644
+--- a/doc/load_store_unit.rst
++++ b/doc/load_store_unit.rst
+@@ -55,8 +55,8 @@ However, it does so by performing two separate word-aligned accesses.
+ This means that at least two cycles are needed for misaligned loads and stores.
+ 
+ If an error response is received for the first transaction, the second transaction will still be issued.
+-The second transaction will then follow the normal bus protocol, but its response/data will be ignored.
+-If a new load/store request is received while waiting for an abandoned second part to complete, it will not be serviced until the state machine returns to IDLE.
++The second transaction will then follow the normal bus protocol.
++The LSU waits for both transactions to complete before reporting completion and any load or store fault.
+ 
+ .. _lsu-protocol:
+ 
+diff --git a/dv/lsu/Makefile b/dv/lsu/Makefile
+new file mode 100644
+index 0000000..8a4215a
+--- /dev/null
++++ b/dv/lsu/Makefile
+@@ -0,0 +1,15 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++ROOT := $(abspath ../..)
++BUILD_DIR := $(ROOT)/build/lsu
++VERILATOR ?= verilator
++RTL ?= $(ROOT)/rtl/ibex_load_store_unit.sv
++
++.PHONY: test
++test:
++	mkdir -p $(BUILD_DIR)
++	$(VERILATOR) --cc --exe --build -Wall --top-module ibex_load_store_unit \
++		-CFLAGS "-std=c++11" --Mdir $(BUILD_DIR) $(RTL) $(CURDIR)/lsu_test.cc
++	$(BUILD_DIR)/Vibex_load_store_unit
+diff --git a/dv/lsu/lsu_test.cc b/dv/lsu/lsu_test.cc
+new file mode 100644
+index 0000000..5b5c7ed
+--- /dev/null
++++ b/dv/lsu/lsu_test.cc
+@@ -0,0 +1,247 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++
++#include "Vibex_load_store_unit.h"
++#include "verilated.h"
++
++double sc_time_stamp() { return 0; }
++
++class LsuTest {
++ public:
++  LsuTest() {
++    dut_.clk_i = 0;
++    dut_.rst_ni = 0;
++    dut_.data_req_ex_i = 0;
++    dut_.data_gnt_i = 0;
++    dut_.data_rvalid_i = 0;
++    dut_.data_err_i = 0;
++    dut_.data_pmp_err_i = 0;
++    dut_.data_we_ex_i = 0;
++    dut_.data_type_ex_i = 0;
++    dut_.data_sign_ext_ex_i = 0;
++    dut_.data_wdata_ex_i = kWriteData;
++    dut_.data_rdata_i = 0;
++    dut_.adder_result_ex_i = 0;
++    dut_.eval();
++    Tick();
++    dut_.rst_ni = 1;
++    dut_.eval();
++  }
++
++  void Access(bool store, unsigned type, unsigned offset, bool split,
++              bool first_error, bool second_error, int first_grant_delay,
++              int second_grant_delay, int first_response_delay,
++              int second_response_delay) {
++    context_ = std::string(store ? "store" : "load") +
++               " type=" + std::to_string(type) +
++               " offset=" + std::to_string(offset) +
++               " errors=" + std::to_string(first_error) +
++               std::to_string(second_error) +
++               " delays=" + std::to_string(first_grant_delay) + "," +
++               std::to_string(second_grant_delay) + "," +
++               std::to_string(first_response_delay) + "," +
++               std::to_string(second_response_delay);
++    address_ = 0x1000 + offset;
++    dut_.data_req_ex_i = 1;
++    dut_.data_we_ex_i = store;
++    dut_.data_type_ex_i = type;
++
++    const int first_grant = first_grant_delay;
++    const int first_response = first_grant + first_response_delay;
++    const int second_grant = first_grant + second_grant_delay;
++    const int second_response =
++        std::max(first_response + 1, second_grant + second_response_delay);
++    const int completion = split ? second_response : first_response;
++    const bool error = first_error || (split && second_error);
++    unsigned grants = 0;
++
++    for (int cycle = 0; cycle <= completion; ++cycle) {
++      dut_.data_gnt_i =
++          cycle == first_grant || (split && cycle == second_grant);
++      dut_.data_rvalid_i =
++          cycle == first_response || (split && cycle == second_response);
++      dut_.data_err_i = (cycle == first_response && first_error) ||
++                        (split && cycle == second_response && second_error);
++      dut_.data_rdata_i = cycle == first_response ? 0x44332211 : 0x88776655;
++      Eval();
++
++      const bool request =
++          cycle <= first_grant || (split && cycle <= second_grant);
++      Check(dut_.data_req_o == request, "request must persist until grant");
++      if (dut_.data_req_o) {
++        const bool second = grants == 1;
++        Check(dut_.data_addr_o == 0x1000 + (second ? 4 : 0),
++              "incorrect request address");
++        Check(dut_.data_we_o == store, "incorrect request direction");
++        const unsigned bytes = type == 0 ? 4 : (type == 1 ? 2 : 1);
++        const unsigned be = second ? ((1u << (bytes + offset - 4)) - 1)
++                                   : (((1u << bytes) - 1) << offset) & 0xf;
++        Check(dut_.data_be_o == be, "incorrect byte enables");
++        const uint32_t data = offset == 0
++                                  ? kWriteData
++                                  : (kWriteData << (8 * offset)) |
++                                        (kWriteData >> (32 - 8 * offset));
++        Check(dut_.data_wdata_o == data, "incorrect write data");
++      }
++      if (dut_.data_gnt_i)
++        ++grants;
++
++      Check(dut_.data_valid_o == (cycle == completion),
++            "completion must wait for every response");
++      Check(dut_.store_err_o == (cycle == completion && error && store),
++            "store fault must coincide with final completion");
++      Check(dut_.load_err_o == (cycle == completion && error && !store),
++            "load fault must coincide with final completion");
++      if (split && first_error && first_response <= second_grant &&
++          cycle == completion) {
++        Check(dut_.addr_last_o == address_,
++              "first fault address must survive the second grant");
++      }
++      if (cycle != 0)
++        Check(dut_.busy_o, "LSU must stay busy until completion");
++      if (cycle == completion && !store && !error) {
++        uint32_t data = split
++                            ? static_cast<uint32_t>(
++                                  UINT64_C(0x8877665544332211) >> (8 * offset))
++                            : 0x44332211u >> (8 * offset);
++        if (type == 1)
++          data &= 0xffff;
++        if (type >= 2)
++          data &= 0xff;
++        Check(dut_.data_rdata_ex_o == data, "incorrect load data");
++      }
++      if (cycle == completion)
++        dut_.data_req_ex_i = 0;
++      Tick();
++    }
++    Check(grants == (split ? 2u : 1u),
++          "incorrect number of memory transactions");
++    Idle();
++    ++cases_;
++  }
++
++  void SecondPmpError(bool store, bool first_error) {
++    context_ =
++        "second part PMP error, first error=" + std::to_string(first_error);
++    address_ = 0x1003;
++    dut_.data_req_ex_i = 1;
++    dut_.data_we_ex_i = store;
++    dut_.data_type_ex_i = 0;
++    for (int cycle = 0; cycle < 4; ++cycle) {
++      dut_.data_gnt_i = cycle == 0;
++      dut_.data_rvalid_i = cycle == 1;
++      dut_.data_err_i = cycle == 1 && first_error;
++      dut_.data_pmp_err_i = cycle != 0;
++      Eval();
++      Check(dut_.data_valid_o == (cycle == 3),
++            "completion must wait for the second PMP check");
++      Check(dut_.store_err_o == (cycle == 3 && store), "incorrect store fault");
++      Check(dut_.load_err_o == (cycle == 3 && !store), "incorrect load fault");
++      if (cycle == 3)
++        dut_.data_req_ex_i = 0;
++      Tick();
++    }
++    Idle();
++    ++cases_;
++  }
++
++  unsigned cases() const { return cases_; }
++
++ private:
++  void Eval() {
++    dut_.eval();
++    // Model the ID/EX address increment through addr_last_o, as in the core.
++    dut_.adder_result_ex_i =
++        dut_.addr_incr_req_o ? dut_.addr_last_o + 4 : address_;
++    dut_.eval();
++  }
++
++  void Tick() {
++    dut_.clk_i = 1;
++    dut_.eval();
++    dut_.clk_i = 0;
++    dut_.eval();
++  }
++
++  void Idle() {
++    dut_.data_gnt_i = 0;
++    dut_.data_rvalid_i = 0;
++    dut_.data_err_i = 0;
++    dut_.data_pmp_err_i = 0;
++    Eval();
++    Check(!dut_.busy_o, "LSU must return to idle after final completion");
++    Check(!dut_.data_valid_o && !dut_.load_err_o && !dut_.store_err_o,
++          "completion and fault must only be reported once");
++  }
++
++  void Check(bool condition, const char *message) const {
++    if (!condition)
++      throw std::runtime_error(context_ + ": " + message);
++  }
++
++  static constexpr uint32_t kWriteData = 0xa1b2c3d4;
++  Vibex_load_store_unit dut_;
++  uint32_t address_ = 0;
++  std::string context_;
++  unsigned cases_ = 0;
++};
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  try {
++    LsuTest test;
++    for (bool store : {true, false}) {
++      for (unsigned type : {0u, 1u}) {
++        for (unsigned offset : {1u, 2u, 3u}) {
++          if (type == 1 && offset != 3)
++            continue;
++          for (bool first_error : {true, false}) {
++            for (bool second_error : {false, true}) {
++              for (int first_grant_delay : {0, 2}) {
++                // Cover second grants before, with, and after the first
++                // response.
++                for (int second_grant_delay : {1, 3, 5}) {
++                  for (int first_response_delay : {1, 3, 6}) {
++                    for (int second_response_delay : {1, 4}) {
++                      test.Access(store, type, offset, true, first_error,
++                                  second_error, first_grant_delay,
++                                  second_grant_delay, first_response_delay,
++                                  second_response_delay);
++                      // Follow faults immediately with a successful aligned
++                      // access.
++                      test.Access(store, 0, 0, false, false, false, 0, 0, 1, 0);
++                    }
++                  }
++                }
++              }
++            }
++          }
++        }
++      }
++      for (unsigned type : {0u, 1u, 2u, 3u}) {
++        for (unsigned offset = 0; offset < 4; ++offset) {
++          if ((type == 0 && offset != 0) || (type == 1 && offset == 3))
++            continue;
++          for (bool error : {false, true}) {
++            test.Access(store, type, offset, false, error, false, 2, 0, 3, 0);
++          }
++        }
++      }
++      for (bool first_error : {false, true}) {
++        test.SecondPmpError(store, first_error);
++        test.Access(store, 0, 0, false, false, false, 0, 0, 1, 0);
++      }
++    }
++    std::cout << "PASS: " << test.cases() << " LSU access cases\n";
++  } catch (const std::exception &error) {
++    std::cerr << "FAIL: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index c959ce2..1da79b0 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -78,11 +78,11 @@ module ibex_load_store_unit (
+                                                           // part of a misaligned access
+   logic         pmp_err_d;
+   logic         pmp_err_q;
++  logic         lsu_err_d, lsu_err_q; // error from first part of a misaligned access
+   logic         data_or_pmp_err;
+ 
+   typedef enum logic [2:0]  {
+-    IDLE, WAIT_GNT_MIS, WAIT_RVALID_MIS, WAIT_GNT, WAIT_RVALID,
+-    WAIT_GNT_ERR, WAIT_RVALID_ERR, WAIT_RVALID_DONE
++    IDLE, WAIT_GNT_MIS, WAIT_RVALID_MIS, WAIT_GNT, WAIT_RVALID, WAIT_RVALID_DONE
+   } ls_fsm_e;
+ 
+   ls_fsm_e ls_fsm_cs, ls_fsm_ns;
+@@ -324,10 +324,12 @@ module ibex_load_store_unit (
+     handle_misaligned_d = handle_misaligned_q;
+     data_or_pmp_err     = 1'b0;
+     pmp_err_d           = pmp_err_q;
++    lsu_err_d           = lsu_err_q;
+ 
+     unique case (ls_fsm_cs)
+ 
+       IDLE: begin
++        lsu_err_d = 1'b0;
+         if (data_req_ex_i) begin
+           data_req_o = 1'b1;
+           pmp_err_d  = data_pmp_err_i;
+@@ -360,21 +362,11 @@ module ibex_load_store_unit (
+ 
+         // first part rvalid is received, or gets a PMP error
+         if (data_rvalid_i || pmp_err_q) begin
++          // Hold the first error until the second part has completed.
++          lsu_err_d = pmp_err_q | data_err_i;
+           // Update the PMP error for the second part
+           pmp_err_d = data_pmp_err_i;
+-          if (pmp_err_q || data_err_i) begin
+-            // first part created an error, abort transaction
+-            data_valid_o        = 1'b1;
+-            data_or_pmp_err     = 1'b1;
+-            handle_misaligned_d = 1'b0;
+-            // If already granted, wait for second rvalid
+-            ls_fsm_ns = data_gnt_i ? WAIT_RVALID_ERR : WAIT_GNT_ERR;
+-
+-          end else begin
+-            // No error in first part, proceed with second part
+-            ls_fsm_ns = data_gnt_i ? WAIT_RVALID : WAIT_GNT;
+-          end
+-
++          ls_fsm_ns = data_gnt_i ? WAIT_RVALID : WAIT_GNT;
+         end else begin
+           // first part rvalid is NOT received
+           if (data_gnt_i) begin
+@@ -397,7 +389,7 @@ module ibex_load_store_unit (
+         data_req_o = 1'b0;
+         if (data_rvalid_i || pmp_err_q) begin
+           data_valid_o        = 1'b1;
+-          data_or_pmp_err     = data_err_i | pmp_err_q;
++          data_or_pmp_err     = data_err_i | pmp_err_q | lsu_err_q;
+           handle_misaligned_d = 1'b0;
+           ls_fsm_ns           = IDLE;
+         end else begin
+@@ -405,41 +397,14 @@ module ibex_load_store_unit (
+         end
+       end
+ 
+-      WAIT_GNT_ERR: begin
+-        // Wait for the grant of the abandoned second access
+-        data_req_o = 1'b1;
+-        // tell ID/EX stage to update the address
+-        addr_incr_req_o = 1'b1;
+-        if (pmp_err_q) begin
+-          // The second part was suppressed by a PMP error
+-          ls_fsm_ns = IDLE;
+-        end else if (data_gnt_i) begin
+-          ls_fsm_ns = WAIT_RVALID_ERR;
+-        end
+-      end
+-
+-      WAIT_RVALID_ERR: begin
+-        // Wait for the rvalid, but do nothing with it
+-        if (data_rvalid_i || pmp_err_q) begin
+-          ls_fsm_ns = IDLE;
+-        end
+-      end
+-
+       WAIT_RVALID_DONE: begin
+         // Wait for the first rvalid, second request is already granted
+         if (data_rvalid_i) begin
+           // Update the pmp error for the second part
+           pmp_err_d = data_pmp_err_i;
+           // The first part cannot see a PMP error in this state
+-          if (data_err_i) begin
+-            // first part created an error, abort transaction and wait for second rvalid
+-            data_valid_o        = 1'b1;
+-            data_or_pmp_err     = 1'b1;
+-            handle_misaligned_d = 1'b0;
+-            ls_fsm_ns           = WAIT_RVALID_ERR;
+-          end else begin
+-            ls_fsm_ns           = WAIT_RVALID;
+-          end
++          lsu_err_d = data_err_i;
++          ls_fsm_ns = WAIT_RVALID;
+         end
+       end
+ 
+@@ -452,9 +417,10 @@ module ibex_load_store_unit (
+   // store last address for mtval + AGU for misaligned transactions:
+   // - misaligned address needed for correct generation of data_be and data_rdata_ext
+   // - do not update in case of errors, mtval needs the failing address
++  // - include the pending first-part error before it is reported to ID/EX
+   always_comb begin
+     addr_last_d = addr_last_q;
+-    if (data_req_o & data_gnt_i & ~(load_err_o | store_err_o)) begin
++    if (data_req_o & data_gnt_i & ~(lsu_err_d | load_err_o | store_err_o)) begin
+       addr_last_d = data_addr;
+     end
+   end
+@@ -466,11 +432,13 @@ module ibex_load_store_unit (
+       addr_last_q         <= '0;
+       handle_misaligned_q <= '0;
+       pmp_err_q           <= '0;
++      lsu_err_q           <= '0;
+     end else begin
+       ls_fsm_cs           <= ls_fsm_ns;
+       addr_last_q         <= addr_last_d;
+       handle_misaligned_q <= handle_misaligned_d;
+       pmp_err_q           <= pmp_err_d;
++      lsu_err_q           <= lsu_err_d;
+     end
+   end
+ 

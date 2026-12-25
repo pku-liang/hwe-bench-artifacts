@@ -1,0 +1,140 @@
+diff --git a/rtl/ibex_icache.sv b/rtl/ibex_icache.sv
+index e1d4bfc..30362d1 100644
+--- a/rtl/ibex_icache.sv
++++ b/rtl/ibex_icache.sv
+@@ -173,11 +173,15 @@ module ibex_icache #(
+   logic                                skid_valid_d, skid_valid_q, skid_en;
+   logic [15:0]                         skid_data_d, skid_data_q;
+   logic                                skid_err_q;
++  logic                                split_data_valid_d, split_data_valid_q;
++  logic [15:0]                         split_data_d, split_data_q;
++  logic                                split_data_ready;
+   logic                                output_valid;
+   logic                                addr_incr_two;
+   logic                                output_addr_en;
+   logic [ADDR_W-1:1]                   output_addr_d, output_addr_q;
+   logic [15:0]                         output_data_lo, output_data_hi;
++  logic [15:0]                         split_next_low;
+   logic                                data_valid, output_ready;
+   logic [LineSize-1:0]                 line_data;
+   logic [LINE_BEATS-1:0]               line_err;
+@@ -855,16 +859,13 @@ module ibex_icache #(
+ 
+   // Skid buffer data
+   assign skid_data_d = output_data[31:16];
++  // When a 32-bit instruction starts in the upper half of a word, its first half is held here
++  // while the second half is fetched. Capture is independent of ready_i so that the response is
++  // not withheld while the core drives ready low.
++  assign split_data_d = output_data[31:16];
+ 
+   assign skid_en     = data_valid & ready_i;
+ 
+-  always_ff @(posedge clk_i) begin
+-    if (skid_en) begin
+-      skid_data_q <= skid_data_d;
+-      skid_err_q  <= output_err;
+-    end
+-  end
+-
+   // The data in the skid buffer is a complete compressed instruction
+   assign skid_complete_instr = skid_valid_q & (skid_data_q[1:0] != 2'b11);
+ 
+@@ -880,11 +881,65 @@ module ibex_icache #(
+       // The skid buffer becomes valid when a compressed instruction misaligns the stream
+                       ((output_addr_q[1] ^ output_compressed) & data_valid & ready_i));
+ 
++  // The first half of an instruction starting in the upper half of a word is captured as soon as
++  // the data is presented. It is not valid as a response until the second half has arrived.
++  // The skid buffer already holds the instruction at this address, so do not capture it here.
++  assign split_data_valid_d =
++      // Branches invalidate the split buffer
++      branch_i                                                  ? 1'b0 :
++      // A response which is being consumed must not be re-captured
++      (ready_i & valid_o                                         ? 1'b0 :
++      // The first halfword must be held while the second halfword is fetched
++       split_data_valid_q                                        ? 1'b1 :
++      // The skid buffer already covers this upper-halfword address
++       skid_valid_q                                              ? 1'b0 :
++      // An instruction in the upper half of a word needs its second halfword
++       (output_addr_q[1] & data_valid));
++
++  always_comb begin
++    split_data_ready = 1'b0;
++    for (int fb = 0; fb < NUM_FB; fb++) begin
++      // Hit data is always available from the line, otherwise the second halfbeat must have been
++      // received into the fill buffer.
++      if (fill_out_arb[fb] &&
++          (fill_hit_ic1[fb] || fill_hit_q[fb] || (fill_rvd_cnt_q[fb] >= 2))) begin
++        split_data_ready = 1'b1;
++      end
++    end
++  end
++
++  always_comb begin
++    split_next_low = '0;
++    for (int i = 0; i < LINE_BEATS; i++) begin
++      if (i == (output_addr_q[LINE_W-1:BUS_W] + 1) % LINE_BEATS) begin
++        split_next_low = line_data[i*32+:16];
++      end
++    end
++  end
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+-      skid_valid_q <= 1'b0;
++      skid_valid_q       <= 1'b0;
++      split_data_valid_q <= 1'b0;
++      skid_data_q        <= '0;
++      skid_err_q         <= 1'b0;
++      split_data_q       <= '0;
+     end else begin
+-      skid_valid_q <= skid_valid_d;
++      // The split buffer is consuming the same first halfword as a pending skid value: clear the
++      // skid so that it is not presented as the instruction after the split response.
++      if (split_data_valid_q & ready_i & valid_o) begin
++        skid_valid_q <= 1'b0;
++      end else begin
++        skid_valid_q <= skid_valid_d;
++      end
++      split_data_valid_q <= split_data_valid_d;
++      if (skid_en) begin
++        skid_data_q  <= skid_data_d;
++        skid_err_q   <= output_err;
++      end
++      if (~split_data_valid_q & split_data_valid_d) begin
++        split_data_q <= split_data_d;
++      end
+     end
+   end
+ 
+@@ -894,9 +949,16 @@ module ibex_icache #(
+                         // Compressed instruction completely satisfied by skid buffer
+   assign output_valid = skid_complete_instr |
+                         // Output data available and, output stream aligned, or skid data available,
+-                        (data_valid & (~output_addr_q[1] | skid_valid_q |
+-                                       // or this is an error or an unaligned compressed instruction
+-                                       output_err | (output_data[17:16] != 2'b11)));
++                        (data_valid & (~output_addr_q[1] |
++                                       // A split response can use its skid first halfword only once
++                                       // the second halfword is available
++                                       (skid_valid_q & ~split_data_valid_q) |
++                                       // A split response waits for the second halfword
++                                       (split_data_valid_q & split_data_ready) |
++                                       // PMP/error breaks may be reported without the second half
++                                       output_err |
++                                       // A skid value covers the upper-halfword address
++                                       (output_addr_q[1] & skid_valid_q)));
+ 
+   // Update the address on branches and every time an instruction is driven
+   assign output_addr_en = branch_i | (ready_i & valid_o);
+@@ -942,7 +1004,9 @@ module ibex_icache #(
+   end
+ 
+   assign valid_o     = output_valid;
+-  assign rdata_o     = {output_data_hi, (skid_valid_q ? skid_data_q : output_data_lo)};
++  assign rdata_o     = {split_data_valid_q ? split_next_low : output_data_hi,
++                        split_data_valid_q ? split_data_q :
++                                           (skid_valid_q       ? skid_data_q : output_data_lo)};
+   assign addr_o      = {output_addr_q, 1'b0};
+   assign err_o       = (skid_valid_q & skid_err_q) | (~skid_complete_instr & output_err);
+   // Error caused by the second half of a misaligned uncompressed instruction

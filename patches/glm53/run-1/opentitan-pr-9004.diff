@@ -1,0 +1,172 @@
+diff --git a/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_mem_tl_errors_vseq.sv b/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_mem_tl_errors_vseq.sv
+index ae33777ac..15393c80f 100644
+--- a/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_mem_tl_errors_vseq.sv
++++ b/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_mem_tl_errors_vseq.sv
+@@ -19,6 +19,13 @@ class sram_ctrl_mem_tl_errors_vseq extends sram_ctrl_multiple_keys_vseq;
+   endtask : body
+ 
+   virtual task run_tl_errors_vseq(int num_times = 1, bit do_wait_clk = 0);
++    // The error sequences below intentionally violate the TLUL protocol on the
++    // SRAM memory interface.  The tlul_assert monitor bound to that interface
++    // assumes a protocol compliant host, so it has to be disabled while the
++    // error traffic is running (same approach as the generic
++    // `run_tl_errors_vseq` in cip_base_vseq__tl_errors.svh).
++    // TODO(#6628): Target the specific tlul_assert instance instead of all.
++    set_tl_assert_en(.enable(0));
+     for (int i = 0; i < num_times; i++) begin
+       `uvm_info(`gfn, $sformatf("Running run_tl_errors_vseq %0d/%0d", i, num_times), UVM_LOW)
+ 
+@@ -39,6 +46,8 @@ class sram_ctrl_mem_tl_errors_vseq extends sram_ctrl_multiple_keys_vseq;
+         end: isolation
+       join
+     end
++    csr_utils_pkg::wait_no_outstanding_access();
++    set_tl_assert_en(.enable(1));
+   endtask
+ 
+ endclass
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index 963bb1a8a..0cdb2e8ca 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -90,6 +90,36 @@ module tlul_adapter_sram
+   // or other downstream effects
+   assign intg_error_o = intg_error | intg_error_q;
+ 
++  // Error check on the original incoming request.
++  //
++  // The request error checks feeding `error_internal` further below operate on
++  // `tl_i_int`, which is the output of the sub-word write handling in
++  // `u_sram_byte`.  If that handling is enabled, a malformed sub-word write is
++  // re-written into a word-sized read-modify-write request with a full byte mask
++  // before it shows up on `tl_i_int`, so those checks would evaluate the
++  // re-written request instead of the original one and could miss the protocol
++  // error.  The original request is therefore checked separately here and the
++  // result is forwarded to `u_sram_byte` through its `error_i` input.  The
++  // sub-word write handling then bypasses the read-modify-write and passes the
++  // erroneous request through unchanged, so that the `error_internal` checks
++  // see the original request and return a d_error response for it, exactly as
++  // they do for erroneous requests that do not take the sub-word write path.
++  logic error_orig;
++  logic tlul_error_orig;
++
++  if (ByteAccess && CmdIntgCheck && !ErrOnWrite) begin : gen_orig_err_check
++    tlul_err u_err_orig (
++      .clk_i,
++      .rst_ni,
++      .tl_i(tl_i),
++      .err_o (tlul_error_orig)
++    );
++  end else begin : gen_no_orig_err_check
++    assign tlul_error_orig = 1'b0;
++  end
++
++  assign error_orig = intg_error | tlul_error_orig;
++
+   // from sram_byte to adapter logic
+   tl_h2d_t tl_i_int;
+   // from adapter logic to sram_byte
+@@ -97,6 +127,12 @@ module tlul_adapter_sram
+   // from sram_byte to rsp_gen
+   tl_d2h_t tl_out;
+ 
++  // high while the sub-word write handling in `u_sram_byte` performs an
++  // internally generated read-modify-write.  In that case `tl_i_int` carries
++  // a transaction derived from an already accepted request, and `tl_i` may
++  // already carry a different (subsequent) request.
++  logic byte_wr_busy;
++
+   tlul_rsp_intg_gen #(
+     .EnableRspIntgGen(EnableRspIntgGen),
+     .EnableDataIntgGen(EnableDataIntgGen)
+@@ -116,7 +152,8 @@ module tlul_adapter_sram
+     .tl_o(tl_out),
+     .tl_sram_o(tl_i_int),
+     .tl_sram_i(tl_o_int),
+-    .error_i(intg_error)
++    .error_i(error_orig),
++    .busy_o(byte_wr_busy)
+   );
+ 
+   typedef struct packed {
+@@ -339,8 +376,15 @@ module tlul_adapter_sram
+   );
+ 
+   // error return is transactional and thus does not used the "latched" intg_err signal
++  //
++  // The incoming integrity error is qualified with `byte_wr_busy`: while the
++  // sub-word write handling performs an internally generated read-modify-write,
++  // `tl_i` may already carry a subsequent request, and its (possibly corrupted)
++  // integrity must not be attributed to the in-flight transaction.  A request
++  // with a corrupted integrity is still flagged when it is actually presented
++  // for acceptance (or latched into `intg_error_q` for the alert).
+   assign error_internal = wr_attr_error | wr_vld_error | rd_vld_error | instr_error |
+-                          tlul_error    | intg_error;
++                          tlul_error    | (intg_error & ~byte_wr_busy);
+   // End: Request Error Detection
+ 
+   assign reqfifo_wvalid = a_ack ; // Push to FIFO only when granted
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index 937c21dc6..09d793ab1 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -28,10 +28,20 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   output tl_h2d_t tl_sram_o,
+   input tl_d2h_t tl_sram_i,
+ 
+-  // if incoming transaction already has an integrity error, do not
+-  // attempt to handle the byte-write access.  Instead treat as
+-  // feedthrough and allow the system to directly error back
+-  input error_i
++  // if the incoming transaction is already erroneous (for example an
++  // integrity or protocol error detected on the original request), do not
++  // attempt to handle the byte-write access.  Instead treat as feedthrough
++  // and allow the system to directly error back
++  input error_i,
++
++  // indicates that the sub-word write handling is currently busy.  This is
++  // the case while a read-modify-write sequence generated from an accepted
++  // sub-word write is in progress (or while the host is stalled ahead of
++  // one).  While busy, the transaction presented on `tl_sram_o` is internally
++  // generated from a previously accepted request and no longer corresponds
++  // to the request currently on `tl_i`, so error checks pertaining to `tl_i`
++  // must not be applied to it.
++  output busy_o
+ );
+ 
+   // state enumeration
+@@ -94,7 +104,12 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   // when to select internal signals instead of passthru
+   if (EnableIntg) begin : gen_dyn_sel
+     assign byte_wr_txn = tl_i.a_valid & ~&tl_i.a_mask & wr_txn;
+-    assign sel_int = byte_wr_txn | stall_host ? SelInt : SelPassThru;
++    // Erroneous byte writes are not handled by the read-modify-write logic.
++    // They are passed through unchanged so that the error checking in
++    // `tlul_adapter_sram` sees the original request and can respond with
++    // d_error (instead of the re-written, word-sized request generated from
++    // it, which would hide the protocol error).
++    assign sel_int = (byte_wr_txn & ~error_i) | stall_host ? SelInt : SelPassThru;
+     // TODO(#7461): remove this register, once this issue has been addressed.
+     always_ff @(posedge clk_i or negedge rst_ni) begin : p_regs
+       if (!rst_ni) begin
+@@ -109,6 +124,9 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     assign a_ack_q = 1'b0;
+   end
+ 
++  // see the busy_o port description
++  assign busy_o = stall_host;
++
+   // state machine handling
+   always_comb begin
+     stall_host = 1'b0;
+@@ -346,7 +364,9 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   // byte access should trigger state change
+   if (EnableIntg) begin : gen_intg_asserts
+     // when byte access detected, go to wait read
+-    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask |=>
++    // (requests flagged by error_i are passed through and do not trigger the
++    // read-modify-write sequence)
++    `ASSERT(ByteAccessStateChange_A, byte_req_ack |=>
+       state_q inside {StWaitRd, StFlush})
+ 
+     // when in wait for read, a successful response should move to write phase

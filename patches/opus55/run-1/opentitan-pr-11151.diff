@@ -1,0 +1,176 @@
+diff --git a/hw/ip/flash_ctrl/rtl/flash_phy_core.sv b/hw/ip/flash_ctrl/rtl/flash_phy_core.sv
+index bff40784b..4e3e9448b 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_phy_core.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_phy_core.sv
+@@ -358,14 +358,17 @@ module flash_phy_core
+ 
+   logic flash_pg_erase_req;
+   logic flash_bk_erase_req;
++  logic flash_erase_suspend_req;
+   flash_phy_erase u_erase (
+     .clk_i,
+     .rst_ni,
+     .pg_erase_req_i(reqs[PhyPgErase]),
+     .bk_erase_req_i(reqs[PhyBkErase]),
++    .suspend_req_i(erase_suspend_req_i),
+     .ack_o(erase_ack),
+     .pg_erase_req_o(flash_pg_erase_req),
+     .bk_erase_req_o(flash_bk_erase_req),
++    .suspend_req_o(flash_erase_suspend_req),
+     .ack_i(ack),
+     .done_i(done)
+   );
+@@ -414,7 +417,7 @@ module flash_phy_core
+     prog_type: prog_type_i,
+     pg_erase_req: flash_pg_erase_req,
+     bk_erase_req: flash_bk_erase_req,
+-    erase_suspend_req: erase_suspend_req_i,
++    erase_suspend_req: flash_erase_suspend_req,
+     // high endurance enable does not cause changes to
+     // transaction protocol and is forwarded directly to the wrapper
+     he: he_en_i,
+diff --git a/hw/ip/flash_ctrl/rtl/flash_phy_erase.sv b/hw/ip/flash_ctrl/rtl/flash_phy_erase.sv
+index e715b5004..2b53f3812 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_phy_erase.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_phy_erase.sv
+@@ -13,23 +13,27 @@ module flash_phy_erase import flash_phy_pkg::*; (
+   // interface with controller
+   input pg_erase_req_i,
+   input bk_erase_req_i,
++  input suspend_req_i,
+   output logic ack_o,
+ 
+   // interface with flash
+   output logic pg_erase_req_o,
+   output logic bk_erase_req_o,
++  output logic suspend_req_o,
+   input ack_i,
+   input done_i
+ );
+ 
+-  typedef enum logic {
++  typedef enum logic [1:0] {
+     StEraseIdle,
+-    StEraseBusy
++    StEraseBusy,
++    StEraseSuspend
+   } erase_state_e;
+ 
+   erase_state_e state_d, state_q;
+ 
+   logic req_valid;
++  logic suspend_valid;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -41,6 +45,7 @@ module flash_phy_erase import flash_phy_pkg::*; (
+ 
+   always_comb begin
+     req_valid = 1'b0;
++    suspend_valid = 1'b0;
+     ack_o = 1'b0;
+     state_d = state_q;
+ 
+@@ -53,7 +58,22 @@ module flash_phy_erase import flash_phy_pkg::*; (
+         end
+       end
+ 
++      // Suspend requests are only forwarded to the flash while an erase is ongoing.
++      // The suspend request is consumed once the flash acknowledges it, but the erase
++      // is not complete until the flash returns done.
+       StEraseBusy: begin
++        suspend_valid = 1'b1;
++
++        if (done_i) begin
++          ack_o = 1'b1;
++          state_d = StEraseIdle;
++        end else if (suspend_req_o && ack_i) begin
++          state_d = StEraseSuspend;
++        end
++      end
++
++      // Suspend has been accepted, wait for the flash to complete the erase
++      StEraseSuspend: begin
+         if (done_i) begin
+           ack_o = 1'b1;
+           state_d = StEraseIdle;
+@@ -66,5 +86,6 @@ module flash_phy_erase import flash_phy_pkg::*; (
+ 
+   assign pg_erase_req_o = pg_erase_req_i & req_valid;
+   assign bk_erase_req_o = bk_erase_req_i & req_valid;
++  assign suspend_req_o = suspend_req_i & suspend_valid;
+ 
+ endmodule
+diff --git a/hw/ip/prim_generic/rtl/prim_generic_flash_bank.sv b/hw/ip/prim_generic/rtl/prim_generic_flash_bank.sv
+index df8fb2511..ad224d3a0 100644
+--- a/hw/ip/prim_generic/rtl/prim_generic_flash_bank.sv
++++ b/hw/ip/prim_generic/rtl/prim_generic_flash_bank.sv
+@@ -55,12 +55,13 @@ module prim_generic_flash_bank #(
+   localparam int InfoAddrW = $clog2(WordsPerInfoBank);
+ 
+   typedef enum logic [2:0] {
+-    StReset    = 'h0,
+-    StInit     = 'h1,
+-    StIdle     = 'h2,
+-    StRead     = 'h3,
+-    StProg     = 'h4,
+-    StErase    = 'h5
++    StReset     = 'h0,
++    StInit      = 'h1,
++    StIdle      = 'h2,
++    StRead      = 'h3,
++    StProg      = 'h4,
++    StErase     = 'h5,
++    StErSuspend = 'h6
+   } state_e;
+ 
+   state_e st_q, st_d;
+@@ -277,11 +278,13 @@ module prim_generic_flash_bank #(
+           prog_pend_d = 1'b1;
+           st_d = StRead;
+         end else if (pg_erase_req) begin
+-          st_d = StErase;
++          // erase suspend can be requested as soon as the erase is accepted,
++          // which may be before the erase actually starts
++          st_d = erase_suspend_req_i ? StErSuspend : StErase;
+           index_limit_d = WordsPerPage;
+           time_limit_d = PgEraseCycles;
+         end else if (bk_erase_req) begin
+-          st_d = StErase;
++          st_d = erase_suspend_req_i ? StErSuspend : StErase;
+           index_limit_d = WordsPerBank;
+           time_limit_d = BkEraseCycles;
+         end
+@@ -330,12 +333,10 @@ module prim_generic_flash_bank #(
+ 
+       StErase: begin
+         // Actual erasing of the page
++        // A suspend request is acknowledged immediately since the command fifo is never
++        // full during an erase, done is then returned once the suspend completes.
+         if (erase_suspend_req_i) begin
+-          st_d = StIdle;
+-          pop_cmd = 1'b1;
+-          done_o = 1'b1;
+-          time_cnt_clr = 1'b1;
+-          index_cnt_clr = 1'b1;
++          st_d = StErSuspend;
+         end else if (index_cnt < index_limit_q || time_cnt < time_limit_q) begin
+           mem_req = 1'b1;
+           mem_wr = 1'b1;
+@@ -350,6 +351,16 @@ module prim_generic_flash_bank #(
+           index_cnt_clr = 1'b1;
+         end
+       end
++
++      // Erase suspend is complete, return done for the ongoing erase
++      StErSuspend: begin
++        st_d = StIdle;
++        pop_cmd = 1'b1;
++        done_o = 1'b1;
++        time_cnt_clr = 1'b1;
++        index_cnt_clr = 1'b1;
++      end
++
+       default: begin
+         st_d = StIdle;
+       end

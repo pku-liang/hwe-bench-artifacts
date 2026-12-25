@@ -1,0 +1,918 @@
+diff --git a/hw/ip/clkmgr/data/clkmgr.hjson.tpl b/hw/ip/clkmgr/data/clkmgr.hjson.tpl
+index ebee6597f..46c4453b7 100644
+--- a/hw/ip/clkmgr/data/clkmgr.hjson.tpl
++++ b/hw/ip/clkmgr/data/clkmgr.hjson.tpl
+@@ -110,6 +110,13 @@
+       package: "prim_mubi_pkg",
+     },
+ 
++    { struct:  "mubi4",
++      type:    "uni",
++      name:    "clk_io_48m",
++      act:     "rcv",
++      package: "prim_mubi_pkg",
++    },
++
+     { struct:  "lc_tx",
+       type:    "uni",
+       name:    "lc_clk_byp_req",
+diff --git a/hw/ip/clkmgr/data/clkmgr.sv.tpl b/hw/ip/clkmgr/data/clkmgr.sv.tpl
+index a633a6757..a166515d5 100644
+--- a/hw/ip/clkmgr/data/clkmgr.sv.tpl
++++ b/hw/ip/clkmgr/data/clkmgr.sv.tpl
+@@ -71,6 +71,7 @@ from topgen.lib import Name
+   output mubi4_t all_clk_byp_req_o,
+   input mubi4_t all_clk_byp_ack_i,
+   output mubi4_t hi_speed_sel_o,
++  input mubi4_t clk_io_48m_i,
+ 
+   // jittery enable
+   output mubi4_t jitter_en_o,
+@@ -228,6 +229,7 @@ from topgen.lib import Name
+     .all_clk_byp_ack_i,
+     .io_clk_byp_req_o,
+     .io_clk_byp_ack_i,
++    .clk_io_48m_i,
+ 
+     // divider step down controls
+     .step_down_acks_i(step_down_acks),
+diff --git a/hw/ip/clkmgr/doc/_index.md b/hw/ip/clkmgr/doc/_index.md
+index 88b470cc1..7d065e649 100644
+--- a/hw/ip/clkmgr/doc/_index.md
++++ b/hw/ip/clkmgr/doc/_index.md
+@@ -214,6 +214,8 @@ When software requests external clock, the register bit {{< regref "EXTCLK_CTRL.
+ If hardware debug functions are allowed, the `clkmgr` sends a request signal `all_clk_byp_req_o` to `ast` and is acknowledged through `all_clk_byp_ack_i`.
+ 
+ If software requests a low speed external clock, at the completion of the switch, internal dividers are also stepped down.
++AST reports whether the selected IO source clock is running at 48 MHz through `clk_io_48m_i`.
++The software bypass path uses this indication to select the divider setting after AST acknowledges the switch.
+ When the divider is stepped down, a divide-by-4 clock becomes divide-by-2 clock , and a divide-by-2 becomes a divide-by-1 clock.
+ 
+ If software requests a high speed external clock, the dividers are kept as is.
+diff --git a/hw/ip/clkmgr/dv/clkmgr_byp_sim.core b/hw/ip/clkmgr/dv/clkmgr_byp_sim.core
+new file mode 100644
+index 000000000..77cb47dfb
+--- /dev/null
++++ b/hw/ip/clkmgr/dv/clkmgr_byp_sim.core
+@@ -0,0 +1,41 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:clkmgr_byp_sim:0.1"
++description: "Directed AST clock bypass and UART regression"
++
++filesets:
++  files_rtl:
++    depend:
++      - lowrisc:ip:clkmgr_components
++      - lowrisc:ip:uart
++      - lowrisc:prim:clock_buf
++      - lowrisc:prim:clock_div
++      - lowrisc:prim:clock_gating
++      - lowrisc:prim:lc_sync
++      - lowrisc:prim:lc_sender
++    files:
++      - ../../../top_earlgrey/ip/ast/rtl/ast_clks_byp.sv
++      - ../../../top_earlgrey/ip/ast/rtl/gfr_clk_mux2.sv
++    file_type: systemVerilogSource
++  files_dv:
++    files:
++      - clkmgr_byp_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    default_tool: vcs
++    filesets:
++      - files_rtl
++      - files_dv
++    toplevel: clkmgr_byp_tb
++    tools:
++      vcs:
++        vcs_options:
++          - "-full64"
++          - "-timescale=1ns/1ps"
++        run_options:
++          - "-assert"
++          - "finish_maxfail=1"
+diff --git a/hw/ip/clkmgr/dv/clkmgr_byp_tb.sv b/hw/ip/clkmgr/dv/clkmgr_byp_tb.sv
+new file mode 100644
+index 000000000..33cc07802
+--- /dev/null
++++ b/hw/ip/clkmgr/dv/clkmgr_byp_tb.sv
+@@ -0,0 +1,322 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Exercise the real AST bypass handshake and IO dividers with UART traffic at a fixed baud rate.
++// Run with: fusesoc --cores-root=. run --target=sim --flag=fileset_top lowrisc:dv:clkmgr_byp_sim
++module clkmgr_byp_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import prim_mubi_pkg::*;
++  import lc_ctrl_pkg::lc_tx_t;
++  import uart_reg_pkg::*;
++
++  localparam realtime IoHalfPeriod = 1000.0 / 192.0;
++  localparam realtime UartBitPeriod = 1000.0; // 1 Mbaud
++
++  bit rst_n = 0;
++  bit clk_osc_sys = 0;
++  bit clk_osc_io = 0;
++  bit clk_osc_usb = 0;
++  bit clk_osc_aon = 0;
++  bit clk_ext = 0;
++  realtime ext_half_period = IoHalfPeriod;
++
++  always #(IoHalfPeriod) clk_osc_sys = ~clk_osc_sys;
++  always #(IoHalfPeriod) clk_osc_io = ~clk_osc_io;
++  always #(2 * IoHalfPeriod) clk_osc_usb = ~clk_osc_usb;
++  always #2500 clk_osc_aon = ~clk_osc_aon;
++  always #(ext_half_period) clk_ext = ~clk_ext;
++
++  logic clk_io, clk_aon, clk_io_div2, clk_io_div4;
++  lc_tx_t debug_en = lc_ctrl_pkg::Off;
++  lc_tx_t lc_req = lc_ctrl_pkg::Off;
++  lc_tx_t lc_ack;
++  mubi4_t sw_req = MuBi4False;
++  mubi4_t hi_speed_sel = MuBi4True;
++  mubi4_t all_req, all_ack, io_req, io_ack, ast_io_48m, step_down;
++  mubi4_t io_step_down;
++  logic [1:0] divider_acks;
++
++  // Delay or corrupt AST's report independently of its switch acknowledgement.
++  bit override_speed = 0;
++  mubi4_t speed_report = MuBi4False;
++
++  clkmgr_byp #(.NumDivClks(2)) u_byp (
++    .clk_i(clk_aon),
++    .rst_ni(rst_n),
++    .en_i(debug_en),
++    .lc_clk_byp_req_i(lc_req),
++    .lc_clk_byp_ack_o(lc_ack),
++    .byp_req_i(sw_req),
++    .all_clk_byp_req_o(all_req),
++    .all_clk_byp_ack_i(all_ack),
++    .io_clk_byp_req_o(io_req),
++    .io_clk_byp_ack_i(io_ack),
++    .clk_io_48m_i(override_speed ? speed_report : ast_io_48m),
++    .step_down_acks_i(divider_acks),
++    .step_down_req_o(step_down)
++  );
++
++  ast_clks_byp u_ast_byp (
++    .vcaon_pok_i(rst_n),
++    .deep_sleep_i(1'b0),
++    .clk_src_sys_en_i(1'b1),
++    .clk_osc_sys_i(clk_osc_sys),
++    .clk_osc_sys_val_i(1'b1),
++    .clk_src_io_en_i(1'b1),
++    .clk_osc_io_i(clk_osc_io),
++    .clk_osc_io_val_i(1'b1),
++    .clk_src_usb_en_i(1'b1),
++    .clk_osc_usb_i(clk_osc_usb),
++    .clk_osc_usb_val_i(1'b1),
++    .clk_osc_aon_i(clk_osc_aon),
++    .clk_osc_aon_val_i(1'b1),
++    .clk_ast_ext_i(clk_ext),
++    .io_clk_byp_req_i(io_req),
++    .all_clk_byp_req_i(all_req),
++    .ext_freq_is_96m_i(hi_speed_sel),
++    .io_clk_byp_ack_o(io_ack),
++    .all_clk_byp_ack_o(all_ack),
++    .clk_src_sys_o(),
++    .clk_src_sys_val_o(),
++    .clk_src_io_o(clk_io),
++    .clk_src_io_val_o(),
++    .clk_src_io_48m_o(ast_io_48m),
++    .clk_src_usb_o(),
++    .clk_src_usb_val_o(),
++    .clk_src_aon_o(clk_aon),
++    .clk_src_aon_val_o()
++  );
++
++  prim_mubi4_sync #(
++    .StabilityCheck(1),
++    .ResetValue(MuBi4False)
++  ) u_step_down_sync (
++    .clk_i(clk_io),
++    .rst_ni(rst_n),
++    .mubi_i(step_down),
++    .mubi_o({io_step_down})
++  );
++
++  prim_clock_div #(.Divisor(2)) u_div2 (
++    .clk_i(clk_io),
++    .rst_ni(rst_n),
++    .step_down_req_i(mubi4_test_true_strict(io_step_down)),
++    .step_down_ack_o(divider_acks[0]),
++    .test_en_i(1'b0),
++    .clk_o(clk_io_div2)
++  );
++
++  prim_clock_div #(.Divisor(4)) u_div4 (
++    .clk_i(clk_io),
++    .rst_ni(rst_n),
++    .step_down_req_i(mubi4_test_true_strict(io_step_down)),
++    .step_down_ack_o(divider_acks[1]),
++    .test_en_i(1'b0),
++    .clk_o(clk_io_div4)
++  );
++
++  uart_reg2hw_t uart_reg2hw = '0;
++  uart_hw2reg_t uart_hw2reg;
++  bit uart_rx = 1;
++  logic uart_tx;
++  logic frame_err, parity_err;
++
++  uart_core u_uart (
++    .clk_i(clk_io_div4),
++    .rst_ni(rst_n),
++    .reg2hw(uart_reg2hw),
++    .hw2reg(uart_hw2reg),
++    .rx(uart_rx),
++    .tx(uart_tx),
++    .intr_tx_watermark_o(),
++    .intr_rx_watermark_o(),
++    .intr_tx_empty_o(),
++    .intr_rx_overflow_o(),
++    .intr_rx_frame_err_o(frame_err),
++    .intr_rx_break_err_o(),
++    .intr_rx_timeout_o(),
++    .intr_rx_parity_err_o(parity_err)
++  );
++
++  task automatic settle();
++    repeat (10) @(posedge clk_aon);
++    @(negedge clk_aon);
++  endtask
++
++  task automatic check_clocks();
++    realtime previous_edge;
++    @(posedge clk_io_div2);
++    previous_edge = $realtime;
++    repeat (8) begin
++      @(posedge clk_io_div2);
++      if ($abs($realtime - previous_edge - 4 * IoHalfPeriod) > 0.01) begin
++        $fatal(1, "IO div2 clock must remain at 48 MHz");
++      end
++      previous_edge = $realtime;
++    end
++    @(posedge clk_io_div4);
++    previous_edge = $realtime;
++    repeat (8) begin
++      @(posedge clk_io_div4);
++      if ($abs($realtime - previous_edge - 8 * IoHalfPeriod) > 0.01) begin
++        $fatal(1, "IO div4 clock must remain at 24 MHz");
++      end
++      previous_edge = $realtime;
++    end
++  endtask
++
++  task automatic uart_transfer(input byte tx_data, input byte rx_data);
++    fork
++      begin
++        @(negedge clk_io_div4);
++        uart_reg2hw.wdata.q = tx_data;
++        uart_reg2hw.wdata.qe = 1'b1;
++        @(negedge clk_io_div4);
++        uart_reg2hw.wdata.qe = 1'b0;
++        @(negedge uart_tx);
++        #(UartBitPeriod / 2);
++        if (uart_tx !== 1'b0) $fatal(1, "Missing UART start bit");
++        for (int i = 0; i < 8; i++) begin
++          #(UartBitPeriod);
++          if (uart_tx !== tx_data[i]) $fatal(1, "UART TX bit %0d mismatch", i);
++        end
++        #(UartBitPeriod);
++        if (uart_tx !== 1'b1) $fatal(1, "Missing UART stop bit");
++        wait (uart_hw2reg.status.txidle.d);
++      end
++      begin
++        #(2 * UartBitPeriod);
++        uart_rx = 1'b0;
++        #(UartBitPeriod);
++        for (int i = 0; i < 8; i++) begin
++          uart_rx = rx_data[i];
++          #(UartBitPeriod);
++        end
++        uart_rx = 1'b1;
++        #(2 * UartBitPeriod);
++        wait (uart_hw2reg.fifo_status.rxlvl.d != 0);
++        if (uart_hw2reg.rdata.d !== rx_data || frame_err || parity_err) begin
++          $fatal(1, "UART RX mismatch: got %02x, expected %02x", uart_hw2reg.rdata.d, rx_data);
++        end
++        @(negedge clk_io_div4);
++        uart_reg2hw.rdata.re = 1'b1;
++        @(negedge clk_io_div4);
++        uart_reg2hw.rdata.re = 1'b0;
++      end
++    join
++  endtask
++
++  task automatic check_uart();
++    uart_transfer(8'h00, 8'hff);
++    uart_transfer(8'h96, 8'h5a);
++    uart_transfer(8'hff, 8'h00);
++  endtask
++
++  task automatic return_to_internal();
++    sw_req = MuBi4False;
++    wait (all_ack == MuBi4False);
++    settle();
++    if (step_down !== MuBi4False || ast_io_48m !== MuBi4False) begin
++      $fatal(1, "Internal clock mode must clear divider step-down");
++    end
++    check_clocks();
++  endtask
++
++  initial begin
++    #100;
++    rst_n = 1'b1;
++    // Keep the UART configuration unchanged across clock switches: 1 Mbaud at 24 MHz.
++    uart_reg2hw.ctrl.tx.q = 1'b1;
++    uart_reg2hw.ctrl.rx.q = 1'b1;
++    uart_reg2hw.ctrl.nco.q = 16'haaaa;
++    settle();
++    check_clocks();
++    check_uart();
++
++    sw_req = MuBi4True;
++    settle();
++    if (all_req !== MuBi4False || all_ack !== MuBi4False || step_down !== MuBi4False) begin
++      $fatal(1, "Software bypass must require lifecycle debug permission");
++    end
++
++    debug_en = lc_ctrl_pkg::On;
++    wait (all_ack == MuBi4True);
++    settle();
++    if (ast_io_48m !== MuBi4False || step_down !== MuBi4False) begin
++      $fatal(1, "Nominal-speed external IO clock must retain its dividers");
++    end
++    check_clocks();
++    check_uart();
++    return_to_internal();
++
++    ext_half_period = 2 * IoHalfPeriod;
++    hi_speed_sel = MuBi4False;
++    override_speed = 1'b1;
++    sw_req = MuBi4True;
++    wait (all_ack == MuBi4True);
++    settle();
++    if (ast_io_48m !== MuBi4True || step_down !== MuBi4False) begin
++      $fatal(1, "Switch acknowledgement alone must not select divider step-down");
++    end
++    override_speed = 1'b0;
++    settle();
++    if (step_down !== MuBi4True) $fatal(1, "48 MHz external IO clock must step down dividers");
++    check_clocks();
++    check_uart();
++
++    // Fault injection deliberately violates the multibit transient protocol. Keep the
++    // output-known assertions enabled while disabling the affected protocol assertions.
++    $assertoff(0, u_byp.u_clk_io_48m_sync.PrimMubi4SyncCheckTransients_A,
++                  u_byp.u_clk_io_48m_sync.PrimMubi4SyncCheckTransients0_A,
++                  u_byp.u_clk_io_48m_sync.PrimMubi4SyncCheckTransients1_A,
++                  u_step_down_sync.PrimMubi4SyncCheckTransients_A,
++                  u_step_down_sync.PrimMubi4SyncCheckTransients0_A,
++                  u_step_down_sync.PrimMubi4SyncCheckTransients1_A);
++    override_speed = 1'b1;
++    for (int value = 0; value < 16; value++) begin
++      if (value == int'(MuBi4True) || value == int'(MuBi4False)) continue;
++      speed_report = mubi4_t'(value);
++      settle();
++      if (step_down === MuBi4True) $fatal(1, "Invalid frequency report must not enable step-down");
++    end
++    override_speed = 1'b0;
++    settle();
++    $asserton(0, u_byp.u_clk_io_48m_sync.PrimMubi4SyncCheckTransients_A,
++                 u_byp.u_clk_io_48m_sync.PrimMubi4SyncCheckTransients0_A,
++                 u_byp.u_clk_io_48m_sync.PrimMubi4SyncCheckTransients1_A,
++                 u_step_down_sync.PrimMubi4SyncCheckTransients_A,
++                 u_step_down_sync.PrimMubi4SyncCheckTransients0_A,
++                 u_step_down_sync.PrimMubi4SyncCheckTransients1_A);
++    return_to_internal();
++    check_uart();
++
++    // The lifecycle bootstrap path steps down independently of the software frequency report.
++    debug_en = lc_ctrl_pkg::Off;
++    override_speed = 1'b1;
++    speed_report = MuBi4False;
++    lc_req = lc_ctrl_pkg::On;
++    wait (lc_ack == lc_ctrl_pkg::On);
++    settle();
++    if (all_ack !== MuBi4False || step_down !== MuBi4True) begin
++      $fatal(1, "Lifecycle IO bypass must still step down dividers");
++    end
++    check_clocks();
++    check_uart();
++    lc_req = lc_ctrl_pkg::Off;
++    wait (io_ack == MuBi4False);
++    settle();
++    if (step_down !== MuBi4False) $fatal(1, "Lifecycle bypass exit must restore dividers");
++    check_clocks();
++
++    $display("PASS: AST bypass, nominal/48 MHz IO dividers, UART TX/RX, and lifecycle bypass");
++    $finish;
++  end
++
++  initial begin
++    #3000000;
++    $fatal(1, "Clock bypass regression timed out");
++  end
++endmodule
+diff --git a/hw/ip/clkmgr/dv/env/clkmgr_if.sv b/hw/ip/clkmgr/dv/env/clkmgr_if.sv
+index f9c24df4f..eeb0a9cc4 100644
+--- a/hw/ip/clkmgr/dv/env/clkmgr_if.sv
++++ b/hw/ip/clkmgr/dv/env/clkmgr_if.sv
+@@ -42,6 +42,7 @@ interface clkmgr_if (
+   // clkmgr clock bypass request for all clocks and ast ack: triggered by software.
+   prim_mubi_pkg::mubi4_t all_clk_byp_req;
+   prim_mubi_pkg::mubi4_t all_clk_byp_ack;
++  prim_mubi_pkg::mubi4_t clk_io_48m;
+ 
+   prim_mubi_pkg::mubi4_t jitter_en_o;
+   clkmgr_pkg::clkmgr_out_t clocks_o;
+@@ -85,6 +86,14 @@ interface clkmgr_if (
+                                  prim_mubi_pkg::MuBi4False;
+   end
+ 
++  // Model AST's frequency indication for the selected IO source clock.
++  always_comb begin
++    clk_io_48m = ((all_clk_byp_ack == prim_mubi_pkg::MuBi4True &&
++                   `CLKMGR_HIER.hi_speed_sel_o != prim_mubi_pkg::MuBi4True) ||
++                  io_clk_byp_ack == prim_mubi_pkg::MuBi4True) ?
++                 prim_mubi_pkg::MuBi4True : prim_mubi_pkg::MuBi4False;
++  end
++
+   prim_mubi_pkg::mubi4_t jitter_enable_csr;
+   always_comb begin
+     jitter_enable_csr = prim_mubi_pkg::mubi4_t'(`CLKMGR_HIER.reg2hw.jitter_enable.q);
+diff --git a/hw/ip/clkmgr/dv/sva/clkmgr_bind.sv b/hw/ip/clkmgr/dv/sva/clkmgr_bind.sv
+index 295a47ed4..36f07b572 100644
+--- a/hw/ip/clkmgr/dv/sva/clkmgr_bind.sv
++++ b/hw/ip/clkmgr/dv/sva/clkmgr_bind.sv
+@@ -103,9 +103,10 @@ module clkmgr_bind;
+     .lc_step_down_ack(io_clk_byp_ack_i == prim_mubi_pkg::MuBi4True),
+     .sw_step_down_ctrl(lc_hw_debug_en_i == lc_ctrl_pkg::On &&
+                        reg2hw.extclk_ctrl.sel.q == prim_mubi_pkg::MuBi4True &&
+-                       reg2hw.extclk_ctrl.hi_speed_sel.q == prim_mubi_pkg::MuBi4False),
++                       clk_io_48m_i == prim_mubi_pkg::MuBi4True),
+     .sw_step_down_ack(all_clk_byp_ack_i == prim_mubi_pkg::MuBi4True),
+-    .sw_step_up_ack(all_clk_byp_ack_i == prim_mubi_pkg::MuBi4False),
++    .sw_step_up_ack(all_clk_byp_ack_i == prim_mubi_pkg::MuBi4False ||
++                    clk_io_48m_i == prim_mubi_pkg::MuBi4False),
+     .scanmode(scanmode_i == prim_mubi_pkg::MuBi4True)
+   );
+ 
+@@ -120,9 +121,10 @@ module clkmgr_bind;
+     .lc_step_down_ack(io_clk_byp_ack_i == prim_mubi_pkg::MuBi4True),
+     .sw_step_down_ctrl(lc_hw_debug_en_i == lc_ctrl_pkg::On &&
+                        reg2hw.extclk_ctrl.sel.q == prim_mubi_pkg::MuBi4True &&
+-                       reg2hw.extclk_ctrl.hi_speed_sel.q == prim_mubi_pkg::MuBi4False),
++                       clk_io_48m_i == prim_mubi_pkg::MuBi4True),
+     .sw_step_down_ack(all_clk_byp_ack_i == prim_mubi_pkg::MuBi4True),
+-    .sw_step_up_ack(all_clk_byp_ack_i == prim_mubi_pkg::MuBi4False),
++    .sw_step_up_ack(all_clk_byp_ack_i == prim_mubi_pkg::MuBi4False ||
++                    clk_io_48m_i == prim_mubi_pkg::MuBi4False),
+     .scanmode(scanmode_i == prim_mubi_pkg::MuBi4True)
+   );
+ 
+diff --git a/hw/ip/clkmgr/dv/tb.sv b/hw/ip/clkmgr/dv/tb.sv
+index 3abf78f10..d1fcfbd1a 100644
+--- a/hw/ip/clkmgr/dv/tb.sv
++++ b/hw/ip/clkmgr/dv/tb.sv
+@@ -105,6 +105,7 @@ module tb;
+     .all_clk_byp_ack_i(clkmgr_if.all_clk_byp_ack),
+     .io_clk_byp_req_o (clkmgr_if.io_clk_byp_req),
+     .io_clk_byp_ack_i (clkmgr_if.io_clk_byp_ack),
++    .clk_io_48m_i     (clkmgr_if.clk_io_48m),
+     .lc_clk_byp_req_i (clkmgr_if.lc_clk_byp_req),
+     .lc_clk_byp_ack_o (clkmgr_if.lc_clk_byp_ack),
+ 
+diff --git a/hw/ip/clkmgr/rtl/clkmgr_byp.sv b/hw/ip/clkmgr/rtl/clkmgr_byp.sv
+index 39cab68af..cc1114db4 100644
+--- a/hw/ip/clkmgr/rtl/clkmgr_byp.sv
++++ b/hw/ip/clkmgr/rtl/clkmgr_byp.sv
+@@ -24,6 +24,7 @@ module clkmgr_byp
+   input  mubi4_t          all_clk_byp_ack_i,
+   output mubi4_t          io_clk_byp_req_o,
+   input  mubi4_t          io_clk_byp_ack_i,
++  input  mubi4_t          clk_io_48m_i,
+   // interaction with dividers
+   input  [NumDivClks-1:0] step_down_acks_i,
+   output mubi4_t          step_down_req_o
+@@ -125,6 +126,18 @@ module clkmgr_byp
+   // divider step down handling
+   mubi4_t io_clk_byp_ack;
+   mubi4_t all_clk_byp_ack;
++  mubi4_t clk_io_48m;
++
++  prim_mubi4_sync #(
++    .AsyncOn(1),
++    .StabilityCheck(1),
++    .ResetValue(MuBi4False)
++  ) u_clk_io_48m_sync (
++    .clk_i,
++    .rst_ni,
++    .mubi_i(clk_io_48m_i),
++    .mubi_o({clk_io_48m})
++  );
+ 
+   prim_mubi4_sync #(
+     .AsyncOn(1),
+@@ -150,9 +163,8 @@ module clkmgr_byp
+   mubi4_t lc_step_down_req;
+   assign lc_step_down_req = mubi4_and_hi(io_clk_byp_req_o, io_clk_byp_ack);
+ 
+-  // When requesting a switch, the low speed indication is used to determine step down.
+-  // Once switched, the low speed indication is not looked at again until software request
+-  // is de-asserted.
++  // Enable software divider control after AST acknowledges the switch. Keep it enabled
++  // until both request and acknowledgement are deasserted.
+   mubi4_t sw_step_down_en;
+   mubi4_t sw_step_down_req;
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -168,12 +180,9 @@ module clkmgr_byp
+       sw_step_down_en <= MuBi4False;
+     end
+   end
+-  // when in external clock state, allow low speed select to directly control
+-  // clock divider.
+-
+-  // TODO
+-  // This will be updated to a different signaling, see #10890
+-  assign sw_step_down_req = sw_step_down_en;
++  // AST reports the frequency of the selected IO clock. Only step down the dividers
++  // when the external IO clock is running at 48 MHz.
++  assign sw_step_down_req = mubi4_and_hi(sw_step_down_en, clk_io_48m);
+ 
+   // combine requests
+   // mubi4_or_hi is not directly used in the always block because it causes confusion
+diff --git a/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson b/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson
+index cbab91a13..c24273690 100644
+--- a/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson
++++ b/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson
+@@ -3170,6 +3170,20 @@
+           conn_type: false
+           index: -1
+         }
++        {
++          name: clk_io_48m
++          struct: mubi4
++          package: prim_mubi_pkg
++          type: uni
++          act: rcv
++          width: 1
++          inst_name: clkmgr_aon
++          default: ""
++          external: true
++          top_signame: clk_io_48m
++          conn_type: false
++          index: -1
++        }
+         {
+           name: lc_clk_byp_req
+           struct: lc_tx
+@@ -8097,6 +8111,7 @@
+       clkmgr_aon.all_clk_byp_req: all_clk_byp_req
+       clkmgr_aon.all_clk_byp_ack: all_clk_byp_ack
+       clkmgr_aon.hi_speed_sel: hi_speed_sel
++      clkmgr_aon.clk_io_48m: clk_io_48m
+       flash_ctrl.flash_alert: flash_alert
+       flash_ctrl.flash_bist_enable: flash_bist_enable
+       flash_ctrl.flash_power_down_h: flash_power_down_h
+@@ -16047,6 +16062,20 @@
+         conn_type: false
+         index: -1
+       }
++      {
++        name: clk_io_48m
++        struct: mubi4
++        package: prim_mubi_pkg
++        type: uni
++        act: rcv
++        width: 1
++        inst_name: clkmgr_aon
++        default: ""
++        external: true
++        top_signame: clk_io_48m
++        conn_type: false
++        index: -1
++      }
+       {
+         name: lc_clk_byp_req
+         struct: lc_tx
+@@ -19280,6 +19309,18 @@
+         index: -1
+         netname: hi_speed_sel
+       }
++      {
++        package: prim_mubi_pkg
++        struct: mubi4
++        signame: clk_io_48m_i
++        width: 1
++        type: uni
++        default: ""
++        direction: in
++        conn_type: false
++        index: -1
++        netname: clk_io_48m
++      }
+       {
+         package: ast_pkg
+         struct: ast_dif
+diff --git a/hw/top_earlgrey/data/top_earlgrey.hjson b/hw/top_earlgrey/data/top_earlgrey.hjson
+index ccf6aabae..69dec5fc1 100644
+--- a/hw/top_earlgrey/data/top_earlgrey.hjson
++++ b/hw/top_earlgrey/data/top_earlgrey.hjson
+@@ -1018,6 +1018,7 @@
+         'clkmgr_aon.all_clk_byp_req'      : 'all_clk_byp_req',
+         'clkmgr_aon.all_clk_byp_ack'      : 'all_clk_byp_ack',
+         'clkmgr_aon.hi_speed_sel'         : 'hi_speed_sel',
++        'clkmgr_aon.clk_io_48m'           : 'clk_io_48m',
+         'flash_ctrl.flash_alert'          : 'flash_alert',
+         'flash_ctrl.flash_bist_enable'    : 'flash_bist_enable',
+         'flash_ctrl.flash_power_down_h'   : 'flash_power_down_h',
+diff --git a/hw/top_earlgrey/dv/chip_sim_cfg.hjson b/hw/top_earlgrey/dv/chip_sim_cfg.hjson
+index b0d8c807c..cd2337faf 100644
+--- a/hw/top_earlgrey/dv/chip_sim_cfg.hjson
++++ b/hw/top_earlgrey/dv/chip_sim_cfg.hjson
+@@ -268,7 +268,7 @@
+       uvm_test_seq: chip_sw_uart_rand_baudrate_vseq
+       sw_images: ["sw/device/tests/uart_tx_rx_test:1"]
+       en_run_modes: ["sw_test_mode_test_rom"]
+-      run_opts: ["+use_otp_image=LcStRma", "+use_extclk=1", "extclk_low_speed_sel=1"]
++      run_opts: ["+use_otp_image=LcStRma", "+use_extclk=1", "+extclk_low_speed_sel=1"]
+       reseed: 10
+     }
+     {
+diff --git a/hw/top_earlgrey/dv/env/seq_lib/chip_sw_uart_rand_baudrate_vseq.sv b/hw/top_earlgrey/dv/env/seq_lib/chip_sw_uart_rand_baudrate_vseq.sv
+index 521803168..50a5fb699 100644
+--- a/hw/top_earlgrey/dv/env/seq_lib/chip_sw_uart_rand_baudrate_vseq.sv
++++ b/hw/top_earlgrey/dv/env/seq_lib/chip_sw_uart_rand_baudrate_vseq.sv
+@@ -31,13 +31,13 @@ class chip_sw_uart_rand_baudrate_vseq extends chip_sw_uart_tx_rx_vseq;
+     void'($value$plusargs("use_extclk=%0d", use_extclk));
+     void'($value$plusargs("extclk_low_speed_sel=%0d", extclk_low_speed_sel));
+     if (use_extclk) begin
+-      // Uart bus clock is in div4 domain
++      // The UART clock is divided by four, or by two for a low-speed external clock.
+       uart_clk_freq_khz = cfg.clk_freq_mhz * 1000 / 4;
+ 
+       if (extclk_low_speed_sel) uart_clk_freq_khz = uart_clk_freq_khz * 2;
+     end else begin
+       // internal uart bus clock is 24Mhz
+-      uart_clk_freq_khz = 24_0000;
++      uart_clk_freq_khz = 24_000;
+     end
+     `uvm_info(`gfn,
+               $sformatf("External clock freq: %0dmhz, use_extclk: %0d, extclk_low_speed_sel: %0d",
+diff --git a/hw/top_earlgrey/formal/conn_csvs/clkmgr_ast.csv b/hw/top_earlgrey/formal/conn_csvs/clkmgr_ast.csv
+index f5c289fdb..a0135f668 100644
+--- a/hw/top_earlgrey/formal/conn_csvs/clkmgr_ast.csv
++++ b/hw/top_earlgrey/formal/conn_csvs/clkmgr_ast.csv
+@@ -12,5 +12,6 @@ CONNECTION,AST_CLK0_CLKMGR,u_ast,clk_src_sys_o,top_earlgrey.u_clkmgr_aon,clk_mai
+ CONNECTION,AST_CLK1_CLKMGR,u_ast,clk_src_io_o,top_earlgrey.u_clkmgr_aon,clk_io_i
+ CONNECTION,AST_CLK2_CLKMGR,u_ast,clk_src_usb_o,top_earlgrey.u_clkmgr_aon,clk_usb_i
+ CONNECTION,AST_CLK3_CLKMGR,u_ast,clk_src_aon_o,top_earlgrey.u_clkmgr_aon,clk_aon_i
++CONNECTION,AST_CLK_IO_48M_CLKMGR,u_ast,clk_src_io_48m_o,top_earlgrey.u_clkmgr_aon,clk_io_48m_i
+ # clkmgr -> ast connectivity
+ CONNECTION,CLKMGR_JITTER_AST,top_earlgrey.u_clkmgr_aon,jitter_en_o,u_ast,clk_src_sys_jen_i
+diff --git a/hw/top_earlgrey/ip/clkmgr/data/autogen/clkmgr.hjson b/hw/top_earlgrey/ip/clkmgr/data/autogen/clkmgr.hjson
+index 67b631738..96f0537d0 100644
+--- a/hw/top_earlgrey/ip/clkmgr/data/autogen/clkmgr.hjson
++++ b/hw/top_earlgrey/ip/clkmgr/data/autogen/clkmgr.hjson
+@@ -116,6 +116,13 @@
+       package: "prim_mubi_pkg",
+     },
+ 
++    { struct:  "mubi4",
++      type:    "uni",
++      name:    "clk_io_48m",
++      act:     "rcv",
++      package: "prim_mubi_pkg",
++    },
++
+     { struct:  "lc_tx",
+       type:    "uni",
+       name:    "lc_clk_byp_req",
+diff --git a/hw/top_earlgrey/ip/clkmgr/rtl/autogen/clkmgr.sv b/hw/top_earlgrey/ip/clkmgr/rtl/autogen/clkmgr.sv
+index 60135a2b2..a0bcd0ddb 100644
+--- a/hw/top_earlgrey/ip/clkmgr/rtl/autogen/clkmgr.sv
++++ b/hw/top_earlgrey/ip/clkmgr/rtl/autogen/clkmgr.sv
+@@ -77,6 +77,7 @@
+   output mubi4_t all_clk_byp_req_o,
+   input mubi4_t all_clk_byp_ack_i,
+   output mubi4_t hi_speed_sel_o,
++  input mubi4_t clk_io_48m_i,
+ 
+   // jittery enable
+   output mubi4_t jitter_en_o,
+@@ -265,6 +266,7 @@
+     .all_clk_byp_ack_i,
+     .io_clk_byp_req_o,
+     .io_clk_byp_ack_i,
++    .clk_io_48m_i,
+ 
+     // divider step down controls
+     .step_down_acks_i(step_down_acks),
+diff --git a/hw/top_earlgrey/rtl/autogen/chip_earlgrey_asic.sv b/hw/top_earlgrey/rtl/autogen/chip_earlgrey_asic.sv
+index e9127962b..c75d311f0 100644
+--- a/hw/top_earlgrey/rtl/autogen/chip_earlgrey_asic.sv
++++ b/hw/top_earlgrey/rtl/autogen/chip_earlgrey_asic.sv
+@@ -739,6 +739,7 @@ module chip_earlgrey_asic (
+   prim_mubi_pkg::mubi4_t all_clk_byp_req;
+   prim_mubi_pkg::mubi4_t all_clk_byp_ack;
+   prim_mubi_pkg::mubi4_t hi_speed_sel;
++  prim_mubi_pkg::mubi4_t clk_io_48m;
+ 
+   // DFT connections
+   logic scan_en;
+@@ -917,7 +918,7 @@ module chip_earlgrey_asic (
+     .clk_src_io_en_i       ( base_ast_pwr.io_clk_en ),
+     .clk_src_io_o          ( ast_base_clks.clk_io ),
+     .clk_src_io_val_o      ( ast_base_pwr.io_clk_val ),
+-    .clk_src_io_48m_o      (  ),
++    .clk_src_io_48m_o      ( clk_io_48m ),
+     // usb source clock
+     .usb_ref_pulse_i       ( usb_ref_pulse ),
+     .usb_ref_val_i         ( usb_ref_val ),
+@@ -1120,6 +1121,7 @@ module chip_earlgrey_asic (
+     .all_clk_byp_req_o            ( all_clk_byp_req            ),
+     .all_clk_byp_ack_i            ( all_clk_byp_ack            ),
+     .hi_speed_sel_o               ( hi_speed_sel               ),
++    .clk_io_48m_i                 ( clk_io_48m                 ),
+     .ast2pinmux_i                 ( ast2pinmux                 ),
+     .ast_init_done_i              ( ast_init_done              ),
+ 
+diff --git a/hw/top_earlgrey/rtl/autogen/chip_earlgrey_cw310.sv b/hw/top_earlgrey/rtl/autogen/chip_earlgrey_cw310.sv
+index 52a41d3df..15891227c 100644
+--- a/hw/top_earlgrey/rtl/autogen/chip_earlgrey_cw310.sv
++++ b/hw/top_earlgrey/rtl/autogen/chip_earlgrey_cw310.sv
+@@ -693,6 +693,7 @@ module chip_earlgrey_cw310 #(
+   prim_mubi_pkg::mubi4_t all_clk_byp_req;
+   prim_mubi_pkg::mubi4_t all_clk_byp_ack;
+   prim_mubi_pkg::mubi4_t hi_speed_sel;
++  prim_mubi_pkg::mubi4_t clk_io_48m;
+ 
+   // DFT connections
+   logic scan_en;
+@@ -871,7 +872,7 @@ module chip_earlgrey_cw310 #(
+     .clk_src_io_en_i       ( base_ast_pwr.io_clk_en ),
+     .clk_src_io_o          ( ast_base_clks.clk_io ),
+     .clk_src_io_val_o      ( ast_base_pwr.io_clk_val ),
+-    .clk_src_io_48m_o      (  ),
++    .clk_src_io_48m_o      ( clk_io_48m ),
+     // usb source clock
+     .usb_ref_pulse_i       ( usb_ref_pulse ),
+     .usb_ref_val_i         ( usb_ref_val ),
+@@ -1006,6 +1007,7 @@ module chip_earlgrey_cw310 #(
+     .all_clk_byp_req_o            ( all_clk_byp_req       ),
+     .all_clk_byp_ack_i            ( all_clk_byp_ack       ),
+     .hi_speed_sel_o               ( hi_speed_sel          ),
++    .clk_io_48m_i                 ( clk_io_48m            ),
+ 
+     .ast_tl_req_o                 ( base_ast_bus               ),
+     .ast_tl_rsp_i                 ( ast_base_bus               ),
+diff --git a/hw/top_earlgrey/rtl/autogen/chip_earlgrey_nexysvideo.sv b/hw/top_earlgrey/rtl/autogen/chip_earlgrey_nexysvideo.sv
+index 46d7deb31..a4a013f20 100644
+--- a/hw/top_earlgrey/rtl/autogen/chip_earlgrey_nexysvideo.sv
++++ b/hw/top_earlgrey/rtl/autogen/chip_earlgrey_nexysvideo.sv
+@@ -712,6 +712,7 @@ module chip_earlgrey_nexysvideo #(
+   prim_mubi_pkg::mubi4_t all_clk_byp_req;
+   prim_mubi_pkg::mubi4_t all_clk_byp_ack;
+   prim_mubi_pkg::mubi4_t hi_speed_sel;
++  prim_mubi_pkg::mubi4_t clk_io_48m;
+ 
+   // DFT connections
+   logic scan_en;
+@@ -890,7 +891,7 @@ module chip_earlgrey_nexysvideo #(
+     .clk_src_io_en_i       ( base_ast_pwr.io_clk_en ),
+     .clk_src_io_o          ( ast_base_clks.clk_io ),
+     .clk_src_io_val_o      ( ast_base_pwr.io_clk_val ),
+-    .clk_src_io_48m_o      (  ),
++    .clk_src_io_48m_o      ( clk_io_48m ),
+     // usb source clock
+     .usb_ref_pulse_i       ( usb_ref_pulse ),
+     .usb_ref_val_i         ( usb_ref_val ),
+@@ -1025,6 +1026,7 @@ module chip_earlgrey_nexysvideo #(
+     .all_clk_byp_req_o            ( all_clk_byp_req       ),
+     .all_clk_byp_ack_i            ( all_clk_byp_ack       ),
+     .hi_speed_sel_o               ( hi_speed_sel          ),
++    .clk_io_48m_i                 ( clk_io_48m            ),
+ 
+     .ast_tl_req_o                 ( base_ast_bus               ),
+     .ast_tl_rsp_i                 ( ast_base_bus               ),
+diff --git a/hw/top_earlgrey/rtl/autogen/top_earlgrey.sv b/hw/top_earlgrey/rtl/autogen/top_earlgrey.sv
+index 9fdbb124e..a628460b6 100644
+--- a/hw/top_earlgrey/rtl/autogen/top_earlgrey.sv
++++ b/hw/top_earlgrey/rtl/autogen/top_earlgrey.sv
+@@ -132,6 +132,7 @@ module top_earlgrey #(
+   output prim_mubi_pkg::mubi4_t       all_clk_byp_req_o,
+   input  prim_mubi_pkg::mubi4_t       all_clk_byp_ack_i,
+   output prim_mubi_pkg::mubi4_t       hi_speed_sel_o,
++  input  prim_mubi_pkg::mubi4_t       clk_io_48m_i,
+   output ast_pkg::ast_dif_t       flash_alert_o,
+   input  prim_mubi_pkg::mubi4_t       flash_bist_enable_i,
+   input  logic       flash_power_down_h_i,
+@@ -1753,6 +1754,7 @@ module top_earlgrey #(
+       .all_clk_byp_req_o(all_clk_byp_req_o),
+       .all_clk_byp_ack_i(all_clk_byp_ack_i),
+       .hi_speed_sel_o(hi_speed_sel_o),
++      .clk_io_48m_i(clk_io_48m_i),
+       .lc_clk_byp_req_i(lc_ctrl_lc_clk_byp_req),
+       .lc_clk_byp_ack_o(lc_ctrl_lc_clk_byp_ack),
+       .jitter_en_o(clk_main_jitter_en_o),
+diff --git a/hw/top_earlgrey/rtl/chip_earlgrey_verilator.sv b/hw/top_earlgrey/rtl/chip_earlgrey_verilator.sv
+index 87869ffa9..1b0bd0c3a 100644
+--- a/hw/top_earlgrey/rtl/chip_earlgrey_verilator.sv
++++ b/hw/top_earlgrey/rtl/chip_earlgrey_verilator.sv
+@@ -222,6 +222,7 @@ module chip_earlgrey_verilator (
+   prim_mubi_pkg::mubi4_t io_clk_byp_req;
+   prim_mubi_pkg::mubi4_t io_clk_byp_ack;
+   logic hi_speed_sel;
++  prim_mubi_pkg::mubi4_t clk_io_48m;
+ 
+ 
+   // DFT connections
+@@ -334,7 +335,7 @@ module chip_earlgrey_verilator (
+     .clk_src_io_en_i       ( base_ast_pwr.io_clk_en ),
+     .clk_src_io_o          ( ast_base_clks.clk_io ),
+     .clk_src_io_val_o      ( ast_base_pwr.io_clk_val ),
+-    .clk_src_io_48m_o      (  ),
++    .clk_src_io_48m_o      ( clk_io_48m ),
+     // usb source clock
+     .usb_ref_pulse_i       ( usb_ref_pulse ),
+     .usb_ref_val_i         ( usb_ref_val ),
+@@ -462,6 +463,7 @@ module chip_earlgrey_verilator (
+     .io_clk_byp_req_o             ( io_clk_byp_req             ),
+     .io_clk_byp_ack_i             ( io_clk_byp_ack             ),
+     .hi_speed_sel_o               ( hi_speed_sel               ),
++    .clk_io_48m_i                 ( clk_io_48m                 ),
+     .ast2pinmux_i                 ( ast2pinmux                 ),
+     .ast_init_done_i              ( ast_init_done              ),
+ 
+diff --git a/hw/top_englishbreakfast/data/top_englishbreakfast.hjson b/hw/top_englishbreakfast/data/top_englishbreakfast.hjson
+index 7b6b90857..57d8f5e3f 100644
+--- a/hw/top_englishbreakfast/data/top_englishbreakfast.hjson
++++ b/hw/top_englishbreakfast/data/top_englishbreakfast.hjson
+@@ -649,6 +649,7 @@
+         'ast.rom_cfg'                  : 'rom_cfg',
+         'clkmgr_aon.jitter_en'         : 'clk_main_jitter_en',
+         'clkmgr_aon.hi_speed_sel'      : 'hi_speed_sel',
++        'clkmgr_aon.clk_io_48m'        : 'clk_io_48m',
+         'clkmgr_aon.all_clk_byp_req'   : 'all_clk_byp_req',
+         'clkmgr_aon.all_clk_byp_ack'   : 'all_clk_byp_ack',
+         'clkmgr_aon.io_clk_byp_req'    : 'io_clk_byp_req',
+diff --git a/hw/top_englishbreakfast/rtl/chip_englishbreakfast_verilator.sv b/hw/top_englishbreakfast/rtl/chip_englishbreakfast_verilator.sv
+index c9159d2fe..e81e598eb 100644
+--- a/hw/top_englishbreakfast/rtl/chip_englishbreakfast_verilator.sv
++++ b/hw/top_englishbreakfast/rtl/chip_englishbreakfast_verilator.sv
+@@ -190,6 +190,7 @@ module chip_englishbreakfast_verilator (
+     .all_clk_byp_ack_i            ( all_clk_bypass    ),
+     .io_clk_byp_req_o             ( io_clk_bypass    ),
+     .io_clk_byp_ack_i             ( io_clk_bypass    ),
++    .clk_io_48m_i                 ( prim_mubi_pkg::MuBi4False ),
+ 
+     // USB signals
+     .usb_dp_pullup_en_o           (usb_dp_pullup),
+diff --git a/util/topgen/templates/chiplevel.sv.tpl b/util/topgen/templates/chiplevel.sv.tpl
+index 4e54abd7b..86e7d3e56 100644
+--- a/util/topgen/templates/chiplevel.sv.tpl
++++ b/util/topgen/templates/chiplevel.sv.tpl
+@@ -635,6 +635,7 @@ module chip_${top["name"]}_${target["name"]} (
+   prim_mubi_pkg::mubi4_t all_clk_byp_req;
+   prim_mubi_pkg::mubi4_t all_clk_byp_ack;
+   prim_mubi_pkg::mubi4_t hi_speed_sel;
++  prim_mubi_pkg::mubi4_t clk_io_48m;
+ 
+   // DFT connections
+   logic scan_en;
+@@ -862,7 +863,7 @@ module chip_${top["name"]}_${target["name"]} (
+     .clk_src_io_en_i       ( base_ast_pwr.io_clk_en ),
+     .clk_src_io_o          ( ast_base_clks.clk_io ),
+     .clk_src_io_val_o      ( ast_base_pwr.io_clk_val ),
+-    .clk_src_io_48m_o      (  ),
++    .clk_src_io_48m_o      ( clk_io_48m ),
+     // usb source clock
+     .usb_ref_pulse_i       ( usb_ref_pulse ),
+     .usb_ref_val_i         ( usb_ref_val ),
+@@ -1069,6 +1070,7 @@ module chip_${top["name"]}_${target["name"]} (
+     .all_clk_byp_req_o            ( all_clk_byp_req            ),
+     .all_clk_byp_ack_i            ( all_clk_byp_ack            ),
+     .hi_speed_sel_o               ( hi_speed_sel               ),
++    .clk_io_48m_i                 ( clk_io_48m                 ),
+     .ast2pinmux_i                 ( ast2pinmux                 ),
+     .ast_init_done_i              ( ast_init_done              ),
+ 
+@@ -1221,6 +1223,7 @@ module chip_${top["name"]}_${target["name"]} (
+     .all_clk_byp_req_o            ( all_clk_byp_req       ),
+     .all_clk_byp_ack_i            ( all_clk_byp_ack       ),
+     .hi_speed_sel_o               ( hi_speed_sel          ),
++    .clk_io_48m_i                 ( clk_io_48m            ),
+ 
+ % if target["name"] != "cw305":
+     .ast_tl_req_o                 ( base_ast_bus               ),

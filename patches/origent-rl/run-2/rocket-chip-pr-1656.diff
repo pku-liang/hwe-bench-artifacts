@@ -1,0 +1,1069 @@
+diff --git a/src/main/scala/amba/axi4/Test.scala b/src/main/scala/amba/axi4/Test.scala
+index f16c3274..d05e3c2f 100644
+--- a/src/main/scala/amba/axi4/Test.scala
++++ b/src/main/scala/amba/axi4/Test.scala
+@@ -98,7 +98,7 @@ class AXI4FuzzSlave()(implicit p: Parameters) extends SimpleLazyModule with HasF
+   val node = AXI4IdentityNode()
+   val xbar = LazyModule(new TLXbar)
+   val ram  = LazyModule(new TLRAM(fuzzAddr))
+-  val error= LazyModule(new TLRAM(AddressSet(0x1800, 0xff)))
++  val error= LazyModule(new TLError(DevNullParams(Seq(AddressSet(0x1800, 0xff)), maxAtomic = 8, maxTransfer = 256)))
+ 
+   ram.node   := TLErrorEvaluator(pattern) := TLFragmenter(4, 16) := xbar.node
+   error.node := xbar.node
+diff --git a/src/main/scala/devices/tilelink/BusBypass.scala b/src/main/scala/devices/tilelink/BusBypass.scala
+index 2028e94a..963a0f47 100644
+--- a/src/main/scala/devices/tilelink/BusBypass.scala
++++ b/src/main/scala/devices/tilelink/BusBypass.scala
+@@ -23,8 +23,8 @@ abstract class TLBusBypassBase(beatBytes: Int, deadlock: Boolean = false)(implic
+     })
+   }))
+   protected val everything = Seq(AddressSet(0, BigInt("ffffffffffffffffffffffffffffffff", 16))) // 128-bit
+-  protected val params = ErrorParams(everything, maxAtomic=16, maxTransfer=4096)
+-  protected val error = if (deadlock) LazyModule(new DeadlockDevice(params, beatBytes))
++  protected val params = DevNullParams(everything, maxAtomic=16, maxTransfer=4096)
++  protected val error = if (deadlock) LazyModule(new TLDeadlock(params, beatBytes))
+                         else LazyModule(new TLError(params, beatBytes))
+ 
+   // order matters
+diff --git a/src/main/scala/devices/tilelink/CLINT.scala b/src/main/scala/devices/tilelink/CLINT.scala
+index 71860325..14db8a60 100644
+--- a/src/main/scala/devices/tilelink/CLINT.scala
++++ b/src/main/scala/devices/tilelink/CLINT.scala
+@@ -83,8 +83,8 @@ class CLINT(params: CLINTParams, beatBytes: Int)(implicit p: Parameters) extends
+      */
+ 
+     node.regmap(
+-      0                -> RegFieldGroup ("msip", Some("MSIP Bits"), ipi.zipWithIndex.flatMap{ case (r, i) =>
+-        RegField(1, r, RegFieldDesc(s"msip_$i", s"MSIP bit for Hart $i", reset=Some(0))) :: RegField(ipiWidth - 1) :: Nil }),
++      0                -> RegFieldGroup ("msip", Some("MSIP Bits"), ipi.zipWithIndex.map{ case (r, i) =>
++        RegField(ipiWidth, r, RegFieldDesc(s"msip_$i", s"MSIP bit for Hart $i", reset=Some(0)))}),
+       timecmpOffset(0) -> timecmp.zipWithIndex.flatMap{ case (t, i) => RegFieldGroup(s"mtimecmp_$i", Some(s"MTIMECMP for hart $i"),
+           RegField.bytes(t, Some(RegFieldDesc(s"mtimecmp_$i", "", reset=None))))},
+       timeOffset       -> RegFieldGroup("mtime", Some("Timer Register"),
+diff --git a/src/main/scala/devices/tilelink/Deadlock.scala b/src/main/scala/devices/tilelink/Deadlock.scala
+new file mode 100644
+index 00000000..4c3f1bf3
+--- /dev/null
++++ b/src/main/scala/devices/tilelink/Deadlock.scala
+@@ -0,0 +1,24 @@
++// See LICENSE.SiFive for license details.
++
++package freechips.rocketchip.devices.tilelink
++
++import Chisel._
++import freechips.rocketchip.config.Parameters
++import freechips.rocketchip.diplomacy._
++
++/** Adds a /dev/null slave that does not raise ready for any incoming traffic.
++  * !!! WARNING: This device WILL cause your bus to deadlock for as long as you
++  *              continue to send traffic to it !!!
++  */
++class TLDeadlock(params: DevNullParams, beatBytes: Int = 4)(implicit p: Parameters)
++    extends DevNullDevice(params, beatBytes, new SimpleDevice("deadlock-device", Seq("sifive,deadlock0")))
++{
++  lazy val module = new LazyModuleImp(this) {
++    val (in, _) = node.in(0)
++    in.a.ready := Bool(false)
++    in.b.valid := Bool(false)
++    in.c.ready := Bool(false)
++    in.d.valid := Bool(false)
++    in.e.ready := Bool(false)
++  }
++}
+diff --git a/src/main/scala/devices/tilelink/DevNull.scala b/src/main/scala/devices/tilelink/DevNull.scala
+new file mode 100644
+index 00000000..3d9d986f
+--- /dev/null
++++ b/src/main/scala/devices/tilelink/DevNull.scala
+@@ -0,0 +1,55 @@
++// See LICENSE.SiFive for license details.
++
++package freechips.rocketchip.devices.tilelink
++
++import freechips.rocketchip.config.Parameters
++import freechips.rocketchip.diplomacy._
++import freechips.rocketchip.tilelink._
++
++case class DevNullParams(
++  address: Seq[AddressSet],
++  maxAtomic: Int,
++  maxTransfer: Int,
++  region: RegionType.T = RegionType.UNCACHEABLE,
++  executable: Boolean = true,
++  mayDenyGet: Boolean = true,
++  mayDenyPut: Boolean = true,
++) {
++  require (1 <= maxAtomic, s"Atomic transfer size must be > 1 (was $maxAtomic)")
++  require (maxAtomic <= maxTransfer, s"Atomic transfer size must be <= max transfer (but $maxAtomic > $maxTransfer)")
++  require (maxTransfer <= 4096, s"Max transfer size must be <= 4096 (was $maxTransfer)")
++  def acquire: Boolean = region == RegionType.TRACKED
++}
++
++/** DevNullDevices don't obey standard memory operation semantics.
++  * They may discard writes, refuse to respond to requests, issue error responses,
++  * or otherwise violate 'expected' memory behavior.
++  */
++abstract class DevNullDevice(params: DevNullParams, beatBytes: Int, device: SimpleDevice)
++                            (implicit p: Parameters)
++    extends LazyModule with HasClockDomainCrossing {
++  val xfer = TransferSizes(1, params.maxTransfer)
++  val atom = TransferSizes(1, params.maxAtomic)
++  val node = TLManagerNode(Seq(TLManagerPortParameters(
++    Seq(TLManagerParameters(
++      address            = params.address,
++      resources          = device.reg("mem"),
++      regionType         = params.region,
++      executable         = params.executable,
++      supportsAcquireT   = if (params.acquire) xfer else TransferSizes.none,
++      supportsAcquireB   = if (params.acquire) xfer else TransferSizes.none,
++      supportsGet        = xfer,
++      supportsPutPartial = xfer,
++      supportsPutFull    = xfer,
++      supportsArithmetic = atom,
++      supportsLogical    = atom,
++      supportsHint       = xfer,
++      fifoId             = Some(0), // requests are handled in order
++      mayDenyGet         = params.mayDenyGet,
++      mayDenyPut         = params.mayDenyPut,
++      alwaysGrantsT      = params.acquire)),
++    beatBytes  = beatBytes,
++    endSinkId  = if (params.acquire) 1 else 0,
++    minLatency = 1))) // no bypass needed for this device
++  val tl_xing = this.crossIn(node)
++}
+diff --git a/src/main/scala/devices/tilelink/Error.scala b/src/main/scala/devices/tilelink/Error.scala
+index 0e7ddc50..287f48b6 100644
+--- a/src/main/scala/devices/tilelink/Error.scala
++++ b/src/main/scala/devices/tilelink/Error.scala
+@@ -9,42 +9,9 @@ import freechips.rocketchip.tilelink._
+ import freechips.rocketchip.util._
+ import scala.math.min
+ 
+-case class ErrorParams(address: Seq[AddressSet], maxAtomic: Int, maxTransfer: Int, acquire: Boolean = false)
+-{
+-  require (1 <= maxAtomic && maxAtomic <= maxTransfer && maxTransfer <= 4096)
+-}
+-
+-abstract class DevNullDevice(params: ErrorParams, beatBytes: Int = 4)
+-                            (device: SimpleDevice)
+-                            (implicit p: Parameters) extends LazyModule {
+-  val xfer = TransferSizes(1, params.maxTransfer)
+-  val atom = TransferSizes(1, params.maxAtomic)
+-  val node = TLManagerNode(Seq(TLManagerPortParameters(
+-    Seq(TLManagerParameters(
+-      address            = params.address,
+-      resources          = device.reg("mem"),
+-      regionType         = if (params.acquire) RegionType.TRACKED else RegionType.UNCACHEABLE,
+-      executable         = true,
+-      supportsAcquireT   = if (params.acquire) xfer else TransferSizes.none,
+-      supportsAcquireB   = if (params.acquire) xfer else TransferSizes.none,
+-      supportsGet        = xfer,
+-      supportsPutPartial = xfer,
+-      supportsPutFull    = xfer,
+-      supportsArithmetic = atom,
+-      supportsLogical    = atom,
+-      supportsHint       = xfer,
+-      fifoId             = Some(0), // requests are handled in order
+-      mayDenyGet         = true,
+-      mayDenyPut         = true,
+-      alwaysGrantsT      = params.acquire)),
+-    beatBytes  = beatBytes,
+-    endSinkId  = if (params.acquire) 1 else 0,
+-    minLatency = 1))) // no bypass needed for this device
+-}
+-
+ /** Adds a /dev/null slave that generates TL error response messages */
+-class TLError(params: ErrorParams, beatBytes: Int = 4)(implicit p: Parameters)
+-    extends DevNullDevice(params, beatBytes)(new SimpleDevice("error-device", Seq("sifive,error0")))
++class TLError(params: DevNullParams, beatBytes: Int = 4)(implicit p: Parameters)
++    extends DevNullDevice(params, beatBytes, new SimpleDevice("error-device", Seq("sifive,error0")))
+ {
+   lazy val module = new LazyModuleImp(this) {
+     import TLMessages._
+@@ -108,20 +75,3 @@ class TLError(params: ErrorParams, beatBytes: Int = 4)(implicit p: Parameters)
+     in.e.ready := Bool(true)
+   }
+ }
+-
+-/** Adds a /dev/null slave that does not raise ready for any incoming traffic.
+-  * !!! WARNING: This device WILL cause your bus to deadlock for as long as you
+-  *              continue to send traffic to it !!!
+-  */
+-class DeadlockDevice(params: ErrorParams, beatBytes: Int = 4)(implicit p: Parameters)
+-    extends DevNullDevice(params, beatBytes)(new SimpleDevice("deadlock-device", Seq("sifive,deadlock0")))
+-{
+-  lazy val module = new LazyModuleImp(this) {
+-    val (in, _) = node.in(0)
+-    in.a.ready := Bool(false)
+-    in.b.valid := Bool(false)
+-    in.c.ready := Bool(false)
+-    in.d.valid := Bool(false)
+-    in.e.ready := Bool(false)
+-  }
+-}
+diff --git a/src/main/scala/devices/tilelink/Zero.scala b/src/main/scala/devices/tilelink/Zero.scala
+index faa20017..fcad0257 100644
+--- a/src/main/scala/devices/tilelink/Zero.scala
++++ b/src/main/scala/devices/tilelink/Zero.scala
+@@ -3,36 +3,34 @@
+ package freechips.rocketchip.devices.tilelink
+ 
+ import Chisel._
+-import freechips.rocketchip.config.{Field, Parameters}
+-import freechips.rocketchip.subsystem.BaseSubsystem
++import freechips.rocketchip.config.Parameters
+ import freechips.rocketchip.diplomacy._
+-import freechips.rocketchip.tilelink._
+-
+-class TLZero(address: AddressSet, resources: Seq[Resource], executable: Boolean = true, beatBytes: Int = 4)(implicit p: Parameters) extends LazyModule
+-{
+-  val node = TLManagerNode(Seq(TLManagerPortParameters(
+-    Seq(TLManagerParameters(
+-      address            = List(address),
+-      resources          = resources,
+-      regionType         = RegionType.UNCACHED,
+-      executable         = executable,
+-      supportsGet        = TransferSizes(1, beatBytes),
+-      supportsPutPartial = TransferSizes(1, beatBytes),
+-      supportsPutFull    = TransferSizes(1, beatBytes),
+-      fifoId             = Some(0))), // requests are handled in order
+-    beatBytes  = beatBytes,
+-    minLatency = 1))) // no bypass needed for this device
+-
++import freechips.rocketchip.tilelink.TLMessages
++
++/** This /dev/null device accepts single beat gets/puts, as well as atomics.
++  * Response data is always 0. Reequests to write data have no effect.
++  */
++class TLZero(address: AddressSet, beatBytes: Int = 4)(implicit p: Parameters)
++  extends DevNullDevice(
++    params = DevNullParams(
++      address = List(address),
++      maxAtomic = beatBytes,
++      maxTransfer = beatBytes,
++      region = RegionType.UNCACHED,
++      executable = true,
++      mayDenyGet = false,
++      mayDenyPut = false),
++    beatBytes = beatBytes,
++    device = new SimpleDevice("rom", Seq("ucbbar,cacheable-zero0"))) {
+   lazy val module = new LazyModuleImp(this) {
+     val (in, edge) = node.in(0)
+ 
+     val a = Queue(in.a, 2)
+-    val hasData = edge.hasData(a.bits)
+ 
+     a.ready := in.d.ready
+     in.d.valid := a.valid
+     in.d.bits := edge.AccessAck(a.bits)
+-    in.d.bits.opcode := Mux(hasData, TLMessages.AccessAck, TLMessages.AccessAckData)
++    in.d.bits.opcode := TLMessages.adResponse(edge.opcode(a.bits))
+ 
+     // Tie off unused channels
+     in.b.valid := Bool(false)
+@@ -40,29 +38,3 @@ class TLZero(address: AddressSet, resources: Seq[Resource], executable: Boolean
+     in.e.ready := Bool(true)
+   }
+ }
+-
+-/* Specifies the location of the Zero device */
+-case class ZeroParams(base: Long, size: Long, beatBytes: Int)
+-case object ZeroParams extends Field[ZeroParams]
+-
+-class MemoryZeroSlave(address: AddressSet, beatBytes: Int)(implicit p: Parameters)
+-  extends TLZero(
+-    address = address,
+-    resources = new SimpleDevice("rom", Seq("ucbbar,cacheable-zero0")).reg("mem"),
+-    executable = true,
+-    beatBytes = beatBytes)
+-
+-/** Adds a /dev/null slave that generates zero-filled responses to reads */
+-trait HasMemoryZeroSlave { this: BaseSubsystem =>
+-  private val params = p(ZeroParams)
+-
+-  val zeros = memBuses.zipWithIndex.map { case (bus, channel) =>
+-    val channels = memBuses.size
+-    val base = AddressSet(params.base, params.size-1)
+-    val filter = AddressSet(channel * bus.blockBytes, ~((channels-1) * bus.blockBytes))
+-    val address = base.intersect(filter).get
+-    val zero = LazyModule(new MemoryZeroSlave(address, beatBytes = params.beatBytes))
+-    bus.toVariableWidthSlave(Some("Zero")) { zero.node }
+-    zero
+-  }
+-}
+diff --git a/src/main/scala/diplomacy/LazyModule.scala b/src/main/scala/diplomacy/LazyModule.scala
+index ae2e0626..0b52cbe9 100644
+--- a/src/main/scala/diplomacy/LazyModule.scala
++++ b/src/main/scala/diplomacy/LazyModule.scala
+@@ -207,6 +207,7 @@ class SimpleLazyModule(implicit p: Parameters) extends LazyModule
+ trait LazyScope
+ {
+   this: LazyModule =>
++  override def toString: String = s"LazyScope named $name"
+   def apply[T](body: => T) = {
+     val saved = LazyModule.scope
+     LazyModule.scope = Some(this)
+diff --git a/src/main/scala/rocket/CSR.scala b/src/main/scala/rocket/CSR.scala
+index e221b1c0..51a0452d 100644
+--- a/src/main/scala/rocket/CSR.scala
++++ b/src/main/scala/rocket/CSR.scala
+@@ -5,7 +5,6 @@ package freechips.rocketchip.rocket
+ 
+ import Chisel._
+ import Chisel.ImplicitConversions._
+-import chisel3.experimental._
+ import freechips.rocketchip.config.Parameters
+ import freechips.rocketchip.tile._
+ import freechips.rocketchip.util._
+@@ -182,7 +181,6 @@ class CSRDecodeIO extends Bundle {
+ 
+ class CSRFileIO(implicit p: Parameters) extends CoreBundle
+     with HasCoreParameters {
+-  val ungated_clock = Clock().asInput
+   val interrupts = new CoreInterrupts().asInput
+   val hartid = UInt(INPUT, hartIdLen)
+   val rw = new Bundle {
+@@ -311,13 +309,13 @@ class CSRFile(
+   val reg_sscratch = Reg(Bits(width = xLen))
+   val reg_stvec = Reg(UInt(width = vaddrBits))
+   val reg_sptbr = Reg(new PTBR)
+-  val reg_wfi = withClock(io.ungated_clock) { Reg(init=Bool(false)) }
++  val reg_wfi = Reg(init=Bool(false))
+ 
+   val reg_fflags = Reg(UInt(width = 5))
+   val reg_frm = Reg(UInt(width = 3))
+ 
+   val reg_instret = WideCounter(64, io.retire)
+-  val reg_cycle = if (enableCommitLog) reg_instret else withClock(io.ungated_clock) { WideCounter(64, !reg_wfi) }
++  val reg_cycle = if (enableCommitLog) reg_instret else WideCounter(64)
+   val reg_hpmevent = io.counters.map(c => Reg(init = UInt(0, xLen)))
+   (io.counters zip reg_hpmevent) foreach { case (c, e) => c.eventSel := e }
+   val reg_hpmcounter = io.counters.map(c => WideCounter(CSR.hpmWidth, c.inc, reset = false))
+@@ -554,7 +552,7 @@ class CSRFile(
+   assert(PopCount(insn_ret :: insn_call :: insn_break :: io.exception :: Nil) <= 1, "these conditions must be mutually exclusive")
+ 
+   when (insn_wfi && !io.singleStep && !reg_debug) { reg_wfi := true }
+-  when (pending_interrupts.orR || io.interrupts.debug || exception) { reg_wfi := false }
++  when (pending_interrupts.orR || exception || io.interrupts.debug) { reg_wfi := false }
+ 
+   when (io.retire(0) || exception) { reg_singleStepped := true }
+   when (!io.singleStep) { reg_singleStepped := false }
+diff --git a/src/main/scala/rocket/DCache.scala b/src/main/scala/rocket/DCache.scala
+index f8cf1388..9de64eac 100644
+--- a/src/main/scala/rocket/DCache.scala
++++ b/src/main/scala/rocket/DCache.scala
+@@ -159,8 +159,8 @@ class DCacheModule(outer: DCache) extends HellaCacheModule(outer) {
+   io.cpu.req.ready := (release_state === s_ready) && !cached_grant_wait && !s1_nack
+ 
+   // I/O MSHRs
+-  val uncachedInFlight = RegInit(Vec.fill(maxUncachedInFlight)(false.B))
+-  val uncachedReqs = Reg(Vec(maxUncachedInFlight, new HellaCacheReq))
++  val uncachedInFlight = Seq.fill(maxUncachedInFlight) { RegInit(Bool(false)) }
++  val uncachedReqs = Seq.fill(maxUncachedInFlight) { Reg(new HellaCacheReq) }
+ 
+   // hit initiation path
+   val s0_read = isRead(io.cpu.req.bits.cmd)
+@@ -828,11 +828,6 @@ class DCacheModule(outer: DCache) extends HellaCacheModule(outer) {
+   io.cpu.perf.release := edge.done(tl_out_c)
+   io.cpu.perf.grant := d_done
+   io.cpu.perf.tlbMiss := io.ptw.req.fire()
+-  io.cpu.perf.blocked := {
+-    // stop reporting blocked just before unblocking to avoid overly conservative stalling
+-    val cycles = outer.bufferUncachedRequests.map(n => if (n > 1) 1 else 2).getOrElse(2)
+-    cached_grant_wait && d_address_inc < ((cacheBlockBytes - cycles * beatBytes) max 0)
+-  }
+ 
+   // report errors
+   val (data_error, data_error_uncorrectable, data_error_addr) =
+diff --git a/src/main/scala/rocket/Frontend.scala b/src/main/scala/rocket/Frontend.scala
+index 278cebf9..34edc26e 100644
+--- a/src/main/scala/rocket/Frontend.scala
++++ b/src/main/scala/rocket/Frontend.scala
+@@ -5,7 +5,7 @@ package freechips.rocketchip.rocket
+ 
+ import Chisel._
+ import Chisel.ImplicitConversions._
+-import chisel3.experimental._
++import chisel3.core.withReset
+ import freechips.rocketchip.config._
+ import freechips.rocketchip.subsystem._
+ import freechips.rocketchip.diplomacy._
+@@ -44,7 +44,6 @@ class FrontendPerfEvents extends Bundle {
+ }
+ 
+ class FrontendIO(implicit p: Parameters) extends CoreBundle()(p) {
+-  val might_request = Bool(OUTPUT)
+   val req = Valid(new FrontendReq)
+   val sfence = Valid(new SFenceReq)
+   val resp = Decoupled(new FrontendResp).flip
+@@ -70,29 +69,16 @@ class FrontendBundle(val outer: Frontend) extends CoreBundle()(outer.p)
+   val errors = new ICacheErrors
+ }
+ 
+-@chiselName
+ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+-    with HasRocketCoreParameters
++    with HasCoreParameters
+     with HasL1ICacheParameters {
+   val io = IO(new FrontendBundle(outer))
+   implicit val edge = outer.masterNode.edges.out(0)
+   val icache = outer.icache.module
+   require(fetchWidth*coreInstBytes == outer.icacheParams.fetchBytes)
+ 
+-  val fq = withReset(reset || io.cpu.req.valid) { Module(new ShiftQueue(new FrontendResp, 5, flow = true)) }
+-
+-  val clock_en_reg = Reg(Bool())
+-  val clock_en = clock_en_reg || io.cpu.might_request
+-  assert(!(io.cpu.req.valid || io.cpu.sfence.valid || io.cpu.flush_icache || io.cpu.bht_update.valid || io.cpu.btb_update.valid) || io.cpu.might_request)
+-  val gated_clock =
+-    if (!rocketParams.clockGate) clock
+-    else ClockGate(clock, clock_en, "icache_clock_gate")
+-
+-  icache.clock := gated_clock
+-  icache.io.clock_enabled := clock_en
+-  withClock (gated_clock) { // entering gated-clock domain
+-
+   val tlb = Module(new TLB(true, log2Ceil(fetchBytes), TLBConfig(nTLBEntries)))
++  val fq = withReset(reset || io.cpu.req.valid) { Module(new ShiftQueue(new FrontendResp, 5, flow = true)) }
+ 
+   val s0_valid = io.cpu.req.valid || !fq.io.mask(fq.io.mask.getWidth-3)
+   val s1_valid = RegNext(s0_valid)
+@@ -137,7 +123,7 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   }
+ 
+   io.ptw <> tlb.io.ptw
+-  tlb.io.req.valid := s1_valid && !s2_replay
++  tlb.io.req.valid := !s2_replay
+   tlb.io.req.bits.vaddr := s1_pc
+   tlb.io.req.bits.passthrough := Bool(false)
+   tlb.io.req.bits.size := log2Ceil(coreInstBytes*fetchWidth)
+@@ -320,14 +306,6 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   io.cpu.perf.tlbMiss := io.ptw.req.fire()
+   io.errors := icache.io.errors
+ 
+-  // gate the clock
+-  clock_en_reg := io.cpu.might_request || // chicken bit
+-    icache.io.keep_clock_enabled || // I$ miss or ITIM access
+-    s1_valid || s2_valid || // some fetch in flight
+-    !tlb.io.req.ready || // handling TLB miss
+-    !fq.io.mask(fq.io.mask.getWidth-1) // queue not full
+-  } // leaving gated-clock domain
+-
+   def alignPC(pc: UInt) = ~(~pc | (coreInstBytes - 1))
+ 
+   def ccover(cond: Bool, label: String, desc: String)(implicit sourceInfo: SourceInfo) =
+diff --git a/src/main/scala/rocket/HellaCache.scala b/src/main/scala/rocket/HellaCache.scala
+index 06adce0e..ba539151 100644
+--- a/src/main/scala/rocket/HellaCache.scala
++++ b/src/main/scala/rocket/HellaCache.scala
+@@ -137,7 +137,6 @@ class HellaCachePerfEvents extends Bundle {
+   val release = Bool()
+   val grant = Bool()
+   val tlbMiss = Bool()
+-  val blocked = Bool()
+ }
+ 
+ // interface between D$ and processor/DTLB
+diff --git a/src/main/scala/rocket/HellaCacheArbiter.scala b/src/main/scala/rocket/HellaCacheArbiter.scala
+index 4d9997e5..49d759f9 100644
+--- a/src/main/scala/rocket/HellaCacheArbiter.scala
++++ b/src/main/scala/rocket/HellaCacheArbiter.scala
+@@ -64,7 +64,6 @@ class HellaCacheArbiter(n: Int)(implicit p: Parameters) extends Module
+       io.requestor(i).perf := io.mem.perf
+       io.requestor(i).s2_nack := io.mem.s2_nack && s2_id === UInt(i)
+       io.requestor(i).s2_nack_cause_raw := io.mem.s2_nack_cause_raw
+-      io.requestor(i).clock_enabled := io.mem.clock_enabled
+       resp.bits := io.mem.resp.bits
+       resp.bits.tag := io.mem.resp.bits.tag >> log2Up(n)
+ 
+diff --git a/src/main/scala/rocket/ICache.scala b/src/main/scala/rocket/ICache.scala
+index d8455cc8..21864b70 100644
+--- a/src/main/scala/rocket/ICache.scala
++++ b/src/main/scala/rocket/ICache.scala
+@@ -97,9 +97,6 @@ class ICacheBundle(val outer: ICache) extends CoreBundle()(outer.p) {
+ 
+   val errors = new ICacheErrors
+   val perf = new ICachePerfEvents().asOutput
+-
+-  val clock_enabled = Bool(INPUT)
+-  val keep_clock_enabled = Bool(OUTPUT)
+ }
+ 
+ class ICacheModule(outer: ICache) extends LazyModuleImp(outer)
+@@ -309,7 +306,7 @@ class ICacheModule(outer: ICache) extends LazyModuleImp(outer)
+ 
+       tl_in.map { tl =>
+         val respValid = RegInit(false.B)
+-        tl.a.ready := !(tl_out.d.valid || s1_slaveValid || s2_slaveValid || s3_slaveValid || respValid || !io.clock_enabled)
++        tl.a.ready := !(tl_out.d.valid || s1_slaveValid || s2_slaveValid || s3_slaveValid || respValid)
+         val s1_a = RegEnable(tl.a.bits, s0_slaveValid)
+         s2_full_word_write := edge_in.get.hasData(s1_a) && s1_a.mask.andR
+         when (s0_slaveValid) {
+@@ -420,9 +417,6 @@ class ICacheModule(outer: ICache) extends LazyModuleImp(outer)
+   when (refill_done) { refill_valid := false.B}
+ 
+   io.perf.acquire := refill_fire
+-  io.keep_clock_enabled :=
+-    tl_in.map(tl => tl.a.valid || tl.d.valid || s1_slaveValid || s2_slaveValid || s3_slaveValid).getOrElse(false.B) || // ITIM
+-    s1_valid || s2_valid || refill_valid || send_hint || hint_outstanding // I$
+ 
+   ccover(!send_hint && (tl_out.a.valid && !tl_out.a.ready), "MISS_A_STALL", "I$ miss blocked by A-channel")
+   ccover(invalidate && refill_valid, "FLUSH_DURING_MISS", "I$ flushed during miss")
+diff --git a/src/main/scala/rocket/RocketCore.scala b/src/main/scala/rocket/RocketCore.scala
+index 06fa2d86..c134ef48 100644
+--- a/src/main/scala/rocket/RocketCore.scala
++++ b/src/main/scala/rocket/RocketCore.scala
+@@ -5,7 +5,7 @@ package freechips.rocketchip.rocket
+ 
+ import Chisel._
+ import Chisel.ImplicitConversions._
+-import chisel3.experimental._
++import chisel3.core.withReset
+ import freechips.rocketchip.config.Parameters
+ import freechips.rocketchip.tile._
+ import freechips.rocketchip.util._
+@@ -36,7 +36,6 @@ case class RocketCoreParams(
+   fastLoadByte: Boolean = false,
+   branchPredictionModeCSR: Boolean = false,
+   tileControlAddr: Option[BigInt] = None,
+-  clockGate: Boolean = false,
+   mulDiv: Option[MulDivParams] = Some(MulDivParams()),
+   fpu: Option[FPUParams] = Some(FPUParams())
+ ) extends CoreParams {
+@@ -68,11 +67,7 @@ class RocketCustomCSRs(implicit p: Parameters) extends CustomCSRs with HasRocket
+   }
+ 
+   override def chickenCSR = {
+-    val mask = BigInt(
+-      tileParams.dcache.get.clockGate.toInt << 0 |
+-      rocketParams.clockGate.toInt << 1 |
+-      rocketParams.clockGate.toInt << 2
+-    )
++    val mask = BigInt(tileParams.dcache.get.clockGate.toInt << 0)
+     Some(CustomCSR(chickenCSRId, mask, Some(mask)))
+   }
+ 
+@@ -81,21 +76,10 @@ class RocketCustomCSRs(implicit p: Parameters) extends CustomCSRs with HasRocket
+   override def decls = super.decls :+ marchid
+ }
+ 
+-@chiselName
+ class Rocket(implicit p: Parameters) extends CoreModule()(p)
+     with HasRocketCoreParameters
+     with HasCoreIO {
+ 
+-  val clock_en_reg = RegInit(true.B)
+-  val long_latency_stall = Reg(Bool())
+-  val imem_might_request_reg = Reg(Bool())
+-  val clock_en = Wire(init=true.B)
+-  val gated_clock =
+-    if (!rocketParams.clockGate) clock
+-    else ClockGate(clock, clock_en, "rocket_clock_gate")
+-
+-  @chiselName class RocketImpl { // entering gated-clock domain
+-
+   // performance counters
+   def pipelineIDToWB[T <: Data](x: T): T =
+     RegEnable(RegEnable(RegEnable(x, !ctrl_killd), ex_pc_valid), mem_pc_valid)
+@@ -550,7 +534,6 @@ class Rocket(implicit p: Parameters) extends CoreModule()(p)
+   )
+   coverExceptions(wb_xcpt, wb_cause, "WRITEBACK", wbCoverCauses)
+ 
+-  val wb_pc_valid = wb_reg_valid || wb_reg_replay || wb_reg_xcpt
+   val wb_wxd = wb_reg_valid && wb_ctrl.wxd
+   val wb_set_sboard = wb_ctrl.div || wb_dcache_miss || wb_ctrl.rocc
+   val replay_wb_common = io.dmem.s2_nack || wb_reg_replay
+@@ -598,7 +581,6 @@ class Rocket(implicit p: Parameters) extends CoreModule()(p)
+   when (rf_wen) { rf.write(rf_waddr, rf_wdata) }
+ 
+   // hook up control/status regfile
+-  csr.io.ungated_clock := clock
+   csr.io.decode(0).csr := id_raw_inst(0)(31,20)
+   csr.io.exception := wb_xcpt
+   csr.io.cause := wb_cause
+@@ -672,12 +654,8 @@ class Rocket(implicit p: Parameters) extends CoreModule()(p)
+     checkHazards(fp_hazard_targets, fp_sboard.read _)
+   } else Bool(false)
+ 
+-  val dcache_blocked = {
+-    // speculate that a blocked D$ will unblock the cycle after a Grant
+-    val blocked = Reg(Bool())
+-    blocked := !io.dmem.req.ready && io.dmem.clock_enabled && !io.dmem.perf.grant && (blocked || io.dmem.req.valid || io.dmem.s2_nack)
+-    blocked && !io.dmem.perf.grant
+-  }
++  val dcache_blocked = Reg(Bool())
++  dcache_blocked := !io.dmem.req.ready && io.dmem.clock_enabled && (io.dmem.req.valid || dcache_blocked)
+   val rocc_blocked = Reg(Bool())
+   rocc_blocked := !wb_xcpt && !io.rocc.cmd.ready && (io.rocc.cmd.valid || rocc_blocked)
+ 
+@@ -689,7 +667,6 @@ class Rocket(implicit p: Parameters) extends CoreModule()(p)
+     id_ctrl.mem && dcache_blocked || // reduce activity during D$ misses
+     id_ctrl.rocc && rocc_blocked || // reduce activity while RoCC is busy
+     id_ctrl.div && (!(div.io.req.ready || (div.io.resp.valid && !wb_wxd)) || div.io.req.valid) || // reduce odds of replay
+-    !clock_en ||
+     id_do_fence ||
+     csr.io.csr_stall
+   ctrl_killd := !ibuf.io.inst(0).valid || ibuf.io.inst(0).bits.replay || take_pc_mem_wb || ctrl_stalld || csr.io.interrupt
+@@ -701,10 +678,6 @@ class Rocket(implicit p: Parameters) extends CoreModule()(p)
+     Mux(replay_wb,              wb_reg_pc,   // replay
+                                 mem_npc))    // flush or branch misprediction
+   io.imem.flush_icache := wb_reg_valid && wb_ctrl.fence_i && !io.dmem.s2_nack
+-  io.imem.might_request := {
+-    imem_might_request_reg := ex_pc_valid || mem_pc_valid || io.ptw.customCSRs.disableICacheClockGate
+-    imem_might_request_reg
+-  }
+   io.imem.sfence.valid := wb_reg_valid && wb_reg_sfence
+   io.imem.sfence.bits.rs1 := wb_ctrl.mem_type(0)
+   io.imem.sfence.bits.rs2 := wb_ctrl.mem_type(1)
+@@ -742,7 +715,6 @@ class Rocket(implicit p: Parameters) extends CoreModule()(p)
+   io.fpu.dmem_resp_data := io.dmem.resp.bits.data_word_bypass
+   io.fpu.dmem_resp_type := io.dmem.resp.bits.typ
+   io.fpu.dmem_resp_tag := dmem_resp_waddr
+-  io.fpu.keep_clock_enabled := io.ptw.customCSRs.disableCoreClockGate
+ 
+   io.dmem.req.valid     := ex_reg_valid && ex_ctrl.mem
+   val ex_dcache_tag = Cat(ex_waddr, ex_ctrl.fp)
+@@ -765,26 +737,11 @@ class Rocket(implicit p: Parameters) extends CoreModule()(p)
+   io.rocc.cmd.bits.rs1 := wb_reg_wdata
+   io.rocc.cmd.bits.rs2 := wb_reg_rs2
+ 
+-  // gate the clock
+-  if (rocketParams.clockGate) {
+-    long_latency_stall := csr.io.csr_stall || io.dmem.perf.blocked
+-    clock_en := clock_en_reg || (!long_latency_stall && io.imem.resp.valid)
+-    clock_en_reg :=
+-      ex_pc_valid || mem_pc_valid || wb_pc_valid || // instruction in flight
+-      io.ptw.customCSRs.disableCoreClockGate || // chicken bit
+-      !div.io.req.ready || // mul/div in flight
+-      usingFPU && !io.fpu.fcsr_rdy || // long-latency FPU in flight
+-      io.dmem.replay_next || // long-latency load replaying
+-      (!long_latency_stall && (ibuf.io.inst(0).valid || io.imem.resp.valid)) // instruction pending
+-
+-    assert(!(ex_pc_valid || mem_pc_valid || wb_pc_valid) || clock_en)
+-  }
+-
+   // evaluate performance counters
+   val icache_blocked = !(io.imem.resp.valid || RegNext(io.imem.resp.valid))
+   csr.io.counters foreach { c => c.inc := RegNext(perfEvents.evaluate(c.eventSel)) }
+ 
+-  class CoreMonitorBundle extends Bundle {
++  val coreMonitorBundle = Wire(new Bundle {
+     val hartid = UInt(width = hartIdLen)
+     val time = UInt(width = 32)
+     val valid = Bool()
+@@ -797,8 +754,7 @@ class Rocket(implicit p: Parameters) extends CoreModule()(p)
+     val rd1src = UInt(width = 5)
+     val rd1val = UInt(width = xLen)
+     val inst = UInt(width = 32)
+-  }
+-  val coreMonitorBundle = Wire(new CoreMonitorBundle)
++  })
+ 
+   coreMonitorBundle.hartid := io.hartid
+   coreMonitorBundle.time := csr.io.time(31,0)
+@@ -856,9 +812,6 @@ class Rocket(implicit p: Parameters) extends CoreModule()(p)
+     docstring = "Kill the emulation after INT rdtime cycles. Off if 0."
+   )(csr.io.time)
+ 
+-  } // leaving gated-clock domain
+-  withClock (gated_clock) { new RocketImpl }
+-
+   def checkExceptions(x: Seq[(Bool, UInt)]) =
+     (x.map(_._1).reduce(_||_), PriorityMux(x))
+ 
+diff --git a/src/main/scala/subsystem/BaseSubsystem.scala b/src/main/scala/subsystem/BaseSubsystem.scala
+index a34615a2..45cd40ed 100644
+--- a/src/main/scala/subsystem/BaseSubsystem.scala
++++ b/src/main/scala/subsystem/BaseSubsystem.scala
+@@ -48,7 +48,7 @@ abstract class BaseSubsystem(implicit p: Parameters) extends BareSubsystem {
+   // The sbus masters the mbus; here we convert TL-C -> TL-UH
+   private val mbusParams = p(MemoryBusKey)
+   private val l2Params = p(BankedL2Key)
+-  val MemoryBusParams(memBusBeatBytes, memBusBlockBytes) = mbusParams
++  val MemoryBusParams(memBusBeatBytes, memBusBlockBytes, _, _) = mbusParams
+   val BankedL2Params(nMemoryChannels, nBanksPerChannel, coherenceManager) = l2Params
+   val nBanks = l2Params.nBanks
+   val cacheBlockBytes = memBusBlockBytes
+@@ -61,13 +61,13 @@ abstract class BaseSubsystem(implicit p: Parameters) extends BareSubsystem {
+   require (isPow2(nBanksPerChannel))
+   require (isPow2(memBusBlockBytes))
+ 
+-  private val mask = ~BigInt((nBanks-1) * memBusBlockBytes)
+   val memBuses = Seq.tabulate(nMemoryChannels) { channel =>
+-    val mbus = LazyModule(new MemoryBus(mbusParams)(p))
++    val mbus = LazyModule(new MemoryBus(mbusParams, channel, nMemoryChannels, nBanks)(p))
+     for (bank <- 0 until nBanksPerChannel) {
+-      val offset = (bank * nMemoryChannels) + channel
+       ForceFanout(a = true) { implicit p => sbus.toMemoryBus { in } }
+-      mbus.fromCoherenceManager(None) { TLFilter(TLFilter.mSelectIntersect(AddressSet(offset * memBusBlockBytes, mask))) } := out
++      mbus.coupleFrom(s"coherence_manager_bank_$bank") {
++        _ := TLFilter(TLFilter.mSelectIntersect(mbus.bankFilter(bank))) := out
++      }
+     }
+     mbus
+   }
+diff --git a/src/main/scala/subsystem/Configs.scala b/src/main/scala/subsystem/Configs.scala
+index b3007983..089de04d 100644
+--- a/src/main/scala/subsystem/Configs.scala
++++ b/src/main/scala/subsystem/Configs.scala
+@@ -13,9 +13,6 @@ import freechips.rocketchip.tile._
+ import freechips.rocketchip.tilelink._
+ import freechips.rocketchip.util._
+ 
+-// Fields for top-level system parameterization
+-case object ErrorDeviceKey extends Field[ErrorParams]
+-
+ class BaseSubsystemConfig extends Config ((site, here, up) => {
+   // Tile parameters
+   case PgLevels => if (site(XLen) == 64) 3 /* Sv39 */ else 2 /* Sv32 */
+@@ -23,11 +20,13 @@ class BaseSubsystemConfig extends Config ((site, here, up) => {
+   case MaxHartIdBits => log2Up(site(RocketTilesKey).size)
+   // Interconnect parameters
+   case SystemBusKey => SystemBusParams(beatBytes = site(XLen)/8, blockBytes = site(CacheBlockBytes))
+-  case PeripheryBusKey => PeripheryBusParams(beatBytes = site(XLen)/8, blockBytes = site(CacheBlockBytes))
++  case PeripheryBusKey => PeripheryBusParams(
++    beatBytes = site(XLen)/8,
++    blockBytes = site(CacheBlockBytes),
++    errorDevice = Some(DevNullParams(List(AddressSet(0x3000, 0xfff)), maxAtomic=site(XLen)/8, maxTransfer=4096)))
+   case MemoryBusKey => MemoryBusParams(beatBytes = site(XLen)/8, blockBytes = site(CacheBlockBytes))
+   case FrontBusKey => FrontBusParams(beatBytes = site(XLen)/8, blockBytes = site(CacheBlockBytes))
+   // Additional device Parameters
+-  case ErrorDeviceKey => ErrorParams(Seq(AddressSet(0x3000, 0xfff)), maxAtomic=site(XLen)/8, maxTransfer=4096)
+   case BootROMParams => BootROMParams(contentFileName = "./bootrom/bootrom.img")
+   case DebugModuleParams => DefaultDebugModuleParams(site(XLen))
+   case CLINTKey => Some(CLINTParams())
+diff --git a/src/main/scala/subsystem/MemoryBus.scala b/src/main/scala/subsystem/MemoryBus.scala
+index 08375018..f9ca35f8 100644
+--- a/src/main/scala/subsystem/MemoryBus.scala
++++ b/src/main/scala/subsystem/MemoryBus.scala
+@@ -4,6 +4,7 @@ package freechips.rocketchip.subsystem
+ 
+ import Chisel._
+ import freechips.rocketchip.config._
++import freechips.rocketchip.devices.tilelink.{DevNullParams, TLError, TLZero}
+ import freechips.rocketchip.diplomacy._
+ import freechips.rocketchip.tilelink._
+ import freechips.rocketchip.util._
+@@ -36,21 +37,41 @@ case class BankedL2Params(
+ case object BankedL2Key extends Field(BankedL2Params())
+ 
+ /** Parameterization of the memory-side bus created for each memory channel */
+-case class MemoryBusParams(beatBytes: Int, blockBytes: Int) extends HasTLBusParams
++case class MemoryBusParams(
++  beatBytes: Int,
++  blockBytes: Int,
++  zeroDevice: Option[AddressSet] = None,
++  errorDevice: Option[DevNullParams] = None) extends HasTLBusParams
+ 
+ case object MemoryBusKey extends Field[MemoryBusParams]
+ 
+ /** Wrapper for creating TL nodes from a bus connected to the back of each mem channel */
+-class MemoryBus(params: MemoryBusParams)(implicit p: Parameters)
++class MemoryBus(params: MemoryBusParams, channel: Int, nChannels: Int, nBanks: Int)(implicit p: Parameters)
+     extends TLBusWrapper(params, "memory_bus")(p)
+     with CanAttachTLSlaves
+     with HasTLXbarPhy {
+ 
+-  def fromCoherenceManager
+-      (name: Option[String] = None, buffer: BufferParams = BufferParams.none)
+-      (gen: => TLNode): TLInwardNode = {
+-    from("coherence_manager" named name) { inwardNode := TLBuffer(buffer) := gen }
+-  }
++  def channelFilter = AddressSet(
++    base = channel * params.blockBytes,
++    mask = ~BigInt((nChannels-1) * params.blockBytes))
++
++  def bankFilter(bank: Int) = AddressSet(
++    base = (bank * nChannels + channel) * params.blockBytes,
++    mask = ~BigInt((nBanks-1) * params.blockBytes))
++
++  params.zeroDevice.foreach { addr => LazyScope("wrapped_zero_device") {
++    val zero = LazyModule(new TLZero(
++      address = addr.intersect(channelFilter).get,
++      beatBytes = params.beatBytes))
++    zero.node := TLFragmenter(params.beatBytes, params.blockBytes) := TLBuffer() := outwardNode
++  }}
++
++  params.errorDevice.foreach { dnp => LazyScope("wrapped_error_device") {
++    val error = LazyModule(new TLError(
++      params = dnp.copy(address = dnp.address.map(_.intersect(channelFilter).get)),
++      beatBytes = params.beatBytes))
++    error.node := TLBuffer() := outwardNode
++  }}
+ 
+   def toDRAMController[D,U,E,B <: Data]
+       (name: Option[String] = None, buffer: BufferParams = BufferParams.none)
+diff --git a/src/main/scala/subsystem/PeripheryBus.scala b/src/main/scala/subsystem/PeripheryBus.scala
+index 521ab706..1b78d1f3 100644
+--- a/src/main/scala/subsystem/PeripheryBus.scala
++++ b/src/main/scala/subsystem/PeripheryBus.scala
+@@ -4,6 +4,7 @@ package freechips.rocketchip.subsystem
+ 
+ import Chisel._
+ import freechips.rocketchip.config.{Field, Parameters}
++import freechips.rocketchip.devices.tilelink.{DevNullParams, TLError}
+ import freechips.rocketchip.diplomacy._
+ import freechips.rocketchip.tilelink._
+ import freechips.rocketchip.util._
+@@ -18,7 +19,8 @@ case class PeripheryBusParams(
+   blockBytes: Int,
+   atomics: Option[BusAtomics] = Some(BusAtomics()),
+   sbusCrossingType: ClockCrossingType = SynchronousCrossing(), // relative to sbus
+-  frequency: BigInt = BigInt(100000000) // 100 MHz as default bus frequency
++  frequency: BigInt = BigInt(100000000), // 100 MHz as default bus frequency
++  errorDevice: Option[DevNullParams] = None
+ ) extends HasTLBusParams
+ 
+ case object PeripheryBusKey extends Field[PeripheryBusParams]
+@@ -39,6 +41,11 @@ class PeripheryBus(params: PeripheryBusParams)(implicit p: Parameters)
+   def inwardNode: TLInwardNode = in_xbar.node
+   def outwardNode: TLOutwardNode = out_xbar.node
+ 
++  params.errorDevice.foreach { dnp => LazyScope("wrapped_error_device") {
++    val error = LazyModule(new TLError(params = dnp, beatBytes = params.beatBytes))
++    error.node := outwardNode
++  }}
++
+   def crossFromSystemBus(gen: (=> TLInwardNode) => NoHandle) {
+     from("sbus") {
+       val from_sbus = this.crossIn(inwardNode)
+diff --git a/src/main/scala/system/ExampleRocketSystem.scala b/src/main/scala/system/ExampleRocketSystem.scala
+index c2235b2a..3509098c 100644
+--- a/src/main/scala/system/ExampleRocketSystem.scala
++++ b/src/main/scala/system/ExampleRocketSystem.scala
+@@ -18,11 +18,6 @@ class ExampleRocketSystem(implicit p: Parameters) extends RocketSubsystem
+     with CanHaveSlaveAXI4Port
+     with HasPeripheryBootROM {
+   override lazy val module = new ExampleRocketSystemModuleImp(this)
+-
+-  // Error device used for testing and to NACK invalid front port transactions
+-  val error = LazyModule(new TLError(p(ErrorDeviceKey), sbus.beatBytes))
+-  // always buffer the error device because no one cares about its latency
+-  sbus.coupleTo("slave_named_error"){ error.node := TLBuffer() := _ }
+ }
+ 
+ class ExampleRocketSystemModuleImp[+L <: ExampleRocketSystem](_outer: L) extends RocketSubsystemModuleImp(_outer)
+diff --git a/src/main/scala/tile/Core.scala b/src/main/scala/tile/Core.scala
+index 8e8fe535..5458a2ac 100644
+--- a/src/main/scala/tile/Core.scala
++++ b/src/main/scala/tile/Core.scala
+@@ -19,7 +19,6 @@ trait CoreParams {
+   val useAtomics: Boolean
+   val useAtomicsOnlyForIO: Boolean
+   val useCompressed: Boolean
+-  val useSCIE: Boolean
+   val mulDiv: Option[MulDivParams]
+   val fpu: Option[FPUParams]
+   val fetchWidth: Int
+@@ -56,7 +55,6 @@ trait HasCoreParameters extends HasTileParameters {
+   val usingAtomicsOnlyForIO = coreParams.useAtomicsOnlyForIO
+   val usingAtomicsInCache = usingAtomics && !usingAtomicsOnlyForIO
+   val usingCompressed = coreParams.useCompressed
+-  val usingSCIE = coreParams.useSCIE
+ 
+   val retireWidth = coreParams.retireWidth
+   val fetchWidth = coreParams.fetchWidth
+diff --git a/src/main/scala/tile/CustomCSRs.scala b/src/main/scala/tile/CustomCSRs.scala
+index bbcbfa23..865ee703 100644
+--- a/src/main/scala/tile/CustomCSRs.scala
++++ b/src/main/scala/tile/CustomCSRs.scala
+@@ -35,8 +35,6 @@ class CustomCSRs(implicit p: Parameters) extends CoreBundle {
+   def flushBTB = getOrElse(bpmCSR, _.wen, false.B)
+   def bpmStatic = getOrElse(bpmCSR, _.value(0), false.B)
+   def disableDCacheClockGate = getOrElse(chickenCSR, _.value(0), true.B)
+-  def disableICacheClockGate = getOrElse(chickenCSR, _.value(1), true.B)
+-  def disableCoreClockGate = getOrElse(chickenCSR, _.value(2), true.B)
+ 
+   protected def getByIdOrElse[T](id: Int, f: CustomCSRIO => T, alt: T): T = {
+     val idx = decls.indexWhere(_.id == id)
+diff --git a/src/main/scala/tile/FPU.scala b/src/main/scala/tile/FPU.scala
+index edac8c6e..f1c20f50 100644
+--- a/src/main/scala/tile/FPU.scala
++++ b/src/main/scala/tile/FPU.scala
+@@ -12,7 +12,6 @@ import freechips.rocketchip.rocket.Instructions._
+ import freechips.rocketchip.util._
+ import freechips.rocketchip.util.property._
+ import chisel3.internal.sourceinfo.SourceInfo
+-import chisel3.experimental._
+ 
+ case class FPUParams(
+   fLen: Int = 64,
+@@ -158,8 +157,6 @@ class FPUCoreIO(implicit p: Parameters) extends CoreBundle()(p) {
+   val sboard_set = Bool(OUTPUT)
+   val sboard_clr = Bool(OUTPUT)
+   val sboard_clra = UInt(OUTPUT, 5)
+-
+-  val keep_clock_enabled = Bool(INPUT)
+ }
+ 
+ class FPUIO(implicit p: Parameters) extends FPUCoreIO ()(p) {
+@@ -657,32 +654,12 @@ class FPUFMAPipe(val latency: Int, val t: FType)
+   io.out := Pipe(fma.io.validout, res, (latency-3) max 0)
+ }
+ 
+-@chiselName
+ class FPU(cfg: FPUParams)(implicit p: Parameters) extends FPUModule()(p) {
+   val io = new FPUIO
+ 
+-  val useClockGating = coreParams match {
+-    case r: RocketCoreParams => r.clockGate
+-    case _ => false
+-  }
+-  val clock_en_reg = Reg(Bool())
+-  val clock_en = clock_en_reg || io.cp_req.valid
+-  val gated_clock =
+-    if (!useClockGating) clock
+-    else ClockGate(clock, clock_en, "fpu_clock_gate")
+-
+-  val fp_decoder = Module(new FPUDecoder)
+-  fp_decoder.io.inst := io.inst
+-  val id_ctrl = fp_decoder.io.sigs
+-
+   val ex_reg_valid = Reg(next=io.valid, init=Bool(false))
+-  val ex_reg_inst = RegEnable(io.inst, io.valid)
+-  val ex_reg_ctrl = RegEnable(id_ctrl, io.valid)
+-  val ex_ra = List.fill(3)(Reg(UInt()))
+-
+-  withClock (gated_clock) { // entering gated-clock domain
+-
+   val req_valid = ex_reg_valid || io.cp_req.valid
++  val ex_reg_inst = RegEnable(io.inst, io.valid)
+   val ex_cp_valid = io.cp_req.fire()
+   val mem_cp_valid = Reg(next=ex_cp_valid, init=Bool(false))
+   val wb_cp_valid = Reg(next=mem_cp_valid, init=Bool(false))
+@@ -696,12 +673,16 @@ class FPU(cfg: FPUParams)(implicit p: Parameters) extends FPUModule()(p) {
+   val mem_reg_inst = RegEnable(ex_reg_inst, ex_reg_valid)
+   val wb_reg_valid = Reg(next=mem_reg_valid && (!killm || mem_cp_valid), init=Bool(false))
+ 
++  val fp_decoder = Module(new FPUDecoder)
++  fp_decoder.io.inst := io.inst
++
+   val cp_ctrl = Wire(new FPUCtrlSigs)
+   cp_ctrl <> io.cp_req.bits
+   io.cp_resp.valid := Bool(false)
+   io.cp_resp.bits.data := UInt(0)
+ 
+-  val ex_ctrl = Mux(ex_cp_valid, cp_ctrl, ex_reg_ctrl)
++  val id_ctrl = fp_decoder.io.sigs
++  val ex_ctrl = Mux(ex_cp_valid, cp_ctrl, RegEnable(id_ctrl, io.valid))
+   val mem_ctrl = RegEnable(ex_ctrl, req_valid)
+   val wb_ctrl = RegEnable(mem_ctrl, mem_reg_valid)
+ 
+@@ -721,6 +702,7 @@ class FPU(cfg: FPUParams)(implicit p: Parameters) extends FPUModule()(p) {
+       printf("f%d p%d 0x%x\n", load_wb_tag, load_wb_tag + 32, load_wb_data)
+   }
+ 
++  val ex_ra = List.fill(3)(Reg(UInt()))
+   val ex_rs = ex_ra.map(a => regfile(a))
+   when (io.valid) {
+     when (id_ctrl.ren1) {
+@@ -736,26 +718,6 @@ class FPU(cfg: FPUParams)(implicit p: Parameters) extends FPUModule()(p) {
+   }
+   val ex_rm = Mux(ex_reg_inst(14,12) === Bits(7), io.fcsr_rm, ex_reg_inst(14,12))
+ 
+-  def fuInput(minT: Option[FType]): FPInput = {
+-    val req = Wire(new FPInput)
+-    val tag = !ex_ctrl.singleIn // TODO typeTag
+-    req := ex_ctrl
+-    req.rm := ex_rm
+-    req.in1 := unbox(ex_rs(0), tag, minT)
+-    req.in2 := unbox(ex_rs(1), tag, minT)
+-    req.in3 := unbox(ex_rs(2), tag, minT)
+-    req.typ := ex_reg_inst(21,20)
+-    req.fmaCmd := ex_reg_inst(3,2) | (!ex_ctrl.ren3 && ex_reg_inst(27))
+-    when (ex_cp_valid) {
+-      req := io.cp_req.bits
+-      when (io.cp_req.bits.swap23) {
+-        req.in2 := io.cp_req.bits.in3
+-        req.in3 := io.cp_req.bits.in2
+-      }
+-    }
+-    req
+-  }
+-
+   val sfma = Module(new FPUFMAPipe(cfg.sfmaLatency, FType.S))
+   sfma.io.in.valid := req_valid && ex_ctrl.fma && ex_ctrl.singleOut
+   sfma.io.in.bits := fuInput(Some(sfma.t))
+@@ -910,17 +872,25 @@ class FPU(cfg: FPUParams)(implicit p: Parameters) extends FPUModule()(p) {
+     when (id_ctrl.div || id_ctrl.sqrt) { io.illegal_rm := true }
+   }
+ 
+-  // gate the clock
+-  clock_en_reg :=
+-    io.keep_clock_enabled || // chicken bit
+-    io.valid || // ID stage
+-    req_valid || // EX stage
+-    mem_reg_valid || mem_cp_valid || // MEM stage
+-    wb_reg_valid || wb_cp_valid || // WB stage
+-    wen.orR || divSqrt_inFlight || // post-WB stage
+-    io.dmem_resp_val // load writeback
+-
+-  } // leaving gated-clock domain
++  def fuInput(minT: Option[FType]): FPInput = {
++    val req = Wire(new FPInput)
++    val tag = !ex_ctrl.singleIn // TODO typeTag
++    req := ex_ctrl
++    req.rm := ex_rm
++    req.in1 := unbox(ex_rs(0), tag, minT)
++    req.in2 := unbox(ex_rs(1), tag, minT)
++    req.in3 := unbox(ex_rs(2), tag, minT)
++    req.typ := ex_reg_inst(21,20)
++    req.fmaCmd := ex_reg_inst(3,2) | (!ex_ctrl.ren3 && ex_reg_inst(27))
++    when (ex_cp_valid) {
++      req := io.cp_req.bits
++      when (io.cp_req.bits.swap23) {
++        req.in2 := io.cp_req.bits.in3
++        req.in3 := io.cp_req.bits.in2
++      }
++    }
++    req
++  }
+ 
+   def ccover(cond: Bool, label: String, desc: String)(implicit sourceInfo: SourceInfo) =
+     cover(cond, s"FPU_$label", "Core;;" + desc)
+diff --git a/src/main/scala/tilelink/Fragmenter.scala b/src/main/scala/tilelink/Fragmenter.scala
+index e80ea9f2..53e3d3ea 100644
+--- a/src/main/scala/tilelink/Fragmenter.scala
++++ b/src/main/scala/tilelink/Fragmenter.scala
+@@ -34,9 +34,9 @@ class TLFragmenter(val minSize: Int, val maxSize: Int, val alwaysMin: Boolean =
+   val toggleBits = 1
+   val addedBits = fragmentBits + toggleBits + fullBits
+ 
+-  def expandTransfer(x: TransferSizes) = if (!x) x else {
++  def expandTransfer(x: TransferSizes, op: String) = if (!x) x else {
+     // validate that we can apply the fragmenter correctly
+-    require (x.max >= minSize, s"max transfer size (${x.max}) must be >= min transfer size (${minSize})")
++    require (x.max >= minSize, s"TLFragmenter (with parent $parent) max transfer size $op(${x.max}) must be >= min transfer size (${minSize})")
+     TransferSizes(x.min, maxSize)
+   }
+   def shrinkTransfer(x: TransferSizes) =
+@@ -46,10 +46,10 @@ class TLFragmenter(val minSize: Int, val maxSize: Int, val alwaysMin: Boolean =
+   def mapManager(m: TLManagerParameters) = m.copy(
+     supportsArithmetic = shrinkTransfer(m.supportsArithmetic),
+     supportsLogical    = shrinkTransfer(m.supportsLogical),
+-    supportsGet        = expandTransfer(m.supportsGet),
+-    supportsPutFull    = expandTransfer(m.supportsPutFull),
+-    supportsPutPartial = expandTransfer(m.supportsPutPartial),
+-    supportsHint       = expandTransfer(m.supportsHint))
++    supportsGet        = expandTransfer(m.supportsGet, "Get"),
++    supportsPutFull    = expandTransfer(m.supportsPutFull, "PutFull"),
++    supportsPutPartial = expandTransfer(m.supportsPutPartial, "PutParital"),
++    supportsHint       = expandTransfer(m.supportsHint, "Hint"))
+ 
+   val node = TLAdapterNode(
+     // We require that all the responses are mutually FIFO
+@@ -70,11 +70,11 @@ class TLFragmenter(val minSize: Int, val maxSize: Int, val alwaysMin: Boolean =
+       require (fifoId.isDefined && managers.map(_.fifoId == fifoId).reduce(_ && _))
+       require (!manager.anySupportAcquireB)
+ 
+-      require (minSize >= beatBytes, s"We don't support fragmenting ($minSize) to sub-beat ($beatBytes) accesses")
++      require (minSize >= beatBytes, s"TLFragmenter (with parent $parent) can't support fragmenting ($minSize) to sub-beat ($beatBytes) accesses")
+       // We can't support devices which are cached on both sides of us
+       require (!edgeOut.manager.anySupportAcquireB || !edgeIn.client.anySupportProbe)
+       // We can't support denied because we reassemble fragments
+-      require (!edgeOut.manager.mayDenyGet || holdFirstDeny)
++      require (!edgeOut.manager.mayDenyGet || holdFirstDeny, s"TLFragmenter (with parent $parent) can't support denials without holdFirstDeny=true")
+       require (!edgeOut.manager.mayDenyPut || earlyAck == EarlyAck.None)
+ 
+       /* The Fragmenter is a bit tricky, because there are 5 sizes in play:

@@ -1,0 +1,134 @@
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index c2752e19a..4d992b9f5 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -93,6 +93,7 @@ module tlul_adapter_sram
+   // byte handling for integrity
+   tl_h2d_t tl_i_int;
+   tl_d2h_t tl_o_int;
++  tl_d2h_t tl_o_pre;
+   tlul_sram_byte #(
+     .EnableIntg(ByteAccess & CmdIntgCheck & !ErrOnWrite),
+     .Outstanding(Outstanding)
+@@ -100,7 +101,7 @@ module tlul_adapter_sram
+     .clk_i,
+     .rst_ni,
+     .tl_i,
+-    .tl_o,
++    .tl_o(tl_o_pre),
+     .tl_sram_o(tl_i_int),
+     .tl_sram_i(tl_o_int),
+     .error_i(intg_error)
+@@ -197,8 +198,7 @@ module tlul_adapter_sram
+   end
+ 
+ 
+-  tl_d2h_t tl_out;
+-  assign tl_out = '{
++  assign tl_o_int = '{
+       d_valid  : d_valid ,
+       d_opcode : (d_valid && reqfifo_rdata.op != OpRead) ? AccessAck : AccessAckData,
+       d_param  : '0,
+@@ -213,13 +213,15 @@ module tlul_adapter_sram
+       a_ready  : (gnt_i | error_internal) & reqfifo_wready & sramreqfifo_wready
+   };
+ 
+-
++  // Generate the response integrity on the final response returned by u_sram_byte.
++  // For partial writes, u_sram_byte performs a full word read-modify-write and replaces
++  // d_size (which is covered by the response integrity) with the original request size.
+   tlul_rsp_intg_gen #(
+     .EnableRspIntgGen(EnableRspIntgGen),
+     .EnableDataIntgGen(EnableDataIntgGen)
+   ) u_rsp_gen (
+-    .tl_i(tl_out),
+-    .tl_o(tl_o_int)
++    .tl_i(tl_o_pre),
++    .tl_o
+   );
+ 
+   // a_ready depends on the FIFO full condition and grant from SRAM (or SRAM arbiter)
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index 8cb8409bf..1ef94a0b8 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -52,6 +52,7 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   sel_sig_e sel_int;
+   logic stall_host;
+   logic wr_phase, rd_wait;
++  logic rsp_pending; // responses of accepted transactions are still outstanding
+   state_e state_d, state_q;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -80,7 +81,9 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   // when to select internal signals instead of passthru
+   if (EnableIntg) begin : gen_dyn_sel
+     assign byte_wr_txn = tl_i.a_valid & ~&tl_i.a_mask & wr_txn;
+-    assign sel_int = byte_wr_txn | stall_host ? SelInt : SelPassThru;
++    // byte writes with an integrity error are fed through, such that the error
++    // response is returned for the original transaction.
++    assign sel_int = (byte_wr_txn & ~error_i) | stall_host ? SelInt : SelPassThru;
+     // TODO(#7461): remove this register, once this issue has been addressed.
+     always_ff @(posedge clk_i or negedge rst_ni) begin : p_regs
+       if (!rst_ni) begin
+@@ -104,11 +107,14 @@ module tlul_sram_byte import tlul_pkg::*; #(
+ 
+     unique case (state_q)
+       StPassThru: begin
+-        // TODO(#7461): remove the first if condition once all RAW corner cases are handled in DV.
++        // The first response received in StWaitRd is consumed as the response of the
++        // internal read. Hence, a read modify write operation must not be started as long
++        // as responses of previously accepted transactions have not been returned yet.
++        // TODO(#7461): remove the a_ack_q condition once all RAW corner cases are handled in DV.
+         // This introduces an artificial bubble before entering a read modify write operation
+         // in case there was another transaction right before this one. This ensures that the
+         // previous operation can complete.
+-        if (byte_wr_txn && a_ack_q) begin
++        if (byte_wr_txn && (rsp_pending || a_ack_q)) begin
+           stall_host = 1'b1;
+         end else if (byte_req_ack) begin
+           state_d = StWaitRd;
+@@ -252,6 +258,8 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   if (EnableIntg) begin : gen_intg_hookup
+     assign tl_sram_o = (sel_int == SelInt) ? tl_h2d_intg : tl_i;
+ 
++    // holds the size of each accepted transaction until its response has been
++    // returned to the host, hence it is non-empty while responses are outstanding.
+     logic [top_pkg::TL_SZW-1:0] a_size;
+     prim_fifo_sync #(
+       .Width(top_pkg::TL_SZW),
+@@ -265,7 +273,7 @@ module tlul_sram_byte import tlul_pkg::*; #(
+       .wvalid_i(a_ack),
+       .wready_o(),
+       .wdata_i(tl_i.a_size),
+-      .rvalid_o(),
++      .rvalid_o(rsp_pending),
+       .rready_i(tl_o.d_valid & tl_i.d_ready),
+       .rdata_o(a_size),
+       .full_o(),
+@@ -286,6 +294,8 @@ module tlul_sram_byte import tlul_pkg::*; #(
+       // the size returned by tl_sram_i does not always correspond to the actual
+       // transaction size in cases where a read modify write operation is
+       // performed. Hence, we always return the registered size here.
++      // Note that the response integrity also covers d_size and is hence
++      // generated by the instantiating module on the response returned here.
+       tl_o.d_size  = (tl_o.d_valid) ? a_size : '0;
+     end
+ 
+@@ -299,12 +309,14 @@ module tlul_sram_byte import tlul_pkg::*; #(
+                            error_i};
+     assign tl_sram_o = tl_i;
+     assign tl_o = tl_sram_i;
++    assign rsp_pending = 1'b0;
+   end
+ 
+   // byte access should trigger state change
+   if (EnableIntg) begin : gen_intg_asserts
+-    // when byte access detected, go to wait read
+-    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask |=> state_q == StWaitRd)
++    // when byte access without integrity error detected, go to wait read
++    `ASSERT(ByteAccessStateChange_A,
++        a_ack & wr_txn & ~&tl_i.a_mask & ~error_i |=> state_q == StWaitRd)
+ 
+     // when in wait for read, a successful response should move to write phase
+     `ASSERT(ReadCompleteStateChange_A, (state_q == StWaitRd) & sram_d_ack |=> state_q == StWriteCmd)

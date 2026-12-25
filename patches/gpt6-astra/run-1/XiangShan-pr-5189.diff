@@ -1,0 +1,141 @@
+diff --git a/src/main/scala/xiangshan/cache/mmu/TLB.scala b/src/main/scala/xiangshan/cache/mmu/TLB.scala
+index 452e2d1a8..27187b924 100644
+--- a/src/main/scala/xiangshan/cache/mmu/TLB.scala
++++ b/src/main/scala/xiangshan/cache/mmu/TLB.scala
+@@ -347,7 +347,8 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
+       // Also, when onlyS2, if crosspage, gpaddr = vaddr(start address of a new page), else gpaddr = fullva(original vaddr)
+       // By the way, frontend handles the cross page instruction fetch by itself, so TLB doesn't need to do anything extra.
+       // Also, the fullva of iTLB is not used and always zero. crossPageVaddr should never use fullva in iTLB.
+-      val crossPageVaddr = Mux(isitlb || req_out(i).fullva(12) =/= vaddr(12), vaddr, req_out(i).fullva)
++      // Keep the full guest address for onlyS2; the physical-address vaddr may truncate or sign-extend it.
++      val crossPageVaddr = Mux(isitlb || req_out(i).fullva(12) =/= req_out(i).vaddr(12), req_out(i).vaddr, req_out(i).fullva)
+       val gpaddr_offset = Mux(isLeaf(d), get_off(crossPageVaddr), Cat(getVpnn(get_pn(crossPageVaddr), vpn_idx), 0.U(log2Up(XLEN/8).W)))
+       val gpaddr = Cat(gvpn(d), gpaddr_offset)
+       resp(i).bits.paddr(d) := Mux(enable, paddr, vaddr)
+diff --git a/src/test/scala/xiangshan/cache/mmu/TLBOnlyStage2Test.scala b/src/test/scala/xiangshan/cache/mmu/TLBOnlyStage2Test.scala
+new file mode 100644
+index 000000000..45b093519
+--- /dev/null
++++ b/src/test/scala/xiangshan/cache/mmu/TLBOnlyStage2Test.scala
+@@ -0,0 +1,121 @@
++package xiangshan.cache.mmu
++
++import chisel3._
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.{LogUtilsOptions, LogUtilsOptionsKey, PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{DebugOptions, DebugOptionsKey, XSCoreParameters, XSCoreParamsKey}
++
++class TLBOnlyStage2Test extends AnyFlatSpec with ChiselScalatestTester {
++  private def clear(data: Data): Unit = data match {
++    case value: Bool => value.poke(false.B)
++    case value: UInt => value.poke(0.U)
++    case value: SInt => value.poke(0.S)
++    case values: Vec[_] => values.foreach(clear)
++    case record: Record => record.elements.values.foreach(clear)
++  }
++
++  behavior of "TLB only-stage-2 guest addresses"
++
++  // Exercise both truncation to a narrower physical address and sign extension to a wider one.
++  for (physicalAddressBits <- Seq(48, 56)) {
++    it should s"preserve SV48x4 addresses with a $physicalAddressBits-bit physical-address intermediate" in {
++      val config = (new DefaultConfig).alterPartial {
++        case XSCoreParamsKey => XSCoreParameters(HasHExtension = true, EnableSv48 = true,
++          PAddrBitsMax = physicalAddressBits)
++        case DebugOptionsKey => DebugOptions(EnablePerfDebug = false, EnableXMR = false)
++        case LogUtilsOptionsKey => LogUtilsOptions(false, false, false, false)
++        case PerfCounterOptionsKey => PerfCounterOptions(false, false, XSPerfLevel.NORMAL, 0)
++      }
++      test(new TLBNonBlock(1, 2, TLBParameters(name = "onlyS2Test", fenceDelay = 0))(config)) { dut =>
++        clear(dut.io.csr)
++        clear(dut.io.sfence)
++        clear(dut.io.redirect)
++        clear(dut.io.ptw.resp.bits)
++        clear(dut.io.requestor(0).req.bits)
++        dut.io.hartId.poke(0.U)
++        dut.io.flushPipe(0).poke(false.B)
++        dut.io.ptw.req(0).ready.poke(true.B)
++        dut.io.ptw.resp.valid.poke(false.B)
++        dut.io.requestor(0).req.valid.poke(false.B)
++        dut.io.requestor(0).req_kill.poke(false.B)
++        dut.io.requestor(0).resp.ready.poke(true.B)
++
++        dut.io.csr.priv.virt.poke(true.B)
++        dut.io.csr.priv.imode.poke(1.U)
++        dut.io.csr.priv.dmode.poke(1.U)
++        dut.io.csr.vsatp.mode.poke(0.U)
++        dut.io.csr.hgatp.mode.poke(9.U) // SV48x4
++        dut.io.sfence.bits.hg.poke(true.B)
++        dut.io.sfence.bits.rs1.poke(true.B)
++        dut.io.sfence.bits.rs2.poke(true.B)
++        dut.io.requestor(0).req.bits.size.poke(3.U)
++
++        val ptw = dut.io.ptw.resp.bits
++        ptw.s2xlate.poke(2.U) // onlyStage2
++        ptw.s2.entry.level.get.poke(1.U) // One 2 MiB mapping covers both halves of a split access.
++        ptw.s2.entry.ppn.poke("h90000".U)
++        ptw.s2.entry.v.poke(true.B)
++        val perm = ptw.s2.entry.perm.get
++        perm.r.poke(true.B)
++        perm.w.poke(true.B)
++        perm.x.poke(true.B)
++        perm.u.poke(true.B)
++        perm.a.poke(true.B)
++        perm.d.poke(true.B)
++
++        dut.clock.step(2)
++
++        def request(vaddr: BigInt, fullva: BigInt, cmd: UInt): Unit = {
++          dut.io.requestor(0).req.bits.vaddr.poke(vaddr.U)
++          dut.io.requestor(0).req.bits.fullva.poke(fullva.U)
++          dut.io.requestor(0).req.bits.cmd.poke(cmd)
++          dut.io.requestor(0).req.valid.poke(true.B)
++          dut.io.requestor(0).req.ready.expect(true.B)
++        }
++
++        def expectGuestAddress(expected: BigInt): Unit = {
++          val resp = dut.io.requestor(0).resp
++          resp.valid.expect(true.B)
++          resp.bits.miss.expect(false.B)
++          resp.bits.gpaddr.foreach(_.expect(expected.U))
++        }
++
++        for (highBits <- 0 until 4) {
++          val base = (BigInt(highBits) << 48) | BigInt("81000000", 16)
++          dut.io.sfence.valid.poke(true.B)
++          dut.clock.step()
++          dut.io.sfence.valid.poke(false.B)
++
++          // A request concurrent with the refill exercises the registered PTW bypass.
++          ptw.s2.entry.tag.poke((base >> 12).U)
++          dut.io.ptw.resp.valid.poke(true.B)
++          request(base + 0x1234, 0, TlbCmd.exec)
++          dut.clock.step()
++          dut.io.ptw.resp.valid.poke(false.B)
++          dut.io.requestor(0).req.valid.poke(false.B)
++          expectGuestAddress(base + 0x1234)
++          dut.clock.step()
++
++          // Repeat through the stored TLB entry. iTLB fullva is unused and zero.
++          val accesses = Seq(
++            (base + 0x1234, BigInt(0), TlbCmd.exec, base + 0x1234),
++            (base + 0x2348, base + 0x2348, TlbCmd.read, base + 0x2348),
++            (base + 0x1ff8, base + 0x1ffb, TlbCmd.read, base + 0x1ffb),
++            (base + 0x2000, base + 0x1ffb, TlbCmd.read, base + 0x2000),
++            (base + 0x1ff8, base + 0x1ffb, TlbCmd.write, base + 0x1ffb),
++            (base + 0x2000, base + 0x1ffb, TlbCmd.write, base + 0x2000)
++          )
++          for ((vaddr, fullva, cmd, expected) <- accesses) {
++            request(vaddr, fullva, cmd)
++            dut.clock.step()
++            dut.io.requestor(0).req.valid.poke(false.B)
++            expectGuestAddress(expected)
++            dut.clock.step()
++          }
++        }
++      }
++    }
++  }
++}

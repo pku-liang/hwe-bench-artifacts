@@ -1,0 +1,369 @@
+diff --git a/dv/uvm/icache/dv/Makefile b/dv/uvm/icache/dv/Makefile
+index 4c2c981..465982e 100644
+--- a/dv/uvm/icache/dv/Makefile
++++ b/dv/uvm/icache/dv/Makefile
+@@ -43,3 +43,17 @@ just-build:
+ .PHONY: run
+ run:
+ 	$(run-icache-dvsim)
++
++# Standalone response-handshake regression; requires only Verilator and a C++ compiler.
++# Disable the RAM backdoor DPI exports, which are unused by this test.
++.PHONY: handshake
++handshake:
++	mkdir -p $(abspath $(scratch-root)/icache_handshake)
++	verilator --cc --exe --build --assert -UVERILATOR --top-module ibex_icache \
++		-CFLAGS "-std=c++14 -Wall" \
++		--Mdir $(abspath $(scratch-root)/icache_handshake) \
++		-I$(abspath $(ibex-top)/shared/rtl) \
++		$(abspath $(ibex-top)/rtl/ibex_icache.sv) \
++		$(abspath $(ibex-top)/shared/rtl/prim_generic_ram_1p.sv) \
++		$(abspath tb/ibex_icache_handshake_test.cc)
++	$(scratch-root)/icache_handshake/Vibex_icache
+diff --git a/dv/uvm/icache/dv/ibex_icache_core_agent/ibex_icache_core_driver.sv b/dv/uvm/icache/dv/ibex_icache_core_agent/ibex_icache_core_driver.sv
+index d6e0d8e..87474e2 100644
+--- a/dv/uvm/icache/dv/ibex_icache_core_agent/ibex_icache_core_driver.sv
++++ b/dv/uvm/icache/dv/ibex_icache_core_agent/ibex_icache_core_driver.sv
+@@ -112,15 +112,9 @@ class ibex_icache_core_driver
+   virtual task automatic read_insn();
+     int unsigned delay;
+ 
+-    // TODO: The icache sometimes currently requires the ready signal before it asserts valid. This
+-    //       is tracked by issue #850.
+-    if (0) begin
+-
+-      // Maybe (1 time in 10) wait for a valid signal before even considering asserting ready.
+-      if ($urandom_range(9) == 0)
+-        wait (cfg.vif.driver_cb.valid);
+-
+-    end
++    // Maybe (1 time in 10) wait for a valid signal before even considering asserting ready.
++    if ($urandom_range(9) == 0)
++      wait (cfg.vif.driver_cb.valid);
+ 
+     // Then pick how long we wait before asserting that we are ready.
+     //
+diff --git a/dv/uvm/icache/dv/tb/ibex_icache_handshake_test.cc b/dv/uvm/icache/dv/tb/ibex_icache_handshake_test.cc
+new file mode 100644
+index 0000000..fb44eee
+--- /dev/null
++++ b/dv/uvm/icache/dv/tb/ibex_icache_handshake_test.cc
+@@ -0,0 +1,283 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <deque>
++#include <iostream>
++#include <map>
++#include <sstream>
++#include <stdexcept>
++
++#include "Vibex_icache.h"
++#include "verilated.h"
++
++struct MemoryWord {
++  uint32_t data;
++  bool err = false;
++  bool pmp_err = false;
++};
++
++struct Response {
++  bool valid;
++  uint32_t addr;
++  uint32_t data;
++  bool err;
++  bool err_plus2;
++};
++
++class Testbench {
++ public:
++  explicit Testbench(bool cache_enable = false) {
++    dut_.clk_i = 0;
++    dut_.rst_ni = 0;
++    dut_.req_i = 0;
++    dut_.branch_i = 0;
++    dut_.addr_i = 0;
++    dut_.ready_i = 0;
++    dut_.icache_enable_i = cache_enable;
++    dut_.icache_inval_i = 0;
++    Tick();
++    Tick();
++    dut_.rst_ni = 1;
++    // Wait for the reset invalidation of the default 4 KiB cache.
++    for (unsigned i = 0; i < 260; ++i)
++      Tick();
++  }
++
++  ~Testbench() { dut_.final(); }
++
++  std::map<uint32_t, MemoryWord> memory;
++  bool grant_enable = true;
++  unsigned response_limit = ~0u;
++  unsigned responses = 0;
++
++  Response Tick() {
++    dut_.instr_gnt_i = 0;
++    dut_.instr_pmp_err_i = 0;
++    dut_.instr_rvalid_i = 0;
++    dut_.instr_err_i = 0;
++    // Exercise the output mux with changing, invalid bus data during stalls.
++    dut_.instr_rdata_i = 0xa5a5a5a5u ^ cycle_;
++    dut_.eval();
++
++    if (dut_.instr_req_o && grant_enable) {
++      const MemoryWord word = Read(dut_.instr_addr_o);
++      dut_.instr_pmp_err_i = word.pmp_err;
++      dut_.instr_gnt_i = !word.pmp_err;
++    }
++
++    const bool returning = !pending_.empty() &&
++                           pending_.front().due <= cycle_ &&
++                           responses < response_limit;
++    if (returning) {
++      const MemoryWord word = Read(pending_.front().addr);
++      dut_.instr_rvalid_i = 1;
++      dut_.instr_rdata_i = word.data;
++      dut_.instr_err_i = word.err;
++    }
++    dut_.eval();
++
++    const Response response = {bool(dut_.valid_o), dut_.addr_o, dut_.rdata_o,
++                               bool(dut_.err_o), bool(dut_.err_plus2_o)};
++    if (returning) {
++      pending_.pop_front();
++      ++responses;
++    }
++    if (dut_.instr_req_o && dut_.instr_gnt_i && !dut_.instr_pmp_err_i) {
++      pending_.push_back({dut_.instr_addr_o, cycle_ + 3});
++    }
++
++    dut_.clk_i = 1;
++    dut_.eval();
++    dut_.clk_i = 0;
++    dut_.eval();
++    ++cycle_;
++    return response;
++  }
++
++  void Branch(uint32_t addr) {
++    dut_.req_i = 1;
++    dut_.ready_i = 0;
++    dut_.branch_i = 1;
++    dut_.addr_i = addr;
++    Tick();
++    dut_.branch_i = 0;
++  }
++
++  void ExpectAndConsume(uint32_t addr, uint32_t data, bool err = false,
++                        bool err_plus2 = false) {
++    Response response;
++    unsigned wait = 0;
++    do {
++      response = Tick();
++      if (++wait > 64) {
++        throw std::runtime_error(
++            "valid_o did not assert while ready_i was low");
++      }
++    } while (!response.valid);
++
++    Check(response, addr, data, err, err_plus2);
++    // No response may be consumed or changed until ready is asserted.
++    for (unsigned i = 0; i < 5; ++i)
++      Check(Tick(), addr, data, err, err_plus2);
++
++    dut_.ready_i = 1;
++    Check(Tick(), addr, data, err, err_plus2);
++    dut_.ready_i = 0;
++  }
++
++ private:
++  struct Pending {
++    uint32_t addr;
++    unsigned due;
++  };
++
++  MemoryWord Read(uint32_t addr) const {
++    const auto it = memory.find(addr);
++    return it == memory.end() ? MemoryWord{0x00010001u} : it->second;
++  }
++
++  static void Check(const Response &response, uint32_t addr, uint32_t data,
++                    bool err, bool err_plus2) {
++    // The upper halfword of a compressed instruction is unspecified.
++    const uint32_t mask = (data & 3) == 3 ? ~0u : 0xffffu;
++    if (!response.valid || response.addr != addr || response.err != err ||
++        (err && response.err_plus2 != err_plus2) ||
++        (!err && (response.data & mask) != (data & mask))) {
++      std::ostringstream message;
++      message << "unexpected response: valid=" << response.valid << " addr=0x"
++              << std::hex << response.addr << " data=0x" << response.data
++              << std::dec << " err=" << response.err
++              << " err_plus2=" << response.err_plus2 << "; expected addr=0x"
++              << std::hex << addr << " data=0x" << data << std::dec
++              << " err=" << err << " err_plus2=" << err_plus2;
++      throw std::runtime_error(message.str());
++    }
++  }
++
++  Vibex_icache dut_;
++  std::deque<Pending> pending_;
++  unsigned cycle_ = 0;
++};
++
++static void TestAligned() {
++  Testbench tb;
++  tb.memory[0x100] = {0x12340093};
++  tb.Branch(0x100);
++  tb.ExpectAndConsume(0x100, 0x12340093);
++  tb.ExpectAndConsume(0x104, 0x0001);
++  tb.ExpectAndConsume(0x106, 0x0001);
++}
++
++static void TestUnalignedCompressed() {
++  Testbench tb;
++  tb.memory[0x104] = {0x12340093};
++  tb.Branch(0x102);
++  tb.ExpectAndConsume(0x102, 0x0001);
++  tb.ExpectAndConsume(0x104, 0x12340093);
++}
++
++static void TestUnalignedUncompressed() {
++  Testbench tb;
++  tb.memory[0x100] = {0x00930001};
++  tb.memory[0x104] = {0x00011234};
++  tb.Branch(0x102);
++  tb.ExpectAndConsume(0x102, 0x12340093);
++  tb.ExpectAndConsume(0x106, 0x0001);
++  tb.ExpectAndConsume(0x108, 0x0001);
++}
++
++static void TestLineCrossing() {
++  Testbench tb;
++  tb.memory[0x104] = {0x00930001};
++  tb.memory[0x108] = {0x567b1234};
++  tb.memory[0x10c] = {0x00019abc};
++  tb.Branch(0x106);
++  tb.ExpectAndConsume(0x106, 0x12340093);
++  tb.ExpectAndConsume(0x10a, 0x9abc567b);
++  tb.ExpectAndConsume(0x10e, 0x0001);
++  tb.ExpectAndConsume(0x110, 0x0001);
++}
++
++static void TestCompressedThenUncompressed() {
++  Testbench tb;
++  tb.memory[0x100] = {0x00930001};
++  tb.memory[0x104] = {0x00011234};
++  tb.Branch(0x100);
++  tb.ExpectAndConsume(0x100, 0x0001);
++  tb.ExpectAndConsume(0x102, 0x12340093);
++  tb.ExpectAndConsume(0x106, 0x0001);
++}
++
++static void TestFirstHalfError() {
++  Testbench tb;
++  tb.memory[0x100] = {0x00930001, true};
++  // An error in the first half must be reported without waiting for the second
++  // half.
++  tb.response_limit = 1;
++  tb.Branch(0x102);
++  tb.ExpectAndConsume(0x102, 0, true, false);
++}
++
++static void TestSecondHalfError() {
++  Testbench tb;
++  tb.memory[0x100] = {0x00930001};
++  tb.memory[0x104] = {0x00011234, true};
++  tb.Branch(0x102);
++  tb.ExpectAndConsume(0x102, 0, true, true);
++}
++
++static void TestSecondHalfPmpError() {
++  Testbench tb;
++  tb.memory[0x100] = {0x00930001};
++  tb.memory[0x104] = {0, false, true};
++  tb.Branch(0x102);
++  tb.ExpectAndConsume(0x102, 0, true, true);
++}
++
++static void TestCacheHit() {
++  Testbench tb(true);
++  tb.memory[0x100] = {0x00930001};
++  tb.memory[0x104] = {0x00011234};
++  tb.Branch(0x102);
++  tb.ExpectAndConsume(0x102, 0x12340093);
++  for (unsigned i = 0; i < 20; ++i)
++    tb.Tick();
++
++  const unsigned responses = tb.responses;
++  tb.grant_enable = false;
++  tb.Branch(0x102);
++  tb.ExpectAndConsume(0x102, 0x12340093);
++  tb.ExpectAndConsume(0x106, 0x0001);
++  if (tb.responses != responses)
++    throw std::runtime_error("cache hit used memory data");
++}
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  const struct {
++    const char *name;
++    void (*run)();
++  } tests[] = {
++      {"aligned instructions", TestAligned},
++      {"unaligned compressed instruction", TestUnalignedCompressed},
++      {"unaligned uncompressed instruction", TestUnalignedUncompressed},
++      {"cache line crossing", TestLineCrossing},
++      {"compressed then uncompressed", TestCompressedThenUncompressed},
++      {"first half error", TestFirstHalfError},
++      {"second half error", TestSecondHalfError},
++      {"second half PMP error", TestSecondHalfPmpError},
++      {"cache hit", TestCacheHit},
++  };
++  for (const auto &test : tests) {
++    try {
++      test.run();
++      std::cout << "PASS: " << test.name << std::endl;
++    } catch (const std::exception &err) {
++      std::cerr << "FAIL: " << test.name << ": " << err.what() << std::endl;
++      return 1;
++    }
++  }
++  return 0;
++}
+diff --git a/rtl/ibex_icache.sv b/rtl/ibex_icache.sv
+index e1d4bfc..bf78a8f 100644
+--- a/rtl/ibex_icache.sv
++++ b/rtl/ibex_icache.sv
+@@ -856,7 +856,7 @@ module ibex_icache #(
+   // Skid buffer data
+   assign skid_data_d = output_data[31:16];
+ 
+-  assign skid_en     = data_valid & ready_i;
++  assign skid_en     = data_valid & output_ready;
+ 
+   always_ff @(posedge clk_i) begin
+     if (skid_en) begin
+@@ -868,7 +868,9 @@ module ibex_icache #(
+   // The data in the skid buffer is a complete compressed instruction
+   assign skid_complete_instr = skid_valid_q & (skid_data_q[1:0] != 2'b11);
+ 
+-  assign output_ready = ready_i & ~skid_complete_instr;
++  // Consume the first word of an unaligned uncompressed instruction even if the core is not
++  // ready, since this word alone cannot produce a valid instruction response.
++  assign output_ready = (ready_i | ~output_valid) & ~skid_complete_instr;
+ 
+   assign output_compressed = (rdata_o[1:0] != 2'b11);
+ 
+@@ -877,8 +879,8 @@ module ibex_icache #(
+       branch_i      ? 1'b0 :
+       // Once valid, the skid buffer stays valid until a compressed instruction realigns the stream
+       (skid_valid_q ? ~(ready_i & (skid_data_q[1:0] != 2'b11)) :
+-      // The skid buffer becomes valid when a compressed instruction misaligns the stream
+-                      ((output_addr_q[1] ^ output_compressed) & data_valid & ready_i));
++      // Buffer the first half of an unaligned instruction or the halfword after a compressed one
++                      ((output_addr_q[1] ^ output_compressed) & data_valid & output_ready));
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin

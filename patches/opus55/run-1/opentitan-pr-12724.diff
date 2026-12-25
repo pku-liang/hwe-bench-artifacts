@@ -1,0 +1,466 @@
+diff --git a/hw/ip/spi_device/doc/_index.md b/hw/ip/spi_device/doc/_index.md
+index a453691f7..c3b630538 100644
+--- a/hw/ip/spi_device/doc/_index.md
++++ b/hw/ip/spi_device/doc/_index.md
+@@ -551,6 +551,10 @@ In this scenario, SW should read from `payload_start_idx` to the end of the payl
+ 
+ If the error case above happens, the IP reports the event through the `payload_overflow` interrupt.
+ 
++The IP reports each uploaded SPI transaction once through the `upload_cmdfifo_not_empty` interrupt, after **CSb** is de-asserted for that transaction.
++The commands that are not uploaded, such as Read Status, do not raise the interrupt regardless of the command FIFO status.
++The interrupt state does not count the events, so SW should check `cmdfifo_depth` in {{<regref "UPLOAD_STATUS">}} as more than one command may have been uploaded when SW services the interrupt.
++
+ ### Passthrough
+ 
+ The passthrough module controls the data between a host system and the attached downstream SPI flash device.
+diff --git a/hw/ip/spi_device/pre_dv/program/prog_passthrough_host.sv b/hw/ip/spi_device/pre_dv/program/prog_passthrough_host.sv
+index c43baa17c..469c790ff 100644
+--- a/hw/ip/spi_device/pre_dv/program/prog_passthrough_host.sv
++++ b/hw/ip/spi_device/pre_dv/program/prog_passthrough_host.sv
+@@ -501,6 +501,16 @@ program prog_passthrough_host
+ 
+     wait_trans();
+ 
++    // Read Status after the upload. SW checks they raise no CMDFIFO event.
++    repeat (4) begin
++      #1us
++      @(negedge clk);
++      read_status();
++    end
++
++    // SW checks the uploaded commands and fails the test if not matched.
++    pass = 1'b 1;
++
+     // TODO: Check in scoreboard if opcode/ payload matches
+   endtask : test_upload
+ 
+diff --git a/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv b/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
+index c0388a813..883ec71c8 100644
+--- a/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
++++ b/hw/ip/spi_device/pre_dv/program/prog_passthrough_sw.sv
+@@ -17,6 +17,9 @@ program prog_passthrough_sw
+   input interrupt_t intr
+ );
+ 
++  // SW waits for uploaded commands in the upload test
++  bit upload_pending = 1'b 0;
++
+   initial begin
+     automatic string testname;
+ 
+@@ -252,9 +255,24 @@ program prog_passthrough_sw
+     automatic logic [31:0] address;
+     automatic spi_data_t payload [256];
+ 
++    upload_pending = 1'b 1;
++
+     // Wait Upload Command FIFO
+     wait(intr.upload_cmdfifo_not_empty);
+ 
++    // Clear Interrupt
++    tlul_write(
++      clk, h2d, d2h,
++      32'(spi_device_reg_pkg::SPI_DEVICE_INTR_STATE_OFFSET),
++      1 << BitCmdfifoNotEmpty,
++      4'b 1111
++    );
++
++    // Fetch the command late: The next Read Status completes while the command
++    // is still in the CMDFIFO. It shall not report the command again.
++    @(posedge tb.sif.csb);
++    @(posedge clk);
++
+     // Fetch CMDFIFO
+     tlul_read(
+       clk, h2d, d2h,
+@@ -267,38 +285,21 @@ program prog_passthrough_sw
+     $display("SW: Received Command: %2Xh", opcode);
+ 
+     if (opcode != spi_device_pkg::CmdChipErase) begin
+-      $display("SW: Unexpected Command: %2Xh / EXP(%2Xh)",
++      test_failed($sformatf("Unexpected Command: %2Xh / EXP(%2Xh)",
+         opcode,
+-        spi_device_pkg::CmdChipErase);
++        spi_device_pkg::CmdChipErase));
+     end
+ 
+     // Process cmd (or push to TLM to process later)
+ 
+-    // Clear Interrupt
+-    tlul_write(
+-      clk, h2d, d2h,
+-      32'(spi_device_reg_pkg::SPI_DEVICE_INTR_STATE_OFFSET),
+-      1 << BitCmdfifoNotEmpty,
+-      4'b 1111
+-    );
+-
+-    // Expect CMDFIFO Depth 0 (the delay is short so that Page Program should not arrived yet)
+-    tlul_read(
+-      clk, h2d, d2h,
+-      32'(spi_device_reg_pkg::SPI_DEVICE_UPLOAD_STATUS_OFFSET),
+-      tl_rdata
+-    );
+-
+-    if (tl_rdata[4:0] != 0) begin
+-      $display("SW: CMDFIFO not empty after fetching: %2d", tl_rdata[4:0]);
+-    end
+-
+     // Will have two or more Read Status
+ 
+     #($urandom_range(5,2) * 1us);
+ 
+     @(negedge clk);
+ 
++    check_no_upload();
++
+     // Clear BUSY
+     tlul_rmw(
+       clk, h2d, d2h,
+@@ -322,11 +323,70 @@ program prog_passthrough_sw
+     $display("SW: Received Command: %2Xh", opcode);
+ 
+     if (opcode != spi_device_pkg::CmdPageProgram) begin
+-      $display("SW: Unexpected Command: %2Xh / EXP(%2Xh)",
++      test_failed($sformatf("Unexpected Command: %2Xh / EXP(%2Xh)",
+         opcode,
+-        spi_device_pkg::CmdChipErase);
++        spi_device_pkg::CmdPageProgram));
+     end
+ 
++    upload_pending = 1'b 0;
++
++    // Clear Interrupt
++    tlul_write(
++      clk, h2d, d2h,
++      32'(spi_device_reg_pkg::SPI_DEVICE_INTR_STATE_OFFSET),
++      1 << BitCmdfifoNotEmpty,
++      4'b 1111
++    );
++
++    // Host issues Read Status after Page Program
++    #3us
++
++    @(negedge clk);
++
++    check_no_upload();
++
+   endtask : test_upload
+ 
++  // No command uploaded since SW consumed the last one (e.g. only Read Status
++  // issued): The interrupt shall be low and the CMDFIFO shall be empty.
++  task automatic check_no_upload();
++    automatic logic [31:0] tl_rdata;
++
++    tlul_read(
++      clk, h2d, d2h,
++      32'(spi_device_reg_pkg::SPI_DEVICE_INTR_STATE_OFFSET),
++      tl_rdata
++    );
++
++    if (tl_rdata[BitCmdfifoNotEmpty]) begin
++      test_failed("CMDFIFO event raised without uploaded command");
++    end
++
++    tlul_read(
++      clk, h2d, d2h,
++      32'(spi_device_reg_pkg::SPI_DEVICE_UPLOAD_STATUS_OFFSET),
++      tl_rdata
++    );
++
++    if (tl_rdata[4:0] != 0) begin
++      test_failed($sformatf("CMDFIFO not empty after fetching: %2d", tl_rdata[4:0]));
++    end
++  endtask : check_no_upload
++
++  function automatic void test_failed(string msg);
++    $display("SW: %s", msg);
++    $display("TEST FAILED CHECKS");
++    upload_pending = 1'b 0; // Reported already
++    $finish();
++  endfunction : test_failed
++
++  // The host finishes the test. If SW is still waiting for an uploaded command,
++  // the IP did not report it.
++  final begin
++    if (upload_pending) begin
++      $display("SW: Uploaded command not received");
++      $display("TEST FAILED CHECKS");
++    end
++  end
++
+ endprogram : prog_passthrough_sw
+diff --git a/hw/ip/spi_device/rtl/spi_cmdparse.sv b/hw/ip/spi_device/rtl/spi_cmdparse.sv
+index 5cfb9ea16..d9eb04750 100644
+--- a/hw/ip/spi_device/rtl/spi_cmdparse.sv
++++ b/hw/ip/spi_device/rtl/spi_cmdparse.sv
+@@ -348,10 +348,11 @@ module spi_cmdparse
+               // If we can write opcode in negedge of SCK, then selecting DP
+               // at 8th posedge of SCK is also possible.
+               //
+-              // If not, then we may end up latch `sel_dp` at negedge of SCK.
+-              // Then when 8th bit is visible here (`data_valid_i`), the
+-              // sel_dp may change. But the output of sel_dp affects only when
+-              // 8th negedge of SCK.
++              // The IO path latches `sel_dp` at negedge of SCK. So the output
++              // of sel_dp affects the IO path only when 8th negedge of SCK.
++              // The SRAM path uses `sel_dp` directly, as the upload module
++              // writes the opcode at the 8th posedge of SCK. The SRAM samples
++              // the request only at the posedge, where the opcode is stable.
+ 
+               sel_dp = DpUpload;
+             end
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index 1324f2622..dd99e4a73 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -1029,15 +1029,6 @@ module spi_device
+     p2s_data  = 8'h 0;
+     sub_p2s_sent = '{default: 1'b 0};
+ 
+-    mem_b_l2m = '{ default: '0 };
+-    for (int unsigned i = 0 ; i < IoModeEnd ; i++) begin
+-      sub_sram_m2l[i] = '{
+-        rvalid: 1'b 0,
+-        rdata: '0,
+-        rerror: '{uncorr: 1'b 0, corr: 1'b 0}
+-      };
+-    end
+-
+     unique case (spi_mode)
+       FwMode: begin
+         io_mode = sub_iomode[IoModeFw];
+@@ -1045,11 +1036,6 @@ module spi_device
+         p2s_valid = sub_p2s_valid[IoModeFw];
+         p2s_data  = sub_p2s_data[IoModeFw];
+         sub_p2s_sent[IoModeFw] = p2s_sent;
+-
+-        // SRAM:: Remember this has glitch
+-        // switch should happen only when clock gate is disabled.
+-        mem_b_l2m = sub_sram_l2m[IoModeFw];
+-        sub_sram_m2l[IoModeFw] = mem_b_m2l;
+       end
+ 
+       FlashMode, PassThrough: begin
+@@ -1058,8 +1044,6 @@ module spi_device
+             io_mode = sub_iomode[IoModeCmdParse];
+ 
+             sub_p2s_sent[IoModeCmdParse] = p2s_sent;
+-
+-            // Leave SRAM default;
+           end
+           DpReadCmd, DpReadSFDP: begin
+             io_mode = sub_iomode[IoModeReadCmd];
+@@ -1067,11 +1051,6 @@ module spi_device
+             p2s_valid = sub_p2s_valid[IoModeReadCmd];
+             p2s_data  = sub_p2s_data[IoModeReadCmd];
+             sub_p2s_sent[IoModeReadCmd] = p2s_sent;
+-
+-            // SRAM:: Remember this has glitch
+-            // switch should happen only when clock gate is disabled.
+-            mem_b_l2m = sub_sram_l2m[IoModeReadCmd];
+-            sub_sram_m2l[IoModeReadCmd] = mem_b_m2l;
+           end
+           DpReadStatus: begin
+             io_mode = sub_iomode[IoModeStatus];
+@@ -1079,8 +1058,6 @@ module spi_device
+             p2s_valid = sub_p2s_valid[IoModeStatus];
+             p2s_data  = sub_p2s_data[IoModeStatus];
+             sub_p2s_sent[IoModeStatus] = p2s_sent;
+-
+-            // default memory (tied)
+           end
+ 
+           DpReadJEDEC: begin
+@@ -1097,9 +1074,6 @@ module spi_device
+             p2s_valid = sub_p2s_valid[IoModeUpload];
+             p2s_data  = sub_p2s_data[IoModeUpload];
+             sub_p2s_sent[IoModeUpload] = p2s_sent;
+-
+-            mem_b_l2m = sub_sram_l2m[IoModeUpload];
+-            sub_sram_m2l[IoModeUpload] = mem_b_m2l;
+           end
+           // DpUnknown:
+           default: begin
+@@ -1117,6 +1091,63 @@ module spi_device
+   end
+   `ASSERT_KNOWN(SpiModeKnown_A, spi_mode)
+ 
++  // SRAM selection
++  //
++  // Unlike the IO path above, the SRAM interface is selected by `cmd_dp_sel`,
++  // not `cmd_dp_sel_outclk`. The submodules access the SRAM in SCK (clk_spi_in)
++  // and there is no loop back to spi_s2p.
++  //
++  // The upload module pushes the opcode into the CMDFIFO at the 8th posedge of
++  // SCK, the same edge cmdparse selects the upload datapath with the 8th bit
++  // of the opcode. `cmd_dp_sel_outclk` is latched at the 7th negedge, when the
++  // 8th bit is not yet valid. Muxing with it drops the opcode write depending
++  // on the last two bits of the opcode (e.g. 02h is seen as 03h at the 7th
++  // negedge), which leaves a stale entry in the CMDFIFO.
++  always_comb begin
++    mem_b_l2m = '{ default: '0 };
++    for (int unsigned i = 0 ; i < IoModeEnd ; i++) begin
++      sub_sram_m2l[i] = '{
++        rvalid: 1'b 0,
++        rdata: '0,
++        rerror: '{uncorr: 1'b 0, corr: 1'b 0}
++      };
++    end
++
++    unique case (spi_mode)
++      FwMode: begin
++        // SRAM:: Remember this has glitch
++        // switch should happen only when clock gate is disabled.
++        mem_b_l2m = sub_sram_l2m[IoModeFw];
++        sub_sram_m2l[IoModeFw] = mem_b_m2l;
++      end
++
++      FlashMode, PassThrough: begin
++        unique case (cmd_dp_sel)
++          DpReadCmd, DpReadSFDP: begin
++            // SRAM:: Remember this has glitch
++            // switch should happen only when clock gate is disabled.
++            mem_b_l2m = sub_sram_l2m[IoModeReadCmd];
++            sub_sram_m2l[IoModeReadCmd] = mem_b_m2l;
++          end
++
++          DpUpload: begin
++            mem_b_l2m = sub_sram_l2m[IoModeUpload];
++            sub_sram_m2l[IoModeUpload] = mem_b_m2l;
++          end
++
++          default: begin
++            // DpNone, DpReadStatus, DpReadJEDEC, etc.
++            // Leave SRAM default;
++          end
++        endcase
++      end
++
++      default: begin
++        // Leave SRAM default;
++      end
++    endcase
++  end
++
+   always_comb begin
+     cio_sd_o    = internal_sd;
+     cio_sd_en_o = internal_sd_en;
+diff --git a/hw/ip/spi_device/rtl/spid_upload.sv b/hw/ip/spi_device/rtl/spid_upload.sv
+index 64fcee6f3..2a5c83297 100644
+--- a/hw/ip/spi_device/rtl/spid_upload.sv
++++ b/hw/ip/spi_device/rtl/spid_upload.sv
+@@ -183,7 +183,7 @@ module spid_upload
+   logic               cmdfifo_wvalid;
+   logic               cmdfifo_wready; // Assume always ready
+   logic [7:0]         cmdfifo_wdata ;
+-  logic [CmdPtrW-1:0] cmdfifo_depth; // Write side depth to check if FIFO empty
++  logic [CmdPtrW-1:0] cmdfifo_depth; // Write side depth (assertion only)
+ 
+   logic        addrfifo_wvalid;
+   logic        addrfifo_wready; // Assume always ready
+@@ -265,57 +265,73 @@ module spid_upload
+ 
+   // sys_cmdfifo_not_empty_o -> sys_cmdfifo_set_o
+   //
+-  // The signal is generated from SCK domain write fifo depth signal. The
+-  // reason is to delay the interrupt. If the notempty interrupt comes from
+-  // the CMDFIFO directly, then SW waits the SPI transaction to be completed
+-  // in order to get the correct address and payload.
++  // The signal is generated from the SCK domain CMDFIFO push rather than the
++  // FIFO notempty. The reason is to delay the interrupt. If the notempty
++  // interrupt comes from the CMDFIFO directly, then SW waits the SPI
++  // transaction to be completed in order to get the correct address and
++  // payload.
+   //
+-  // cmdfifo_depth (SCK) is a registered signal. So, it becomes notempty after
+-  // 8th beat of the SCK. The CSb as a clock latches the signal to be != 0,
+-  // then sys_csb_deasserted_pulse_i signal let SYS_CLK latch the notemtpy
+-  // signal. as CSb as a clock is synced clock to the SCK, there is no CDC
++  // The SCK logic flips `sck_cmdfifo_toggle` when the transaction pushes the
++  // opcode into the CMDFIFO (once per transaction, at the 8th beat of the
++  // SCK). The CSb as a clock latches the toggle at the end of every
++  // transaction, then sys_csb_deasserted_pulse_i signal let SYS_CLK latch the
++  // toggle. as CSb as a clock is synced clock to the SCK, there is no CDC
+   // issue here. Please check the chip Synopsys Design Constraints (SDC) file.
+   //
+-  // The case to be considered: If two commands are back-to-back and uploaded
+-  // into the CMDFIFO. Then, if SW pops the first one, the notempty keeps
+-  // high. The edge detector could not catch the change.
++  // In the SYS_CLK, logics compare the latched toggle with the value seen at
++  // the end of the previous transaction. If they differ, the transaction has
++  // uploaded a command and the logic generates a pulse to set the interrupt
++  // (along with the status). So that the SW can get the event.
+   //
+-  // To resolve the issue describe above, the notempty interrupt @ SCK catches
+-  // the current transaction only. It means that the notempty becomes one if
+-  // the FIFO is empty and becomes notempty. If the FIFO is not empty and
+-  // the logic pushes one more to the FIFO, it does not generate event
+-  // signal.
++  // The cases to be considered:
+   //
+-  // In the SYS_CLK, logics see the event. If it is high, the logic generates
+-  // a pulse to set the interrupt (along with the status). So that the SW can
+-  // get the event.
+-
+-  logic sck_cmdfifo_set;
++  // - If two commands are back-to-back and uploaded into the CMDFIFO. Then,
++  //   if SW pops the first one, the notempty keeps high. The edge detector
++  //   could not catch the change. The toggle flips for each of them, so
++  //   each transaction generates its own event.
++  // - The event must not follow the CMDFIFO depth. The SCK domain sees the
++  //   FIFO becoming empty only after SW pops the entry AND SCK toggles enough
++  //   to synchronize the read pointer. If the event is held until then, the
++  //   following transactions which are not uploaded (e.g. Read Status
++  //   polling) report the already consumed command again. Those transactions
++  //   (even without SCK) keep the toggle as it is, so no event is raised.
++
++  logic sck_cmdfifo_toggle;
+   always_ff @(posedge clk_i or negedge sys_rst_ni) begin
+     // Can't use rst_ni, as it is basically CSb. conflict to @posedge CSb
+-    if (!sys_rst_ni)                           sck_cmdfifo_set <= 1'b 0;
++    if (!sys_rst_ni) sck_cmdfifo_toggle <= 1'b 0;
+     // Can't use cmdfifo_depth != '0 as cmdfifo_depth is latched by SCK
+     // CmdOnly SPI transaction cannot catch
+-    else if (cmdfifo_wvalid && cmdfifo_wready) sck_cmdfifo_set <= 1'b 1;
+-    else if (cmdfifo_depth == '0)              sck_cmdfifo_set <= 1'b 0;
++    else if (cmdfifo_wvalid && cmdfifo_wready) begin
++      sck_cmdfifo_toggle <= ~sck_cmdfifo_toggle;
++    end
+   end
+   `ASSERT(CmdFifoPush_A,
+           cmdfifo_wvalid && cmdfifo_wready |=> cmdfifo_depth != 0,
+           clk_i, !sys_rst_ni)
+ 
+-  logic csb_cmdfifo_set;
++  // cmdfifo_depth is used only in the assertion above
++  logic unused_cmdfifo_depth;
++  assign unused_cmdfifo_depth = ^cmdfifo_depth;
++
++  logic csb_cmdfifo_toggle;
+   always_ff @(posedge clk_csb_i or negedge sys_rst_ni) begin
+-    if (!sys_rst_ni) csb_cmdfifo_set <= 1'b 0;
+-    else             csb_cmdfifo_set <= sck_cmdfifo_set;
++    if (!sys_rst_ni) csb_cmdfifo_toggle <= 1'b 0;
++    else             csb_cmdfifo_toggle <= sck_cmdfifo_toggle;
+   end
+ 
+-  logic sys_cmdfifo_set;
++  // sys_cmdfifo_toggle: The toggle value at the end of the previous
++  // transaction.
++  logic sys_cmdfifo_toggle, sys_cmdfifo_set;
+   always_ff @(posedge sys_clk_i or negedge sys_rst_ni) begin
+-    if (!sys_rst_ni) sys_cmdfifo_set <= 1'b 0;
+-    else if (sys_csb_deasserted_pulse_i && csb_cmdfifo_set) begin
+-      sys_cmdfifo_set <= 1'b 1;
++    if (!sys_rst_ni) begin
++      sys_cmdfifo_toggle <= 1'b 0;
++      sys_cmdfifo_set    <= 1'b 0;
++    end else if (sys_csb_deasserted_pulse_i) begin
++      sys_cmdfifo_toggle <= csb_cmdfifo_toggle;
++      sys_cmdfifo_set    <= csb_cmdfifo_toggle ^ sys_cmdfifo_toggle;
+     end else begin
+-      sys_cmdfifo_set <= 1'b 0;
++      sys_cmdfifo_set    <= 1'b 0;
+     end
+   end
+ 

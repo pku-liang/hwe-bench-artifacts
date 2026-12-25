@@ -1,0 +1,144 @@
+diff --git a/hw/ip/i2c/rtl/i2c_core.sv b/hw/ip/i2c/rtl/i2c_core.sv
+index 3e7ce83d8a..2243a59af3 100644
+--- a/hw/ip/i2c/rtl/i2c_core.sv
++++ b/hw/ip/i2c/rtl/i2c_core.sv
+@@ -201,6 +201,7 @@ module i2c_core import i2c_pkg::*;
+ 
+   assign host_enable = reg2hw.ctrl.enablehost.q;
+   assign target_enable = reg2hw.ctrl.enabletarget.q;
++  assign nak_intr_clear = ~reg2hw.intr_state.nak.q;
+   assign line_loopback = reg2hw.ctrl.llpbk.q;
+ 
+   // Target loopback simply plays back whatever is received from the external host
+@@ -378,6 +379,11 @@ module i2c_core import i2c_pkg::*;
+     .q_o (sda_sync)
+   );
+ 
++  // The I2C needs to know whether the nak interrupt has been cleared by software.
++  // When this signal is low, the FSM has entered the NACK pause state and must
++  // wait for SW to clear the interrupt before proceeding.
++  logic nak_intr_clear;
++
+   i2c_fsm #(
+     .FifoDepth(FifoDepth),
+     .AcqFifoDepth(AcqFifoDepth)
+@@ -435,6 +441,7 @@ module i2c_core import i2c_pkg::*;
+     .host_timeout_i          (host_timeout),
+     .nack_timeout_i          (nack_timeout),
+     .nack_timeout_en_i       (nack_timeout_en),
++    .nak_intr_clear_i        (nak_intr_clear),
+     .target_address0_i       (target_address0),
+     .target_mask0_i          (target_mask0),
+     .target_address1_i       (target_address1),
+diff --git a/hw/ip/i2c/rtl/i2c_fsm.sv b/hw/ip/i2c/rtl/i2c_fsm.sv
+index a1ff4d9c1f..6379e517ce 100644
+--- a/hw/ip/i2c/rtl/i2c_fsm.sv
++++ b/hw/ip/i2c/rtl/i2c_fsm.sv
+@@ -64,6 +64,10 @@ module i2c_fsm import i2c_pkg::*;
+   input [30:0] nack_timeout_i,     // max time target may stretch until it should NACK
+   input        nack_timeout_en_i,  // enable nack timeout
+ 
++  // Signal indicating SW has cleared the nak interrupt, allowing the FSM
++  // to proceed past HoldDevAck after a device NACK.
++  input        nak_intr_clear_i,
++
+   input logic [6:0] target_address0_i,
+   input logic [6:0] target_mask0_i,
+   input logic [6:0] target_address1_i,
+@@ -100,6 +104,12 @@ module i2c_fsm import i2c_pkg::*;
+   logic        set_nack_next_byte;   // Set the nack next byte flag.
+   logic        clear_nack_next_byte; // Clear the nack next byte flag.
+ 
++  // Wait for nak intr to be cleared by SW while we are in HoldDevAck.
++  // 1'b0 = nak is pending (hardware asserts event_nak), 1'b1 = nak cleared
++  // by software, meaning FSM can proceed to PopFmtFifo.
++  logic        nak_sw_cleared_q;     // Latch: has SW cleared the nak interrupt?
++  logic        nak_sw_cleared_d;     // Next value of the latch
++
+   // Bit and byte counter variables
+   logic [2:0]  bit_index;     // bit being transmitted to or read from the bus
+   logic        bit_decr;      // indicates bit_index must be decremented by 1
+@@ -276,6 +286,18 @@ module i2c_fsm import i2c_pkg::*;
+     end
+   end
+ 
++  // Latch the ACK/NACK result after the acknowledge phase.
++  // Wait for nak intr to be cleared by SW while we are in HoldDevAck.
++  // 1'b0 = nak is pending (hardware asserts event_nak), 1'b1 = nak cleared
++  // by software, meaning FSM can proceed to PopFmtFifo.
++  always_ff @ (posedge clk_i or negedge rst_ni) begin : clk_nak_sw_cleared
++    if (!rst_ni) begin
++      nak_sw_cleared_q <= 1'b0;
++    end else begin
++      nak_sw_cleared_q <= nak_sw_cleared_d;
++    end
++  end
++
+   // Bit index implementation
+   always_ff @ (posedge clk_i or negedge rst_ni) begin : bit_counter
+     if (!rst_ni) begin
+@@ -599,6 +621,7 @@ module i2c_fsm import i2c_pkg::*;
+     stretch_en = 1'b0;
+     expect_stop = 1'b0;
+     actively_stretching = 1'b0;
++    nak_sw_cleared_d = 1'b1;
+     unique case (state_q)
+       // Idle: initial state, SDA is released (high), SCL is released if the
+       // bus is idle. Otherwise, if no STOP condition has been sent yet,
+@@ -682,6 +705,10 @@ module i2c_fsm import i2c_pkg::*;
+         host_idle_o = 1'b0;
+         sda_d = 1'b1;
+         scl_d = 1'b0;
++        // Track whether software has cleared the nak interrupt.
++        // Only when nak_sw_cleared_d = 1 will nak_sw_cleared_q become
++        // 1 (after a clock cycle), allowing the FSM to proceed.
++        nak_sw_cleared_d = nak_intr_clear_i;
+       end
+       // ReadClockLow: SCL is pulled low, SDA is released
+       ReadClockLow : begin
+@@ -1030,7 +1057,10 @@ module i2c_fsm import i2c_pkg::*;
+       Idle : begin
+         if (!host_enable_i && !target_enable_i) state_d = Idle; // Idle unless host is enabled
+         else if (host_enable_i) begin
+-          if (fmt_fifo_rvalid_i) state_d = Active;
++          // If there's a pending NACK (nak_sw_cleared_q = 0), stay in Idle
++          // to wait for software to clear the nak interrupt instead of
++          // draining the FIFO. Only advance to Active when nak is cleared.
++          if (fmt_fifo_rvalid_i && nak_sw_cleared_q) state_d = Active;
+         end
+         clear_nack_next_byte = 1'b1;
+       end
+@@ -1130,16 +1160,24 @@ module i2c_fsm import i2c_pkg::*;
+       end
+       // HoldDevAck: SCL is pulled low
+       HoldDevAck : begin
+-        if (tcount_q == 20'd1) begin
+-          if (fmt_flag_stop_after_i) begin
+-            state_d = ClockStop;
+-            load_tcount = 1'b1;
+-            tcount_sel = tClockStop;
+-          end else begin
+-            state_d = PopFmtFifo;
+-            load_tcount = 1'b1;
+-            tcount_sel = tNoDelay;
++        // If nak is not yet cleared by software, stay in HoldDevAck
++        // and keep pulling SCL low to halt the transaction.
++        // Once SW clears the nak interrupt, proceed to PopFmtFifo.
++        if (nak_intr_clear_i) begin
++          if (tcount_q == 20'd1) begin
++            if (fmt_flag_stop_after_i) begin
++              state_d = ClockStop;
++              load_tcount = 1'b1;
++              tcount_sel = tClockStop;
++            end else begin
++              state_d = PopFmtFifo;
++              load_tcount = 1'b1;
++              tcount_sel = tNoDelay;
++            end
+           end
++        end else begin
++          // NACK pending: stay in HoldDevAck forever, waiting for SW
++          state_d = HoldDevAck;
+         end
+       end
+       // ReadClockLow: SCL is pulled low, SDA is released

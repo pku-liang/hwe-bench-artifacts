@@ -1,0 +1,397 @@
+diff --git a/hw/ip/entropy_src/data/entropy_src.hjson b/hw/ip/entropy_src/data/entropy_src.hjson
+index b0dab045da..29f020187b 100644
+--- a/hw/ip/entropy_src/data/entropy_src.hjson
++++ b/hw/ip/entropy_src/data/entropy_src.hjson
+@@ -52,13 +52,9 @@
+       package: "entropy_src_pkg"
+       desc:    '''
+                Coordinate activity between CSRNG's AES and Entropy Source's SHA3.
+-               The idea is that Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts its SHA3.
++               Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts each SHA3 permutation.
+                While SHA3 runs, Entropy Source keeps the request high.
+                CSRNG may not drop the acknowledge before Entropy Source drops the request.
+-
+-               Current limitations:
+-               1. During startup and in Firmware Override - Extract & Insert mode, Entropy Source makes no AES Halt requests but still activates its SHA3 engine.
+-               2. Outside Firmware Override - Extract & Insert mode, Entropy Source may activate its SHA3 engine without requesting AES Halt, but no more than for 24 Keccak rounds (24 clock cycles) every 512 clock cycles.
+                '''
+     }
+     { struct:  "entropy_src_rng",
+diff --git a/hw/ip/entropy_src/doc/interfaces.md b/hw/ip/entropy_src/doc/interfaces.md
+index b4e9c6a55c..bd3ca3035d 100644
+--- a/hw/ip/entropy_src/doc/interfaces.md
++++ b/hw/ip/entropy_src/doc/interfaces.md
+@@ -13,7 +13,7 @@ Referring to the [Comportable guideline for peripheral device functionality](htt
+ | Port Name                  | Package::Struct                    | Type    | Act   |   Width | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+ |:---------------------------|:-----------------------------------|:--------|:------|--------:|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+ | entropy_src_hw_if          | entropy_src_pkg::entropy_src_hw_if | req_rsp | rsp   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+-| cs_aes_halt                | entropy_src_pkg::cs_aes_halt       | req_rsp | req   |       1 | Coordinate activity between CSRNG's AES and Entropy Source's SHA3. The idea is that Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts its SHA3. While SHA3 runs, Entropy Source keeps the request high. CSRNG may not drop the acknowledge before Entropy Source drops the request. Current limitations: 1. During startup and in Firmware Override - Extract & Insert mode, Entropy Source makes no AES Halt requests but still activates its SHA3 engine. 2. Outside Firmware Override - Extract & Insert mode, Entropy Source may activate its SHA3 engine without requesting AES Halt, but no more than for 24 Keccak rounds (24 clock cycles) every 512 clock cycles. |
++| cs_aes_halt                | entropy_src_pkg::cs_aes_halt       | req_rsp | req   |       1 | Coordinate activity between CSRNG's AES and Entropy Source's SHA3. Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts each SHA3 permutation. While SHA3 runs, Entropy Source keeps the request high. CSRNG may not drop the acknowledge before Entropy Source drops the request. |
+ | entropy_src_rng            | entropy_src_pkg::entropy_src_rng   | req_rsp | req   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+ | entropy_src_xht            | entropy_src_pkg::entropy_src_xht   | req_rsp | req   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+ | otp_en_entropy_src_fw_read | prim_mubi_pkg::mubi8               | uni     | rcv   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+diff --git a/hw/ip/entropy_src/doc/programmers_guide.md b/hw/ip/entropy_src/doc/programmers_guide.md
+index ccc4397f56..37a88e8a17 100644
+--- a/hw/ip/entropy_src/doc/programmers_guide.md
++++ b/hw/ip/entropy_src/doc/programmers_guide.md
+@@ -61,9 +61,7 @@ Any entropy bits arriving after the observe FIFO is full are being discarded.
+ Firmware has to read out the entire observe FIFO to restart entropy collection.
+ Only entropy bits inserted by firmware by writing the [`FW_OV_WR_DATA`](registers.md#fw_ov_wr_data) register may eventually reach the block hardware interface.
+ 
+-The `cs_aes_halt` interface that should halt CSRNG's AES while Entropy Source's SHA3 is active (to prevent power peaks) does not work when firmware inserts entropy.
+-In this case, SHA3 activity is controlled by software.
+-Thus, if power peaks are a concern, software must ensure that SHA3 is not active too frequently or not together with CSRNG's AES.
++The `cs_aes_halt` interface halts CSRNG's AES while Entropy Source's SHA3 is active, including when firmware inserts entropy.
+ 
+ If firmware does not want to use hardware conditioning for the inserted entropy bits, it has to do one of the two following points:
+ 1. Set the `FIPS_ENABLE` field in the [`CONF`](registers.md#conf) register to `kMultiBitBool4False`.
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index acc348ae02..67983fd35e 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -411,6 +411,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                         sha3_msg_end;
+   logic                         sha3_msg_rdy_mask;
+   logic                         sha3_block_processed;
++  logic                         sha3_keccak_run_req;
++  logic                         sha3_keccak_active_q;
++  logic                         cs_aes_halt_active;
+   prim_mubi_pkg::mubi4_t        sha3_done;
+   prim_mubi_pkg::mubi4_t        sha3_absorbed;
+   logic                         sha3_squeezing;
+@@ -2612,6 +2615,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .run_i      (1'b0             ), // For software application
+     .done_i     (sha3_done        ),
+ 
++    .keccak_run_req_o (sha3_keccak_run_req),
++    .keccak_run_ack_i (cs_aes_halt_active),
++
+     // LC escalation
+     .lc_escalate_en_i (lc_ctrl_pkg::Off),
+ 
+@@ -2714,10 +2720,23 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .main_sm_err_o        (es_main_sm_err)
+   );
+ 
+-  // es to cs halt request to reduce power spikes
+-  assign cs_aes_halt_d = cs_aes_halt_req;
++  // Request an AES halt before every Keccak permutation and keep the request asserted until the
++  // permutation completes. The main FSM covers the final absorption operation, while the SHA3
++  // padding logic requests permutations for full message blocks.
++  assign cs_aes_halt_active = cs_aes_halt_o.cs_aes_halt_req && cs_aes_halt_i.cs_aes_halt_ack;
++  assign cs_aes_halt_d = cs_aes_halt_req | sha3_keccak_run_req | sha3_keccak_active_q;
+   assign cs_aes_halt_o.cs_aes_halt_req = cs_aes_halt_q;
+ 
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      sha3_keccak_active_q <= 1'b0;
++    end else if (sha3_block_processed) begin
++      sha3_keccak_active_q <= 1'b0;
++    end else if (sha3_keccak_run_req && cs_aes_halt_active) begin
++      sha3_keccak_active_q <= 1'b1;
++    end
++  end
++
+   //--------------------------------------------
+   // Corner case masking of main_sm inputs/outputs
+   //--------------------------------------------
+@@ -2929,65 +2948,14 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   //--------------------------------------------
+ 
+ `ifdef INC_ASSERT
+-  // entropy_src is known to activate Keccak without AES Halt handshakes with CSRNG (#17941).
+-  // This code ensures that this does not happen too often (i.e., at most `KAWAH_THRESHOLD` out of
+-  // `KAWAH_WINDOW_SIZE` consecutive clock cycles) outside *Firmware Override - Extract & Insert*
+-  // mode.  When firmware inserts entropy, it is essentially in control of the SHA3 core
+-  // and the current HW implementation cannot make guarantees around AES Halt and Keccak activity.
+-  //
+-  // When issue #17941 gets resolved and there are assertions (or equivalent checks) in place to
+-  // ensure that Keccak is not activated without AES Halt handshakes, this code should be removed.
+-
+   // Track activity of Keccak.
+   logic keccak_active;
+   assign keccak_active = u_sha3.u_keccak.keccak_st != sha3_pkg::KeccakStIdle;
+   `ASSERT_KNOWN(KeccakActiveKnown_A, keccak_active)
+-
+-  // Track state of AES Halt req/ack with CSRNG.
+-  logic cs_aes_halt_active;
+-  assign cs_aes_halt_active = cs_aes_halt_o.cs_aes_halt_req && cs_aes_halt_i.cs_aes_halt_ack;
+   `ASSERT_KNOWN(CsAesHaltActiveKnown_A, cs_aes_halt_active)
+ 
+-  // Track when Keccak is active without AES Halt ('KAWAH') outside FW entropy insertion mode.
+-  localparam int unsigned KAWAH_WINDOW_SIZE = 512;
+-  logic [KAWAH_WINDOW_SIZE-1:0] kawah_window_d, kawah_window_q;
+-  assign kawah_window_d[0] = keccak_active & ~cs_aes_halt_active & ~fw_ov_mode_entropy_insert;
+-  assign kawah_window_d[KAWAH_WINDOW_SIZE-1:1] = kawah_window_q[KAWAH_WINDOW_SIZE-2:0];
+-
+-  // Count how many cycles Keccak was active without AES Halt in the current window.
+-  localparam int unsigned KAWAH_COUNTER_SIZE = $clog2(KAWAH_WINDOW_SIZE);
+-  logic [KAWAH_COUNTER_SIZE-1:0] kawah_counter_d, kawah_counter_q;
+-  always_comb begin
+-    kawah_counter_d = kawah_counter_q;
+-    // Increment counter if Keccak is active without AES Halt in the current cycle.
+-    if (kawah_window_d[0]) kawah_counter_d += 1;
+-    // Decrement counter if Keccak was active without AES Halt in the cycle that falls out of the
+-    // sliding window in this cycle.
+-    if (kawah_window_q[KAWAH_WINDOW_SIZE-1]) begin
+-      // If the counter would underflow, a testbench error has happened (only relevant if reset is
+-      // deasserted).
+-      `ASSERT_I(KawahCounterNoUnderflow_A, rst_ni !== 1'b1 || kawah_counter_d > 0)
+-      kawah_counter_d -= 1;
+-    end
+-  end
+-  // Ensure counter does not overflow.
+-  `ASSERT(KawahCounterNoOverflow_A, kawah_counter_d < KAWAH_WINDOW_SIZE - 1)
+-
+-  // Assert that in the last KAWAH_WINDOW_SIZE clock cycles, Keccak was active without AES Halt for
+-  // at most KAWAH_THRESHOLD clock cycles.
+-  localparam int unsigned KAWAH_THRESHOLD = 24;
+-  `ASSERT(KeccakNotTooActiveWithoutAesHalt_A, kawah_counter_q <= KAWAH_THRESHOLD)
+-  `ASSERT_INIT(KawahParametersLegal_A, KAWAH_THRESHOLD < KAWAH_WINDOW_SIZE)
+-
+-  always_ff @(posedge clk_i, negedge rst_ni) begin
+-    if (!rst_ni) begin
+-      kawah_counter_q <= '0;
+-      kawah_window_q  <= '0;
+-    end else begin
+-      kawah_counter_q <= kawah_counter_d;
+-      kawah_window_q  <= kawah_window_d;
+-    end
+-  end
++  // Keccak may only run while CSRNG has acknowledged the AES halt request.
++  `ASSERT(KeccakOnlyActiveWithAesHalt_A, keccak_active |-> cs_aes_halt_active)
+ `endif
+ 
+   //--------------------------------------------
+diff --git a/hw/ip/kmac/fpv/tb/sha3_fpv.sv b/hw/ip/kmac/fpv/tb/sha3_fpv.sv
+index 45013dade6..dce5a86b79 100644
+--- a/hw/ip/kmac/fpv/tb/sha3_fpv.sv
++++ b/hw/ip/kmac/fpv/tb/sha3_fpv.sv
+@@ -53,6 +53,8 @@ module sha3_fpv
+   sha3 #(
+     .EnMasking(EnMasking)
+   ) u_sha3 (
++    .keccak_run_req_o(),
++    .keccak_run_ack_i(1'b1),
+     .*
+   );
+ 
+diff --git a/hw/ip/kmac/fpv/tb/sha3pad_fpv.sv b/hw/ip/kmac/fpv/tb/sha3pad_fpv.sv
+index 5d0a8539e0..a95fc6799e 100644
+--- a/hw/ip/kmac/fpv/tb/sha3pad_fpv.sv
++++ b/hw/ip/kmac/fpv/tb/sha3pad_fpv.sv
+@@ -68,6 +68,7 @@ module sha3pad_fpv
+     .keccak_data_o  (keccak_data),
+ 
+     .keccak_run_o      (keccak_run),
++    .keccak_run_ack_i  (1'b1),
+     .keccak_complete_i (keccak_complete),
+ 
+     .mode_i,
+diff --git a/hw/ip/kmac/rtl/kmac.sv b/hw/ip/kmac/rtl/kmac.sv
+index 4bd0d06556..bc6718cc39 100644
+--- a/hw/ip/kmac/rtl/kmac.sv
++++ b/hw/ip/kmac/rtl/kmac.sv
+@@ -953,6 +953,9 @@ module kmac
+     .run_i      (sha3_run         ),
+     .done_i     (sha3_done        ),
+ 
++    .keccak_run_req_o (),
++    .keccak_run_ack_i (1'b1),
++
+     // LC escalation
+     .lc_escalate_en_i (lc_escalate_en[2]),
+ 
+diff --git a/hw/ip/kmac/rtl/kmac_reduced.sv b/hw/ip/kmac/rtl/kmac_reduced.sv
+index 874051a3c7..3b3a888181 100644
+--- a/hw/ip/kmac/rtl/kmac_reduced.sv
++++ b/hw/ip/kmac/rtl/kmac_reduced.sv
+@@ -228,6 +228,8 @@ module kmac_reduced
+     .process_i,         // Stop receiving message, start padding and afterwards processing.
+     .run_i,             // Manually trigger processing after absorption.
+     .done_i,            // Clear internal variables and move back into Idle state.
++    .keccak_run_req_o(),
++    .keccak_run_ack_i(1'b1),
+     .absorbed_o,        // Absorption process is done.
+     .squeezing_o,       // Currently running manually triggered processing after absorption.
+     .block_processed_o,
+diff --git a/hw/ip/kmac/rtl/sha3.sv b/hw/ip/kmac/rtl/sha3.sv
+index d744a2a7a3..651c0e9262 100644
+--- a/hw/ip/kmac/rtl/sha3.sv
++++ b/hw/ip/kmac/rtl/sha3.sv
+@@ -50,6 +50,10 @@ module sha3
+   input                        run_i,
+   input prim_mubi_pkg::mubi4_t done_i,    // see sha3pad for details
+ 
++  // Request and acknowledgment for permutations initiated by the padding logic.
++  output logic                 keccak_run_req_o,
++  input logic                  keccak_run_ack_i,
++
+   output prim_mubi_pkg::mubi4_t absorbed_o,
+   output logic                  squeezing_o,
+ 
+@@ -154,10 +158,11 @@ module sha3
+   // after all message feeding is done. it is mainly used for sponge squeezing
+   // operation after absorbing is completed when output length is longer than
+   // the block size.
+-  logic keccak_run, sha3pad_keccak_run, sw_keccak_run;
++  logic keccak_run, sha3pad_keccak_run_req, sw_keccak_run;
+   logic keccak_complete;
+ 
+-  assign keccak_run = sha3pad_keccak_run | sw_keccak_run;
++  assign keccak_run_req_o = sha3pad_keccak_run_req;
++  assign keccak_run = (sha3pad_keccak_run_req & keccak_run_ack_i) | sw_keccak_run;
+ 
+   // Absorb pulse output : used to generate interrupts
+   // Latch absorbed signal as kmac_keymgr asserts `CmdDone` when it sees
+@@ -402,8 +407,9 @@ module sha3
+     .keccak_data_o  (keccak_data ), // [Share]
+     .keccak_ready_i (keccak_ready),
+ 
+-    .keccak_run_o      (sha3pad_keccak_run),
+-    .keccak_complete_i (keccak_complete   ),
++    .keccak_run_o      (sha3pad_keccak_run_req),
++    .keccak_run_ack_i  (keccak_run_ack_i),
++    .keccak_complete_i (keccak_complete),
+ 
+     // configurations
+     .mode_i,
+diff --git a/hw/ip/kmac/rtl/sha3pad.sv b/hw/ip/kmac/rtl/sha3pad.sv
+index 0a04379586..fb04b9c511 100644
+--- a/hw/ip/kmac/rtl/sha3pad.sv
++++ b/hw/ip/kmac/rtl/sha3pad.sv
+@@ -31,10 +31,12 @@ module sha3pad
+   input  logic                       keccak_ready_i,
+ 
+   // keccak_round control and status
+-  // `run` initiates the keccak_round to process full keccak_f (24rounds).
++  // `run` requests the keccak_round to process full keccak_f (24 rounds). The request is held
++  // until `run_ack` is asserted.
+   // `complete` is an input from keccak round showing the current keccak_f is
+   // completed.
+   output logic keccak_run_o,
++  input        keccak_run_ack_i,
+   input        keccak_complete_i,
+ 
+   // configurations
+@@ -345,11 +347,12 @@ module sha3pad
+         sel_mux = MuxPrefix;
+ 
+         if (sent_blocksize) begin
+-          st_d = StPrefixWait;
+-
+           keccak_run_o = 1'b 1;
+           fsm_keccak_valid = 1'b 0;
+-          clr_sentmsg = 1'b 1;
++          if (keccak_run_ack_i) begin
++            st_d = StPrefixWait;
++            clr_sentmsg = 1'b 1;
++          end
+         end else begin
+           st_d = StPrefix;
+ 
+@@ -369,7 +372,7 @@ module sha3pad
+ 
+       // Message state pushes the incoming message into keccak round logic.
+       // It forwards the message while counting the data and if it reaches
+-      // the block size, it triggers the keccak round to run. If `process` is
++      // the block size, it requests the keccak round to run. If `process` is
+       // set, it moves to Pad state.
+       StMessage: begin
+         sel_mux = MuxFifo;
+@@ -380,11 +383,12 @@ module sha3pad
+           en_msgbuf = 1'b 1;
+         end else if (sent_blocksize) begin
+           // Check block completion first even process is set.
+-          st_d = StMessageWait;
+-
+           keccak_run_o = 1'b 1;
+-          clr_sentmsg = 1'b 1;
+           hold_msg = 1'b 1;
++          if (keccak_run_ack_i) begin
++            st_d = StMessageWait;
++            clr_sentmsg = 1'b 1;
++          end
+         end else if (process_latched || process_i) begin
+           st_d = StPad;
+ 
+@@ -432,10 +436,11 @@ module sha3pad
+       end
+ 
+       StPadRun: begin
+-        st_d = StPadFlush;
+-
+         keccak_run_o = 1'b 1;
+-        clr_sentmsg = 1'b 1;
++        if (keccak_run_ack_i) begin
++          st_d = StPadFlush;
++          clr_sentmsg = 1'b 1;
++        end
+       end
+ 
+       // Pad01 pushes the end bit of pad10*1() function. As keccak accepts byte
+@@ -449,11 +454,12 @@ module sha3pad
+         // There's no chance StPad01 can be a start of the block. So can be
+         // discard that the sent_blocksize is set at the beginning.
+         if (sent_blocksize) begin
+-          st_d = StPadFlush;
+-
+           fsm_keccak_valid = 1'b 0;
+           keccak_run_o = 1'b 1;
+-          clr_sentmsg = 1'b 1;
++          if (keccak_run_ack_i) begin
++            st_d = StPadFlush;
++            clr_sentmsg = 1'b 1;
++          end
+         end else begin
+           st_d = StPad01;
+ 
+@@ -751,11 +757,12 @@ module sha3pad
+     prim_mubi_pkg::mubi4_test_true_strict(done_i) |=>
+       prim_mubi_pkg::mubi4_test_false_strict(done_i))
+ 
+-  // ASSERT output pulse signals: absorbed_o, keccak_run_o
++  // absorbed_o is a pulse. keccak_run_o remains asserted until acknowledged.
+   `ASSERT(AbsorbedPulse_A,
+     prim_mubi_pkg::mubi4_test_true_strict(absorbed_o) |=>
+       prim_mubi_pkg::mubi4_test_false_strict(absorbed_o))
+-  `ASSERT(KeccakRunPulse_A, keccak_run_o |=> !keccak_run_o)
++  `ASSERT(KeccakRunPulse_A, keccak_run_o && keccak_run_ack_i |=> !keccak_run_o)
++  `ASSERT(KeccakRunReqHold_A, keccak_run_o && !keccak_run_ack_i |=> keccak_run_o)
+ 
+   // start_i, done_i, process_i cannot set high at the same time
+   `ASSUME(StartProcessDoneMutex_a,
+diff --git a/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson b/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson
+index 3243c6cb46..0027d8b673 100644
+--- a/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson
++++ b/hw/top_earlgrey/data/autogen/top_earlgrey.gen.hjson
+@@ -6785,13 +6785,9 @@
+           desc:
+             '''
+             Coordinate activity between CSRNG's AES and Entropy Source's SHA3.
+-            The idea is that Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts its SHA3.
++            Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts each SHA3 permutation.
+             While SHA3 runs, Entropy Source keeps the request high.
+             CSRNG may not drop the acknowledge before Entropy Source drops the request.
+-
+-            Current limitations:
+-            1. During startup and in Firmware Override - Extract & Insert mode, Entropy Source makes no AES Halt requests but still activates its SHA3 engine.
+-            2. Outside Firmware Override - Extract & Insert mode, Entropy Source may activate its SHA3 engine without requesting AES Halt, but no more than for 24 Keccak rounds (24 clock cycles) every 512 clock cycles.
+             '''
+           struct: cs_aes_halt
+           package: entropy_src_pkg
+@@ -19382,13 +19378,9 @@
+         desc:
+           '''
+           Coordinate activity between CSRNG's AES and Entropy Source's SHA3.
+-          The idea is that Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts its SHA3.
++          Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts each SHA3 permutation.
+           While SHA3 runs, Entropy Source keeps the request high.
+           CSRNG may not drop the acknowledge before Entropy Source drops the request.
+-
+-          Current limitations:
+-          1. During startup and in Firmware Override - Extract & Insert mode, Entropy Source makes no AES Halt requests but still activates its SHA3 engine.
+-          2. Outside Firmware Override - Extract & Insert mode, Entropy Source may activate its SHA3 engine without requesting AES Halt, but no more than for 24 Keccak rounds (24 clock cycles) every 512 clock cycles.
+           '''
+         struct: cs_aes_halt
+         package: entropy_src_pkg

@@ -1,0 +1,165 @@
+diff --git a/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala b/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
+index 73acbbf04..b3e876727 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
+@@ -28,6 +28,8 @@ abstract class BpuModule(implicit p: Parameters) extends XSModule with HasBpuPar
+ 
+ abstract class BasePredictor(implicit p: Parameters) extends BpuModule {
+   val io: BasePredictorIO
++  // Submodules with SRAM tables should override this to wait for their power-on reset.
++  def isReady: Bool = true.B
+ }
+ 
+ abstract class BasePredictorIO(implicit p: Parameters) extends BpuBundle {
+diff --git a/src/main/scala/xiangshan/frontend/bpu/Bpu.scala b/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
+index 82a6f166a..a62fae4cf 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
+@@ -162,7 +162,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
+   s2_ready := s2_fire || !s2_valid
+   s3_ready := s3_fire || !s3_valid
+ 
+-  private val predictorsReady = true.B // FIXME
++  private val predictorsReady = predictors.map(_.isReady).reduce(_ && _)
+ 
+   s0_fire := s1_ready && predictorsReady && resetDone
+   s1_fire := s1_valid && s2_ready && io.toFtq.prediction.ready
+diff --git a/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala b/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
+index fc0650d8f..a302644b0 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
+@@ -59,6 +59,8 @@ class AheadBtb(implicit p: Parameters) extends BasePredictor with Helpers with B
+   private val s1_valid = RegInit(false.B)
+   private val s2_valid = RegInit(false.B)
+ 
++  override def isReady: Bool = banks.map(_.io.readReq.ready).reduce(_ && _)
++
+   private val predictReqValid = io.enable && io.stageCtrl.s0_fire
+   private val redirectValid   = io.redirectValid
+   private val overrideValid   = io.overrideValid
+diff --git a/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala b/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
+index ab3b011b5..5aa533541 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
+@@ -76,12 +76,20 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+       }
+   }
+ 
++  // Wait for all SRAMs to finish power-on reset before handling any read
++  private val sramResetDone = RegInit(true.B)
++  when(sramBanks.flatten.flatten.map(_.io.r.req.ready).reduce(_ && _)) {
++    sramResetDone := false.B
++  }
++
+   /* predict stage 0
+    * setup SRAM
+    */
+-  private val s0_fire             = io.stageCtrl.s0_fire && io.enable
++  private val s0_fire             = io.stageCtrl.s0_fire && io.enable && !sramResetDone
+   private val s0_startVAddr       = io.startVAddr
+   private val s0_thisSetIdx       = getSetIndex(s0_startVAddr)
++
++  override def isReady: Bool = !sramResetDone
+   private val s0_nextSetIdx       = s0_thisSetIdx + 1.U
+   private val s0_internalBankIdx  = getInternalBankIndex(s0_startVAddr)
+   private val s0_internalBankMask = UIntToOH(s0_internalBankIdx) & Fill(NumInternalBanks, s0_fire)
+@@ -115,7 +123,7 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+    * get result from SRAM
+    * rotate SRAM result
+    */
+-  private val s1_fire             = io.stageCtrl.s1_fire && io.enable
++  private val s1_fire             = io.stageCtrl.s1_fire && io.enable && !sramResetDone
+   private val s1_startVAddr       = RegEnable(s0_startVAddr, s0_fire)
+   private val s1_internalBankIdx  = RegEnable(s0_internalBankIdx, s0_fire)
+   private val s1_internalBankMask = RegEnable(s0_internalBankMask, s0_fire)
+@@ -182,14 +190,14 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+   io.result.targets    := s2_targets
+   io.result.attributes := s2_rawBtbEntries.map(_.attribute)
+ 
+-  io.meta.valid              := s2_fire
++  io.meta.valid              := s2_fire && !sramResetDone
+   io.meta.hitMask            := s2_hitMask
+   io.meta.positions          := s2_positions
+   io.meta.stronglyBiasedMask := DontCare // FIXME: add bias logic
+ 
+   /* training stage 1 */
+-  private val t1_train_valid      = RegEnable(io.train.valid, io.enable)
+-  private val t1_train            = RegEnable(io.train.bits, io.train.valid)
++  private val t1_train_valid      = RegEnable(io.train.valid, io.enable && !sramResetDone)
++  private val t1_train            = RegEnable(io.train.bits, io.train.valid && io.enable && !sramResetDone)
+   private val t1_taken            = t1_train.taken
+   private val t1_internalBankIdx  = getInternalBankIndex(t1_train.startVAddr)
+   private val t1_internalBankMask = UIntToOH(t1_internalBankIdx)
+diff --git a/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala b/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
+index f9d135909..8a802face 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
+@@ -71,10 +71,22 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+     }
+   }
+ 
++  // Wait for all base table SRAMs to finish power-on reset before handling any read
++  private val baseTableSramResetDone = RegInit(true.B)
++  when(baseTableSramBanks.flatten.map(_.io.r.req.ready).reduce(_ && _)) {
++    baseTableSramResetDone := false.B
++  }
++
+   /* predict stage 0
+    * setup SRAM
+    */
+-  private val s0_fire           = io.stageCtrl.s0_fire && io.enable
++  private val s0_fire           = io.stageCtrl.s0_fire && io.enable && !baseTableSramResetDone
++  private val s1_fire           = io.stageCtrl.s1_fire && io.enable && !baseTableSramResetDone
++  private val s2_fire           = io.stageCtrl.s2_fire && io.enable && !baseTableSramResetDone
++  private val s3_fire           = io.stageCtrl.s3_fire && io.enable && !baseTableSramResetDone
++
++  override def isReady: Bool = !baseTableSramResetDone
++
+   private val s0_startVAddr     = io.startVAddr
+   private val s0_baseSetIdx     = getBaseSetIndex(s0_startVAddr)
+   private val s0_nextBaseSetIdx = s0_baseSetIdx + 1.U
+@@ -94,7 +106,6 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   /* predict stage 1
+    * get result from SRAM
+    */
+-  private val s1_fire                      = io.stageCtrl.s1_fire && io.enable
+   private val s1_startVAddr                = RegEnable(s0_startVAddr, s0_fire)
+   private val s1_baseTableInternalBankMask = RegEnable(s0_baseTableInternalBankMask, s0_fire)
+   private val s1_rawBaseTableCtrs: Vec[SaturateCounter] =
+@@ -106,7 +117,6 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   /* predict stage 2
+    * calculate prediction
+    */
+-  private val s2_fire             = io.stageCtrl.s2_fire && io.enable
+   private val s2_rawBaseTableCtrs = RegEnable(s1_rawBaseTableCtrs, s1_fire)
+   // positions should be directly from SRAM, without tag comparison
+   private val s2_mbtbPositions  = io.mbtbResult.positions
+@@ -125,7 +135,6 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   /* predict stage 3
+    * do basically nothing, clean reg out
+    */
+-  private val s3_fire             = io.stageCtrl.s3_fire && io.enable
+   private val s3_target           = RegEnable(s2_target, s2_fire)
+   private val s3_taken            = RegEnable(s2_taken, s2_fire)
+   private val s3_takenPosition    = RegEnable(s2_takenPosition, s2_fire)
+@@ -137,14 +146,17 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   io.prediction.cfiPosition := s3_takenPosition
+   io.prediction.attribute   := s3_takenAttribute
+ 
+-  io.meta.valid               := s3_fire
++  io.meta.valid               := s3_fire && !baseTableSramResetDone
+   io.meta.baseTableCtrs       := s3_rawBaseTableCtrs
+   io.meta.debug_taken         := s3_taken
+   io.meta.debug_takenPosition := s3_takenPosition
+ 
+   /* training */
+-  private val t1_trainValid                = RegNext(io.train.valid && io.enable)
+-  private val t1_train                     = RegEnable(io.train.bits, io.train.valid && io.enable)
++  private val t1_trainValid                = RegNext(io.train.valid && io.enable && !baseTableSramResetDone)
++  private val t1_train                     = RegEnable(
++    io.train.bits,
++    io.train.valid && io.enable && !baseTableSramResetDone
++  )
+   private val t1_startVAddr                = t1_train.startVAddr
+   private val t1_alignBankIdx              = getAlignBankIndex(t1_startVAddr)
+   private val t1_baseTableInternalBankIdx  = getBaseTableInternalBankIndex(t1_startVAddr)

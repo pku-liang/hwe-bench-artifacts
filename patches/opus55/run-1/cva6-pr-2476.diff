@@ -1,0 +1,1412 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 6298467a..002d1cf8 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -132,7 +132,7 @@ jobs:
+       SPIKE_TANDEM: 1
+     strategy:
+       matrix:
+-        testcase:  [ dv-riscv-arch-test, cv32a6_tests ]
++        testcase:  [ dv-riscv-arch-test, cv32a6_tests, dv-pmp-tests ]
+         config:    [ cv32a65x ]
+         simulator: [ veri-testharness ]
+     needs:
+diff --git a/Bender.yml b/Bender.yml
+index 5ef388da..4c3ed6da 100644
+--- a/Bender.yml
++++ b/Bender.yml
+@@ -142,6 +142,7 @@ sources:
+       # Physical Memory Protection
+       - core/pmp/src/pmp.sv
+       - core/pmp/src/pmp_entry.sv
++      - core/pmp/src/pmp_data_if.sv
+ 
+       - include_dirs:
+         - common/local/util
+diff --git a/Flist.ariane b/Flist.ariane
+index 12b46294..0edfa8e4 100644
+--- a/Flist.ariane
++++ b/Flist.ariane
+@@ -160,6 +160,7 @@ vendor/openhwgroup/cvfpu/src/fpnew_rounding.sv
+ vendor/openhwgroup/cvfpu/src/fpnew_top.sv
+ core/pmp/src/pmp.sv
+ core/pmp/src/pmp_entry.sv
++core/pmp/src/pmp_data_if.sv
+ common/local/util/instr_tracer.sv
+ core/cvxif_example/cvxif_example_coprocessor.sv
+ core/cvxif_example/instr_decoder.sv
+diff --git a/core/Flist.cva6 b/core/Flist.cva6
+index cde93269..e7e65160 100644
+--- a/core/Flist.cva6
++++ b/core/Flist.cva6
+@@ -180,6 +180,7 @@ ${HPDCACHE_DIR}/rtl/src/common/macros/behav/hpdcache_sram_wmask_1rw.sv
+ // NOTE: pmp.sv modified for DSIM (unchanged for other simulators)
+ ${CVA6_REPO_DIR}/core/pmp/src/pmp.sv
+ ${CVA6_REPO_DIR}/core/pmp/src/pmp_entry.sv
++${CVA6_REPO_DIR}/core/pmp/src/pmp_data_if.sv
+ 
+ // Tracer (behavioral code, not RTL)
+ ${CVA6_REPO_DIR}/common/local/util/instr_tracer.sv
+diff --git a/core/csr_regfile.sv b/core/csr_regfile.sv
+index 8d36d3f9..3e930511 100644
+--- a/core/csr_regfile.sv
++++ b/core/csr_regfile.sv
+@@ -1641,6 +1641,8 @@ module csr_regfile
+             for (int i = 0; i < CVA6Cfg.XLEN / 8; i++) begin
+               if (!pmpcfg_q[index*4+i].locked) pmpcfg_d[index*4+i] = csr_wdata[i*8+:8];
+             end
++            // younger accesses may already have been checked, flush the pipeline
++            flush_o = 1'b1;
+           end
+         end
+         riscv::CSR_PMPADDR0,
+@@ -1713,6 +1715,8 @@ module csr_regfile
+           if (!pmpcfg_q[index].locked && !(pmpcfg_q[index+1].locked && pmpcfg_q[index+1].addr_mode == riscv::TOR)) begin
+             pmpaddr_d[index] = csr_wdata[CVA6Cfg.PLEN-3:0];
+           end
++          // younger accesses may already have been checked, flush the pipeline
++          flush_o = 1'b1;
+         end
+         default: update_access_exception = 1'b1;
+       endcase
+diff --git a/core/cva6_mmu/cva6_mmu.sv b/core/cva6_mmu/cva6_mmu.sv
+index 364c2ef2..745e6363 100644
+--- a/core/cva6_mmu/cva6_mmu.sv
++++ b/core/cva6_mmu/cva6_mmu.sv
+@@ -335,7 +335,6 @@ module cva6_mmu
+   // Instruction Interface
+   //-----------------------
+   logic match_any_execute_region;
+-  logic pmp_instr_allow;
+   localparam int PPNWMin = (CVA6Cfg.PPNW - 1 > 29) ? 29 : CVA6Cfg.PPNW - 1;
+ 
+   // The instruction interface is a simple request response interface
+@@ -420,16 +419,6 @@ module cva6_mmu
+             icache_areq_o.fetch_exception.tinst = '0;
+             icache_areq_o.fetch_exception.gva   = v_i;
+           end
+-        end else if (!pmp_instr_allow) begin
+-          icache_areq_o.fetch_exception.cause = riscv::INSTR_ACCESS_FAULT;
+-          icache_areq_o.fetch_exception.valid = 1'b1;
+-          if (CVA6Cfg.TvalEn)
+-            icache_areq_o.fetch_exception.tval = CVA6Cfg.XLEN'(icache_areq_i.fetch_vaddr);
+-          if (CVA6Cfg.RVH) begin
+-            icache_areq_o.fetch_exception.tval2 = '0;
+-            icache_areq_o.fetch_exception.tinst = '0;
+-            icache_areq_o.fetch_exception.gva   = v_i;
+-          end
+         end
+       end else if (ptw_active && walking_instr) begin
+         // ---------//
+@@ -472,8 +461,7 @@ module cva6_mmu
+     end
+ 
+     // if it didn't match any execute region throw an `Instruction Access Fault`
+-    // or: if we are not translating, check PMPs immediately on the paddr
+-    if ((!match_any_execute_region && !ptw_error) || (!(enable_translation_i || enable_g_translation_i) && !pmp_instr_allow)) begin
++    if (!match_any_execute_region && !ptw_error) begin
+       icache_areq_o.fetch_exception.cause = riscv::INSTR_ACCESS_FAULT;
+       icache_areq_o.fetch_exception.valid = 1'b1;
+       if (CVA6Cfg.TvalEn) begin  //To confirm this is the right TVAL 
+@@ -495,24 +483,6 @@ module cva6_mmu
+       CVA6Cfg, {{64 - CVA6Cfg.PLEN{1'b0}}, icache_areq_o.fetch_paddr}
+   );
+ 
+-  // Instruction fetch
+-  pmp #(
+-      .CVA6Cfg   (CVA6Cfg),              //comment for hypervisor extension
+-      .PLEN      (CVA6Cfg.PLEN),
+-      .PMP_LEN   (CVA6Cfg.PLEN - 2),
+-      .NR_ENTRIES(CVA6Cfg.NrPMPEntries)
+-      // .NR_ENTRIES ( ArianeCfg.NrPMPEntries ) // configuration used in hypervisor extension
+-  ) i_pmp_if (
+-      .addr_i       (icache_areq_o.fetch_paddr),
+-      .priv_lvl_i,
+-      // we will always execute on the instruction fetch port
+-      .access_type_i(riscv::ACCESS_EXEC),
+-      // Configuration
+-      .conf_addr_i  (pmpaddr_i),
+-      .conf_i       (pmpcfg_i),
+-      .allow_o      (pmp_instr_allow)
+-  );
+-
+   //-----------------------
+   // Data Interface
+   //-----------------------
+@@ -531,11 +501,6 @@ module cva6_mmu
+   // check if we need to do translation or if we are always ready (e.g.: we are not translating anything)
+   assign lsu_dtlb_hit_o = (en_ld_st_translation_i || en_ld_st_g_translation_i) ? dtlb_lu_hit : 1'b1;
+ 
+-  // Wires to PMP checks
+-  riscv::pmp_access_t pmp_access_type;
+-  logic               pmp_data_allow;
+-
+-
+   // The data interface is simpler and only consists of a request/response interface
+   always_comb begin : data_interface
+     // save request and DTLB response
+@@ -549,7 +514,6 @@ module cva6_mmu
+ 
+     lsu_valid_o = lsu_req_q;
+     lsu_exception_o = misaligned_ex_q;
+-    pmp_access_type = lsu_is_store_q ? riscv::ACCESS_WRITE : riscv::ACCESS_READ;
+ 
+     // mute misaligned exceptions if there is no request otherwise they will throw accidental exceptions
+     misaligned_ex_n.valid = misaligned_ex_i.valid & lsu_req_i;
+@@ -632,19 +596,6 @@ module cva6_mmu
+               lsu_exception_o.tinst = lsu_tinst_q;
+               lsu_exception_o.gva   = ld_st_v_i;
+             end
+-            // Check if any PMPs are violated
+-          end else if (!pmp_data_allow) begin
+-            lsu_exception_o.cause = riscv::ST_ACCESS_FAULT;
+-            lsu_exception_o.valid = 1'b1;
+-            if (CVA6Cfg.TvalEn)
+-              lsu_exception_o.tval = {
+-                {CVA6Cfg.XLEN - CVA6Cfg.VLEN{lsu_vaddr_q[CVA6Cfg.VLEN-1]}}, lsu_vaddr_q
+-              };
+-            if (CVA6Cfg.RVH) begin
+-              lsu_exception_o.tval2 = '0;
+-              lsu_exception_o.tinst = lsu_tinst_q;
+-              lsu_exception_o.gva   = ld_st_v_i;
+-            end
+           end
+           // this is a load
+         end else begin
+@@ -673,19 +624,6 @@ module cva6_mmu
+               lsu_exception_o.tinst = lsu_tinst_q;
+               lsu_exception_o.gva   = ld_st_v_i;
+             end
+-            // Check if any PMPs are violated
+-          end else if (!pmp_data_allow) begin
+-            lsu_exception_o.cause = riscv::LD_ACCESS_FAULT;
+-            lsu_exception_o.valid = 1'b1;
+-            if (CVA6Cfg.TvalEn)
+-              lsu_exception_o.tval = {
+-                {CVA6Cfg.XLEN - CVA6Cfg.VLEN{lsu_vaddr_q[CVA6Cfg.VLEN-1]}}, lsu_vaddr_q
+-              };
+-            if (CVA6Cfg.RVH) begin
+-              lsu_exception_o.tval2 = '0;
+-              lsu_exception_o.tinst = lsu_tinst_q;
+-              lsu_exception_o.gva   = ld_st_v_i;
+-            end
+           end
+         end
+       end else
+@@ -781,50 +719,9 @@ module cva6_mmu
+           end
+         end
+       end
+-      // If translation is not enabled, check the paddr immediately against PMPs
+-    end else if (lsu_req_q && !misaligned_ex_q.valid && !pmp_data_allow) begin
+-      if (lsu_is_store_q) begin
+-        lsu_exception_o.cause = riscv::ST_ACCESS_FAULT;
+-        lsu_exception_o.valid = 1'b1;
+-        if (CVA6Cfg.TvalEn)
+-          lsu_exception_o.tval = CVA6Cfg.XLEN'(lsu_paddr_o[CVA6Cfg.PLEN-1:(CVA6Cfg.PLEN>CVA6Cfg.VLEN)?(CVA6Cfg.PLEN-CVA6Cfg.VLEN) : 0]);
+-
+-        if (CVA6Cfg.RVH) begin
+-          lsu_exception_o.tval2 = '0;
+-          lsu_exception_o.tinst = lsu_tinst_q;
+-          lsu_exception_o.gva   = ld_st_v_i;
+-        end
+-      end else begin
+-        lsu_exception_o.cause = riscv::LD_ACCESS_FAULT;
+-        lsu_exception_o.valid = 1'b1;
+-        if (CVA6Cfg.TvalEn)
+-          lsu_exception_o.tval = CVA6Cfg.XLEN'(lsu_paddr_o[CVA6Cfg.PLEN-1:(CVA6Cfg.PLEN>CVA6Cfg.VLEN)?(CVA6Cfg.PLEN-CVA6Cfg.VLEN) : 0]);
+-
+-        if (CVA6Cfg.RVH) begin
+-          lsu_exception_o.tval2 = '0;
+-          lsu_exception_o.tinst = lsu_tinst_q;
+-          lsu_exception_o.gva   = ld_st_v_i;
+-        end
+-      end
+     end
+   end
+ 
+-  // Load/store PMP check
+-  pmp #(
+-      .CVA6Cfg   (CVA6Cfg),
+-      .PLEN      (CVA6Cfg.PLEN),
+-      .PMP_LEN   (CVA6Cfg.PLEN - 2),
+-      .NR_ENTRIES(CVA6Cfg.NrPMPEntries)
+-  ) i_pmp_data (
+-      .addr_i       (lsu_paddr_o),
+-      .priv_lvl_i   (ld_st_priv_lvl_i),
+-      .access_type_i(pmp_access_type),
+-      // Configuration
+-      .conf_addr_i  (pmpaddr_i),
+-      .conf_i       (pmpcfg_i),
+-      .allow_o      (pmp_data_allow)
+-  );
+-
+   // ----------
+   // Registers
+   // ----------
+diff --git a/core/load_store_unit.sv b/core/load_store_unit.sv
+index c1db6e1d..a574e9c6 100644
+--- a/core/load_store_unit.sv
++++ b/core/load_store_unit.sv
+@@ -213,6 +213,12 @@ module load_store_unit
+   logic                                   dtlb_hit;
+   logic       [         CVA6Cfg.PPNW-1:0] dtlb_ppn;
+ 
++  // Address translation results, before the PMP check
++  icache_areq_t                    pmp_icache_areq;
++  logic                            pmp_translation_valid;
++  logic         [CVA6Cfg.PLEN-1:0] pmp_paddr;
++  exception_t                      pmp_exception;
++
+   logic                                   ld_valid;
+   logic       [CVA6Cfg.TRANS_ID_BITS-1:0] ld_trans_id;
+   logic       [         CVA6Cfg.XLEN-1:0] ld_result;
+@@ -257,7 +263,7 @@ module load_store_unit
+         .rst_ni(rst_ni),
+         .flush_i(flush_i),
+         .icache_areq_i(icache_areq_i),
+-        .icache_areq_o(icache_areq_o),
++        .icache_areq_o(pmp_icache_areq),
+         // misaligned bypass
+         .misaligned_ex_i(misaligned_exception),
+         .lsu_req_i(translation_req),
+@@ -268,9 +274,9 @@ module load_store_unit
+         .lsu_dtlb_hit_o(dtlb_hit),  // send in the same cycle as the request
+         .lsu_dtlb_ppn_o(dtlb_ppn),  // send in the same cycle as the request
+ 
+-        .lsu_valid_o    (translation_valid),
+-        .lsu_paddr_o    (mmu_paddr),
+-        .lsu_exception_o(mmu_exception),
++        .lsu_valid_o    (pmp_translation_valid),
++        .lsu_paddr_o    (pmp_paddr),
++        .lsu_exception_o(pmp_exception),
+ 
+         .priv_lvl_i      (priv_lvl_i),
+         .ld_st_priv_lvl_i(ld_st_priv_lvl_i),
+@@ -298,9 +304,9 @@ module load_store_unit
+       assign fetch_vaddr_plen = {{{CVA6Cfg.PLEN - CVA6Cfg.VLEN} {1'b0}}, icache_areq_i.fetch_vaddr};
+     end
+ 
+-    assign icache_areq_o.fetch_valid           = icache_areq_i.fetch_req;
+-    assign icache_areq_o.fetch_paddr           = fetch_vaddr_plen;
+-    assign icache_areq_o.fetch_exception       = '0;
++    assign pmp_icache_areq.fetch_valid         = icache_areq_i.fetch_req;
++    assign pmp_icache_areq.fetch_paddr         = fetch_vaddr_plen;
++    assign pmp_icache_areq.fetch_exception     = '0;
+ 
+     assign dcache_req_ports_o[0].address_index = '0;
+     assign dcache_req_ports_o[0].address_tag   = '0;
+@@ -319,17 +325,49 @@ module load_store_unit
+ 
+     always_ff @(posedge clk_i or negedge rst_ni) begin
+       if (~rst_ni) begin
+-        mmu_paddr         <= '0;
+-        translation_valid <= '0;
+-        mmu_exception     <= '0;
++        pmp_paddr             <= '0;
++        pmp_translation_valid <= '0;
++        pmp_exception         <= '0;
+       end else begin
+-        mmu_paddr         <= mmu_vaddr_plen;
+-        translation_valid <= translation_req;
+-        mmu_exception     <= misaligned_exception;
++        pmp_paddr             <= mmu_vaddr_plen;
++        pmp_translation_valid <= translation_req;
++        pmp_exception         <= misaligned_exception;
+       end
+     end
+   end
+ 
++  // -------------------
++  // PMP
++  // -------------------
++  // Checks the physical addresses coming out of the MMU, or out of the
++  // pass-through above when there is no MMU
++  pmp_data_if #(
++      .CVA6Cfg      (CVA6Cfg),
++      .icache_areq_t(icache_areq_t),
++      .exception_t  (exception_t)
++  ) i_pmp_data_if (
++      .clk_i,
++      .rst_ni,
++      .icache_areq_i       (pmp_icache_areq),
++      .icache_areq_o,
++      .icache_fetch_vaddr_i(icache_areq_i.fetch_vaddr),
++      .lsu_is_store_i      (st_translation_req),
++      .lsu_vaddr_i         (mmu_vaddr),
++      .lsu_tinst_i         (mmu_tinst),
++      .lsu_valid_i         (pmp_translation_valid),
++      .lsu_paddr_i         (pmp_paddr),
++      .lsu_exception_i     (pmp_exception),
++      .lsu_valid_o         (translation_valid),
++      .lsu_paddr_o         (mmu_paddr),
++      .lsu_exception_o     (mmu_exception),
++      .priv_lvl_i,
++      .v_i,
++      .ld_st_priv_lvl_i,
++      .ld_st_v_i,
++      .pmpcfg_i,
++      .pmpaddr_i
++  );
++
+ 
+   logic store_buffer_empty;
+   // ------------------
+diff --git a/core/pmp/src/pmp_data_if.sv b/core/pmp/src/pmp_data_if.sv
+new file mode 100644
+index 00000000..2cab74b9
+--- /dev/null
++++ b/core/pmp/src/pmp_data_if.sv
+@@ -0,0 +1,165 @@
++// Copyright (c) 2018 ETH Zurich and University of Bologna.
++// Copyright (c) 2021 Thales.
++// Copyright (c) 2022 Bruno Sá and Zero-Day Labs.
++// Copyright (c) 2024 PlanV Technology
++// SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
++// Copyright and related rights are licensed under the Solderpad Hardware
++// License, Version 0.51 (the "License"); you may not use this file except in
++// compliance with the License.  You may obtain a copy of the License at
++// http://solderpad.org/licenses/SHL-0.51. Unless required by applicable law
++// or agreed to in writing, software, hardware and materials distributed under
++// this License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
++// CONDITIONS OF ANY KIND, either express or implied. See the License for the
++// specific language governing permissions and limitations under the License.
++//
++// Description: PMP checks of the instruction fetch and load/store interfaces.
++//              Checks the physical addresses coming out of the MMU or, without
++//              MMU, out of the address pass-through in the load store unit, and
++//              raises access faults towards the instruction cache and the
++//              load and store units. Page table walks are checked by the PTW.
++
++
++module pmp_data_if #(
++    parameter config_pkg::cva6_cfg_t CVA6Cfg       = config_pkg::cva6_cfg_empty,
++    parameter type                   icache_areq_t = logic,
++    parameter type                   exception_t   = logic
++) (
++    input logic clk_i,
++    input logic rst_ni,
++    // IF interface
++    input icache_areq_t icache_areq_i,  // fetch address before the PMP check
++    output icache_areq_t icache_areq_o,  // fetch address after the PMP check
++    input logic [CVA6Cfg.VLEN-1:0] icache_fetch_vaddr_i,  // fetch virtual address, for tval only
++    // LSU interface
++    // Cycle 0: same cycle as the translation request
++    input logic lsu_is_store_i,  // the translation is requested by a store
++    input logic [CVA6Cfg.VLEN-1:0] lsu_vaddr_i,  // virtual address in, for tval only
++    input logic [31:0] lsu_tinst_i,  // transformed instruction in
++    // Cycle 1: same cycle as the translation response
++    input logic lsu_valid_i,  // translation is valid
++    input logic [CVA6Cfg.PLEN-1:0] lsu_paddr_i,  // translated address
++    input exception_t lsu_exception_i,  // misaligned or address translation exception
++    output logic lsu_valid_o,  // translation is valid
++    output logic [CVA6Cfg.PLEN-1:0] lsu_paddr_o,  // translated address
++    output exception_t lsu_exception_o,  // lsu_exception_i or PMP access fault
++    // General control signals
++    input riscv::priv_lvl_t priv_lvl_i,
++    input logic v_i,
++    input riscv::priv_lvl_t ld_st_priv_lvl_i,
++    input logic ld_st_v_i,
++    // PMP
++    input riscv::pmpcfg_t [CVA6Cfg.NrPMPEntries-1:0] pmpcfg_i,
++    input logic [CVA6Cfg.NrPMPEntries-1:0][CVA6Cfg.PLEN-3:0] pmpaddr_i
++);
++
++  //-----------------------
++  // Instruction Interface
++  //-----------------------
++  logic pmp_if_allow;
++
++  always_comb begin : instr_interface
++    icache_areq_o = icache_areq_i;
++
++    // Exceptions from the address translation have priority over PMP access faults
++    if (icache_areq_i.fetch_valid && !icache_areq_i.fetch_exception.valid && !pmp_if_allow) begin
++      icache_areq_o.fetch_exception.cause = riscv::INSTR_ACCESS_FAULT;
++      icache_areq_o.fetch_exception.valid = 1'b1;
++      if (CVA6Cfg.TvalEn)
++        icache_areq_o.fetch_exception.tval = CVA6Cfg.XLEN'(icache_fetch_vaddr_i);
++      if (CVA6Cfg.RVH) begin
++        icache_areq_o.fetch_exception.tval2 = '0;
++        icache_areq_o.fetch_exception.tinst = '0;
++        icache_areq_o.fetch_exception.gva   = v_i;
++      end
++    end
++  end
++
++  // Instruction fetch
++  pmp #(
++      .CVA6Cfg   (CVA6Cfg),
++      .PLEN      (CVA6Cfg.PLEN),
++      .PMP_LEN   (CVA6Cfg.PLEN - 2),
++      .NR_ENTRIES(CVA6Cfg.NrPMPEntries)
++  ) i_pmp_if (
++      .addr_i       (icache_areq_i.fetch_paddr),
++      .priv_lvl_i,
++      // we will always execute on the instruction fetch port
++      .access_type_i(riscv::ACCESS_EXEC),
++      // Configuration
++      .conf_addr_i  (pmpaddr_i),
++      .conf_i       (pmpcfg_i),
++      .allow_o      (pmp_if_allow)
++  );
++
++  //-----------------------
++  // Data Interface
++  //-----------------------
++  logic [CVA6Cfg.VLEN-1:0] lsu_vaddr_q;
++  logic [31:0] lsu_tinst_q;
++  logic lsu_is_store_q;
++
++  // Wires to PMP checks
++  riscv::pmp_access_t pmp_access_type;
++  logic               pmp_data_allow;
++
++  assign lsu_valid_o     = lsu_valid_i;
++  assign lsu_paddr_o     = lsu_paddr_i;
++  // The translation response comes one cycle after the request
++  assign pmp_access_type = lsu_is_store_q ? riscv::ACCESS_WRITE : riscv::ACCESS_READ;
++
++  always_comb begin : data_interface
++    lsu_exception_o = lsu_exception_i;
++
++    // Misaligned exceptions and exceptions from the address translation have
++    // priority over PMP access faults
++    if (lsu_valid_i && !lsu_exception_i.valid && !pmp_data_allow) begin
++      lsu_exception_o.cause = lsu_is_store_q ? riscv::ST_ACCESS_FAULT : riscv::LD_ACCESS_FAULT;
++      lsu_exception_o.valid = 1'b1;
++      if (CVA6Cfg.TvalEn)
++        lsu_exception_o.tval = {
++          {CVA6Cfg.XLEN - CVA6Cfg.VLEN{lsu_vaddr_q[CVA6Cfg.VLEN-1]}}, lsu_vaddr_q
++        };
++      if (CVA6Cfg.RVH) begin
++        lsu_exception_o.tval2 = '0;
++        lsu_exception_o.tinst = lsu_tinst_q;
++        lsu_exception_o.gva   = ld_st_v_i;
++      end
++    end
++  end
++
++  // Load/store PMP check
++  pmp #(
++      .CVA6Cfg   (CVA6Cfg),
++      .PLEN      (CVA6Cfg.PLEN),
++      .PMP_LEN   (CVA6Cfg.PLEN - 2),
++      .NR_ENTRIES(CVA6Cfg.NrPMPEntries)
++  ) i_pmp_data (
++      .addr_i       (lsu_paddr_i),
++      .priv_lvl_i   (ld_st_priv_lvl_i),
++      .access_type_i(pmp_access_type),
++      // Configuration
++      .conf_addr_i  (pmpaddr_i),
++      .conf_i       (pmpcfg_i),
++      .allow_o      (pmp_data_allow)
++  );
++
++  // ----------
++  // Registers
++  // ----------
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (~rst_ni) begin
++      lsu_vaddr_q    <= '0;
++      lsu_tinst_q    <= '0;
++      lsu_is_store_q <= '0;
++    end else begin
++      lsu_is_store_q <= lsu_is_store_i;
++
++      if (CVA6Cfg.TvalEn) begin
++        lsu_vaddr_q <= lsu_vaddr_i;
++      end
++      if (CVA6Cfg.RVH) begin
++        lsu_tinst_q <= lsu_tinst_i;
++      end
++    end
++  end
++endmodule
+diff --git a/docs/design/design-manual/source/cva6_execute.adoc b/docs/design/design-manual/source/cva6_execute.adoc
+index 55f98719..1ad43e44 100644
+--- a/docs/design/design-manual/source/cva6_execute.adoc
++++ b/docs/design/design-manual/source/cva6_execute.adoc
+@@ -89,6 +89,10 @@ The LSU does not handle misaligned accesses.
+ Misaligned accesses are double word accesses which are not aligned to a 64-bit boundary, word accesses which are not aligned to a 32-bit boundary and half word accesses which are not aligned on 16-bit boundary.
+ If the LSU encounters a misaligned load or store, it throws a misaligned exception.
+ 
++The `pmp_data_if` module checks the physical address of each load, store and instruction fetch against the Physical Memory Protection (PMP) configuration, with or without MMU.
++An access denied by the PMP raises an access fault, unless a misaligned exception or an exception from the address translation was already raised for it.
++A denied load is killed in the data cache and a denied store is not written to the store buffer.
++
+ image:load_store_unit_modules.png[load_store_unit submodules]
+ 
+ include::port_load_store_unit.adoc[]
+diff --git a/docs/design/design-manual/source/mmu.adoc b/docs/design/design-manual/source/mmu.adoc
+index 204fac82..2fe92d6b 100644
+--- a/docs/design/design-manual/source/mmu.adoc
++++ b/docs/design/design-manual/source/mmu.adoc
+@@ -35,11 +35,13 @@ TLB hits yield quick translations, but on misses, the shared TLB is
+ consulted, and if necessary, the Page Table Walker (PTW) performs page
+ table walks, updating TLBs and managing exceptions during the process.
+ 
+-In addition to these functionalities, the MMU SV32 seamlessly integrates
+-support for Physical Memory Protection (PMP), enabling it to enforce
+-access permissions and memory protection configurations as specified by
+-the PMP settings. This additional layer of security and control enhances
+-the management of memory accesses
++The Page Table Walker of the MMU SV32 checks its own memory accesses
++against the Physical Memory Protection (PMP) settings. The physical
++addresses that the MMU SV32 provides to the instruction cache (ICache)
++and to the load-store unit (LSU) are checked by the `pmp_data_if` module
++in the LSU, which also covers the configurations without MMU. PMP access
++faults raised there take effect only if the MMU did not raise an
++exception for the same access.
+ 
+ The MMU SV32 maintains interfaces with the instruction cache (ICache)
+ and the load-store unit (LSU). It receives virtual addresses from these
+@@ -197,16 +199,14 @@ fetch physical address to ensure alignment for superpage translation.
+ (which indicates a valid physical address) is activated in response to
+ the input fetch request. Memory region accessibility is checked from the
+ perspective of the fetch operation, potentially triggering a page fault
+-exception in case of an access error or insufficient PMP permission.
++exception in case of an access error.
+ * In case of an ITLB miss, if the page table walker (PTW) is active
+ (only active if there is a shared TLB miss) and handling instruction
+ fetches, the fetch valid signal is determined based on PTW errors or
+ access exceptions.
+ 
+ If the fetch physical address doesn't match any execute region, an
+-Instruction Access Fault is raised. When not translating, PMPs are
+-immediately checked against the physical address for access
+-verification.
++Instruction Access Fault is raised.
+ 
+ If address translation is enabled for load or store, and no misaligned
+ exception has occurred, the following operations are performed in the
+@@ -229,12 +229,9 @@ store request.
+ 
+ * For store requests, if the page is not writable, the dirty flag isn't
+ set, or privileges are violated, it results in a page fault
+-corresponding to the store access. If PMPs are also violated, it leads
+-to an access fault corresponding to the store access. Page faults take
+-precedence over access faults.
++corresponding to the store access.
+ * For load requests, a page fault is triggered if there are insufficient
+-access privileges. PMPs are checked again during load access, resulting
+-in an access fault corresponding to load access if PMPs are violated.
++access privileges.
+ 
+ In case of a DTLB miss, potential exceptions are monitored during the
+ page table walk. If the PTW indicates a page fault, the corresponding
+@@ -243,12 +240,6 @@ indicates an access exception, the load access fault is indicated
+ through address translation because the page table walker can only throw
+ load access faults.
+ 
+-When address translation is not enabled, the physical address is
+-immediately checked against Physical Memory Protections (PMPs). If there
+-is a request from LSU, no misaligned exception, and PMPs are violated,
+-it results in an access fault corresponding to the request being
+-indicated.
+-
+ [[translation-lookaside-buffer]]
+ Translation Lookaside Buffer
+ ----------------------------
+diff --git a/verif/regress/dv-pmp-tests.sh b/verif/regress/dv-pmp-tests.sh
+new file mode 100644
+index 00000000..e3366ed6
+--- /dev/null
++++ b/verif/regress/dv-pmp-tests.sh
+@@ -0,0 +1,33 @@
++# Licensed under the Solderpad Hardware Licence, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++# You may obtain a copy of the License at https://solderpad.org/licenses/
++
++# where are the tools
++if ! [ -n "$RISCV" ]; then
++  echo "Error: RISCV variable undefined"
++  return
++fi
++
++# install the required tools
++source ./verif/regress/install-verilator.sh
++source ./verif/regress/install-spike.sh
++
++source ./verif/sim/setup-env.sh
++
++if ! [ -n "$DV_TARGET" ]; then
++  DV_TARGET=cv32a65x
++fi
++
++if ! [ -n "$DV_SIMULATORS" ]; then
++  DV_SIMULATORS=veri-testharness,spike
++fi
++
++cd verif/sim/
++errors=0
++python3 cva6.py --testlist=../tests/testlist_pmp.yaml --target $DV_TARGET --iss_yaml=cva6.yaml --iss=$DV_SIMULATORS $DV_OPTS
++[[ $? > 0 ]] && ((errors++))
++
++cd -
++[[ $errors > 0 ]] && exit 1 ;
++exit 0 ;
+diff --git a/verif/tests/custom/pmp/pmp_csr_write_sync.S b/verif/tests/custom/pmp/pmp_csr_write_sync.S
+new file mode 100644
+index 00000000..6d41e850
+--- /dev/null
++++ b/verif/tests/custom/pmp/pmp_csr_write_sync.S
+@@ -0,0 +1,80 @@
++# Licensed under the Solderpad Hardware Licence, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++# You may obtain a copy of the License at https://solderpad.org/licenses/
++
++#include "encoding.h"
++
++# PMP CSR writes that commit late (stuck behind a load missing in the data cache)
++# must still apply to the accesses that follow them in program order.
++# Failure code in a0 identifies the failing check.
++
++  .globl main
++main:
++  .option push
++  .option norvc
++
++  la t0, handler
++  csrw mtvec, t0
++  li s1, 0
++  li s2, 0
++
++  la s0, region0
++  la s3, region1
++  li t2, 0x4afebabe
++  la t4, cold_area
++  li t5, 7
++
++  # store behind a pmpcfg write which waits for a load missing in the data cache to commit
++  srli t0, s0, PMP_SHIFT
++  ori t0, t0, 7                  # NAPOT 64 bytes
++  csrw pmpaddr0, t0
++  li t1, PMP_L | PMP_NAPOT | PMP_R
++  lw t6, 0(t4)
++  csrw pmpcfg0, t1
++  sw t2, 0(s0)
++  li a0, 1
++  li t0, 1
++  bne s1, t0, fail
++  li a0, 2
++  li t0, CAUSE_STORE_ACCESS
++  bne s2, t0, fail
++  lw t3, 0(s0)
++  li a0, 3
++  bne t3, zero, fail
++
++  # load behind a pmpcfg write which waits for a load missing in the data cache to commit
++  srli t0, s3, PMP_SHIFT
++  ori t0, t0, 7
++  csrw pmpaddr1, t0
++  li t1, ((PMP_L | PMP_NAPOT) << 8) | (PMP_L | PMP_NAPOT | PMP_R)
++  lw t6, 64(t4)
++  csrw pmpcfg0, t1
++  lw t3, 0(s3)
++  li a0, 4
++  li t0, 2
++  bne s1, t0, fail
++  li a0, 5
++  li t0, CAUSE_LOAD_ACCESS
++  bne s2, t0, fail
++
++  li a0, 0
++fail:
++  jal exit
++
++  .align 2
++handler:
++  addi s1, s1, 1
++  csrr s2, mcause
++  csrr t6, mepc
++  addi t6, t6, 4
++  csrw mepc, t6
++  mret
++  .option pop
++
++  .data
++  .align 6
++region0: .fill 16, 4, 0
++region1: .fill 16, 4, 0
++  .align 12
++cold_area: .fill 32, 4, 0
+diff --git a/verif/tests/custom/pmp/pmp_locked_fetch.S b/verif/tests/custom/pmp/pmp_locked_fetch.S
+new file mode 100644
+index 00000000..1d4ec92c
+--- /dev/null
++++ b/verif/tests/custom/pmp/pmp_locked_fetch.S
+@@ -0,0 +1,91 @@
++# Licensed under the Solderpad Hardware Licence, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++# You may obtain a copy of the License at https://solderpad.org/licenses/
++
++#include "encoding.h"
++
++# Machine-mode PMP check on instruction fetch, configuration without MMU.
++# A locked NAPOT entry without X permission covers 'nx_region': jumping
++# into it must raise an instruction access fault. Failure code in a0
++# identifies the failing check.
++
++#define REGION_SIZE 4096
++
++  .globl main
++main:
++  .option push
++  .option norvc
++
++  la t0, pmp_trap_handler
++  csrw mtvec, t0
++  li s1, 0                      # number of traps taken
++  li s2, 0                      # last mcause
++  li s3, 0                      # last mepc
++
++  # code in the region is executable before the entry is configured
++  li a1, 0
++  jal ra, nx_region
++  li a0, 1
++  li t0, 0x77
++  bne a1, t0, fail
++  li a0, 2
++  bnez s1, fail
++
++  # pmp0: NAPOT 4 KiB on nx_region, L=1 R=1 W=0 X=0
++  la t0, nx_region
++  srli t0, t0, PMP_SHIFT
++  ori t0, t0, (REGION_SIZE / 8) - 1
++  csrw pmpaddr0, t0
++  li t0, PMP_L | PMP_NAPOT | PMP_R
++  csrw pmpcfg0, t0
++  fence.i
++
++  # fetching from the region is now denied
++  li a1, 0
++  jal ra, nx_region
++  li a0, 3
++  bnez a1, fail
++  li a0, 4
++  li t0, 1
++  bne s1, t0, fail
++  li a0, 5
++  li t0, CAUSE_FETCH_ACCESS
++  bne s2, t0, fail
++  la t1, nx_region
++  li a0, 6
++  bne s3, t1, fail
++
++  # data accesses to the region are still allowed for reads
++  lw t1, 0(t1)
++  li a0, 7
++  li t0, 1
++  bne s1, t0, fail
++
++pass:
++  li a0, 0
++fail:
++  jal exit
++
++  # on a fetch fault, return to the caller of the faulting function
++  .align 2
++pmp_trap_handler:
++  addi s1, s1, 1
++  csrr s2, mcause
++  csrr s3, mepc
++  li t6, CAUSE_FETCH_ACCESS
++  beq s2, t6, 1f
++  addi t6, s3, 4
++  csrw mepc, t6
++  mret
++1:
++  csrw mepc, ra
++  mret
++
++  .align 12
++nx_region:
++  li a1, 0x77
++  ret
++  .align 12
++
++  .option pop
+diff --git a/verif/tests/custom/pmp/pmp_locked_store.S b/verif/tests/custom/pmp/pmp_locked_store.S
+new file mode 100644
+index 00000000..1fbd63cb
+--- /dev/null
++++ b/verif/tests/custom/pmp/pmp_locked_store.S
+@@ -0,0 +1,167 @@
++# Licensed under the Solderpad Hardware Licence, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++# You may obtain a copy of the License at https://solderpad.org/licenses/
++
++#include "encoding.h"
++
++# Machine-mode PMP check on a configuration without MMU.
++# A locked, read-only NAPOT entry covers 'protected_region': loads must
++# succeed, stores must raise a store access fault and leave memory intact.
++# Failure code in a0 identifies the failing check.
++
++#define REGION_SIZE 4096
++
++  .globl main
++main:
++  .option push
++  .option norvc
++
++  la t0, pmp_trap_handler
++  csrw mtvec, t0
++  li s1, 0                      # number of traps taken
++  li s2, 0                      # last mcause
++
++  # pmp0: NAPOT 4 KiB on protected_region, L=1 R=1 W=0 X=0
++  la t0, protected_region
++  srli t0, t0, PMP_SHIFT
++  ori t0, t0, (REGION_SIZE / 8) - 1
++  csrw pmpaddr0, t0
++  li t0, PMP_L | PMP_NAPOT | PMP_R
++  csrw pmpcfg0, t0
++
++  csrr t0, pmpcfg0
++  andi t0, t0, 0xff
++  li t1, PMP_L | PMP_NAPOT | PMP_R
++  li a0, 1
++  bne t0, t1, fail
++
++  la s0, protected_region
++  li t2, 0x4afebabe
++
++  # load inside the region is allowed
++  lw t1, 0(s0)
++  li a0, 2
++  bnez s1, fail
++  li t3, 0x12345678
++  li a0, 3
++  bne t1, t3, fail
++
++  # word store inside the region is denied
++  sw t2, 0(s0)
++  li a0, 4
++  li t0, 1
++  bne s1, t0, fail
++  li a0, 5
++  li t0, CAUSE_STORE_ACCESS
++  bne s2, t0, fail
++
++  # byte store on the last byte of the region is denied
++  li t3, REGION_SIZE - 1
++  add t3, s0, t3
++  sb t2, 0(t3)
++  li a0, 6
++  li t0, 2
++  bne s1, t0, fail
++  li a0, 7
++  li t0, CAUSE_STORE_ACCESS
++  bne s2, t0, fail
++
++  # half-word store in the middle of the region is denied
++  li t3, REGION_SIZE / 2
++  add t3, s0, t3
++  sh t2, 0(t3)
++  li a0, 8
++  li t0, 3
++  bne s1, t0, fail
++  li a0, 9
++  li t0, CAUSE_STORE_ACCESS
++  bne s2, t0, fail
++
++  # store outside the region is allowed
++  la s4, unprotected_word
++  sw t2, 0(s4)
++  lw t1, 0(s4)
++  li a0, 10
++  li t0, 3
++  bne s1, t0, fail
++  li a0, 11
++  bne t1, t2, fail
++
++  # back-to-back: allowed store followed by a denied store
++  sw zero, 0(s4)
++  sw t2, 4(s0)
++  li a0, 12
++  li t0, 4
++  bne s1, t0, fail
++  li a0, 13
++  li t0, CAUSE_STORE_ACCESS
++  bne s2, t0, fail
++
++  # back-to-back: allowed load followed by a denied store
++  lw t1, 8(s0)
++  sw t2, 8(s0)
++  li a0, 14
++  li t0, 5
++  bne s1, t0, fail
++
++  # back-to-back: denied store followed by an allowed load
++  sw t2, 12(s0)
++  lw t1, 12(s0)
++  li a0, 15
++  li t0, 6
++  bne s1, t0, fail
++
++  # the region content must not have been modified
++  lw t1, 0(s0)
++  li t3, 0x12345678
++  li a0, 16
++  bne t1, t3, fail
++  li t3, 0x5eadbeef
++  lw t1, 4(s0)
++  li a0, 17
++  bne t1, t3, fail
++  lw t1, 8(s0)
++  li a0, 18
++  bne t1, t3, fail
++  lw t1, 12(s0)
++  li a0, 19
++  bne t1, t3, fail
++  li t4, REGION_SIZE / 2
++  add t4, s0, t4
++  lw t1, 0(t4)
++  li a0, 20
++  bne t1, t3, fail
++  li t4, REGION_SIZE - 4
++  add t4, s0, t4
++  lw t1, 0(t4)
++  li a0, 21
++  bne t1, t3, fail
++  li a0, 22
++  li t0, 6
++  bne s1, t0, fail
++
++pass:
++  li a0, 0
++fail:
++  jal exit
++
++  .align 2
++pmp_trap_handler:
++  addi s1, s1, 1
++  csrr s2, mcause
++  csrr t6, mepc
++  addi t6, t6, 4
++  csrw mepc, t6
++  mret
++
++  .option pop
++
++  .data
++  .align 12
++protected_region:
++  .word 0x12345678
++  .fill (REGION_SIZE / 4) - 1, 4, 0x5eadbeef
++unprotected_word:
++  .word 0
++  .word 0
+diff --git a/verif/tests/custom/pmp/pmp_locked_stress.S b/verif/tests/custom/pmp/pmp_locked_stress.S
+new file mode 100644
+index 00000000..fe563c07
+--- /dev/null
++++ b/verif/tests/custom/pmp/pmp_locked_stress.S
+@@ -0,0 +1,348 @@
++# Licensed under the Solderpad Hardware Licence, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++# You may obtain a copy of the License at https://solderpad.org/licenses/
++
++#include "encoding.h"
++
++# Machine-mode PMP stress with locked entries.  Self checking, and every trap is
++# verified for cause AND mepc (so an exception attributed to the wrong in-flight
++# instruction is caught).  a0 holds the failure code on exit.
++
++#define CACHE_LINE 64
++
++#if __riscv_xlen == 64
++# define LOAD_ADDR lwu
++#else
++# define LOAD_ADDR lw
++#endif
++
++# expected trap: cause, label of faulting instruction, failure code
++.macro CHECK_TRAP cause, where, code
++  li a0, \code
++  li t0, \cause
++  bne s2, t0, fail
++  la t0, \where
++  bne s3, t0, fail
++  bne s5, s6, fail_count
++  li s2, 0
++  li s3, 0
++.endm
++
++  .globl main
++main:
++  .option push
++  .option norvc
++
++  la t0, handler
++  csrw mtvec, t0
++  li s2, 0                       # last mcause
++  li s3, 0                       # last mepc
++  li s4, 0                       # if non zero, the handler resumes here
++  li s5, 0                       # traps seen
++  li s6, 0                       # traps expected
++
++  la a2, ro_region
++  la a3, na_region
++  la a4, tor_base
++  la a5, tor_top
++  la a6, off_region
++  la a7, ul_region
++  li t2, 0x4afebabe
++
++  # pmp0 locked NAPOT R,  pmp1 locked NAPOT none
++  srli t0, a2, PMP_SHIFT
++  ori t0, t0, 7                   # 64 bytes
++  csrw pmpaddr0, t0
++  srli t0, a3, PMP_SHIFT
++  ori t0, t0, 7
++  csrw pmpaddr1, t0
++  # pmp2 (TOR bottom, off), pmp3 locked TOR R: [tor_base, tor_top)
++  srli t0, a4, PMP_SHIFT
++  csrw pmpaddr2, t0
++  srli t0, a5, PMP_SHIFT
++  csrw pmpaddr3, t0
++  li t1, (PMP_L | PMP_TOR | PMP_R) << 24 | (0 << 16) | (PMP_L | PMP_NAPOT) << 8 | (PMP_L | PMP_NAPOT | PMP_R)
++#if __riscv_xlen == 64
++  # keep the sign extension of bit 31 out of pmp4..pmp7
++  slli t1, t1, 32
++  srli t1, t1, 32
++#endif
++  csrw pmpcfg0, t1
++
++  # pmp4 locked but OFF (never matches), pmp5 unlocked NAPOT R (ignored in M-mode)
++  srli t0, a6, PMP_SHIFT
++  ori t0, t0, 7
++  csrw pmpaddr4, t0
++  srli t0, a7, PMP_SHIFT
++  ori t0, t0, 7
++  csrw pmpaddr5, t0
++#if __riscv_xlen == 64
++  li t1, ((PMP_NAPOT | PMP_R) << 8 | PMP_L) << 32
++  csrs pmpcfg0, t1
++#else
++  li t1, (PMP_NAPOT | PMP_R) << 8 | PMP_L
++  csrw pmpcfg1, t1
++#endif
++
++  # --- T1: each deny flavour
++  addi s6, s6, 1
++t1_st: sw t2, 0(a2)
++  CHECK_TRAP CAUSE_STORE_ACCESS, t1_st, 1
++  lw t3, 0(a2)
++  li a0, 2
++  bne s5, s6, fail_count
++  bnez t3, fail
++
++  addi s6, s6, 1
++t1_ld: lw t3, 0(a3)
++  CHECK_TRAP CAUSE_LOAD_ACCESS, t1_ld, 3
++  addi s6, s6, 1
++t1_st2: sw t2, 0(a3)
++  CHECK_TRAP CAUSE_STORE_ACCESS, t1_st2, 4
++
++  # byte and halfword, loads and stores
++  addi s6, s6, 1
++t1_sb: sb t2, 63(a2)
++  CHECK_TRAP CAUSE_STORE_ACCESS, t1_sb, 5
++  addi s6, s6, 1
++t1_sh: sh t2, 32(a2)
++  CHECK_TRAP CAUSE_STORE_ACCESS, t1_sh, 6
++  addi s6, s6, 1
++t1_lb: lb t3, 63(a3)
++  CHECK_TRAP CAUSE_LOAD_ACCESS, t1_lb, 7
++  addi s6, s6, 1
++t1_lhu: lhu t3, 32(a3)
++  CHECK_TRAP CAUSE_LOAD_ACCESS, t1_lhu, 8
++
++  # --- T2: region boundaries, 1 byte below and above are allowed
++  sb t2, -1(a2)
++  lb t3, 64(a2)
++  sb t2, -1(a3)
++  sb t2, 64(a3)
++  li a0, 10
++  bne s5, s6, fail_count
++
++  # --- T3: TOR
++  addi s6, s6, 1
++t3_st: sw t2, 0(a4)
++  CHECK_TRAP CAUSE_STORE_ACCESS, t3_st, 11
++  addi s6, s6, 1
++t3_st2: sb t2, -1(a5)
++  CHECK_TRAP CAUSE_STORE_ACCESS, t3_st2, 12
++  sb t2, 0(a5)
++  sb t2, -1(a4)
++  lw t3, 0(a4)
++  li a0, 13
++  bne s5, s6, fail_count
++
++  # --- T4: locked but OFF, and unlocked, entries do not apply in M-mode
++  sw t2, 0(a6)
++  lw t3, 0(a6)
++  li a0, 14
++  bne t3, t2, fail
++  sw t2, 0(a7)
++  lw t3, 0(a7)
++  li a0, 15
++  bne t3, t2, fail
++  li a0, 16
++  bne s5, s6, fail_count
++
++  # --- T5: misaligned has priority over the access fault
++  addi s6, s6, 1
++t5_st: sw t2, 1(a2)
++  CHECK_TRAP CAUSE_MISALIGNED_STORE, t5_st, 20
++  addi s6, s6, 1
++t5_ld: lw t3, 1(a3)
++  CHECK_TRAP CAUSE_MISALIGNED_LOAD, t5_ld, 21
++
++  # --- T6: instructions behind a fault must not take effect
++  la s7, sentinel
++  la s4, t6_cont
++  addi s6, s6, 1
++t6_st:
++  sw t2, 0(a2)
++  sw t2, 0(s7)
++  li s8, 1
++t6_cont:
++  CHECK_TRAP CAUSE_STORE_ACCESS, t6_st, 22
++  lw t3, 0(s7)
++  li a0, 23
++  bnez t3, fail
++  la s4, t6_cont2
++  addi s6, s6, 1
++t6_ld:
++  lw t3, 0(a3)
++  sw t2, 4(s7)
++  li s8, 1
++t6_cont2:
++  CHECK_TRAP CAUSE_LOAD_ACCESS, t6_ld, 24
++  lw t3, 4(s7)
++  li a0, 25
++  bnez t3, fail
++  li s4, 0
++
++  # --- T7: denied load at every offset behind an older load missing in the cache
++  la s9, miss_area
++  .altmacro
++  .macro T7_ONE n
++    addi s6, s6, 1
++    li t3, 0
++    LOAD_ADDR t3, 0(s9)
++    .rept \n
++      nop
++    .endr
++  t7_ld_\n:
++    lw t4, 0(a3)
++    li a0, 30
++    li t0, CAUSE_LOAD_ACCESS
++    bne s2, t0, fail
++    la t0, t7_ld_\n
++    li a0, 31
++    bne s3, t0, fail
++    li a0, 32
++    bne s5, s6, fail_count
++    # the older load has completed with the correct data
++    li a0, 33
++    bne t3, s9, fail
++    li s2, 0
++    li s3, 0
++    addi s9, s9, CACHE_LINE
++  .endm
++  .set i, 0
++  .rept 48
++    T7_ONE %i
++    .set i, i+1
++  .endr
++
++  # --- T8: denied store at every offset behind an older load missing in the cache
++  .macro T8_ONE n
++    addi s6, s6, 1
++    li t3, 0
++    LOAD_ADDR t3, 0(s9)
++    .rept \n
++      nop
++    .endr
++  t8_st_\n:
++    sw t2, 0(a2)
++    li a0, 34
++    li t0, CAUSE_STORE_ACCESS
++    bne s2, t0, fail
++    la t0, t8_st_\n
++    li a0, 35
++    bne s3, t0, fail
++    li a0, 36
++    bne s5, s6, fail_count
++    li a0, 37
++    bne t3, s9, fail
++    li s2, 0
++    li s3, 0
++    addi s9, s9, CACHE_LINE
++  .endm
++  .set i, 0
++  .rept 48
++    T8_ONE %i
++    .set i, i+1
++  .endr
++
++  # --- T9: denied store behind N allowed stores, to go through a full store buffer
++  la s11, wr_area
++  .macro T9_ONE n
++    addi s6, s6, 1
++    .rept \n
++      sw t2, 0(s11)
++      addi s11, s11, CACHE_LINE
++    .endr
++  t9_st_\n:
++    sw t2, 0(a2)
++    li a0, 40
++    li t0, CAUSE_STORE_ACCESS
++    bne s2, t0, fail
++    la t0, t9_st_\n
++    li a0, 41
++    bne s3, t0, fail
++    li a0, 42
++    bne s5, s6, fail_count
++    li s2, 0
++    li s3, 0
++  .endm
++  .set i, 0
++  .rept 24
++    T9_ONE %i
++    .set i, i+1
++  .endr
++  # all of the older stores reached memory
++  la s11, wr_area
++  li s10, (24 * 23) / 2
++1:
++  lw t3, 0(s11)
++  li a0, 43
++  bne t3, t2, fail
++  addi s11, s11, CACHE_LINE
++  addi s10, s10, -1
++  bnez s10, 1b
++
++  # --- T10: denied load behind a stream of allowed stores: forwarding must not
++  #          bypass the check, and a load after a denied store sees the old data
++  sw t2, 0(s7)
++  addi s6, s6, 1
++t10_ld: lw t3, 0(a3)
++  CHECK_TRAP CAUSE_LOAD_ACCESS, t10_ld, 44
++  addi s6, s6, 1
++t10_st: sw t2, 8(a2)
++  lw t3, 8(a2)
++  CHECK_TRAP CAUSE_STORE_ACCESS, t10_st, 45
++  li a0, 46
++  bnez t3, fail
++
++  # --- final: read-only content untouched
++  lw t3, 0(a2)
++  li a0, 47
++  bnez t3, fail
++  lw t3, 32(a2)
++  li a0, 48
++  bnez t3, fail
++  li a0, 49
++  bne s5, s6, fail_count
++
++  li a0, 0
++fail:
++  jal exit
++fail_count:
++  li a0, 99
++  jal exit
++
++  .align 2
++handler:
++  addi s5, s5, 1
++  csrr s2, mcause
++  csrr s3, mepc
++  bnez s4, 1f
++  addi t6, s3, 4
++  csrw mepc, t6
++  mret
++1:
++  csrw mepc, s4
++  mret
++  .option pop
++
++  .data
++  .align 6
++  .fill 16, 4, 0
++ro_region: .fill 16, 4, 0
++  .fill 16, 4, 0
++na_region: .fill 16, 4, 0
++  .fill 16, 4, 0
++tor_base:  .fill 16, 4, 0
++tor_top:   .fill 16, 4, 0
++off_region: .fill 16, 4, 0
++ul_region: .fill 16, 4, 0
++sentinel:  .fill 16, 4, 0
++  .align 12
++wr_area:   .fill 512 * 16, 4, 0
++  .align 12
++miss_area:
++  .rept 256
++    .word .
++    .fill 15, 4, 0
++  .endr
+diff --git a/verif/tests/testlist_pmp.yaml b/verif/tests/testlist_pmp.yaml
+new file mode 100644
+index 00000000..756052d5
+--- /dev/null
++++ b/verif/tests/testlist_pmp.yaml
+@@ -0,0 +1,47 @@
++# Licensed under the Solderpad Hardware Licence, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++# You may obtain a copy of the License at https://solderpad.org/licenses/
++
++# ================================================================================
++#                  Regression test list format
++# --------------------------------------------------------------------------------
++# testlist        : Assembly test list
++# test            : Assembly test name
++# description     : Description of this test
++# gen_opts        : Instruction generator options
++# iterations      : Number of iterations of this test
++# no_iss          : Enable/disable ISS simulator (Optional)
++# gen_test        : Test name used by the instruction generator
++# asm_tests       : Path to directed, hand-coded assembly test file or directory
++# rtl_test        : RTL simulation test name
++# cmp_opts        : Compile options passed to the instruction generator
++# sim_opts        : Simulation options passed to the instruction generator
++# no_post_compare : Enable/disable comparison of trace log and ISS log (Optional)
++# compare_opts    : Options for the RTL & ISS trace comparison
++# gcc_opts        : gcc compile options
++# --------------------------------------------------------------------------------
++common_test_config: &common_test_config
++  path_var: TESTS_PATH
++  gcc_opts: "-static -mcmodel=medany -fvisibility=hidden -nostdlib -nostartfiles ../tests/custom/common/syscalls.c ../tests/custom/common/crt.S -I../tests/custom/env -I../tests/custom/common -T ../tests/custom/common/test.ld -lgcc"
++
++testlist:
++  - test: pmp_locked_store
++    <<: *common_test_config
++    iterations: 1
++    asm_tests: <path_var>/custom/pmp/pmp_locked_store.S
++
++  - test: pmp_locked_fetch
++    <<: *common_test_config
++    iterations: 1
++    asm_tests: <path_var>/custom/pmp/pmp_locked_fetch.S
++
++  - test: pmp_csr_write_sync
++    <<: *common_test_config
++    iterations: 1
++    asm_tests: <path_var>/custom/pmp/pmp_csr_write_sync.S
++
++  - test: pmp_locked_stress
++    <<: *common_test_config
++    iterations: 1
++    asm_tests: <path_var>/custom/pmp/pmp_locked_stress.S

@@ -1,0 +1,278 @@
+diff --git a/hw/ip_templates/alert_handler/doc/_index.md b/hw/ip_templates/alert_handler/doc/_index.md
+index a84966952..b8fce7597 100644
+--- a/hw/ip_templates/alert_handler/doc/_index.md
++++ b/hw/ip_templates/alert_handler/doc/_index.md
+@@ -177,8 +177,10 @@ This can be useful for extracting more information about possible failures or bu
+ It is recommended for the top level to store this information in an always-on location.
+ 
+ Note that the crashdump state is continuously output via `crashdump_o` until the latching trigger condition is true for the first time (see {{< regref CLASSA_CRASHDUMP_TRIGGER_SHADOWED >}}).
+-After that, the `crashdump_o` is held constant and the alert handler has to be reset in order to re-arm the crashdump latching mechanism.
++After that, the `crashdump_o` is held constant until all classes that have reached their crashdump trigger phase have been cleared via {{< regref "CLASSA_CLR_SHADOWED" >}}, which re-arms the crashdump latching mechanism.
++Clearing a class that has not reached its crashdump trigger phase does not re-arm the crashdump latching mechanism.
+ This is done so that it is possible to capture the true alert cause before spurious alert events start to pop up due to escalation countermeasures with excessive side effects (like life cycle scrapping for example).
++If any of these classes cannot be cleared (e.g. because clearing has been locked via {{< regref "CLASSA_CLR_REGWEN" >}}), the alert handler has to be reset in order to re-arm the crashdump latching mechanism.
+ 
+ ## Design Details
+ 
+diff --git a/hw/ip_templates/alert_handler/dv/env/alert_handler_scoreboard.sv b/hw/ip_templates/alert_handler/dv/env/alert_handler_scoreboard.sv
+index b569ba56c..9f3777497 100644
+--- a/hw/ip_templates/alert_handler/dv/env/alert_handler_scoreboard.sv
++++ b/hw/ip_templates/alert_handler/dv/env/alert_handler_scoreboard.sv
+@@ -575,7 +575,8 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+ 
+         if (!cfg.under_reset) begin
+           // If crashdump reached the phase programmed at `crashdump_trigger_shadowed`,
+-          // `crashdump_o` value should keep stable until reset.
++          // `crashdump_o` value should keep stable until all classes that reached this phase are
++          // cleared, or until reset.
+           if (crashdump_triggered) begin
+             `uvm_fatal(`gfn,
+                        "crashdump value should not change after trigger condition is reached!")
+@@ -584,7 +585,12 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+           foreach (crashdump_val.class_esc_state[i]) begin
+             uvm_reg crashdump_trigger_csr = ral.get_reg_by_name(
+                     $sformatf("class%0s_crashdump_trigger_shadowed", class_name[i]));
+-            if (crashdump_val.class_esc_state[i] == (`gmv(crashdump_trigger_csr) + 3'b100)) begin
++            // A class that has been cleared in the meantime has not latched the crashdump, even if
++            // the sampled value shows it in its trigger phase. This happens if the clear lands in
++            // the cycle in which the class enters that phase, or if the value was sampled in the
++            // timestep in which the clear re-armed the latching mechanism.
++            if (under_esc_classes[i] &&
++                crashdump_val.class_esc_state[i] == (`gmv(crashdump_trigger_csr) + 3'b100)) begin
+               crashdump_triggered[i] = 1;
+               if (cfg.en_cov) cov.crashdump_trigger_cg.sample(`gmv(crashdump_trigger_csr));
+               break;
+@@ -737,9 +743,9 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+       automatic int class_i = i;
+       begin
+         cfg.clk_rst_vif.wait_clks(1);
+-        // TODO(#13026): Update `crashdump_triggered`.
+-        // crashdump_triggered[class_i] = 0;
+-        crashdump_triggered = 0;
++        // Clearing a class that has not reached its crashdump trigger phase must not re-arm the
++        // crashdump latching mechanism.
++        crashdump_triggered[class_i] = 0;
+         if (under_intr_classes[class_i]) begin
+           if (cfg.en_cov) cov.clear_intr_cnt_cg.sample(class_i);
+           clr_esc_under_intr[class_i] = 1;
+diff --git a/hw/ip_templates/alert_handler/rtl/alert_handler.sv b/hw/ip_templates/alert_handler/rtl/alert_handler.sv
+index 0fc0e786c..96ca04d07 100644
+--- a/hw/ip_templates/alert_handler/rtl/alert_handler.sv
++++ b/hw/ip_templates/alert_handler/rtl/alert_handler.sv
+@@ -74,7 +74,7 @@ module alert_handler
+     .tl_i,
+     .tl_o,
+     .irq_o ( irq ),
+-    .latch_crashdump_i ( |latch_crashdump ),
++    .latch_crashdump_i ( latch_crashdump ),
+     .crashdump_o,
+     .hw2reg_wrap,
+     .reg2hw_wrap,
+diff --git a/hw/ip_templates/alert_handler/rtl/alert_handler_reg_wrap.sv b/hw/ip_templates/alert_handler/rtl/alert_handler_reg_wrap.sv
+index 26062c4e7..60ba9de77 100644
+--- a/hw/ip_templates/alert_handler/rtl/alert_handler_reg_wrap.sv
++++ b/hw/ip_templates/alert_handler/rtl/alert_handler_reg_wrap.sv
+@@ -14,7 +14,7 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+   // interrupt
+   output logic [N_CLASSES-1:0] irq_o,
+   // State information for HW crashdump
+-  input                        latch_crashdump_i,
++  input        [N_CLASSES-1:0] latch_crashdump_i,
+   output alert_crashdump_t     crashdump_o,
+   // hw2reg
+   input  hw2reg_wrap_t         hw2reg_wrap,
+@@ -313,7 +313,7 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+   // crashdump output //
+   //////////////////////
+ 
+-  logic crashump_latched_q;
++  logic [N_CLASSES-1:0] crashdump_latched_d, crashdump_latched_q;
+   alert_crashdump_t crashdump_d, crashdump_q;
+ 
+   // alert cause output
+@@ -330,22 +330,27 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+   assign crashdump_d.class_esc_cnt   = hw2reg_wrap.class_esc_cnt;
+   assign crashdump_d.class_esc_state = hw2reg_wrap.class_esc_state;
+ 
++  // We latch the crashdump upon triggering any of the escalation protocols. The reason for this
++  // is that during escalation, certain alert senders may start to trigger due to FSMs being
++  // moved into escalation mode - thereby masking the actual alert reasons exposed in the cause
++  // registers. Note that the alert handler only captures the crashdump once upon first
++  // assertion of any of the latch_crashdump_i bits. The crashdump latching mechanism is only
++  // re-armed once all classes that have reached their crashdump trigger phase have been cleared
++  // (or upon reset). These classes are hence tracked individually, so that clearing a class that
++  // has not reached its crashdump trigger phase does not re-arm the mechanism.
++  assign crashdump_latched_d = (crashdump_latched_q | latch_crashdump_i) & ~reg2hw_wrap.class_clr;
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin : p_crashdump
+     if (!rst_ni) begin
+-      crashump_latched_q <= 1'b0;
++      crashdump_latched_q <= '0;
+       crashdump_q <= '0;
+     end else begin
+-      // We latch the crashdump upon triggering any of the escalation protocols. The reason for this
+-      // is that during escalation, certain alert senders may start to trigger due to FSMs being
+-      // moved into escalation mode - thereby masking the actual alert reasons exposed in the cause
+-      // registers. Note that the alert handler only captures the crashdump once upon first
+-      // assertion of this signal, and needs to be cleared or reset to re-arm the crashdump latching
+-      // mechanism.
+-      if (|reg2hw_wrap.class_clr) begin
+-        crashump_latched_q <= 1'b0;
++      crashdump_latched_q <= crashdump_latched_d;
++      // Only take a snapshot if the crashdump has not been latched yet, and discard it once the
++      // latching mechanism has been re-armed.
++      if (!(|crashdump_latched_d)) begin
+         crashdump_q <= '0;
+-      end else if (latch_crashdump_i && !crashump_latched_q) begin
+-        crashump_latched_q <= 1'b1;
++      end else if (!(|crashdump_latched_q)) begin
+         crashdump_q <= crashdump_d;
+       end
+     end
+@@ -353,6 +358,6 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+ 
+   // As long as the crashdump has not been latched yet, we output the current alert handler state.
+   // Once it has been latched, we switch to the latched snapshot.
+-  assign crashdump_o = (crashump_latched_q) ? crashdump_q : crashdump_d;
++  assign crashdump_o = (|crashdump_latched_q) ? crashdump_q : crashdump_d;
+ 
+ endmodule : alert_handler_reg_wrap
+diff --git a/hw/top_earlgrey/ip_autogen/alert_handler/doc/_index.md b/hw/top_earlgrey/ip_autogen/alert_handler/doc/_index.md
+index a84966952..b8fce7597 100644
+--- a/hw/top_earlgrey/ip_autogen/alert_handler/doc/_index.md
++++ b/hw/top_earlgrey/ip_autogen/alert_handler/doc/_index.md
+@@ -177,8 +177,10 @@ This can be useful for extracting more information about possible failures or bu
+ It is recommended for the top level to store this information in an always-on location.
+ 
+ Note that the crashdump state is continuously output via `crashdump_o` until the latching trigger condition is true for the first time (see {{< regref CLASSA_CRASHDUMP_TRIGGER_SHADOWED >}}).
+-After that, the `crashdump_o` is held constant and the alert handler has to be reset in order to re-arm the crashdump latching mechanism.
++After that, the `crashdump_o` is held constant until all classes that have reached their crashdump trigger phase have been cleared via {{< regref "CLASSA_CLR_SHADOWED" >}}, which re-arms the crashdump latching mechanism.
++Clearing a class that has not reached its crashdump trigger phase does not re-arm the crashdump latching mechanism.
+ This is done so that it is possible to capture the true alert cause before spurious alert events start to pop up due to escalation countermeasures with excessive side effects (like life cycle scrapping for example).
++If any of these classes cannot be cleared (e.g. because clearing has been locked via {{< regref "CLASSA_CLR_REGWEN" >}}), the alert handler has to be reset in order to re-arm the crashdump latching mechanism.
+ 
+ ## Design Details
+ 
+diff --git a/hw/top_earlgrey/ip_autogen/alert_handler/dv/env/alert_handler_scoreboard.sv b/hw/top_earlgrey/ip_autogen/alert_handler/dv/env/alert_handler_scoreboard.sv
+index b569ba56c..9f3777497 100644
+--- a/hw/top_earlgrey/ip_autogen/alert_handler/dv/env/alert_handler_scoreboard.sv
++++ b/hw/top_earlgrey/ip_autogen/alert_handler/dv/env/alert_handler_scoreboard.sv
+@@ -575,7 +575,8 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+ 
+         if (!cfg.under_reset) begin
+           // If crashdump reached the phase programmed at `crashdump_trigger_shadowed`,
+-          // `crashdump_o` value should keep stable until reset.
++          // `crashdump_o` value should keep stable until all classes that reached this phase are
++          // cleared, or until reset.
+           if (crashdump_triggered) begin
+             `uvm_fatal(`gfn,
+                        "crashdump value should not change after trigger condition is reached!")
+@@ -584,7 +585,12 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+           foreach (crashdump_val.class_esc_state[i]) begin
+             uvm_reg crashdump_trigger_csr = ral.get_reg_by_name(
+                     $sformatf("class%0s_crashdump_trigger_shadowed", class_name[i]));
+-            if (crashdump_val.class_esc_state[i] == (`gmv(crashdump_trigger_csr) + 3'b100)) begin
++            // A class that has been cleared in the meantime has not latched the crashdump, even if
++            // the sampled value shows it in its trigger phase. This happens if the clear lands in
++            // the cycle in which the class enters that phase, or if the value was sampled in the
++            // timestep in which the clear re-armed the latching mechanism.
++            if (under_esc_classes[i] &&
++                crashdump_val.class_esc_state[i] == (`gmv(crashdump_trigger_csr) + 3'b100)) begin
+               crashdump_triggered[i] = 1;
+               if (cfg.en_cov) cov.crashdump_trigger_cg.sample(`gmv(crashdump_trigger_csr));
+               break;
+@@ -737,9 +743,9 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+       automatic int class_i = i;
+       begin
+         cfg.clk_rst_vif.wait_clks(1);
+-        // TODO(#13026): Update `crashdump_triggered`.
+-        // crashdump_triggered[class_i] = 0;
+-        crashdump_triggered = 0;
++        // Clearing a class that has not reached its crashdump trigger phase must not re-arm the
++        // crashdump latching mechanism.
++        crashdump_triggered[class_i] = 0;
+         if (under_intr_classes[class_i]) begin
+           if (cfg.en_cov) cov.clear_intr_cnt_cg.sample(class_i);
+           clr_esc_under_intr[class_i] = 1;
+diff --git a/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler.sv b/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler.sv
+index 0fc0e786c..96ca04d07 100644
+--- a/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler.sv
++++ b/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler.sv
+@@ -74,7 +74,7 @@ module alert_handler
+     .tl_i,
+     .tl_o,
+     .irq_o ( irq ),
+-    .latch_crashdump_i ( |latch_crashdump ),
++    .latch_crashdump_i ( latch_crashdump ),
+     .crashdump_o,
+     .hw2reg_wrap,
+     .reg2hw_wrap,
+diff --git a/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_reg_wrap.sv b/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_reg_wrap.sv
+index 26062c4e7..60ba9de77 100644
+--- a/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_reg_wrap.sv
++++ b/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_reg_wrap.sv
+@@ -14,7 +14,7 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+   // interrupt
+   output logic [N_CLASSES-1:0] irq_o,
+   // State information for HW crashdump
+-  input                        latch_crashdump_i,
++  input        [N_CLASSES-1:0] latch_crashdump_i,
+   output alert_crashdump_t     crashdump_o,
+   // hw2reg
+   input  hw2reg_wrap_t         hw2reg_wrap,
+@@ -313,7 +313,7 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+   // crashdump output //
+   //////////////////////
+ 
+-  logic crashump_latched_q;
++  logic [N_CLASSES-1:0] crashdump_latched_d, crashdump_latched_q;
+   alert_crashdump_t crashdump_d, crashdump_q;
+ 
+   // alert cause output
+@@ -330,22 +330,27 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+   assign crashdump_d.class_esc_cnt   = hw2reg_wrap.class_esc_cnt;
+   assign crashdump_d.class_esc_state = hw2reg_wrap.class_esc_state;
+ 
++  // We latch the crashdump upon triggering any of the escalation protocols. The reason for this
++  // is that during escalation, certain alert senders may start to trigger due to FSMs being
++  // moved into escalation mode - thereby masking the actual alert reasons exposed in the cause
++  // registers. Note that the alert handler only captures the crashdump once upon first
++  // assertion of any of the latch_crashdump_i bits. The crashdump latching mechanism is only
++  // re-armed once all classes that have reached their crashdump trigger phase have been cleared
++  // (or upon reset). These classes are hence tracked individually, so that clearing a class that
++  // has not reached its crashdump trigger phase does not re-arm the mechanism.
++  assign crashdump_latched_d = (crashdump_latched_q | latch_crashdump_i) & ~reg2hw_wrap.class_clr;
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin : p_crashdump
+     if (!rst_ni) begin
+-      crashump_latched_q <= 1'b0;
++      crashdump_latched_q <= '0;
+       crashdump_q <= '0;
+     end else begin
+-      // We latch the crashdump upon triggering any of the escalation protocols. The reason for this
+-      // is that during escalation, certain alert senders may start to trigger due to FSMs being
+-      // moved into escalation mode - thereby masking the actual alert reasons exposed in the cause
+-      // registers. Note that the alert handler only captures the crashdump once upon first
+-      // assertion of this signal, and needs to be cleared or reset to re-arm the crashdump latching
+-      // mechanism.
+-      if (|reg2hw_wrap.class_clr) begin
+-        crashump_latched_q <= 1'b0;
++      crashdump_latched_q <= crashdump_latched_d;
++      // Only take a snapshot if the crashdump has not been latched yet, and discard it once the
++      // latching mechanism has been re-armed.
++      if (!(|crashdump_latched_d)) begin
+         crashdump_q <= '0;
+-      end else if (latch_crashdump_i && !crashump_latched_q) begin
+-        crashump_latched_q <= 1'b1;
++      end else if (!(|crashdump_latched_q)) begin
+         crashdump_q <= crashdump_d;
+       end
+     end
+@@ -353,6 +358,6 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+ 
+   // As long as the crashdump has not been latched yet, we output the current alert handler state.
+   // Once it has been latched, we switch to the latched snapshot.
+-  assign crashdump_o = (crashump_latched_q) ? crashdump_q : crashdump_d;
++  assign crashdump_o = (|crashdump_latched_q) ? crashdump_q : crashdump_d;
+ 
+ endmodule : alert_handler_reg_wrap

@@ -1,0 +1,376 @@
+diff --git a/hw/ip/spi_host/dv/spi_host_fsm_tb.sv b/hw/ip/spi_host/dv/spi_host_fsm_tb.sv
+new file mode 100644
+index 000000000..475a64a49
+--- /dev/null
++++ b/hw/ip/spi_host/dv/spi_host_fsm_tb.sv
+@@ -0,0 +1,249 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Directed segment-boundary regression. Run with:
++// fusesoc --cores-root=. run --target=sim lowrisc:dv:spi_host_fsm_sim
++`include "prim_assert.sv"
++
++module spi_host_fsm_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++  import spi_host_cmd_pkg::*;
++
++  bit clk = 0;
++  always #5ns clk = ~clk;
++  bit rst_n = 0;
++  command_t command;
++  bit command_valid;
++  wire command_ready, sck, csb, active;
++  wire last_read, last_write, wr_en, rd_en, sample_en, shift_en;
++  wire wr_ready, rd_ready, full_cyc, rx_stall, tx_stall;
++  wire [1:0] speed;
++  wire [3:0] sd_en, sd_out;
++  logic [3:0] sd_in;
++  wire [7:0] rx_data;
++  wire rx_valid, rx_last;
++  logic [7:0] tx_data;
++  bit rx_ready, tx_valid;
++
++  segment_t segments[2];
++  int num_segments, drive_segment, drive_byte, drive_bit;
++  int sample_segment, sample_byte, sample_bit;
++  int rx_count, tx_count, cycle_count, rx_block_cycles, tx_block_cycles, test_count;
++  bit cpha, cpol;
++  bit [7:0] rx_expected[$], tx_expected[$];
++  bit rx_last_expected[$], tx_last_expected[$];
++
++  spi_host_fsm u_fsm (
++    .clk_i(clk), .rst_ni(rst_n), .en_i(1'b1), .command_i(command),
++    .command_valid_i(command_valid), .command_ready_o(command_ready),
++    .sck_o(sck), .csb_o(csb), .sd_en_o(sd_en), .last_read_o(last_read),
++    .last_write_o(last_write), .wr_en_o(wr_en), .sr_wr_ready_i(wr_ready),
++    .rd_en_o(rd_en), .sr_rd_ready_i(rd_ready), .sample_en_o(sample_en),
++    .shift_en_o(shift_en), .speed_o(speed), .full_cyc_o(full_cyc),
++    .rx_stall_o(rx_stall), .tx_stall_o(tx_stall), .active_o(active), .sw_rst_i(1'b0)
++  );
++
++  spi_host_shift_register u_shift_reg (
++    .clk_i(clk), .rst_ni(rst_n), .wr_en_i(wr_en), .wr_ready_o(wr_ready),
++    .rd_en_i(rd_en), .rd_ready_o(rd_ready), .speed_i(speed),
++    .shift_en_i(shift_en), .sample_en_i(sample_en), .full_cyc_i(full_cyc),
++    .last_read_i(last_read), .last_write_i(last_write),
++    .tx_data_i(tx_data), .tx_valid_i(tx_valid), .tx_ready_o(), .tx_flush_o(),
++    .rx_data_o(rx_data), .rx_valid_o(rx_valid), .rx_ready_i(rx_ready), .rx_last_o(rx_last),
++    .sd_i(sd_in), .sd_o(sd_out), .sw_rst_i(1'b0)
++  );
++
++  // Consecutive bytes and segments end in different bits to expose stale samples.
++  function automatic bit [7:0] payload(int segment_index, int byte_index, bit receive);
++    return (receive ? (segment_index == 0 ? 8'ha5 : 8'h5a) : 8'h69) ^ 8'(byte_index);
++  endfunction
++
++  function automatic int symbol_bits(segment_t segment);
++    return (segment.cmd_rd_en || segment.cmd_wr_en) ? (1 << segment.speed) : 8;
++  endfunction
++
++  task automatic advance_symbol(ref int segment_index, ref int byte_index, ref int bit_index);
++    bit_index += symbol_bits(segments[segment_index]);
++    if (bit_index == 8) begin
++      bit_index = 0;
++      byte_index++;
++      if (byte_index == int'(segments[segment_index].len) + 1) begin
++        byte_index = 0;
++        segment_index++;
++      end
++    end
++  endtask
++
++  task automatic drive_symbol();
++    int bits;
++    bit [7:0] data;
++    if (drive_segment < num_segments) begin
++      bits = symbol_bits(segments[drive_segment]);
++      data = payload(drive_segment, drive_byte, 1'b1) >> (8 - bits - drive_bit);
++      sd_in = (bits == 1) ? {2'b00, data[0], 1'b0} : 4'(data);
++      advance_symbol(drive_segment, drive_byte, drive_bit);
++    end
++  endtask
++
++  // Model a device from the public SPI edges, independently of the FSM's counters.
++  always @(negedge csb) begin
++    if (rst_n && !cpha) begin
++      #1ns;
++      drive_symbol();
++    end
++  end
++
++  always @(sck) begin
++    if (rst_n && !csb) begin
++      #1ns;
++      if ((sck != cpol) == cpha) begin
++        drive_symbol();
++      end else begin
++        int bits;
++        bit [7:0] data;
++        bit [3:0] mask;
++        if (sample_segment >= num_segments) $fatal(1, "Unexpected SCK sampling edge");
++        bits = symbol_bits(segments[sample_segment]);
++        data = payload(sample_segment, sample_byte, 1'b0) >> (8 - bits - sample_bit);
++        mask = 4'((1 << bits) - 1);
++        if (segments[sample_segment].cmd_wr_en && (sd_out & mask) !== (4'(data) & mask)) begin
++          $fatal(1, "TX mismatch in case %0d segment %0d byte %0d bit %0d: got %x expected %x",
++                 test_count, sample_segment, sample_byte, sample_bit, sd_out & mask,
++                 4'(data) & mask);
++        end
++        advance_symbol(sample_segment, sample_byte, sample_bit);
++      end
++    end
++  end
++
++  assign tx_valid = cycle_count >= tx_block_cycles;
++  assign rx_ready = cycle_count >= rx_block_cycles;
++
++  always @(posedge clk) begin
++    if (!rst_n) begin
++      cycle_count <= 0;
++    end else begin
++      cycle_count <= cycle_count + 1;
++      if (wr_en) begin
++        if (tx_count >= tx_expected.size() || last_write !== tx_last_expected[tx_count]) begin
++          $fatal(1, "Unexpected TX byte or last-write flag at byte %0d", tx_count);
++        end
++        tx_data <= (tx_count + 1 < tx_expected.size()) ? tx_expected[tx_count + 1] : 8'h00;
++        tx_count <= tx_count + 1;
++      end
++      if (rx_valid && rx_ready) begin
++        if (rx_count >= rx_expected.size() || rx_data !== rx_expected[rx_count] ||
++            rx_last !== rx_last_expected[rx_count]) begin
++          $fatal(1, "RX mismatch at byte %0d: data=%02x last=%0b", rx_count, rx_data, rx_last);
++        end
++        rx_count++;
++      end
++    end
++  end
++
++  task automatic run_case(bit phase, bit polarity, bit full_cycle, int width, int bytes,
++                          bit hold_csb, bit chain, bit gap = 0,
++                          reg_direction_t first_direction = RdOnly,
++                          reg_direction_t next_direction = RdOnly, bit stall = 0);
++    @(negedge clk);
++    rst_n = 0;
++    command_valid = 0;
++    repeat (3) @(negedge clk);
++    cpha = phase;
++    cpol = polarity;
++    sd_in = 0;
++    num_segments = chain ? 2 : 1;
++    drive_segment = 0;
++    drive_byte = 0;
++    drive_bit = 0;
++    sample_segment = 0;
++    sample_byte = 0;
++    sample_bit = 0;
++    rx_count = 0;
++    tx_count = 0;
++    rx_expected.delete();
++    rx_last_expected.delete();
++    tx_expected.delete();
++    tx_last_expected.delete();
++    rx_block_cycles = stall ? 100 : 0;
++    tx_block_cycles = stall ? 30 : 0;
++    command = '0;
++    command.configopts.cpha = phase;
++    command.configopts.cpol = polarity;
++    command.configopts.full_cyc = full_cycle;
++    command.configopts.clkdiv = hold_csb ? 3 : 0;
++    command.configopts.csntrail = hold_csb ? 0 : 3;
++    for (int s = 0; s < num_segments; s++) begin
++      reg_direction_t direction;
++      direction = s == 0 ? first_direction : next_direction;
++      segments[s] = '0;
++      segments[s].speed = 2'((s == 0 || direction != RdOnly) ? width : (width + 1) % 3);
++      segments[s].len = 9'(s == 0 ? bytes - 1 : 1);
++      segments[s].csaat = s + 1 < num_segments || hold_csb;
++      segments[s].cmd_rd_en = direction == RdOnly || direction == Bidir;
++      segments[s].cmd_wr_en = direction == WrOnly || direction == Bidir;
++      for (int b = 0; b <= int'(segments[s].len); b++) begin
++        if (segments[s].cmd_rd_en) begin
++          rx_expected.push_back(payload(s, b, 1'b1));
++          rx_last_expected.push_back(b == int'(segments[s].len));
++        end
++        if (segments[s].cmd_wr_en) begin
++          tx_expected.push_back(payload(s, b, 1'b0));
++          tx_last_expected.push_back(b == int'(segments[s].len));
++        end
++      end
++    end
++    tx_data = tx_expected.size() > 0 ? tx_expected[0] : 8'h00;
++    rst_n = 1;
++    for (int s = 0; s < num_segments; s++) begin
++      command.segment = segments[s];
++      command_valid = 1;
++      do @(posedge clk); while (!command_ready);
++      @(negedge clk);
++      command_valid = 0;
++      if (gap) repeat (200) @(negedge clk);
++    end
++    repeat (500) @(negedge clk);
++    if (rx_count != rx_expected.size() || tx_count != tx_expected.size() ||
++        sample_segment != num_segments || active || csb !== !hold_csb) begin
++      $fatal(1, "Incomplete transfer: RX=%0d/%0d TX=%0d/%0d segments=%0d/%0d active=%0b",
++             rx_count, rx_expected.size(), tx_count, tx_expected.size(),
++             sample_segment, num_segments, active);
++    end
++    test_count++;
++  endtask
++
++  initial begin
++    for (int phase = 0; phase < 2; phase++) begin
++      for (int polarity = 0; polarity < 2; polarity++) begin
++        for (int full_cycle = 0; full_cycle < 2; full_cycle++) begin
++          for (int width = 0; width < 3; width++) begin
++            for (int bytes = 1; bytes <= 3; bytes += 2) begin
++              for (int hold_csb = 0; hold_csb < 2; hold_csb++) begin
++                for (int chain = 0; chain < 2; chain++) begin
++                  run_case(1'(phase), 1'(polarity), 1'(full_cycle), width, bytes,
++                           1'(hold_csb), 1'(chain));
++                end
++              end
++            end
++          end
++          for (int direction = 0; direction < 4; direction++) begin
++            run_case(1'(phase), 1'(polarity), 1'(full_cycle), 0, 3, 1, 1, 0,
++                     reg_direction_t'(direction), Bidir, 1);
++            run_case(1'(phase), 1'(polarity), 1'(full_cycle), 0, 1, 1, 1, 1,
++                     reg_direction_t'(direction), RdOnly);
++          end
++        end
++      end
++    end
++    $display("PASS: %0d SPI Host segment-boundary cases", test_count);
++    $finish;
++  end
++
++  initial begin
++    #10ms;
++    $fatal(1, "Segment-boundary regression timed out");
++  end
++endmodule
+diff --git a/hw/ip/spi_host/rtl/spi_host_fsm.sv b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+index 709f7cd86..e4ea62dcc 100644
+--- a/hw/ip/spi_host/rtl/spi_host_fsm.sv
++++ b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+@@ -73,6 +73,7 @@ module spi_host_fsm
+   logic [8:0]       byte_cntr_d, byte_cntr_q;
+   logic [3:0]       wait_cntr_d, wait_cntr_q;
+   logic             last_bit, last_byte;
++  logic             segment_ending;
+ 
+   logic             state_changing;
+   logic             byte_starting, byte_starting_cpha0, byte_starting_cpha0_q, byte_starting_cpha1;
+@@ -249,22 +250,21 @@ module spi_host_fsm
+             state_d = InternalClkHigh;
+           end
+         end
+-        InternalClkLow: begin
+-          // One of two active clock states. sck is low when CPOL=0.
+-          state_d = InternalClkHigh;
+-        end
+-        InternalClkHigh: begin
+-          // One of two active clock states. sck is low when CPOL=0.
+-          // Typically often the last state in a command, and so the next state depends on CSAAT,
+-          // and of CSAAT is asserted, the details of the subsequent command.
+-          if (!last_bit || !last_byte) begin
+-            state_d = InternalClkLow;
++        InternalClkLow, InternalClkHigh: begin
++          // CPHA=1 completes a segment one state transition after CPHA=0, so that the
++          // final bit is sampled before leaving the active clock states.
++          if (!segment_ending) begin
++            state_d = (state_q == InternalClkLow) ? InternalClkHigh : InternalClkLow;
+           // Check value of csaat for the previously submitted segment
+           end else if (!csaat_q) begin
+             state_d = WaitTrail;
+           end else begin
+             state_d = next_state_after_idle_csb_active;
+             command_ready_int = command_ready_idle_csb_active;
++            // A back-to-back CPHA=1 segment starts on the next leading SCK edge.
++            if (cpha_q && state_d == InternalClkLow) begin
++              state_d = InternalClkHigh;
++            end
+           end
+         end
+         WaitTrail: begin
+@@ -348,7 +348,8 @@ module spi_host_fsm
+   // The <XYZ>_cpha0_q registers queue up a delayed <XYZ> pulse for use
+   // in CPHA=1 mode. Here we also have to ensure that the resulting
+   // pulse is only one cycle long.
+-  assign byte_starting_cpha1 = byte_starting_cpha0_q & state_changing;
++  assign byte_starting_cpha1 = byte_starting_cpha0_q & state_changing &
++                               (state_d == InternalClkHigh);
+   assign byte_ending_cpha1   = byte_ending_cpha0_q   & state_changing;
+   assign bit_shifting_cpha1  = bit_shifting_cpha0_q  & state_changing;
+ 
+@@ -404,6 +405,9 @@ module spi_host_fsm
+ 
+   assign last_bit  = (bit_cntr_q == 3'h0);
+   assign last_byte = (byte_cntr_q == 9'h0);
++  // The delayed byte-ending pulse marks the final sampling interval for CPHA=1.
++  assign segment_ending = last_bit & last_byte &
++                           (cpha_q ? byte_ending_cpha0_q : (state_q == InternalClkHigh));
+ 
+   assign byte_cntr_d = sw_rst_i    ? 9'h0 :
+                        !fsm_en     ? byte_cntr_q :
+@@ -464,15 +468,9 @@ module spi_host_fsm
+   assign full_cyc_o        = full_cyc;
+   assign last_read_o       = (byte_cntr_q == 'h0) & rd_en_o & sr_rd_ready_i;
+ 
+-  // Timing the last_write pulse for back-to-back transactions is somewhat subtle
+-  // for CPHA=0 we look at the _early_ byte_cntr_d, to ensure that we properly
+-  // handle even 1 byte transactions (which perform a write to the SR at the very
+-  // beginning of the segment.  However for CPHA=1, the write pulses
+-  // are all later, and so we need to look at the later signal byte_cntr_q.
+-  logic  [8:0] last_wrt_cntr;
+-  assign last_wrt_cntr     = cpha ? byte_cntr_q : byte_cntr_d;
+-
+-  assign last_write_o      = (last_wrt_cntr == 'h0) & wr_en_o & sr_wr_ready_i;
++  // byte_cntr_d refers to the byte being loaded, including when a new command
++  // is accepted at the same time as the first write of a back-to-back segment.
++  assign last_write_o      = (byte_cntr_d == 'h0) & wr_en_o & sr_wr_ready_i;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+diff --git a/hw/ip/spi_host/spi_host_fsm_sim.core b/hw/ip/spi_host/spi_host_fsm_sim.core
+new file mode 100644
+index 000000000..48549418f
+--- /dev/null
++++ b/hw/ip/spi_host/spi_host_fsm_sim.core
+@@ -0,0 +1,32 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:spi_host_fsm_sim:1.0"
++description: "Directed SPI Host segment-boundary regression"
++
++filesets:
++  files_rtl:
++    depend:
++      - lowrisc:prim:assert
++      - lowrisc:prim:util
++      - lowrisc:prim:flop_en
++    files:
++      - rtl/spi_host_reg_pkg.sv
++      - rtl/spi_host_cmd_pkg.sv
++      - rtl/spi_host_shift_register.sv
++      - rtl/spi_host_fsm.sv
++      - dv/spi_host_fsm_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    default_tool: vcs
++    filesets:
++      - files_rtl
++    toplevel: spi_host_fsm_tb
++    tools:
++      vcs:
++        vcs_options:
++          - '-full64'
++          - '-timescale=1ns/1ps'

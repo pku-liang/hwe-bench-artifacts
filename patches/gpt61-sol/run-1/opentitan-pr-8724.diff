@@ -1,0 +1,350 @@
+diff --git a/hw/ip/spi_host/doc/dv/index.md b/hw/ip/spi_host/doc/dv/index.md
+index ccbf0c386..a00e212ec 100644
+--- a/hw/ip/spi_host/doc/dv/index.md
++++ b/hw/ip/spi_host/doc/dv/index.md
+@@ -124,5 +124,19 @@ Here's how to run a smoke test:
+ $ $REPO_TOP/util/dvsim/dvsim.py $REPO_TOP/hw/ip/spi_host/dv/spi_host_sim_cfg.hjson -i spi_host_smoke
+ ```
+ 
++The standalone `spi_host_segment_tb` regression checks a standard-mode write with
++1-, 4-, and 2-byte segments. It verifies the byte count at each command handoff,
++all seven bytes in order, and a single CSB rising edge after the final byte.
++Each segment has a separate TX word, with padding in the partial words to check
++that flushing occurs at the correct byte. Run it from the repository root:
++
++```console
++$ fusesoc --cores-root=. run --target=sim lowrisc:dv:spi_host_segment_sim
++$ fusesoc --cores-root=. run --target=sim lowrisc:dv:spi_host_segment_sim --cpha=1 --cpol=1 --clkdiv=3
++```
++
++The `command_gap` and `tx_delay` plusargs insert core-clock delays between command
++and TX-word submissions, respectively, to exercise held-CS pauses and TX stalls.
++
+ ## Testplan
+ {{< incGenFromIpDesc "../../data/spi_host_testplan.hjson" "testplan">}}
+diff --git a/hw/ip/spi_host/dv/spi_host_segment_sim.core b/hw/ip/spi_host/dv/spi_host_segment_sim.core
+new file mode 100644
+index 000000000..f309b22a6
+--- /dev/null
++++ b/hw/ip/spi_host/dv/spi_host_segment_sim.core
+@@ -0,0 +1,65 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:spi_host_segment_sim:0.1"
++description: "SPI_HOST segmented write regression"
++
++filesets:
++  files_rtl:
++    depend:
++      - lowrisc:prim:all
++    files:
++      - ../rtl/spi_host_reg_pkg.sv
++      - ../rtl/spi_host_cmd_pkg.sv
++      - ../rtl/spi_host_byte_select.sv
++      - ../rtl/spi_host_byte_merge.sv
++      - ../rtl/spi_host_shift_register.sv
++      - ../rtl/spi_host_fsm.sv
++      - ../rtl/spi_host_core.sv
++    file_type: systemVerilogSource
++
++  files_dv:
++    files:
++      - spi_host_segment_tb.sv
++    file_type: systemVerilogSource
++
++parameters:
++  cpha:
++    datatype: int
++    paramtype: plusarg
++    default: 0
++  cpol:
++    datatype: int
++    paramtype: plusarg
++    default: 0
++  clkdiv:
++    datatype: int
++    paramtype: plusarg
++    default: 0
++  command_gap:
++    datatype: int
++    paramtype: plusarg
++    default: 0
++  tx_delay:
++    datatype: int
++    paramtype: plusarg
++    default: 0
++
++targets:
++  sim:
++    default_tool: vcs
++    toplevel: spi_host_segment_tb
++    filesets:
++      - files_rtl
++      - files_dv
++    parameters:
++      - cpha
++      - cpol
++      - clkdiv
++      - command_gap
++      - tx_delay
++    tools:
++      vcs:
++        vcs_options:
++          - "-timescale=1ns/1ps"
+diff --git a/hw/ip/spi_host/dv/spi_host_segment_tb.sv b/hw/ip/spi_host/dv/spi_host_segment_tb.sv
+new file mode 100644
+index 000000000..f84fcc106
+--- /dev/null
++++ b/hw/ip/spi_host/dv/spi_host_segment_tb.sv
+@@ -0,0 +1,172 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++`include "prim_assert.sv"
++
++// Exercise queued write segments through the byte selector, FSM and shift register.
++module spi_host_segment_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import spi_host_cmd_pkg::*;
++
++  logic clk = 1'b0;
++  logic rst_n = 1'b0;
++  always #5ns clk = ~clk;
++
++  command_t commands[3];
++  logic [31:0] tx_words[3];
++  logic [7:0] expected[7];
++  int command_index = 0;
++  int word_index = 0;
++  int bit_count = 0;
++  int byte_count = 0;
++  int csb_rises = 0;
++  logic [7:0] received = '0;
++  bit cpha = 1'b0;
++  bit cpol = 1'b0;
++  int unsigned clkdiv = 0;
++  int unsigned command_gap = 0;
++  int unsigned tx_delay = 0;
++  int unsigned command_wait = 0;
++  int unsigned tx_wait = 0;
++
++  command_t command;
++  logic command_valid, command_ready;
++  logic [31:0] tx_data;
++  logic tx_valid, tx_ready;
++  logic sck, csb;
++  logic [3:0] sd, sd_en;
++
++  always_comb begin
++    command_valid = command_index < 3 && command_wait == 0;
++    command = command_valid ? commands[command_index] : '0;
++    tx_valid = word_index < 3 && tx_wait == 0;
++    tx_data = tx_valid ? tx_words[word_index] : '0;
++  end
++
++  always @(posedge clk) begin
++    if (rst_n) begin
++      if (command_wait != 0) command_wait <= command_wait - 1;
++      if (tx_wait != 0) tx_wait <= tx_wait - 1;
++      if (command_valid && command_ready) begin
++        command_index <= command_index + 1;
++        command_wait <= command_gap;
++      end
++      if (tx_valid && tx_ready) begin
++        word_index <= word_index + 1;
++        tx_wait <= tx_delay;
++      end
++    end
++  end
++
++  // The next command may be accepted on the last sampling edge of a segment.
++  // Check after the registered SPI outputs and bus monitor have updated.
++  always @(posedge clk) begin
++    int expected_bits;
++    if (rst_n && command_valid && command_ready) begin
++      case (command_index)
++        0: expected_bits = 0;
++        1: expected_bits = 8;
++        2: expected_bits = 40;
++        default: $fatal(1, "Too many commands accepted");
++      endcase
++      #1ps;
++      if (bit_count != expected_bits) begin
++        $fatal(1, "Segment boundary after %0d bits, expected %0d", bit_count, expected_bits);
++      end
++    end
++  end
++
++  spi_host_core dut (
++    .clk_i(clk),
++    .rst_ni(rst_n),
++    .command_i(command),
++    .command_valid_i(command_valid),
++    .command_ready_o(command_ready),
++    .en_i(1'b1),
++    .tx_data_i(tx_data),
++    .tx_be_i(4'hf),
++    .tx_valid_i(tx_valid),
++    .tx_ready_o(tx_ready),
++    .rx_data_o(),
++    .rx_valid_o(),
++    .rx_ready_i(1'b1),
++    .sw_rst_i(1'b0),
++    .sck_o(sck),
++    .csb_o(csb),
++    .sd_o(sd),
++    .sd_en_o(sd_en),
++    .sd_i(4'h0),
++    .rx_stall_o(),
++    .tx_stall_o(),
++    .active_o()
++  );
++
++  // Standard mode sends MSB first and samples on the leading edge for CPHA=0,
++  // or the trailing edge for CPHA=1.
++  always @(sck) begin
++    if (rst_n && !csb && (sck == (cpha ? cpol : !cpol))) begin
++      received = {received[6:0], sd[0]};
++      bit_count++;
++      if (bit_count % 8 == 0) begin
++        $display("Byte %0d: %02h", byte_count, received);
++        if (byte_count >= 7) $fatal(1, "Too many bytes transmitted");
++        if (received !== expected[byte_count]) begin
++          $fatal(1, "Byte %0d: expected %02h, got %02h", byte_count,
++                 expected[byte_count], received);
++        end
++        byte_count++;
++      end
++    end
++  end
++
++  always @(posedge csb) begin
++    if (rst_n) begin
++      csb_rises++;
++      if (bit_count != 56) $fatal(1, "CSB rose after %0d bits, expected 56", bit_count);
++    end
++  end
++
++  initial begin
++    void'($value$plusargs("cpha=%d", cpha));
++    void'($value$plusargs("cpol=%d", cpol));
++    void'($value$plusargs("clkdiv=%d", clkdiv));
++    void'($value$plusargs("command_gap=%d", command_gap));
++    void'($value$plusargs("tx_delay=%d", tx_delay));
++
++    // Each segment starts at a word boundary. Padding must be discarded only
++    // when the last byte of that segment is loaded into the shift register.
++    tx_words = '{32'hdead_be11, 32'h5544_3322, 32'hdead_7766};
++    expected = '{8'h11, 8'h22, 8'h33, 8'h44, 8'h55, 8'h66, 8'h77};
++    foreach (commands[i]) begin
++      commands[i] = '0;
++      commands[i].configopts.cpha = cpha;
++      commands[i].configopts.cpol = cpol;
++      commands[i].configopts.clkdiv = 16'(clkdiv);
++      commands[i].segment.speed = Standard;
++      commands[i].segment.cmd_wr_en = 1'b1;
++      commands[i].segment.csaat = i != 2;
++    end
++    commands[0].segment.len = 9'd0;
++    commands[1].segment.len = 9'd3;
++    commands[2].segment.len = 9'd1;
++
++    repeat (3) @(negedge clk);
++    rst_n = 1'b1;
++    wait (csb_rises != 0);
++    repeat (10) @(negedge clk);
++    if (byte_count != 7 || csb_rises != 1 || command_index != 3) begin
++      $fatal(1, "Expected 7 bytes, one CSB rise and three accepted commands");
++    end
++    $display("PASS: 1/4/2-byte write, CPHA=%0d CPOL=%0d CLKDIV=%0d GAP=%0d TX_DELAY=%0d",
++             cpha, cpol, clkdiv, command_gap, tx_delay);
++    $finish;
++  end
++
++  initial begin
++    #100us;
++    $fatal(1, "Timed out after %0d bytes and %0d commands", byte_count, command_index);
++  end
++endmodule
+diff --git a/hw/ip/spi_host/rtl/spi_host_fsm.sv b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+index e0d86c074..0de9a8d07 100644
+--- a/hw/ip/spi_host/rtl/spi_host_fsm.sv
++++ b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+@@ -74,6 +74,7 @@ module spi_host_fsm
+   logic             config_changed;
+   logic             fsm_en;
+   logic             new_command;
++  logic             new_command_q;
+ 
+   logic             csb_single_d;
+   logic [NumCS-1:0] csb_q;
+@@ -322,26 +323,30 @@ module spi_host_fsm
+   // correspondence with FSM transitions.
+   // New bytes are loaded exactly one state transition behind the time
+   // when they would be loaded if CPHA=0
++  // Retain delayed pulses across clock-divider cycles and stalls, and consume
++  // them only on the next enabled FSM step.
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       byte_starting_cpha1 <= 1'b0;
+       byte_ending_cpha1   <= 1'b0;
+       bit_shifting_cpha1  <= 1'b0;
+-    end else begin
+-      byte_ending_cpha1   <= (state_changing && !stall) ? byte_ending_cpha0 : 1'b0;
+-      byte_starting_cpha1 <= (state_changing && !stall) ? byte_starting_cpha0 : 1'b0;
+-      bit_shifting_cpha1  <= (state_changing && !stall) ? bit_shifting_cpha0 : 1'b0;
++      new_command_q      <= 1'b0;
++    end else if (fsm_en && !stall) begin
++      byte_ending_cpha1   <= byte_ending_cpha0;
++      byte_starting_cpha1 <= byte_starting_cpha0;
++      bit_shifting_cpha1  <= bit_shifting_cpha0;
++      new_command_q      <= new_command;
+     end
+   end
+ 
+   assign byte_starting = (cpha == 1'b0) ? byte_starting_cpha0 :
+-                                          byte_starting_cpha1;
++                                          byte_starting_cpha1 & fsm_en;
+ 
+   assign byte_ending   = (cpha == 1'b0) ? byte_ending_cpha0 :
+-                                          byte_ending_cpha1;
++                                          byte_ending_cpha1 & fsm_en;
+ 
+   assign bit_shifting  = (cpha == 1'b0) ? bit_shifting_cpha0 :
+-                                          bit_shifting_cpha1;
++                                          bit_shifting_cpha1 & fsm_en;
+ 
+   logic [2:0] shift_size;
+   logic [2:0] start_bit;
+@@ -387,10 +392,12 @@ module spi_host_fsm
+   assign last_bit  = (bit_cntr_q == 3'h0);
+   assign last_byte = (byte_cntr_q == 9'h0);
+ 
+-  assign byte_cntr_d = sw_rst_i    ? 9'h0 :
+-                       !fsm_en     ? byte_cntr_q :
+-                       new_command ? cmd_len :
+-                       byte_ending ? byte_cntr_q - 1 :
++  // With CPHA=1, the previous segment's final byte_ending pulse arrives after
++  // the new command has loaded its length. It must not decrement that length.
++  assign byte_cntr_d = sw_rst_i                               ? 9'h0 :
++                       !fsm_en                                ? byte_cntr_q :
++                       new_command                            ? cmd_len :
++                       byte_ending && !(cpha && new_command_q) ? byte_cntr_q - 1 :
+                        byte_cntr_q;
+ 
+   always_comb begin
+@@ -444,7 +451,8 @@ module spi_host_fsm
+   assign sample_en_d       = byte_starting | shift_en_o;
+   assign full_cyc_o        = full_cyc;
+   assign last_read_o       = (byte_cntr_q == 'h1) & rd_en_o & sr_rd_ready_i;
+-  assign last_write_o      = (byte_cntr_q == 'h0) & wr_en_o & sr_wr_ready_i;
++  // Loading a byte can coincide with loading or decrementing the byte count.
++  assign last_write_o      = (byte_cntr_d == 'h0) & wr_en_o & sr_wr_ready_i;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin

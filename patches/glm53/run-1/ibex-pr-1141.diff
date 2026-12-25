@@ -1,0 +1,141 @@
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index b59833d..0e4d178 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -42,6 +42,8 @@ module ibex_controller #(
+     output logic                  id_in_ready_o,           // ID stage is ready for new instr
+     output logic                  controller_run_o,        // Controller is in standard instruction
+                                                            // run mode
++    output logic                  exc_req_id_o,            // instruction in ID/EX stage is
++                                                           // requesting an exception (this cycle)
+ 
+     // to prefetcher
+     output logic                  instr_req_o,             // start fetching instructions
+@@ -783,6 +785,12 @@ module ibex_controller #(
+ 
+   assign flush_id_o = flush_id;
+ 
++  // Instruction in ID/EX stage is requesting an exception this cycle. Used to prevent trapping
++  // instructions contributing to the retired instruction performance counters (minstret and
++  // mhpmcounter10). Note load/store errors are not included here, they are signalled separately
++  // via load_err_i/store_err_i (exc_req_lsu).
++  assign exc_req_id_o = exc_req_d;
++
+   // signal to CSR when in debug mode
+   assign debug_mode_o = debug_mode_q;
+ 
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 4ea3cd0..27a6f3f 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -298,7 +298,8 @@ module ibex_core #(
+   // signals relating to instruction movements between pipeline stages
+   // used by performance counters and RVFI
+   logic        instr_id_done;
+-  logic        instr_id_done_compressed;
++  logic        instr_ret_id;
++  logic        instr_ret_id_compressed;
+   logic        instr_done_wb;
+ 
+   logic        perf_iside_wait;
+@@ -628,7 +629,8 @@ module ibex_core #(
+       .perf_mul_wait_o              ( perf_mul_wait            ),
+       .perf_div_wait_o              ( perf_div_wait            ),
+       .instr_id_done_o              ( instr_id_done            ),
+-      .instr_id_done_compressed_o   ( instr_id_done_compressed )
++      .instr_ret_o                  ( instr_ret_id             ),
++      .instr_ret_compressed_o       ( instr_ret_id_compressed  )
+   );
+ 
+   // for RVFI only
+@@ -1041,8 +1043,8 @@ module ibex_core #(
+       .illegal_csr_insn_o      ( illegal_csr_insn_id      ),
+ 
+       // performance counter related signals
+-      .instr_ret_i             ( instr_id_done            ),
+-      .instr_ret_compressed_i  ( instr_id_done_compressed ),
++      .instr_ret_i             ( instr_ret_id             ),
++      .instr_ret_compressed_i  ( instr_ret_id_compressed  ),
+       .iside_wait_i            ( perf_iside_wait          ),
+       .jump_i                  ( perf_jump                ),
+       .branch_i                ( perf_branch              ),
+@@ -1437,9 +1439,10 @@ module ibex_core #(
+   end
+ 
+ `else
+-  logic unused_instr_new_id, unused_instr_done_wb;
++  logic unused_instr_new_id, unused_instr_done_wb, unused_instr_id_done;
+   assign unused_instr_new_id = instr_new_id;
+   assign unused_instr_done_wb = instr_done_wb;
++  assign unused_instr_id_done = instr_id_done;
+ `endif
+ 
+   // Certain parameter combinations are not supported
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index fb65298..5e74270 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -180,7 +180,11 @@ module ibex_id_stage #(
+     output logic                      perf_mul_wait_o,
+     output logic                      perf_div_wait_o,
+     output logic                      instr_id_done_o,
+-    output logic                      instr_id_done_compressed_o
++    // instr_ret_o/instr_ret_compressed_o: instruction in ID/EX stage retires normally.
++    // Instructions that raise a synchronous exception never retire so never assert these,
++    // they are used to increment the retired instruction performance counters.
++    output logic                      instr_ret_o,
++    output logic                      instr_ret_compressed_o
+ );
+ 
+   import ibex_pkg::*;
+@@ -208,6 +212,7 @@ module ibex_id_stage #(
+   logic        instr_executing;
+   logic        instr_done;
+   logic        controller_run;
++  logic        exc_req_id;
+   logic        stall_ld_hz;
+   logic        stall_mem;
+   logic        stall_multdiv;
+@@ -554,6 +559,7 @@ module ibex_id_stage #(
+       .instr_valid_clear_o            ( instr_valid_clear_o     ),
+       .id_in_ready_o                  ( id_in_ready_o           ),
+       .controller_run_o               ( controller_run          ),
++      .exc_req_id_o                   ( exc_req_id              ),
+ 
+       // to prefetcher
+       .instr_req_o                    ( instr_req_o             ),
+@@ -921,6 +927,13 @@ module ibex_id_stage #(
+ 
+     assign instr_id_done_o = en_wb_o & ready_wb_i;
+ 
++    // Instructions that raise a synchronous exception in ID/EX (illegal instruction, ECALL,
++    // EBREAK...) never retire so must not be counted by the retired instruction performance
++    // counters. Such an instruction still moves to the writeback stage hence instr_id_done_o
++    // remains asserted for it. Load/store instructions raise their exceptions in the writeback
++    // stage (via the LSU error response) so cannot be qualified here.
++    assign instr_ret_o = instr_id_done_o & ~exc_req_id;
++
+     // Stall ID/EX as instruction in ID/EX cannot proceed to writeback yet
+     assign stall_wb = en_wb_o & ~ready_wb_i;
+ 
+@@ -979,12 +992,19 @@ module ibex_id_stage #(
+ 
+     assign en_wb_o         = 1'b0;
+     assign instr_id_done_o = instr_done;
++
++    // Instructions that raise a synchronous exception in ID/EX (illegal instruction, ECALL,
++    // EBREAK...) never retire so must not be counted by the retired instruction performance
++    // counters. Without the writeback stage load/store instructions remain in ID/EX until the LSU
++    // response arrives so a load/store error response (which raises a synchronous exception) is
++    // visible in the final cycle of the instruction in ID/EX and must be qualified out here too.
++    assign instr_ret_o = instr_id_done_o & ~(exc_req_id | lsu_load_err_i | lsu_store_err_i);
+   end
+ 
+   assign perf_mul_wait_o = stall_multdiv & mult_en_dec;
+   assign perf_div_wait_o = stall_multdiv & div_en_dec;
+ 
+-  assign instr_id_done_compressed_o = instr_id_done_o & instr_is_compressed_i;
++  assign instr_ret_compressed_o = instr_ret_o & instr_is_compressed_i;
+ 
+   ////////////////
+   // Assertions //

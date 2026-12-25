@@ -1,0 +1,393 @@
+diff --git a/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv b/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv
+index 64c9304267..f1334f75ef 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv
+@@ -367,8 +367,10 @@ module flash_phy_rd
+     end
+   end
+ 
+-  // flash is ready to accept another transaction
+-  assign flash_rdy = ~rd_busy | rd_done;
++  // The mask calculation uses rd_attrs.addr until it is acknowledged. Wait
++  // until the mask is stored before accepting another flash read, so both the
++  // address and a mask FIFO slot remain reserved for the pending calculation.
++  assign flash_rdy = (~rd_busy | rd_done) & ~calc_req_o;
+ 
+   // read stages are ready when both the response fifo and the
+   // data / mask fifos have space for new entries
+@@ -464,16 +466,17 @@ module flash_phy_rd
+   logic hint_forward;
+   logic hint_descram;
+   logic data_err_q;
++  logic mask_needed_q;
+   logic [NumBuf-1:0] alloc_q2;
+ 
+   assign scramble_stage_rdy = data_fifo_rdy & mask_fifo_rdy;
+ 
+   // data is consumed when:
+   // 1. When descrambling completes
+-  // 2. Immediately consumed when descrambling not required
+-  // 3. In both cases, when data has not already been forwarded
++  // 2. When a non-descrambled read has received any mask it requested
++  // Forwarded reads also wait here to discard their unused mask.
+   assign fifo_data_ready = hint_descram ? descramble_req_o & descramble_ack_i :
+-                                          fifo_data_valid;
++                                          fifo_data_valid & (~mask_needed_q | mask_valid);
+ 
+   // descramble is only required if the location is scramble enabled AND it is not erased.
+   assign descram = rd_done & rd_attrs.descramble & ~data_erased;
+@@ -489,19 +492,18 @@ module flash_phy_rd
+   // being correct by construction.
+   //
+   // In addition to potential different completion times, the mask storage may also
+-  // be pushed even if it is not required (erase case). The solution for this issue
+-  // is that the mask / data are always pushed, it is then selectively popped based
+-  // on the forward / de-scrambling hints.
++  // be pushed even if it is not required (erase case). The read FIFO records whether
++  // a mask was requested so that it can be popped with the corresponding read.
+   //
+   // All these problems could be resolved if the timings matched exactly, however
+   // the user would need to correctly setup constraints on either flash / gf_mult
+   // timing change.
+-  logic fifo_forward_pop;
+-  assign fifo_forward_pop = hint_forward & fifo_data_valid;
+-
+   logic [1:0] unused_rd_depth, unused_mask_depth;
+-  logic rd_and_mask_fifo_pop;
+-  assign rd_and_mask_fifo_pop = fifo_data_ready | fifo_forward_pop;
++  logic rd_stage_fifo_pop, mask_fifo_pop;
++  assign rd_stage_fifo_pop = fifo_data_ready;
++  // A scrambled read can be forwarded if its data is erased, even before its
++  // mask arrives. Keep its FIFO entry until that mask can be discarded.
++  assign mask_fifo_pop = rd_stage_fifo_pop & mask_needed_q;
+ 
+   logic descram_q, forward_q;
+   assign hint_descram = fifo_data_valid & descram_q;
+@@ -510,7 +512,7 @@ module flash_phy_rd
+   // See comment above on how FIFO popping can be improved in the future
+   logic rd_stage_fifo_err;
+   prim_fifo_sync #(
+-    .Width   (PlainDataWidth + 3 + NumBuf),
++    .Width   (PlainDataWidth + 4 + NumBuf),
+     .Pass    (0),
+     .Depth   (2),
+     .OutputZeroIfEmpty (1),
+@@ -521,12 +523,12 @@ module flash_phy_rd
+     .clr_i   (1'b0),
+     .wvalid_i(rd_done),
+     .wready_o(data_fifo_rdy),
+-    .wdata_i ({alloc_q, descram, forward, data_err, data_int}),
++    .wdata_i ({alloc_q, rd_attrs.descramble, descram, forward, data_err, data_int}),
+     .depth_o (unused_rd_depth),
+     .full_o (),
+     .rvalid_o(fifo_data_valid),
+-    .rready_i(rd_and_mask_fifo_pop),
+-    .rdata_o ({alloc_q2, descram_q, forward_q, data_err_q, fifo_data}),
++    .rready_i(rd_stage_fifo_pop),
++    .rdata_o ({alloc_q2, mask_needed_q, descram_q, forward_q, data_err_q, fifo_data}),
+     .err_o   (rd_stage_fifo_err)
+   );
+ 
+@@ -546,7 +548,7 @@ module flash_phy_rd
+     .depth_o (unused_mask_depth),
+     .full_o (),
+     .rvalid_o(mask_valid),
+-    .rready_i(rd_and_mask_fifo_pop),
++    .rready_i(mask_fifo_pop),
+     .rdata_o (mask),
+     .err_o   ()
+   );
+@@ -694,8 +696,9 @@ module flash_phy_rd
+   // integrity ECC error can also cause out of band alert
+   assign intg_ecc_err_o = data_valid_o & intg_err;
+ 
+-  // the entire read pipeline is idle when there are no responses to return and no
+-  assign idle_o = ~rsp_fifo_vld;
++  // Wait for any forwarded read and its mask to leave the pipeline before
++  // allowing controller operations or a read buffer configuration change.
++  assign idle_o = ~rsp_fifo_vld & ~fifo_data_valid & ~mask_valid & ~calc_req_o;
+ 
+   // if any fifo shows an integrity error
+   assign fifo_err_o = |{rsp_order_fifo_err, rd_stage_fifo_err};
+@@ -734,12 +737,16 @@ module flash_phy_rd
+   // Whenever forward is true, hint_descram should always be 0
+   `ASSERT(ForwardCheck_A, forward |-> hint_descram == '0)
+ 
++  // A pending mask calculation must retain the address of its flash read.
++  `ASSERT(CalcPendingBlocksFlash_A, calc_req_o |-> !req_o)
++  `ASSERT(CalcPendingBlocksGrant_A, calc_req_o && no_match |-> !rdy_o)
++
++  // A read that requested a mask cannot leave its FIFO before that mask arrives.
++  `ASSERT(MaskPopValid_A, mask_fifo_pop |-> mask_valid)
++
+   // Whenever response is coming from buffer, ecc error cannot be set
+   `ASSERT(BufferMatchEcc_A, |buf_rsp_match |-> muxed_err == '0)
+ 
+-  // The read storage depth and mask depth should always be the same after popping
+-  //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> unused_rd_depth == unused_mask_depth)
+-
+   /////////////////////////////////
+   // Functional coverage points to add
+   /////////////////////////////////
+diff --git a/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv b/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv
+index 64c9304267..f1334f75ef 100644
+--- a/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv
++++ b/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv
+@@ -367,8 +367,10 @@ module flash_phy_rd
+     end
+   end
+ 
+-  // flash is ready to accept another transaction
+-  assign flash_rdy = ~rd_busy | rd_done;
++  // The mask calculation uses rd_attrs.addr until it is acknowledged. Wait
++  // until the mask is stored before accepting another flash read, so both the
++  // address and a mask FIFO slot remain reserved for the pending calculation.
++  assign flash_rdy = (~rd_busy | rd_done) & ~calc_req_o;
+ 
+   // read stages are ready when both the response fifo and the
+   // data / mask fifos have space for new entries
+@@ -464,16 +466,17 @@ module flash_phy_rd
+   logic hint_forward;
+   logic hint_descram;
+   logic data_err_q;
++  logic mask_needed_q;
+   logic [NumBuf-1:0] alloc_q2;
+ 
+   assign scramble_stage_rdy = data_fifo_rdy & mask_fifo_rdy;
+ 
+   // data is consumed when:
+   // 1. When descrambling completes
+-  // 2. Immediately consumed when descrambling not required
+-  // 3. In both cases, when data has not already been forwarded
++  // 2. When a non-descrambled read has received any mask it requested
++  // Forwarded reads also wait here to discard their unused mask.
+   assign fifo_data_ready = hint_descram ? descramble_req_o & descramble_ack_i :
+-                                          fifo_data_valid;
++                                          fifo_data_valid & (~mask_needed_q | mask_valid);
+ 
+   // descramble is only required if the location is scramble enabled AND it is not erased.
+   assign descram = rd_done & rd_attrs.descramble & ~data_erased;
+@@ -489,19 +492,18 @@ module flash_phy_rd
+   // being correct by construction.
+   //
+   // In addition to potential different completion times, the mask storage may also
+-  // be pushed even if it is not required (erase case). The solution for this issue
+-  // is that the mask / data are always pushed, it is then selectively popped based
+-  // on the forward / de-scrambling hints.
++  // be pushed even if it is not required (erase case). The read FIFO records whether
++  // a mask was requested so that it can be popped with the corresponding read.
+   //
+   // All these problems could be resolved if the timings matched exactly, however
+   // the user would need to correctly setup constraints on either flash / gf_mult
+   // timing change.
+-  logic fifo_forward_pop;
+-  assign fifo_forward_pop = hint_forward & fifo_data_valid;
+-
+   logic [1:0] unused_rd_depth, unused_mask_depth;
+-  logic rd_and_mask_fifo_pop;
+-  assign rd_and_mask_fifo_pop = fifo_data_ready | fifo_forward_pop;
++  logic rd_stage_fifo_pop, mask_fifo_pop;
++  assign rd_stage_fifo_pop = fifo_data_ready;
++  // A scrambled read can be forwarded if its data is erased, even before its
++  // mask arrives. Keep its FIFO entry until that mask can be discarded.
++  assign mask_fifo_pop = rd_stage_fifo_pop & mask_needed_q;
+ 
+   logic descram_q, forward_q;
+   assign hint_descram = fifo_data_valid & descram_q;
+@@ -510,7 +512,7 @@ module flash_phy_rd
+   // See comment above on how FIFO popping can be improved in the future
+   logic rd_stage_fifo_err;
+   prim_fifo_sync #(
+-    .Width   (PlainDataWidth + 3 + NumBuf),
++    .Width   (PlainDataWidth + 4 + NumBuf),
+     .Pass    (0),
+     .Depth   (2),
+     .OutputZeroIfEmpty (1),
+@@ -521,12 +523,12 @@ module flash_phy_rd
+     .clr_i   (1'b0),
+     .wvalid_i(rd_done),
+     .wready_o(data_fifo_rdy),
+-    .wdata_i ({alloc_q, descram, forward, data_err, data_int}),
++    .wdata_i ({alloc_q, rd_attrs.descramble, descram, forward, data_err, data_int}),
+     .depth_o (unused_rd_depth),
+     .full_o (),
+     .rvalid_o(fifo_data_valid),
+-    .rready_i(rd_and_mask_fifo_pop),
+-    .rdata_o ({alloc_q2, descram_q, forward_q, data_err_q, fifo_data}),
++    .rready_i(rd_stage_fifo_pop),
++    .rdata_o ({alloc_q2, mask_needed_q, descram_q, forward_q, data_err_q, fifo_data}),
+     .err_o   (rd_stage_fifo_err)
+   );
+ 
+@@ -546,7 +548,7 @@ module flash_phy_rd
+     .depth_o (unused_mask_depth),
+     .full_o (),
+     .rvalid_o(mask_valid),
+-    .rready_i(rd_and_mask_fifo_pop),
++    .rready_i(mask_fifo_pop),
+     .rdata_o (mask),
+     .err_o   ()
+   );
+@@ -694,8 +696,9 @@ module flash_phy_rd
+   // integrity ECC error can also cause out of band alert
+   assign intg_ecc_err_o = data_valid_o & intg_err;
+ 
+-  // the entire read pipeline is idle when there are no responses to return and no
+-  assign idle_o = ~rsp_fifo_vld;
++  // Wait for any forwarded read and its mask to leave the pipeline before
++  // allowing controller operations or a read buffer configuration change.
++  assign idle_o = ~rsp_fifo_vld & ~fifo_data_valid & ~mask_valid & ~calc_req_o;
+ 
+   // if any fifo shows an integrity error
+   assign fifo_err_o = |{rsp_order_fifo_err, rd_stage_fifo_err};
+@@ -734,12 +737,16 @@ module flash_phy_rd
+   // Whenever forward is true, hint_descram should always be 0
+   `ASSERT(ForwardCheck_A, forward |-> hint_descram == '0)
+ 
++  // A pending mask calculation must retain the address of its flash read.
++  `ASSERT(CalcPendingBlocksFlash_A, calc_req_o |-> !req_o)
++  `ASSERT(CalcPendingBlocksGrant_A, calc_req_o && no_match |-> !rdy_o)
++
++  // A read that requested a mask cannot leave its FIFO before that mask arrives.
++  `ASSERT(MaskPopValid_A, mask_fifo_pop |-> mask_valid)
++
+   // Whenever response is coming from buffer, ecc error cannot be set
+   `ASSERT(BufferMatchEcc_A, |buf_rsp_match |-> muxed_err == '0)
+ 
+-  // The read storage depth and mask depth should always be the same after popping
+-  //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> unused_rd_depth == unused_mask_depth)
+-
+   /////////////////////////////////
+   // Functional coverage points to add
+   /////////////////////////////////
+diff --git a/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv b/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv
+index 64c9304267..f1334f75ef 100644
+--- a/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv
++++ b/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv
+@@ -367,8 +367,10 @@ module flash_phy_rd
+     end
+   end
+ 
+-  // flash is ready to accept another transaction
+-  assign flash_rdy = ~rd_busy | rd_done;
++  // The mask calculation uses rd_attrs.addr until it is acknowledged. Wait
++  // until the mask is stored before accepting another flash read, so both the
++  // address and a mask FIFO slot remain reserved for the pending calculation.
++  assign flash_rdy = (~rd_busy | rd_done) & ~calc_req_o;
+ 
+   // read stages are ready when both the response fifo and the
+   // data / mask fifos have space for new entries
+@@ -464,16 +466,17 @@ module flash_phy_rd
+   logic hint_forward;
+   logic hint_descram;
+   logic data_err_q;
++  logic mask_needed_q;
+   logic [NumBuf-1:0] alloc_q2;
+ 
+   assign scramble_stage_rdy = data_fifo_rdy & mask_fifo_rdy;
+ 
+   // data is consumed when:
+   // 1. When descrambling completes
+-  // 2. Immediately consumed when descrambling not required
+-  // 3. In both cases, when data has not already been forwarded
++  // 2. When a non-descrambled read has received any mask it requested
++  // Forwarded reads also wait here to discard their unused mask.
+   assign fifo_data_ready = hint_descram ? descramble_req_o & descramble_ack_i :
+-                                          fifo_data_valid;
++                                          fifo_data_valid & (~mask_needed_q | mask_valid);
+ 
+   // descramble is only required if the location is scramble enabled AND it is not erased.
+   assign descram = rd_done & rd_attrs.descramble & ~data_erased;
+@@ -489,19 +492,18 @@ module flash_phy_rd
+   // being correct by construction.
+   //
+   // In addition to potential different completion times, the mask storage may also
+-  // be pushed even if it is not required (erase case). The solution for this issue
+-  // is that the mask / data are always pushed, it is then selectively popped based
+-  // on the forward / de-scrambling hints.
++  // be pushed even if it is not required (erase case). The read FIFO records whether
++  // a mask was requested so that it can be popped with the corresponding read.
+   //
+   // All these problems could be resolved if the timings matched exactly, however
+   // the user would need to correctly setup constraints on either flash / gf_mult
+   // timing change.
+-  logic fifo_forward_pop;
+-  assign fifo_forward_pop = hint_forward & fifo_data_valid;
+-
+   logic [1:0] unused_rd_depth, unused_mask_depth;
+-  logic rd_and_mask_fifo_pop;
+-  assign rd_and_mask_fifo_pop = fifo_data_ready | fifo_forward_pop;
++  logic rd_stage_fifo_pop, mask_fifo_pop;
++  assign rd_stage_fifo_pop = fifo_data_ready;
++  // A scrambled read can be forwarded if its data is erased, even before its
++  // mask arrives. Keep its FIFO entry until that mask can be discarded.
++  assign mask_fifo_pop = rd_stage_fifo_pop & mask_needed_q;
+ 
+   logic descram_q, forward_q;
+   assign hint_descram = fifo_data_valid & descram_q;
+@@ -510,7 +512,7 @@ module flash_phy_rd
+   // See comment above on how FIFO popping can be improved in the future
+   logic rd_stage_fifo_err;
+   prim_fifo_sync #(
+-    .Width   (PlainDataWidth + 3 + NumBuf),
++    .Width   (PlainDataWidth + 4 + NumBuf),
+     .Pass    (0),
+     .Depth   (2),
+     .OutputZeroIfEmpty (1),
+@@ -521,12 +523,12 @@ module flash_phy_rd
+     .clr_i   (1'b0),
+     .wvalid_i(rd_done),
+     .wready_o(data_fifo_rdy),
+-    .wdata_i ({alloc_q, descram, forward, data_err, data_int}),
++    .wdata_i ({alloc_q, rd_attrs.descramble, descram, forward, data_err, data_int}),
+     .depth_o (unused_rd_depth),
+     .full_o (),
+     .rvalid_o(fifo_data_valid),
+-    .rready_i(rd_and_mask_fifo_pop),
+-    .rdata_o ({alloc_q2, descram_q, forward_q, data_err_q, fifo_data}),
++    .rready_i(rd_stage_fifo_pop),
++    .rdata_o ({alloc_q2, mask_needed_q, descram_q, forward_q, data_err_q, fifo_data}),
+     .err_o   (rd_stage_fifo_err)
+   );
+ 
+@@ -546,7 +548,7 @@ module flash_phy_rd
+     .depth_o (unused_mask_depth),
+     .full_o (),
+     .rvalid_o(mask_valid),
+-    .rready_i(rd_and_mask_fifo_pop),
++    .rready_i(mask_fifo_pop),
+     .rdata_o (mask),
+     .err_o   ()
+   );
+@@ -694,8 +696,9 @@ module flash_phy_rd
+   // integrity ECC error can also cause out of band alert
+   assign intg_ecc_err_o = data_valid_o & intg_err;
+ 
+-  // the entire read pipeline is idle when there are no responses to return and no
+-  assign idle_o = ~rsp_fifo_vld;
++  // Wait for any forwarded read and its mask to leave the pipeline before
++  // allowing controller operations or a read buffer configuration change.
++  assign idle_o = ~rsp_fifo_vld & ~fifo_data_valid & ~mask_valid & ~calc_req_o;
+ 
+   // if any fifo shows an integrity error
+   assign fifo_err_o = |{rsp_order_fifo_err, rd_stage_fifo_err};
+@@ -734,12 +737,16 @@ module flash_phy_rd
+   // Whenever forward is true, hint_descram should always be 0
+   `ASSERT(ForwardCheck_A, forward |-> hint_descram == '0)
+ 
++  // A pending mask calculation must retain the address of its flash read.
++  `ASSERT(CalcPendingBlocksFlash_A, calc_req_o |-> !req_o)
++  `ASSERT(CalcPendingBlocksGrant_A, calc_req_o && no_match |-> !rdy_o)
++
++  // A read that requested a mask cannot leave its FIFO before that mask arrives.
++  `ASSERT(MaskPopValid_A, mask_fifo_pop |-> mask_valid)
++
+   // Whenever response is coming from buffer, ecc error cannot be set
+   `ASSERT(BufferMatchEcc_A, |buf_rsp_match |-> muxed_err == '0)
+ 
+-  // The read storage depth and mask depth should always be the same after popping
+-  //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> unused_rd_depth == unused_mask_depth)
+-
+   /////////////////////////////////
+   // Functional coverage points to add
+   /////////////////////////////////

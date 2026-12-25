@@ -1,0 +1,406 @@
+diff --git a/hw/ip/edn/dv/README.md b/hw/ip/edn/dv/README.md
+index dc4a7ed329..70eaac5703 100644
+--- a/hw/ip/edn/dv/README.md
++++ b/hw/ip/edn/dv/README.md
+@@ -95,5 +95,14 @@ Here's how to run a smoke test:
+ $ $REPO_TOP/util/dvsim/dvsim.py $REPO_TOP/hw/ip/edn/dv/edn_sim_cfg.hjson -i edn_smoke
+ ```
+ 
++The standalone acknowledgement error regression checks that boot and automatic commands complete
++their valid/ready handshake before EDN records an error and rejects further commands.
++It covers backpressure, pulsed and held error responses, and clearing pending errors on disable or
++reset. Run it from the repository root with:
++
++```console
++$ fusesoc --cores-root=. run --target=sim lowrisc:dv:edn_ack_err_sim
++```
++
+ ## Testplan
+ [Testplan](../data/edn_testplan.hjson)
+diff --git a/hw/ip/edn/dv/edn_ack_err_sim.core b/hw/ip/edn/dv/edn_ack_err_sim.core
+new file mode 100644
+index 0000000000..14d238c60d
+--- /dev/null
++++ b/hw/ip/edn/dv/edn_ack_err_sim.core
+@@ -0,0 +1,32 @@
++CAPI=2:
++# Copyright lowRISC contributors (OpenTitan project).
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:edn_ack_err_sim:0.1"
++description: "EDN hardware command acknowledgement error regression"
++
++filesets:
++  files_dv:
++    depend:
++      - lowrisc:ip:edn
++    files:
++      - edn_ack_err_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    toplevel: edn_ack_err_tb
++    filesets:
++      - files_dv
++    default_tool: vcs
++    tools:
++      vcs:
++        vcs_options:
++          - -full64
++          - -sverilog
++          - -timescale=1ns/1ps
++          - -assert svaext
++          - -xlrm uniq_prior_final
++          - -LDFLAGS -Wl,--no-as-needed
++        run_options:
++          - -assert global_finish_maxfail=1
+diff --git a/hw/ip/edn/dv/edn_ack_err_tb.sv b/hw/ip/edn/dv/edn_ack_err_tb.sv
+new file mode 100644
+index 0000000000..66a12163a3
+--- /dev/null
++++ b/hw/ip/edn/dv/edn_ack_err_tb.sv
+@@ -0,0 +1,263 @@
++// Copyright lowRISC contributors (OpenTitan project).
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++`include "prim_assert.sv"
++
++module edn_ack_err_tb;
++  import csrng_pkg::*;
++  import edn_pkg::*;
++  import edn_reg_pkg::*;
++  import prim_mubi_pkg::*;
++
++  logic clk_i = 1'b0;
++  logic rst_ni = 1'b0;
++  edn_reg2hw_t reg2hw;
++  edn_hw2reg_t hw2reg;
++  csrng_req_t cmd_req;
++  csrng_rsp_t cmd_rsp;
++  logic recov_alert, fatal_alert;
++  logic recov_status, saw_alert;
++  int unsigned handshakes;
++
++  always #5 clk_i = ~clk_i;
++
++  edn_core #(.NumEndPoints(1)) dut (
++    .clk_i,
++    .rst_ni,
++    .reg2hw,
++    .hw2reg,
++    .edn_i('0),
++    .edn_o(),
++    .csrng_cmd_o(cmd_req),
++    .csrng_cmd_i(cmd_rsp),
++    .recov_alert_test_o(),
++    .fatal_alert_test_o(),
++    .recov_alert_o(recov_alert),
++    .fatal_alert_o(fatal_alert),
++    .intr_edn_cmd_req_done_o(),
++    .intr_edn_fatal_err_o()
++  );
++
++  // Connect the security countermeasure checks normally provided by the EDN top level.
++  `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ERR(CntCheck_A,
++      dut.u_prim_count_max_reqs_cntr, fatal_alert)
++  `ASSERT_PRIM_FSM_ERROR_TRIGGER_ERR(MainFsmCheck_A,
++      dut.u_edn_main_sm.u_state_regs, fatal_alert)
++  `ASSERT_PRIM_FSM_ERROR_TRIGGER_ERR(AckFsmCheck_A,
++      dut.gen_ep_blk[0].u_edn_ack_sm_ep.u_state_regs, fatal_alert)
++  `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ERR(ResCmdFifoWptrCheck_A,
++      dut.u_prim_fifo_sync_rescmd.gen_normal_fifo.u_fifo_cnt.gen_secure_ptrs.u_wptr, fatal_alert)
++  `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ERR(ResCmdFifoRptrCheck_A,
++      dut.u_prim_fifo_sync_rescmd.gen_normal_fifo.u_fifo_cnt.gen_secure_ptrs.u_rptr, fatal_alert)
++  `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ERR(GenCmdFifoWptrCheck_A,
++      dut.u_prim_fifo_sync_gencmd.gen_normal_fifo.u_fifo_cnt.gen_secure_ptrs.u_wptr, fatal_alert)
++  `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ERR(GenCmdFifoRptrCheck_A,
++      dut.u_prim_fifo_sync_gencmd.gen_normal_fifo.u_fifo_cnt.gen_secure_ptrs.u_rptr, fatal_alert)
++
++  // Model the sticky recovery CSR and observe handshakes at the external interface.
++  always @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      recov_status <= 1'b0;
++      saw_alert <= 1'b0;
++      handshakes <= 0;
++    end else begin
++      if (hw2reg.recov_alert_sts.csrng_ack_err.de) begin
++        recov_status <= hw2reg.recov_alert_sts.csrng_ack_err.d;
++      end
++      if (recov_alert) saw_alert <= 1'b1;
++      if (cmd_req.csrng_req_valid && cmd_rsp.csrng_req_ready) handshakes <= handshakes + 1;
++      if (fatal_alert) $fatal(1, "Unexpected fatal alert");
++    end
++  end
++
++  // An acknowledgement error must not cancel or alter a stalled command.
++  CmdStableUntilReady_A: assert property (
++    @(posedge clk_i) disable iff (!rst_ni || reg2hw.ctrl.edn_enable.q != MuBi4True)
++    cmd_req.csrng_req_valid && !cmd_rsp.csrng_req_ready |=>
++        cmd_req.csrng_req_valid && $stable(cmd_req.csrng_req_bus)
++  ) else $fatal(1, "Command changed before the valid/ready handshake");
++
++  task automatic tick();
++    @(posedge clk_i);
++    #1;
++  endtask
++
++  task automatic check(logic condition, string message);
++    if (condition !== 1'b1) $fatal(1, "%s", message);
++  endtask
++
++  task automatic reset_dut();
++    rst_ni = 1'b0;
++    reg2hw = '0;
++    reg2hw.ctrl.edn_enable.q = MuBi4False;
++    reg2hw.ctrl.boot_req_mode.q = MuBi4False;
++    reg2hw.ctrl.auto_req_mode.q = MuBi4False;
++    reg2hw.ctrl.cmd_fifo_rst.q = MuBi4False;
++    reg2hw.boot_ins_cmd.q = EdnBootInsCmdResval;
++    reg2hw.boot_gen_cmd.q = 32'h0000_1003;
++    cmd_rsp = '0;
++    repeat (3) tick();
++    rst_ni = 1'b1;
++    repeat (3) tick();
++  endtask
++
++  task automatic await_request(acmd_e command);
++    while (!cmd_req.csrng_req_valid) tick();
++    check(cmd_req.csrng_req_bus[2:0] == command, "Unexpected command");
++  endtask
++
++  task automatic accept_command(acmd_e command);
++    await_request(command);
++    cmd_rsp.csrng_req_ready = 1'b1;
++    tick();
++    cmd_rsp.csrng_req_ready = 1'b0;
++    cmd_rsp.csrng_rsp_ack = 1'b1;
++    tick();
++    cmd_rsp.csrng_rsp_ack = 1'b0;
++    tick();
++  endtask
++
++  task automatic prepare_command(bit auto_mode, acmd_e command);
++    reset_dut();
++    if (auto_mode) begin
++      reg2hw.generate_cmd.q = 32'h0000_1003;
++      reg2hw.generate_cmd.qe = 1'b1;
++      reg2hw.reseed_cmd.q = 32'h0000_0002;
++      reg2hw.reseed_cmd.qe = 1'b1;
++      reg2hw.max_num_reqs_between_reseeds.q = command == RES ? 0 : 1;
++      reg2hw.max_num_reqs_between_reseeds.qe = 1'b1;
++      tick();
++      reg2hw.generate_cmd.qe = 1'b0;
++      reg2hw.reseed_cmd.qe = 1'b0;
++      reg2hw.max_num_reqs_between_reseeds.qe = 1'b0;
++      reg2hw.ctrl.auto_req_mode.q = MuBi4True;
++      reg2hw.ctrl.edn_enable.q = MuBi4True;
++      while (!hw2reg.sw_cmd_sts.cmd_reg_rdy.d) tick();
++      reg2hw.sw_cmd_req.q = EdnBootInsCmdResval;
++      reg2hw.sw_cmd_req.qe = 1'b1;
++      tick();
++      reg2hw.sw_cmd_req.qe = 1'b0;
++      accept_command(INS);
++    end else begin
++      reg2hw.ctrl.boot_req_mode.q = MuBi4True;
++      reg2hw.ctrl.edn_enable.q = MuBi4True;
++      if (command != INS) accept_command(INS);
++      if (command == UNI) begin
++        accept_command(GEN);
++        while (hw2reg.main_sm_state.d != BootDone) tick();
++        reg2hw.ctrl.boot_req_mode.q = MuBi4False;
++      end
++    end
++    await_request(command);
++  endtask
++
++  task automatic test_stalled_error(bit auto_mode, acmd_e command, csrng_cmd_sts_e status,
++                                    bit pulse_ack, int unsigned stall_cycles);
++    logic [31:0] pending_command;
++    logic previous_ack;
++    int unsigned previous_handshakes;
++
++    $display("Testing auto=%0b command=%s status=%s pulse=%0b stall=%0d",
++             auto_mode, command.name(), status.name(), pulse_ack, stall_cycles);
++    prepare_command(auto_mode, command);
++    pending_command = cmd_req.csrng_req_bus;
++    previous_ack = hw2reg.hw_cmd_sts.cmd_ack.d;
++    previous_handshakes = handshakes;
++    cmd_rsp.csrng_rsp_ack = 1'b1;
++    cmd_rsp.csrng_rsp_sts = status;
++    repeat (stall_cycles) begin
++      tick();
++      check(cmd_req.csrng_req_valid, "Stalled request was cancelled");
++      check(cmd_req.csrng_req_bus == pending_command, "Stalled command changed");
++      check(handshakes == previous_handshakes, "Command accepted while ready was low");
++      check(!recov_status && !saw_alert, "Error reported before handshake");
++      check(hw2reg.hw_cmd_sts.cmd_sts.d == CMD_STS_SUCCESS, "Status recorded before handshake");
++      check(hw2reg.hw_cmd_sts.cmd_ack.d == previous_ack, "Ack recorded before handshake");
++      check(hw2reg.main_sm_state.d != RejectCsrngEntropy, "Command rejected before handshake");
++      if (pulse_ack) begin
++        cmd_rsp.csrng_rsp_ack = 1'b0;
++        cmd_rsp.csrng_rsp_sts = CMD_STS_SUCCESS;
++      end
++    end
++
++    cmd_rsp.csrng_req_ready = 1'b1;
++    tick();
++    cmd_rsp.csrng_rsp_ack = 1'b0;
++    cmd_rsp.csrng_rsp_sts = CMD_STS_SUCCESS;
++    check(handshakes == previous_handshakes + 1, "Pending handshake did not complete");
++    check(recov_status && saw_alert, "Deferred error was lost");
++    check(hw2reg.main_sm_state.d == RejectCsrngEntropy, "EDN did not reject after handshake");
++    check(hw2reg.hw_cmd_sts.cmd_sts.d == status, "Deferred error status was lost");
++    check(hw2reg.hw_cmd_sts.cmd_ack.d, "Deferred acknowledgement was lost");
++    check(hw2reg.hw_cmd_sts.cmd_type.d == pending_command[3:0], "Command type was not recorded");
++    repeat (3) tick();
++    check(!cmd_req.csrng_req_valid, "New command issued after rejection");
++    check(handshakes == previous_handshakes + 1, "Extra command accepted after rejection");
++  endtask
++
++  task automatic test_pending_error_clear(bit disable_edn);
++    prepare_command(1'b0, INS);
++    cmd_rsp.csrng_rsp_ack = 1'b1;
++    cmd_rsp.csrng_rsp_sts = CMD_STS_INVALID_ACMD;
++    tick();
++    cmd_rsp.csrng_rsp_ack = 1'b0;
++    cmd_rsp.csrng_rsp_sts = CMD_STS_SUCCESS;
++    if (disable_edn) begin
++      reg2hw.ctrl.edn_enable.q = MuBi4False;
++      repeat (3) tick();
++      check(!recov_status && !saw_alert, "Disabled EDN reported a pending error");
++    end else begin
++      reset_dut();
++      reg2hw.ctrl.boot_req_mode.q = MuBi4True;
++    end
++    reg2hw.ctrl.edn_enable.q = MuBi4True;
++    accept_command(INS);
++    await_request(GEN);
++    check(!recov_status && !saw_alert, "Pending error survived disable or reset");
++  endtask
++
++  initial begin
++    // Every hardware command source, every error status, held and one-cycle responses,
++    // and both backpressure and an error coincident with a ready handshake.
++    for (int mode = 0; mode < 5; mode++) begin
++      acmd_e command;
++      case (mode)
++        0: command = INS;
++        1, 3: command = GEN;
++        2: command = UNI;
++        4: command = RES;
++        default: $fatal(1, "Unexpected test mode");
++      endcase
++      for (int status = 1; status <= 4; status++) begin
++        for (int pulse = 0; pulse < 2; pulse++) begin
++          test_stalled_error(mode >= 3, command, csrng_cmd_sts_e'(status), 1'(pulse),
++                             1 + 4 * (status - 1));
++        end
++      end
++      test_stalled_error(mode >= 3, command, CMD_STS_INVALID_CMD_SEQ, 1'b0, 0);
++    end
++
++    // Errors with no pending request must still be acted on immediately.
++    prepare_command(1'b0, INS);
++    cmd_rsp.csrng_req_ready = 1'b1;
++    tick();
++    cmd_rsp.csrng_req_ready = 1'b0;
++    cmd_rsp.csrng_rsp_ack = 1'b1;
++    cmd_rsp.csrng_rsp_sts = CMD_STS_INVALID_CMD_SEQ;
++    tick();
++    check(recov_status && saw_alert, "Unstalled error was not reported");
++    check(hw2reg.main_sm_state.d == RejectCsrngEntropy, "Unstalled error was not rejected");
++
++    test_pending_error_clear(1'b0);
++    test_pending_error_clear(1'b1);
++
++    $display("EDN acknowledgement error regression passed");
++    $finish;
++  end
++
++  initial begin
++    #100_000;
++    $fatal(1, "EDN acknowledgement error regression timed out");
++  end
++endmodule
+diff --git a/hw/ip/edn/rtl/edn_core.sv b/hw/ip/edn/rtl/edn_core.sv
+index 3c2ed80506..8e826acdb4 100644
+--- a/hw/ip/edn/rtl/edn_core.sv
++++ b/hw/ip/edn/rtl/edn_core.sv
+@@ -169,6 +169,11 @@ module edn_core import edn_pkg::*;
+   logic [8:0]                         edn_main_sm_state;
+   logic                               edn_main_sm_err;
+   logic                               csrng_ack_err;
++  logic                               csrng_hw_cmd_stall;
++  logic                               csrng_cmd_ack;
++  csrng_pkg::csrng_cmd_sts_e          csrng_cmd_ack_sts;
++  logic                               csrng_ack_err_pending_q;
++  csrng_pkg::csrng_cmd_sts_e          csrng_ack_err_sts_q;
+   logic                               reject_csrng_entropy;
+   logic [30:0]                        err_code_test_bit;
+   logic                               fifo_write_err_sum;
+@@ -371,9 +376,33 @@ module edn_core import edn_pkg::*;
+     assign err_code_test_bit[i] = (reg2hw.err_code_test.q == i) && reg2hw.err_code_test.qe;
+   end : gen_err_code_test_bit
+ 
++  // Finish an outstanding hardware command handshake before processing an acknowledgement.
++  // In particular, entering RejectCsrngEntropy while stalled would drop csrng_req_valid.
++  assign csrng_hw_cmd_stall = !sw_cmd_mode && csrng_cmd_o.csrng_req_valid &&
++                             !csrng_cmd_i.csrng_req_ready;
++  assign csrng_cmd_ack = !csrng_hw_cmd_stall &&
++                        (csrng_cmd_i.csrng_rsp_ack || csrng_ack_err_pending_q);
++  assign csrng_cmd_ack_sts = csrng_ack_err_pending_q ? csrng_ack_err_sts_q :
++                                                    csrng_cmd_i.csrng_rsp_sts;
++
++  // Retain an error response during backpressure, even if CSRNG only pulses its acknowledgement.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      csrng_ack_err_pending_q <= 1'b0;
++      csrng_ack_err_sts_q <= csrng_pkg::CMD_STS_SUCCESS;
++    end else if (!edn_enable_fo[CsrngAckErr] || !csrng_hw_cmd_stall) begin
++      csrng_ack_err_pending_q <= 1'b0;
++      csrng_ack_err_sts_q <= csrng_pkg::CMD_STS_SUCCESS;
++    end else if (csrng_cmd_i.csrng_rsp_ack && !csrng_ack_err_pending_q &&
++                 csrng_cmd_i.csrng_rsp_sts != csrng_pkg::CMD_STS_SUCCESS) begin
++      csrng_ack_err_pending_q <= 1'b1;
++      csrng_ack_err_sts_q <= csrng_cmd_i.csrng_rsp_sts;
++    end
++  end
++
+   // CSRNG acknowledgement error status
+   assign csrng_ack_err = edn_enable_fo[CsrngAckErr] &&
+-      csrng_cmd_i.csrng_rsp_ack && (csrng_cmd_i.csrng_rsp_sts != csrng_pkg::CMD_STS_SUCCESS);
++      csrng_cmd_ack && (csrng_cmd_ack_sts != csrng_pkg::CMD_STS_SUCCESS);
+   assign hw2reg.recov_alert_sts.csrng_ack_err.de = csrng_ack_err;
+   assign hw2reg.recov_alert_sts.csrng_ack_err.d  = csrng_ack_err;
+ 
+@@ -615,8 +644,8 @@ module edn_core import edn_pkg::*;
+   assign hw2reg.hw_cmd_sts.cmd_sts.d = csrng_hw_cmd_sts_d;
+   assign csrng_hw_cmd_sts_d =
+          !edn_enable_fo[HwCmdSts] ? csrng_pkg::CMD_STS_SUCCESS :
+-         csrng_cmd_i.csrng_rsp_ack && !sw_cmd_mode &&
+-            !reject_csrng_entropy ? csrng_cmd_i.csrng_rsp_sts :
++         csrng_cmd_ack && !sw_cmd_mode &&
++            !reject_csrng_entropy ? csrng_cmd_ack_sts :
+          cs_hw_cmd_handshake ? csrng_pkg::CMD_STS_SUCCESS :
+          csrng_hw_cmd_sts_q;
+   // Set the cmd_ack signal to high whenever a hardware command is acknowledged and set it
+@@ -625,7 +654,7 @@ module edn_core import edn_pkg::*;
+   assign hw2reg.hw_cmd_sts.cmd_ack.d = csrng_hw_cmd_ack_d;
+   assign csrng_hw_cmd_ack_d =
+          !edn_enable_fo[HwCmdSts] ? 1'b0 :
+-         csrng_cmd_i.csrng_rsp_ack && !sw_cmd_mode && !reject_csrng_entropy ? 1'b1 :
++         csrng_cmd_ack && !sw_cmd_mode && !reject_csrng_entropy ? 1'b1 :
+          cs_hw_cmd_handshake ? 1'b0 :
+          csrng_hw_cmd_ack_q;
+   // Set the cmd_type to the application command type value of the hardware controlled
+@@ -739,7 +768,7 @@ module edn_core import edn_pkg::*;
+     .boot_wr_uni_cmd_o      (boot_wr_uni_cmd),
+     .accept_sw_cmds_pulse_o (accept_sw_cmds_pulse),
+     .main_sm_done_pulse_o   (main_sm_done_pulse),
+-    .csrng_cmd_ack_i        (csrng_cmd_i.csrng_rsp_ack),
++    .csrng_cmd_ack_i        (csrng_cmd_ack),
+     .capt_gencmd_fifo_cnt_o (capt_gencmd_fifo_cnt),
+     .send_gencmd_o          (send_gencmd),
+     .max_reqs_cnt_zero_i    (max_reqs_cnt_zero),

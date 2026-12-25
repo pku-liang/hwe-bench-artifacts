@@ -1,0 +1,315 @@
+diff --git a/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl b/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
+index c24df7e83..40a2a7050 100644
+--- a/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
++++ b/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
+@@ -240,6 +240,8 @@ module flash_ctrl
+   // software tlul to flash control aribration
+   logic sw_rvalid;
+   logic adapter_rvalid;
++  logic rd_fifo_err_rsp;
++  logic rd_fifo_rerror;
+   logic sw_wvalid;
+   logic [BusWidth-1:0] sw_wdata;
+   logic sw_wen;
+@@ -526,11 +528,25 @@ module flash_ctrl
+     .flash_mp_err_i (flash_mp_err)
+   );
+ 
++  // A read of the rd_fifo window is normally completed with data dequeued from
++  // the read FIFO. When the FIFO is empty, the access may stall and wait for
++  // data only while a software read operation is ongoing, since the read
++  // handler then eventually deposits data into the FIFO. If there is no
++  // ongoing software read operation and no unread data is pending (for
++  // example, a read when no operation was started, when reads are disabled,
++  // or an extra read after software has already consumed all words of a
++  // finished read operation), no data will ever arrive to complete the access
++  // and the requester would be back-pressured indefinitely. Terminate such
++  // accesses with an error response instead of hanging the bus.
++  assign rd_fifo_err_rsp = rd_fifo_ren & ~rd_fifo_rvalid & ~(sw_sel & rd_op_valid);
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       adapter_rvalid <= 1'b0;
++      rd_fifo_rerror <= 1'b0;
+     end else begin
+       adapter_rvalid <= rd_fifo_ren && sw_rvalid;
++      rd_fifo_rerror <= rd_fifo_err_rsp;
+     end
+   end
+ 
+@@ -548,15 +564,15 @@ module flash_ctrl
+     .en_ifetch_i (prim_mubi_pkg::MuBi4False),
+     .req_o       (rd_fifo_ren),
+     .req_type_o  (),
+-    .gnt_i       (rd_fifo_rvalid),
++    .gnt_i       (rd_fifo_rvalid | rd_fifo_err_rsp),
+     .we_o        (),
+     .addr_o      (),
+     .wmask_o     (),
+     .wdata_o     (),
+     .intg_error_o(),
+     .rdata_i     (rd_fifo_rdata),
+-    .rvalid_i    (adapter_rvalid),
+-    .rerror_i    (2'b0)
++    .rvalid_i    (adapter_rvalid | rd_fifo_rerror),
++    .rerror_i    ({rd_fifo_rerror, 1'b0})
+   );
+ 
+   prim_fifo_sync #(
+diff --git a/hw/ip/flash_ctrl/dv/env/flash_ctrl_env.core b/hw/ip/flash_ctrl/dv/env/flash_ctrl_env.core
+index facf32665..320eb0750 100644
+--- a/hw/ip/flash_ctrl/dv/env/flash_ctrl_env.core
++++ b/hw/ip/flash_ctrl/dv/env/flash_ctrl_env.core
+@@ -31,6 +31,7 @@ filesets:
+       - seq_lib/flash_ctrl_rand_ops_base_vseq.sv: {is_include_file: true}
+       - seq_lib/flash_ctrl_smoke_vseq.sv: {is_include_file: true}
+       - seq_lib/flash_ctrl_rand_ops_vseq.sv: {is_include_file: true}
++      - seq_lib/flash_ctrl_rd_fifo_err_vseq.sv: {is_include_file: true}
+     file_type: systemVerilogSource
+ 
+ generate:
+diff --git a/hw/ip/flash_ctrl/dv/env/flash_ctrl_scoreboard.sv b/hw/ip/flash_ctrl/dv/env/flash_ctrl_scoreboard.sv
+index 3768233f5..9cc9f82ce 100644
+--- a/hw/ip/flash_ctrl/dv/env/flash_ctrl_scoreboard.sv
++++ b/hw/ip/flash_ctrl/dv/env/flash_ctrl_scoreboard.sv
+@@ -57,6 +57,29 @@ class flash_ctrl_scoreboard #(type CFG_T = flash_ctrl_env_cfg)
+     end
+   endtask
+ 
++  // A read of the rd_fifo window completes with an error response when it cannot be
++  // serviced (there is no ongoing software read operation and no unread data pending
++  // in the FIFO). The base class' d_error prediction has no knowledge of this behavior,
++  // so treat the d_error returned by a read fifo access as the expected response instead
++  // of checking it against a prediction.
++  virtual function bit predict_tl_err(tl_seq_item item, tl_channels_e channel, string ral_name);
++    if (channel == DataChannel && !item.is_write() && is_rd_fifo_addr(item, ral_name)) begin
++      return item.d_error;
++    end
++    return super.predict_tl_err(item, channel, ral_name);
++  endfunction
++
++  // Indicates whether the accessed address falls within the rd_fifo window.
++  virtual function bit is_rd_fifo_addr(tl_seq_item item, string ral_name);
++    uvm_mem rd_fifo = cfg.ral_models[ral_name].get_mem_by_name("rd_fifo");
++    if (rd_fifo != null) begin
++      uvm_reg_addr_t addr = cfg.ral_models[ral_name].get_normalized_addr(item.a_addr);
++      uvm_reg_addr_t base = rd_fifo.get_address();
++      return addr inside {[base : base + rd_fifo.get_size() * rd_fifo.get_n_bytes() - 1]};
++    end
++    return 1'b0;
++  endfunction
++
+   virtual task process_tl_access(tl_seq_item item, tl_channels_e channel, string ral_name);
+     uvm_reg csr;
+     bit     do_read_check   = 1'b1;
+diff --git a/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_rd_fifo_err_vseq.sv b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_rd_fifo_err_vseq.sv
+new file mode 100644
+index 000000000..69491913d
+--- /dev/null
++++ b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_rd_fifo_err_vseq.sv
+@@ -0,0 +1,65 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Directed sequence verifying that a read of the rd_fifo window completes with
++// an error response when there is no ongoing software read operation and no
++// unread data pending in the FIFO, instead of back-pressuring the requester
++// indefinitely.
++class flash_ctrl_rd_fifo_err_vseq extends flash_ctrl_base_vseq;
++  `uvm_object_utils(flash_ctrl_rd_fifo_err_vseq)
++
++  // Number of words in the directed read operation.
++  rand uint num_words;
++
++  constraint num_words_c {
++    num_words inside {[1:32]};
++  }
++
++  `uvm_object_new
++
++  virtual task body();
++    flash_op_t flash_op;
++    data_q_t exp_data;
++    uvm_reg_data_t data;
++    uvm_reg_data_t rd_fifo_addr;
++    bit poll_fifo_status = 1'b1;
++
++    // Allow reads of the default region.
++    flash_ctrl_default_region_cfg(.read_en(1), .program_en(1), .erase_en(1));
++
++    // Address of the rd_fifo window on the core TL interface.
++    rd_fifo_addr = ral.rd_fifo.get_address();
++
++    // Check 1: a read of rd_fifo when no read operation was ever started and
++    // no unread data is pending must complete with an error response.
++    tl_access(.addr(rd_fifo_addr), .write(0), .data(data), .exp_err_rsp(1));
++
++    // Check 2: an extra read after software has already consumed all words of
++    // a finished read operation must complete with an error response.
++    flash_op.op         = FlashOpRead;
++    flash_op.partition  = FlashPartData;
++    flash_op.addr       = '0;
++    flash_op.num_words  = num_words;
++    flash_op.erase_type = FlashErasePage;
++
++    cfg.flash_mem_bkdr_write(.flash_op(flash_op), .scheme(FlashMemInitRandomize));
++    flash_ctrl_start_op(flash_op);
++    flash_ctrl_read(flash_op.num_words, exp_data, poll_fifo_status);
++    wait_flash_op_done();
++
++    // All words have been consumed. The extra read must return an error
++    // response instead of hanging the bus.
++    tl_access(.addr(rd_fifo_addr), .write(0), .data(data), .exp_err_rsp(1));
++
++    // Check 3: normal read operations still work after error responses.
++    cfg.flash_mem_bkdr_write(.flash_op(flash_op), .scheme(FlashMemInitRandomize));
++    flash_ctrl_start_op(flash_op);
++    flash_ctrl_read(flash_op.num_words, exp_data, poll_fifo_status);
++    wait_flash_op_done();
++    if (cfg.seq_cfg.check_mem_post_tran) begin
++      cfg.flash_mem_bkdr_read_check(flash_op, exp_data);
++    end
++  endtask
++
++endclass : flash_ctrl_rd_fifo_err_vseq
+diff --git a/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_vseq_list.sv b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_vseq_list.sv
+index d783c02a0..100a6e18f 100644
+--- a/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_vseq_list.sv
++++ b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_vseq_list.sv
+@@ -8,3 +8,4 @@
+ `include "flash_ctrl_rand_ops_base_vseq.sv"
+ `include "flash_ctrl_smoke_vseq.sv"
+ `include "flash_ctrl_rand_ops_vseq.sv"
++`include "flash_ctrl_rd_fifo_err_vseq.sv"
+diff --git a/hw/ip/flash_ctrl/dv/flash_ctrl_sim_cfg.hjson b/hw/ip/flash_ctrl/dv/flash_ctrl_sim_cfg.hjson
+index 59cd0bff7..6349fdeb2 100644
+--- a/hw/ip/flash_ctrl/dv/flash_ctrl_sim_cfg.hjson
++++ b/hw/ip/flash_ctrl/dv/flash_ctrl_sim_cfg.hjson
+@@ -65,6 +65,10 @@
+       name: flash_ctrl_rand_ops
+       uvm_test_seq: flash_ctrl_rand_ops_vseq
+     }
++    {
++      name: flash_ctrl_rd_fifo_err
++      uvm_test_seq: flash_ctrl_rd_fifo_err_vseq
++    }
+   ]
+ 
+   // List of regressions.
+diff --git a/hw/ip/flash_ctrl/rtl/flash_ctrl.sv b/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
+index 8b21daa80..5f1b773bc 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
+@@ -241,6 +241,8 @@ module flash_ctrl
+   // software tlul to flash control aribration
+   logic sw_rvalid;
+   logic adapter_rvalid;
++  logic rd_fifo_err_rsp;
++  logic rd_fifo_rerror;
+   logic sw_wvalid;
+   logic [BusWidth-1:0] sw_wdata;
+   logic sw_wen;
+@@ -527,11 +529,25 @@ module flash_ctrl
+     .flash_mp_err_i (flash_mp_err)
+   );
+ 
++  // A read of the rd_fifo window is normally completed with data dequeued from
++  // the read FIFO. When the FIFO is empty, the access may stall and wait for
++  // data only while a software read operation is ongoing, since the read
++  // handler then eventually deposits data into the FIFO. If there is no
++  // ongoing software read operation and no unread data is pending (for
++  // example, a read when no operation was started, when reads are disabled,
++  // or an extra read after software has already consumed all words of a
++  // finished read operation), no data will ever arrive to complete the access
++  // and the requester would be back-pressured indefinitely. Terminate such
++  // accesses with an error response instead of hanging the bus.
++  assign rd_fifo_err_rsp = rd_fifo_ren & ~rd_fifo_rvalid & ~(sw_sel & rd_op_valid);
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       adapter_rvalid <= 1'b0;
++      rd_fifo_rerror <= 1'b0;
+     end else begin
+       adapter_rvalid <= rd_fifo_ren && sw_rvalid;
++      rd_fifo_rerror <= rd_fifo_err_rsp;
+     end
+   end
+ 
+@@ -549,15 +565,15 @@ module flash_ctrl
+     .en_ifetch_i (prim_mubi_pkg::MuBi4False),
+     .req_o       (rd_fifo_ren),
+     .req_type_o  (),
+-    .gnt_i       (rd_fifo_rvalid),
++    .gnt_i       (rd_fifo_rvalid | rd_fifo_err_rsp),
+     .we_o        (),
+     .addr_o      (),
+     .wmask_o     (),
+     .wdata_o     (),
+     .intg_error_o(),
+     .rdata_i     (rd_fifo_rdata),
+-    .rvalid_i    (adapter_rvalid),
+-    .rerror_i    (2'b0)
++    .rvalid_i    (adapter_rvalid | rd_fifo_rerror),
++    .rerror_i    ({rd_fifo_rerror, 1'b0})
+   );
+ 
+   prim_fifo_sync #(
+diff --git a/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv b/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
+index 0b16b430d..3bc0c32fe 100644
+--- a/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
++++ b/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
+@@ -247,6 +247,8 @@ module flash_ctrl
+   // software tlul to flash control aribration
+   logic sw_rvalid;
+   logic adapter_rvalid;
++  logic rd_fifo_err_rsp;
++  logic rd_fifo_rerror;
+   logic sw_wvalid;
+   logic [BusWidth-1:0] sw_wdata;
+   logic sw_wen;
+@@ -533,11 +535,25 @@ module flash_ctrl
+     .flash_mp_err_i (flash_mp_err)
+   );
+ 
++  // A read of the rd_fifo window is normally completed with data dequeued from
++  // the read FIFO. When the FIFO is empty, the access may stall and wait for
++  // data only while a software read operation is ongoing, since the read
++  // handler then eventually deposits data into the FIFO. If there is no
++  // ongoing software read operation and no unread data is pending (for
++  // example, a read when no operation was started, when reads are disabled,
++  // or an extra read after software has already consumed all words of a
++  // finished read operation), no data will ever arrive to complete the access
++  // and the requester would be back-pressured indefinitely. Terminate such
++  // accesses with an error response instead of hanging the bus.
++  assign rd_fifo_err_rsp = rd_fifo_ren & ~rd_fifo_rvalid & ~(sw_sel & rd_op_valid);
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       adapter_rvalid <= 1'b0;
++      rd_fifo_rerror <= 1'b0;
+     end else begin
+       adapter_rvalid <= rd_fifo_ren && sw_rvalid;
++      rd_fifo_rerror <= rd_fifo_err_rsp;
+     end
+   end
+ 
+@@ -555,15 +571,15 @@ module flash_ctrl
+     .en_ifetch_i (prim_mubi_pkg::MuBi4False),
+     .req_o       (rd_fifo_ren),
+     .req_type_o  (),
+-    .gnt_i       (rd_fifo_rvalid),
++    .gnt_i       (rd_fifo_rvalid | rd_fifo_err_rsp),
+     .we_o        (),
+     .addr_o      (),
+     .wmask_o     (),
+     .wdata_o     (),
+     .intg_error_o(),
+     .rdata_i     (rd_fifo_rdata),
+-    .rvalid_i    (adapter_rvalid),
+-    .rerror_i    (2'b0)
++    .rvalid_i    (adapter_rvalid | rd_fifo_rerror),
++    .rerror_i    ({rd_fifo_rerror, 1'b0})
+   );
+ 
+   prim_fifo_sync #(

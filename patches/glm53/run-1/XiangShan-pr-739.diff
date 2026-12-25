@@ -1,0 +1,148 @@
+diff --git a/src/main/scala/xiangshan/cache/L1plusCache.scala b/src/main/scala/xiangshan/cache/L1plusCache.scala
+index be693edb..da1e7dc6 100644
+--- a/src/main/scala/xiangshan/cache/L1plusCache.scala
++++ b/src/main/scala/xiangshan/cache/L1plusCache.scala
+@@ -2,7 +2,7 @@ package xiangshan.cache
+ 
+ import chisel3._
+ import chisel3.util._
+-import utils.{Code, ReplacementPolicy, HasTLDump, XSDebug, SRAMTemplate, XSPerfAccumulate}
++import utils.{Code, ReplacementPolicy, HasTLDump, XSDebug, SRAMTemplate, XSPerfAccumulate, HoldUnless}
+ import system.L1CacheErrorInfo
+ 
+ import chipsalliance.rocketchip.config.Parameters
+@@ -277,12 +277,15 @@ class L1plusCacheMetadataArray extends L1plusCacheModule {
+   val rtag_errors = tag_array.io.r.resp.data.map(rdata =>
+       cacheParams.tagCode.decode(rdata).error)
+ 
++  val readResp = Wire(Vec(nWays, new L1plusCacheMetadata))
+   for (i <- 0 until nWays) {
+-    io.resp(i).valid := valid_array(io.read.bits.validIdx)(i)
+-    io.resp(i).tag   := rtags(i)
+-    io.resp(i).error := rtag_errors(i)
++    readResp(i).valid := valid_array(io.read.bits.validIdx)(i)
++    readResp(i).tag   := rtags(i)
++    readResp(i).error := rtag_errors(i)
+   }
+ 
++  io.resp := HoldUnless(readResp, RegNext(io.read.fire()))
++
+   // we use single port SRAM
+   // do not allow read and write in the same cycle
+   io.read.ready  := !io.write.valid && !reset.toBool && !io.flush && tag_array.io.r.req.ready
+diff --git a/src/test/scala/cache/L1plusMetaArrayHoldSpec.scala b/src/test/scala/cache/L1plusMetaArrayHoldSpec.scala
+new file mode 100644
+index 00000000..049a55d9
+--- /dev/null
++++ b/src/test/scala/cache/L1plusMetaArrayHoldSpec.scala
+@@ -0,0 +1,110 @@
++package cache
++
++import chipsalliance.rocketchip.config.Parameters
++import chisel3._
++import chiseltest.experimental.TestOptionBuilder._
++import chiseltest.internal.VerilatorBackendAnnotation
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import org.scalatest.matchers.must.Matchers
++import xiangshan.cache.L1plusCacheMetadataArray
++
++class L1plusMetaArrayHoldSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
++  top.Parameters.set(top.Parameters.simParameters)
++
++  behavior of "L1plusCacheMetadataArray read hold"
++
++  it should "hold the read response until a new read replaces it" in {
++    implicit val p = Parameters((site, up, here) => {
++      case L1plusCacheTestKey => 0
++    })
++
++    test(new L1plusCacheMetadataArray)
++      .withAnnotations(Seq(VerilatorBackendAnnotation)) { c =>
++        val setX = 5
++        val setY = 100
++        val way = 2
++        val tag1 = BigInt("1234567", 16)
++        val tag2 = BigInt("0abcdef", 16)
++
++        def pokeWrite(setIdx: Int, w: Int, tag: BigInt, valid: Boolean) = {
++          c.io.write.valid.poke(true.B)
++          c.io.write.bits.tagIdx.poke(setIdx.U)
++          c.io.write.bits.validIdx.poke(setIdx.U)
++          c.io.write.bits.way_en.poke((1 << w).U)
++          c.io.write.bits.tag.poke(0.U)
++          c.io.write.bits.data.valid.poke(valid.B)
++          c.io.write.bits.data.tag.poke(tag.U)
++          c.io.write.bits.data.error.poke(false.B)
++        }
++
++        def pokeRead(setIdx: Int) = {
++          c.io.read.valid.poke(true.B)
++          c.io.read.bits.tagIdx.poke(setIdx.U)
++          c.io.read.bits.validIdx.poke(setIdx.U)
++          c.io.read.bits.way_en.poke(0xff.U)
++          c.io.read.bits.tag.poke(0.U)
++        }
++
++        // init
++        c.io.read.valid.poke(false.B)
++        c.io.write.valid.poke(false.B)
++        c.io.flush.poke(false.B)
++        c.clock.step(3)
++
++        // write metadata: setX/way <- valid tag1, setY/way <- invalid tag2
++        pokeWrite(setX, way, tag1, true)
++        c.clock.step()
++        pokeWrite(setY, way, tag2, false)
++        c.clock.step()
++        c.io.write.valid.poke(false.B)
++        c.clock.step(2)
++
++        // fire a read of setX
++        pokeRead(setX)
++        c.io.read.ready.expect(true.B)
++        c.clock.step()
++        c.io.read.valid.poke(false.B)
++
++        // the cycle right after the read fires: response is present
++        c.io.resp(way).valid.expect(true.B)
++        c.io.resp(way).tag.expect(tag1.U)
++        c.io.resp(way).error.expect(false.B)
++
++        // capture the response into the hold register
++        c.clock.step()
++
++        // hold cycles: no new read, downstream request bits change,
++        // consumers still rely on the previous response
++        c.io.read.bits.validIdx.poke(setY.U)
++        c.io.read.bits.tagIdx.poke(setY.U)
++        for (_ <- 0 until 8) {
++          c.clock.step()
++          c.io.resp(way).valid.expect(true.B)
++          c.io.resp(way).tag.expect(tag1.U)
++          c.io.resp(way).error.expect(false.B)
++        }
++
++        // other ways of the same set are still invalid with stable tags
++        for (w <- 0 until 8 if w != way) {
++          c.io.resp(w).valid.expect(false.B)
++        }
++
++        // a new read replaces the held response
++        pokeRead(setY)
++        c.clock.step()
++        c.io.read.valid.poke(false.B)
++        c.io.resp(way).valid.expect(false.B)
++        c.io.resp(way).tag.expect(tag2.U)
++        c.io.resp(way).error.expect(false.B)
++        c.clock.step()
++        c.io.read.bits.validIdx.poke(setX.U)
++        c.io.read.bits.tagIdx.poke(setX.U)
++        for (_ <- 0 until 4) {
++          c.clock.step()
++          c.io.resp(way).valid.expect(false.B)
++          c.io.resp(way).tag.expect(tag2.U)
++        }
++      }
++  }
++}

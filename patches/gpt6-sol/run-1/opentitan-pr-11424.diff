@@ -1,0 +1,234 @@
+diff --git a/hw/ip/keymgr/data/keymgr.hjson b/hw/ip/keymgr/data/keymgr.hjson
+index 98dda8677..2315b1366 100644
+--- a/hw/ip/keymgr/data/keymgr.hjson
++++ b/hw/ip/keymgr/data/keymgr.hjson
+@@ -318,7 +318,8 @@
+     }
+     { name: "KMAC_IF_CMD.CTRL.CONSISTENCY",
+       desc: '''
+-        One hot check for kmac interface commands.
++        One hot check for KMAC interface commands and consistency with the command that started
++        the current transaction.
+       '''
+     }
+     { name: "KMAC_IF_DONE.CTRL.CONSISTENCY",
+@@ -1033,7 +1034,7 @@
+         { bits: "0",
+           name: "CMD",
+           resval: "0x0"
+-          desc: "A non-onehot command was seen in kmac, asynchronous fault.",
++          desc: "A non-onehot or changed in-flight KMAC command was seen, asynchronous fault.",
+         },
+         { bits: "1",
+           name: "KMAC_FSM",
+diff --git a/hw/ip/keymgr/doc/_index.md b/hw/ip/keymgr/doc/_index.md
+index 36a4b5c3a..ecb397f07 100644
+--- a/hw/ip/keymgr/doc/_index.md
++++ b/hw/ip/keymgr/doc/_index.md
+@@ -256,7 +256,7 @@ Note, these errors are synchronous from the perspective of the key manager, but
+ These errors can happen at any time regardless of whether there is a key manager operation.
+ The error is reported in {{< regref FAULT_STATUS >}} and the key manager continuously sends fatal alerts.
+ 
+-* {{< regref ERR_CODE.CMD >}} KMAC control's command lines are displaying non-one hot values.
++* {{< regref FAULT_STATUS.CMD >}} KMAC control's command lines are non-one hot or change during an active transaction.
+ * {{< regref ERR_CODE.KMAC_FSM >}} KMAC control's FSM is in an invalid state.
+ * {{< regref ERR_CODE.REGFILE_INTG >}} The key manager's regfile reports an integrity error.
+ * {{< regref ERR_CODE.SHADOW >}} The key manager's regfile reports a shadow storage error.
+@@ -269,9 +269,10 @@ When a fatal error is encountered, the key manager transitions to the `Invalid`
+ The following are a few examples of when the error occurs and how the key manager behaves.
+ 
+ #### Example 1: Fault During Operation
+-The key manager is running a generate operation and a non-onehot command was observed by the kmac interface.
+-Since the non-onehot condition is a fault, it is reflected in {{< regref FAULT_STATUS >}} and a fatal alert is generated.
+-The key manager transitions to `Invalid` state, wipes internal storage and reports an invalid operation in {{< regref ERR_CODE.INVALID_OP >}}.
++The key manager is running an identity-generation operation when its KMAC command changes to a
++different legal one-hot value. The command fault is reflected in {{< regref FAULT_STATUS.CMD >}},
++the operation fails in {{< regref OP_STATUS >}}, and a fatal alert is generated.
++The key manager transitions to `Invalid` state and wipes internal storage.
+ 
+ #### Example 2: Fault During Idle
+ The key manager is NOT running an operation and is idle.
+diff --git a/hw/ip/keymgr/dv/env/keymgr_env.core b/hw/ip/keymgr/dv/env/keymgr_env.core
+index bb2d06785..dd068102e 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_env.core
++++ b/hw/ip/keymgr/dv/env/keymgr_env.core
+@@ -34,6 +34,7 @@ filesets:
+       - seq_lib/keymgr_hwsw_invalid_input_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_kmac_rsp_err_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_cmd_invalid_vseq.sv: {is_include_file: true}
++      - seq_lib/keymgr_cmd_change_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_sync_async_fault_cross_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_stress_all_vseq.sv: {is_include_file: true}
+     file_type: systemVerilogSource
+diff --git a/hw/ip/keymgr/dv/env/keymgr_if.sv b/hw/ip/keymgr/dv/env/keymgr_if.sv
+index 122f60711..704dcaf27 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_if.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_if.sv
+@@ -102,6 +102,7 @@ interface keymgr_if(input clk, input rst_n);
+ 
+   // for scb/seq to predict error/alert and sample coverage
+   bit is_cmd_err;
++  wire id_kmac_wait = tb.dut.u_kmac_if.kmac_done_vld && tb.dut.u_ctrl.id_en_o;
+   bit is_kmac_if_fsm_err;
+   bit is_ctrl_fsm_err;
+   bit is_ctrl_cnt_err;
+@@ -347,6 +348,17 @@ interface keymgr_if(input clk, input rst_n);
+   endfunction
+ 
+   // TODO, create a more generic approach to verify sec_cm
++  task automatic force_id_to_gen_cmd();
++    @(negedge clk);
++    force tb.dut.u_ctrl.id_en_o = 1'b0;
++    force tb.dut.u_ctrl.gen_en_o = 1'b1;
++    #1ps;
++    `DV_CHECK_EQ(tb.dut.u_kmac_if.enables, 3'b001, , , msg_id)
++    @(negedge clk);
++    release tb.dut.u_ctrl.id_en_o;
++    release tb.dut.u_ctrl.gen_en_o;
++  endtask
++
+   task automatic force_cmd_err();
+     @(posedge clk);
+     randcase
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_cmd_change_vseq.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_cmd_change_vseq.sv
+new file mode 100644
+index 000000000..2cf606b5d
+--- /dev/null
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_cmd_change_vseq.sv
+@@ -0,0 +1,48 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Change an in-flight identity-generation command to a different legal one-hot command.
++class keymgr_cmd_change_vseq extends keymgr_base_vseq;
++  `uvm_object_utils(keymgr_cmd_change_vseq)
++  `uvm_object_new
++
++  task body();
++    bit [TL_DW-1:0] fault_status;
++
++    // Identity generation is valid once the creator root key has been established.
++    keymgr_advance();
++    keymgr_advance();
++    `DV_CHECK_EQ(current_state, keymgr_pkg::StCreatorRootKey)
++
++    // Keep KMAC in its response wait state long enough to inject the command change.
++    cfg.m_keymgr_kmac_agent_cfg.zero_delays = 0;
++    cfg.m_keymgr_kmac_agent_cfg.rsp_delay_min = 100;
++    cfg.m_keymgr_kmac_agent_cfg.rsp_delay_max = 100;
++    cfg.en_scb = 0;
++    cfg.keymgr_vif.en_chk = 0;
++
++    keymgr_generate(.operation(keymgr_pkg::OpGenId), .key_dest(keymgr_pkg::Kmac),
++                    .wait_done(0));
++    `DV_SPINWAIT(wait (cfg.keymgr_vif.id_kmac_wait);,
++                 "Timed out waiting for the identity-generation KMAC transaction")
++
++    // The injected {adv_en, id_en, gen_en} value remains legal and one hot.
++    cfg.keymgr_vif.force_id_to_gen_cmd();
++
++    cfg.clk_rst_vif.wait_clks(2);
++    check_fatal_alert_nonblocking("fatal_fault_err");
++    csr_spinwait(.ptr(ral.op_status.status), .exp_data(keymgr_pkg::OpDoneFail),
++                 .timeout_ns(1000_000));
++    csr_rd(.ptr(ral.fault_status), .value(fault_status));
++    `DV_CHECK_EQ(fault_status[keymgr_pkg::FaultKmacCmd], 1'b1)
++    csr_rd_check(.ptr(ral.working_state), .compare_value(keymgr_pkg::StInvalid));
++  endtask
++
++  task post_start();
++    expect_fatal_alerts = 1;
++    super.post_start();
++    cfg.en_scb = 1;
++    cfg.keymgr_vif.en_chk = 1;
++  endtask
++endclass
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+index b2e0d9205..97d97130e 100644
+--- a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+@@ -15,5 +15,6 @@
+ `include "keymgr_hwsw_invalid_input_vseq.sv"
+ `include "keymgr_kmac_rsp_err_vseq.sv"
+ `include "keymgr_cmd_invalid_vseq.sv"
++`include "keymgr_cmd_change_vseq.sv"
+ `include "keymgr_sync_async_fault_cross_vseq.sv"
+ `include "keymgr_stress_all_vseq.sv"
+diff --git a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+index abc397257..d768e771a 100644
+--- a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
++++ b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+@@ -119,6 +119,11 @@
+       uvm_test_seq: keymgr_cmd_invalid_vseq
+     }
+ 
++    {
++      name: keymgr_cmd_change
++      uvm_test_seq: keymgr_cmd_change_vseq
++    }
++
+     {
+       name: keymgr_sync_async_fault_cross
+       uvm_test_seq: keymgr_sync_async_fault_cross_vseq
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index db98bb550..550b8b9cc 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -59,7 +59,7 @@ module keymgr_ctrl
+   input kmac_fsm_err_i, // asserted when kmac fsm reaches unexpected state
+   input kmac_op_err_i,  // asserted when kmac itself reports an error
+   input kmac_done_err_i,// asserted when kmac unexpectedly toggles done
+-  input kmac_cmd_err_i, // asserted when more than one command given to kmac
++  input kmac_cmd_err_i, // asserted when the KMAC command is invalid or changes in flight
+   input [Shares-1:0][KeyWidth-1:0] kmac_data_i,
+ 
+   // prng control interface
+diff --git a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+index d4880f6bd..047a63121 100644
+--- a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
++++ b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+@@ -345,29 +345,33 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+   assign kmac_done_error_o = kmac_done_err_q;
+ 
+ 
+-  // the enables must be 1 hot
+-  logic [2:0] enables, enables_sub;
++  // The enables must be one hot and must remain the same throughout a KMAC transaction.
++  logic [2:0] enables, enables_sub, enables_q;
++  logic cmd_change_err;
+   assign enables = {adv_en_i, id_en_i, gen_en_i};
+   assign enables_sub = enables - 1'b1;
++  assign cmd_change_err = (state_q inside {StTx, StTxLast, StOpWait}) &&
++                          (enables != enables_q);
+ 
+-  // if a one hot error occurs, latch onto it permanently
++  // Latch the command when the transaction starts and retain any command error until reset.
+   // SEC_CM: KMAC_IF_CMD.CTRL.CONSISTENCY
+-  logic one_hot_err_q, one_hot_err_d;
+-  assign one_hot_err_d = |(enables & enables_sub) |
+-                         one_hot_err_q;
++  logic cmd_err_q, cmd_err_d;
++  assign cmd_err_d = |(enables & enables_sub) | cmd_change_err | cmd_err_q;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+-      one_hot_err_q <= '0;
++      enables_q <= '0;
++      cmd_err_q <= '0;
+       kmac_done_err_q <= '0;
+     end else begin
+-      one_hot_err_q <= one_hot_err_d;
++      if (state_q == StIdle && start) enables_q <= enables;
++      cmd_err_q <= cmd_err_d;
+       kmac_done_err_q <= kmac_done_err_d;
+     end
+   end
+ 
+-  // command error occurs if kmac errors or if the command itself is invalid
+-  assign cmd_error_o = one_hot_err_q;
++  // Report a mismatch immediately, including one first seen as KMAC completes.
++  assign cmd_error_o = cmd_err_d;
+ 
+   // request entropy to churn whenever a transaction is accepted
+   assign prng_en_o = kmac_data_o.valid & kmac_data_i.ready;

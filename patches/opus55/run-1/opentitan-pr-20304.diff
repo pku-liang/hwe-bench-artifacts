@@ -1,0 +1,234 @@
+diff --git a/hw/ip/edn/README.md b/hw/ip/edn/README.md
+index 3d75226767..6d5098aac2 100644
+--- a/hw/ip/edn/README.md
++++ b/hw/ip/edn/README.md
+@@ -59,6 +59,7 @@ Once this is done, the EDN block can request data from the CSRNG once firmware h
+ When in this mode, the EDN emits `generate` commands from the first FIFO to get more data.
+ Once the [`MAX_NUM_REQS_BETWEEN_RESEEDS`](data/edn.hjson#max_num_reqs_between_reseeds) timer expires, the EDN block emits a `reseed` command from the second FIFO.
+ The process of sending these two commands will repeat forever until the `EDN_ENABLE` field is cleared, the `AUTO_REQ_MODE` field is cleared, or the EDN is reset.
++In all of these cases, the two FIFOs are cleared, so they need to be loaded again before re-entering auto request mode.
+ 
+ Any of the command FIFOs can be reset by asserting the `CMD_FIFO_RST` field in the [`CTRL`](data/edn.hjson#ctrl) register.
+ 
+diff --git a/hw/ip/edn/data/edn_testplan.hjson b/hw/ip/edn/data/edn_testplan.hjson
+index f997c159b7..8ba16f7126 100644
+--- a/hw/ip/edn/data/edn_testplan.hjson
++++ b/hw/ip/edn/data/edn_testplan.hjson
+@@ -85,6 +85,8 @@
+       name: disable
+       desc: '''
+             Disable EDN in all states and verify proper operation when re-enabled.
++            Verify that disabling EDN in auto request mode clears the reseed and generate command
++            FIFOs.
+             '''
+       stage: V2
+       tests: ["edn_disable", "edn_disable_auto_req_mode"]
+diff --git a/hw/ip/edn/doc/theory_of_operation.md b/hw/ip/edn/doc/theory_of_operation.md
+index 701b010b3f..7d98569c16 100644
+--- a/hw/ip/edn/doc/theory_of_operation.md
++++ b/hw/ip/edn/doc/theory_of_operation.md
+@@ -77,6 +77,9 @@ To issue any new commands other than those stored in the generate or reseed FIFO
+ Firmware must then wait until the current command is completed by polling the [`MAIN_SM_STATE`](registers.md#main_sm_state) register.
+ Once the state machine returns to the `Idle` or `SWPortMode` states, new firmware-driven commands can be passed to the CSRNG via the [`SW_CMD_REQ`](registers.md#sw_cmd_req) register.
+ 
++Leaving auto request mode, either by deasserting the `AUTO_REQ_MODE` field or by disabling the EDN through the `EDN_ENABLE` field in the [`CTRL`](registers.md#ctrl) register, clears the generate and reseed command replay FIFOs.
++Before re-entering auto request mode, firmware must therefore load the `generate` and `reseed` commands again.
++
+ It should be noted that when in auto request mode, no status will be updated that is used for the software port operation once the `instantiate` command has completed.
+ If some hang condition were to occur when in this mode, the main state machine debug register should be read to determine if a hang condition is present.
+ 
+diff --git a/hw/ip/edn/dv/env/edn_scoreboard.sv b/hw/ip/edn/dv/env/edn_scoreboard.sv
+index 442ea81a58..91cada9686 100644
+--- a/hw/ip/edn/dv/env/edn_scoreboard.sv
++++ b/hw/ip/edn/dv/env/edn_scoreboard.sv
+@@ -85,6 +85,7 @@ class edn_scoreboard extends cip_base_scoreboard #(
+       process_cs_cmd_fifo();
+       process_genbits_fifo();
+       process_rsp_sts_fifo();
++      process_backdoor_disable();
+     join_none
+ 
+     for (int i = 0; i < MAX_NUM_ENDPOINTS; i++) begin
+@@ -219,13 +220,13 @@ class edn_scoreboard extends cip_base_scoreboard #(
+               end
+             join_none
+           end
++        end else if (write && (edn_ctrl_pre.edn_enable.q == MuBi4True) && auto_mode) begin
++          // Disabling EDN while in auto mode terminates the auto mode, which clears the FIFOs.
++          reseed_cmd_q.delete();
++          generate_cmd_q.delete();
++          auto_mode = 1'b0;
+         end
+ 
+-        // currently FIFOs aren't cleared when EDN is disabled.
+-        // Uncomment based on decision in #19653
+-        // reseed_cmd_q.delete();
+-        // generate_cmd_q.delete();
+-
+       end
+       "sw_cmd_req": begin
+         // Only save sw commands if we are in a state that allows for sw commands
+@@ -571,6 +572,21 @@ class edn_scoreboard extends cip_base_scoreboard #(
+     end
+   endtask
+ 
++  // Sequences can disable EDN through a backdoor write to the ctrl register, which is not visible
++  // on the TL-UL interface; they notify the scoreboard through cfg.backdoor_disable instead.
++  task process_backdoor_disable();
++    forever begin
++      wait (cfg.backdoor_disable);
++      // Disabling EDN while in auto mode terminates the auto mode, which clears the FIFOs.
++      if (auto_mode) begin
++        reseed_cmd_q.delete();
++        generate_cmd_q.delete();
++        auto_mode = 1'b0;
++      end
++      wait (!cfg.backdoor_disable);
++    end
++  endtask
++
+   task process_endpoint_fifo(uint endpoint);
+     endpoint_item_t endpoint_item;
+     uint   index, q_size;
+diff --git a/hw/ip/edn/dv/env/seq_lib/edn_disable_auto_req_mode_vseq.sv b/hw/ip/edn/dv/env/seq_lib/edn_disable_auto_req_mode_vseq.sv
+index a49237843a..acba5c6963 100644
+--- a/hw/ip/edn/dv/env/seq_lib/edn_disable_auto_req_mode_vseq.sv
++++ b/hw/ip/edn/dv/env/seq_lib/edn_disable_auto_req_mode_vseq.sv
+@@ -12,6 +12,8 @@ class edn_disable_auto_req_mode_vseq extends edn_base_vseq;
+   mailbox #(bit) mbox_kill_endpoint_reqs, mbox_kill_edn_init;
+   bit edn_reenable_done;
+   bit [MAX_NUM_ENDPOINTS-1:0] endpoint_reqs_done;
++  // Indicates whether EDN got disabled while the main FSM was in auto request mode.
++  bit disabled_in_auto_req_mode;
+ 
+   task await_random_main_sm_auto_state();
+     string state_path;
+@@ -55,7 +57,34 @@ class edn_disable_auto_req_mode_vseq extends edn_base_vseq;
+     cfg.edn_vif.drive_edn_disable(1);
+   endtask
+ 
++  // Disabling EDN while in auto request mode terminates the auto request mode.  Check that the main
++  // FSM has returned to Idle and that the reseed and generate command FIFOs have been cleared.
++  task check_auto_req_mode_terminated();
++    string state_path, fifo_path;
++    uvm_hdl_data_t val;
++    string fifo_names[] = '{"sfifo_rescmd", "sfifo_gencmd"};
++    state_path = cfg.edn_vif.sm_err_path("edn_main_sm");
++
++    // The main FSM returns to Idle in the clock cycle after EDN has been disabled.  The backdoor
++    // write gets delayed to a positive clock edge if it has to wait for a frontdoor access to the
++    // ctrl register to complete, so wait for two negative clock edges.
++    cfg.clk_rst_vif.wait_n_clks(2);
++    `DV_CHECK(uvm_hdl_read(state_path, val))
++    `DV_CHECK_EQ(state_e'(val), edn_pkg::Idle)
++    foreach (fifo_names[i]) begin
++      fifo_path = cfg.edn_vif.fifo_err_path(fifo_names[i], "not_empty");
++      `DV_CHECK(uvm_hdl_read(fifo_path, val))
++      `DV_CHECK_EQ(val[0], 1'b0, $sformatf("%s not cleared after disabling EDN in auto_req_mode.",
++                                           fifo_names[i]))
++    end
++  endtask
++
+   task randomly_disable_edn();
++    string state_path;
++    uvm_hdl_data_t val;
++    state_e state;
++    state_path = cfg.edn_vif.sm_err_path("edn_main_sm");
++
+     if ($urandom_range(1, 10) > 8) begin
+       uint wait_disable;
+       `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(wait_disable, wait_disable inside { [1:300] };)
+@@ -66,7 +95,14 @@ class edn_disable_auto_req_mode_vseq extends edn_base_vseq;
+       await_random_main_sm_auto_state();
+     end
+ 
+-    `uvm_info(`gfn, $sformatf("Wait complete, disabling EDN."), UVM_LOW)
++    // Get the state of the main FSM in the clock cycle in which EDN gets disabled.
++    `DV_CHECK(uvm_hdl_read(state_path, val))
++    state = state_e'(val);
++    disabled_in_auto_req_mode = state inside {AutoLoadIns, AutoFirstAckWait, AutoAckWait,
++                                              AutoDispatch, AutoCaptGenCnt, AutoSendGenCmd,
++                                              AutoCaptReseedCnt, AutoSendReseedCmd};
++
++    `uvm_info(`gfn, $sformatf("Wait complete, disabling EDN in state %s.", state.name()), UVM_LOW)
+     disable_edn(.backdoor(1));
+   endtask
+ 
+@@ -84,17 +120,24 @@ class edn_disable_auto_req_mode_vseq extends edn_base_vseq;
+         wait(cfg.clk_rst_vif.rst_n);
+         // Disable EDN after a random number of cycles or in a random state.
+         randomly_disable_edn();
+-        // Abort any open SW commands and wait for CSR accesses to complete, as simply killing their
+-        // thread would create problems later due to unterminated accesses.
++        // Abort any open SW commands.
+         cfg.abort_sw_cmd = 1;
++        if (disabled_in_auto_req_mode) begin
++          check_auto_req_mode_terminated();
++        end
++        // Wait for CSR accesses to complete, as simply killing their thread would create problems
++        // later due to unterminated accesses.
+         wait_no_outstanding_access();
+         // Kill EDN initialization and endpoint requests if necessary.
+         mbox_kill_edn_init.put(1'b1);
+         mbox_kill_endpoint_reqs.put(1'b1);
+-        // TODO: Remove the following lines resetting the FIFOs based on decision in #19653.
+-        // Reset cmd FIFO to prevent FIFO from overflowing after re-enabling EDN.
+-        csr_wr(.ptr(ral.ctrl.cmd_fifo_rst), .value(MuBi4True));
+-        csr_wr(.ptr(ral.ctrl.cmd_fifo_rst), .value(MuBi4False));
++        if (!disabled_in_auto_req_mode) begin
++          // EDN got disabled before entering auto request mode, so the command FIFOs may still
++          // contain commands of the killed EDN initialization.  Reset the FIFOs to prevent them
++          // from overflowing after re-enabling EDN.
++          csr_wr(.ptr(ral.ctrl.cmd_fifo_rst), .value(MuBi4True));
++          csr_wr(.ptr(ral.ctrl.cmd_fifo_rst), .value(MuBi4False));
++        end
+         // Wait before re-enabling EDN.
+         `uvm_info(`gfn, $sformatf("Waiting before re-enabling EDN"), UVM_LOW)
+         cfg.clk_rst_vif.wait_n_clks($urandom_range(1, 1000));
+diff --git a/hw/ip/edn/dv/env/seq_lib/edn_err_vseq.sv b/hw/ip/edn/dv/env/seq_lib/edn_err_vseq.sv
+index 45c2e52303..cd541264d0 100644
+--- a/hw/ip/edn/dv/env/seq_lib/edn_err_vseq.sv
++++ b/hw/ip/edn/dv/env/seq_lib/edn_err_vseq.sv
+@@ -197,11 +197,14 @@ class edn_err_vseq extends edn_base_vseq;
+     csr_update(.csr(ral.ctrl));
+     // Notify the driver that the EDN was disabled.
+     cfg.edn_vif.drive_edn_disable(1);
+-    // In Auto mode, minimize number of requests between reseeds and set the reseed command.
++    // In Auto mode, minimize number of requests between reseeds and set the reseed and generate
++    // commands, as disabling the EDN cleared the command FIFOs.
+     if (mode == edn_env_pkg::AutoReqMode) begin
+       csr_wr(.ptr(ral.max_num_reqs_between_reseeds), .value(1));
+       wr_cmd(.cmd_type(edn_env_pkg::AutoRes), .acmd(csrng_pkg::RES), .clen(0),
+              .flags(MuBi4False), .mode(mode));
++      wr_cmd(.cmd_type(edn_env_pkg::AutoGen), .acmd(csrng_pkg::GEN), .clen(0),
++             .flags(MuBi4False), .glen(cfg.glen_auto_mode), .mode(mode));
+     end
+     // Enable the EDN.
+     ral.ctrl.edn_enable.set(prim_mubi_pkg::MuBi4True);
+diff --git a/hw/ip/edn/rtl/edn_main_sm.sv b/hw/ip/edn/rtl/edn_main_sm.sv
+index 6f5679ca52..d285b6187d 100644
+--- a/hw/ip/edn/rtl/edn_main_sm.sv
++++ b/hw/ip/edn/rtl/edn_main_sm.sv
+@@ -227,7 +227,7 @@ module edn_main_sm import edn_pkg::*; #(
+       // Only go to idle if the state is legal and not Idle or Error.
+       // Even when disabled, illegal states must result in a transition to Error.
+       state_d = Idle;
+-      // Tie off outputs, except for main_sm_err_o.
++      // Tie off outputs, except for main_sm_err_o and main_sm_done_pulse_o.
+       boot_wr_cmd_reg_o      = 1'b0;
+       boot_wr_cmd_genfifo_o  = 1'b0;
+       boot_send_gencmd_o     = 1'b0;
+@@ -239,7 +239,12 @@ module edn_main_sm import edn_pkg::*; #(
+       send_gencmd_o          = 1'b0;
+       capt_rescmd_fifo_cnt_o = 1'b0;
+       send_rescmd_o          = 1'b0;
+-      main_sm_done_pulse_o   = 1'b0;
++      // Disabling EDN terminates the auto request mode. Like when leaving the auto request mode
++      // by clearing auto_req_mode_i, signal that the main FSM is done such that the reseed and
++      // generate command FIFOs get cleared.
++      main_sm_done_pulse_o   = state_q inside {AutoLoadIns, AutoFirstAckWait, AutoAckWait,
++                                               AutoDispatch, AutoCaptGenCnt, AutoSendGenCmd,
++                                               AutoCaptReseedCnt, AutoSendReseedCmd};
+     end
+   end
+ 

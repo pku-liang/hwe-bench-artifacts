@@ -1,0 +1,137 @@
+diff --git a/hw/ip/keymgr/data/keymgr.hjson b/hw/ip/keymgr/data/keymgr.hjson
+index 33f90381a0..f4479b30ba 100644
+--- a/hw/ip/keymgr/data/keymgr.hjson
++++ b/hw/ip/keymgr/data/keymgr.hjson
+@@ -709,7 +709,7 @@
+           name: "VAL",
+           resval: "0x100"
+           desc: '''
+-            Number of key manager cycles before the entropy is reseeded
++            Number of internal PRNG updates before the entropy is reseeded
+           '''
+         },
+       ]
+diff --git a/hw/ip/keymgr/doc/registers.md b/hw/ip/keymgr/doc/registers.md
+index e9bb347d7e..bef0999c7c 100644
+--- a/hw/ip/keymgr/doc/registers.md
++++ b/hw/ip/keymgr/doc/registers.md
+@@ -309,7 +309,7 @@ Reseed interval for key manager entropy reseed
+ |  Bits  |  Type  |  Reset  | Name   | Description                                                 |
+ |:------:|:------:|:-------:|:-------|:------------------------------------------------------------|
+ | 31:16  |        |         |        | Reserved                                                    |
+-|  15:0  |   rw   |  0x100  | VAL    | Number of key manager cycles before the entropy is reseeded |
++|  15:0  |   rw   |  0x100  | VAL    | Number of internal PRNG updates before the entropy is reseeded |
+ 
+ ## SW_BINDING_REGWEN
+ Register write enable for SOFTWARE_BINDING
+diff --git a/hw/ip/keymgr/dv/README.md b/hw/ip/keymgr/dv/README.md
+index 4c8b30b7a1..16d41097e9 100644
+--- a/hw/ip/keymgr/dv/README.md
++++ b/hw/ip/keymgr/dv/README.md
+@@ -93,7 +93,7 @@ It creates the following analysis ports to retrieve the data monitored by corres
+ * TLUL assertions: The `tb/keymgr_bind.sv` binds the `tlul_assert` [assertions](../../tlul/doc/TlulProtocolChecker.md) to the IP to ensure TileLink interface protocol compliance.
+ * Unknown checks on DUT outputs: The RTL has assertions to ensure all outputs are initialized to known values after coming out of reset.
+ * Check(Kmac|Aes|Otbn)Key: Check keys on the 3 sideload interfaces.
+-* CheckEdn1stReq / CheckEdn2ndReq: Check KEYMGR sends 2 EDN request periodically based on the CSR `reseed_interval`.
++* CheckEdn1stReq / CheckEdn2ndReq: Check KEYMGR sends 2 EDN requests periodically based on the number of internal PRNG updates reaching the CSR `reseed_interval`.
+ 
+ ## Building and running tests
+ We are using our in-house developed [regression tool](../../../../util/dvsim/README.md) for building and running our tests and regressions.
+diff --git a/hw/ip/keymgr/dv/env/keymgr_if.sv b/hw/ip/keymgr/dv/env/keymgr_if.sv
+index 62fc907b89..82341811e8 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_if.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_if.sv
+@@ -72,6 +72,7 @@ interface keymgr_if(input clk, input rst_n);
+   // second req. 0: wait for 1st req, 1: for 2nd
+   bit edn_req_cnt;
+   int edn_wait_cnt;
++  int edn_prng_cnt;
+   int edn_interval;
+   // synchronize req/ack from async domain
+   bit edn_req_sync;
+@@ -611,10 +612,13 @@ interface keymgr_if(input clk, input rst_n);
+   always @(posedge clk or negedge rst_n) begin
+     if (!rst_n) begin
+       edn_wait_cnt <= 0;
++      edn_prng_cnt <= 0;
+     end else if (!edn_req_sync) begin
+       edn_wait_cnt <= edn_wait_cnt + 1;
++      edn_prng_cnt <= edn_prng_cnt + tb.dut.prng_en;
+     end else begin
+       edn_wait_cnt <= 0;
++      edn_prng_cnt <= 0;
+     end
+   end
+ 
+@@ -634,8 +638,11 @@ interface keymgr_if(input clk, input rst_n);
+   // `edn_tolerance_cycs` tolerance error on the cnt.
+   // `edn_tolerance_cycs` default value is 20, but if the frequency difference between edn and main
+   // clock is too big, the testbench will scale it up to a larger value.
++  // The reseed interval counts the number of internal PRNG updates (not clock cycles), so
++  // check the EDN request is triggered by PRNG updates reaching `edn_interval`.
+   `ASSERT(CheckEdn1stReq, $rose(edn_req_sync) && edn_req_cnt == 0 && start_edn_req |->
+-          (edn_wait_cnt > edn_interval) && (edn_wait_cnt - edn_interval < edn_tolerance_cycs),
++          (edn_prng_cnt > edn_interval - edn_tolerance_cycs) &&
++          (edn_prng_cnt - edn_interval < edn_tolerance_cycs),
+           clk, !rst_n || !en_chk)
+ 
+   `ASSERT(CheckEdn2ndReq, $rose(edn_req_sync) && edn_req_cnt == 1 |->
+diff --git a/hw/ip/keymgr/rtl/keymgr.sv b/hw/ip/keymgr/rtl/keymgr.sv
+index 2955090d49..735ac5bd5b 100644
+--- a/hw/ip/keymgr/rtl/keymgr.sv
++++ b/hw/ip/keymgr/rtl/keymgr.sv
+@@ -185,6 +185,7 @@ module keymgr
+   logic reseed_req;
+   logic reseed_ack;
+   logic reseed_cnt_err;
++  logic prng_en;
+ 
+   keymgr_reseed_ctrl u_reseed_ctrl (
+     .clk_i,
+@@ -196,6 +197,7 @@ module keymgr
+     .reseed_interval_i(reg2hw.reseed_interval_shadowed.q),
+     .edn_o,
+     .edn_i,
++    .prng_en_i(prng_en),
+     .seed_en_o(seed_en),
+     .seed_o(seed),
+     .cnt_err_o(reseed_cnt_err)
+@@ -204,6 +206,8 @@ module keymgr
+   logic [63:0] lfsr;
+   logic ctrl_lfsr_en, data_lfsr_en, sideload_lfsr_en;
+ 
++  assign prng_en = ctrl_lfsr_en | data_lfsr_en | sideload_lfsr_en;
++
+   prim_lfsr #(
+     .LfsrDw(LfsrWidth),
+     .StateOutDw(LfsrWidth),
+@@ -214,7 +218,7 @@ module keymgr
+   ) u_lfsr (
+     .clk_i,
+     .rst_ni,
+-    .lfsr_en_i(ctrl_lfsr_en | data_lfsr_en | sideload_lfsr_en),
++    .lfsr_en_i(prng_en),
+     // The seed update is skipped if there is an ongoing keymgr transaction.
+     // This is not really done for any functional purpose but more to simplify
+     // DV. When an invalid operation is selected, the keymgr just starts transmitting
+diff --git a/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv
+index 4e30e1c6a1..f3447a0b33 100644
+--- a/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv
+@@ -25,6 +25,7 @@ module keymgr_reseed_ctrl import keymgr_pkg::*; (
+   input edn_pkg::edn_rsp_t edn_i,
+ 
+   // interface to lfsr
++  input  logic prng_en_i,
+   output logic seed_en_o,
+   output logic [LfsrWidth-1:0] seed_o,
+ 
+@@ -97,7 +98,7 @@ module keymgr_reseed_ctrl import keymgr_pkg::*; (
+     .clr_i(edn_done),
+     .set_i('0),
+     .set_cnt_i('0),
+-    .incr_en_i(cnt_en),
++    .incr_en_i(cnt_en & prng_en_i),
+     .decr_en_i(1'b0),
+     .step_i(16'h1),
+     .commit_i(1'b1),

@@ -1,0 +1,99 @@
+diff --git a/hw/ip/spi_host/doc/_index.md b/hw/ip/spi_host/doc/_index.md
+index 09a9a66d7..97757c85d 100644
+--- a/hw/ip/spi_host/doc/_index.md
++++ b/hw/ip/spi_host/doc/_index.md
+@@ -1189,6 +1189,11 @@ This state serves a similar purpose to the `Idle` state since in this state the
+ It is different from the `Idle` state though in that during this state the active `csb` is held low.
+ When a command segment is received in the `IdleCSBActive` state, it transitions immediately to the `InternalClkLow` state to generate the next `sck` pulse and process the next segment.
+ 
++When operating with CPHA=1, the final bit of each segment is only sampled on the trailing edge of the last `sck` pulse, and the corresponding delayed `byte_ending` pulse occurs at the following state transition.
++So a CSAAT segment remains in progress through the `InternalClkLow` state which follows its last `InternalClkHigh` state, and the decision to proceed to the next segment, to `IdleCSBActive`, or to `WaitTrail` is made when exiting that `InternalClkLow` state instead.
++Since `sck` is already low at this point, a back-to-back segment then proceeds directly to the `InternalClkHigh` state.
++This guarantees that the last byte of the previous segment is completely processed before the parameters of the next segment are loaded.
++
+ {{< wavejson >}}
+ {signal: [
+   {name: 'clk', wave: 'p...........'},
+diff --git a/hw/ip/spi_host/rtl/spi_host_fsm.sv b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+index 709f7cd86..aa3946cac 100644
+--- a/hw/ip/spi_host/rtl/spi_host_fsm.sv
++++ b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+@@ -204,6 +204,15 @@ module spi_host_fsm
+     end
+   end
+ 
++  // When CPHA=1 the last bit of a segment is sampled on the trailing edge of the final sck pulse,
++  // and the matching byte_ending pulse is issued one state transition later.  So for CSAAT
++  // segments, the segment is only complete at the end of the InternalClkLow state which follows
++  // the final InternalClkHigh state.  The pending byte_ending pulse (byte_ending_cpha0_q)
++  // distinguishes this state from the InternalClkLow state which begins a segment after
++  // IdleCSBActive.
++  logic         segment_done_cpha1;
++  assign segment_done_cpha1 = cpha_q && last_bit && last_byte && byte_ending_cpha0_q;
++
+   spi_host_st_e next_state_after_idle_csb_active;
+   logic         command_ready_idle_csb_active;
+   always_comb begin
+@@ -251,7 +260,16 @@ module spi_host_fsm
+         end
+         InternalClkLow: begin
+           // One of two active clock states. sck is low when CPOL=0.
+-          state_d = InternalClkHigh;
++          // When CPHA=1 this is the last state of a CSAAT segment (see InternalClkHigh), and so
++          // the next state depends on the details of the subsequent command.  Since sck is
++          // already low, a back-to-back segment proceeds directly to InternalClkHigh.
++          if (!segment_done_cpha1) begin
++            state_d = InternalClkHigh;
++          end else begin
++            state_d = (next_state_after_idle_csb_active == InternalClkLow) ? InternalClkHigh :
++                      next_state_after_idle_csb_active;
++            command_ready_int = command_ready_idle_csb_active;
++          end
+         end
+         InternalClkHigh: begin
+           // One of two active clock states. sck is low when CPOL=0.
+@@ -262,6 +280,10 @@ module spi_host_fsm
+           // Check value of csaat for the previously submitted segment
+           end else if (!csaat_q) begin
+             state_d = WaitTrail;
++          end else if (cpha_q) begin
++            // When CPHA=1 the last bit is sampled on the following sck edge, so the segment
++            // remains in progress until the end of the InternalClkLow state.
++            state_d = InternalClkLow;
+           end else begin
+             state_d = next_state_after_idle_csb_active;
+             command_ready_int = command_ready_idle_csb_active;
+@@ -348,7 +370,10 @@ module spi_host_fsm
+   // The <XYZ>_cpha0_q registers queue up a delayed <XYZ> pulse for use
+   // in CPHA=1 mode. Here we also have to ensure that the resulting
+   // pulse is only one cycle long.
+-  assign byte_starting_cpha1 = byte_starting_cpha0_q & state_changing;
++  // In CPHA=1 mode, new bytes are only ever loaded on a leading sck edge, so a queued
++  // byte_starting pulse is dropped if a CSAAT segment ends without a back-to-back segment.
++  assign byte_starting_cpha1 = byte_starting_cpha0_q & state_changing &
++                               (state_d == InternalClkHigh);
+   assign byte_ending_cpha1   = byte_ending_cpha0_q   & state_changing;
+   assign bit_shifting_cpha1  = bit_shifting_cpha0_q  & state_changing;
+ 
+@@ -464,15 +489,12 @@ module spi_host_fsm
+   assign full_cyc_o        = full_cyc;
+   assign last_read_o       = (byte_cntr_q == 'h0) & rd_en_o & sr_rd_ready_i;
+ 
+-  // Timing the last_write pulse for back-to-back transactions is somewhat subtle
+-  // for CPHA=0 we look at the _early_ byte_cntr_d, to ensure that we properly
+-  // handle even 1 byte transactions (which perform a write to the SR at the very
+-  // beginning of the segment.  However for CPHA=1, the write pulses
+-  // are all later, and so we need to look at the later signal byte_cntr_q.
+-  logic  [8:0] last_wrt_cntr;
+-  assign last_wrt_cntr     = cpha ? byte_cntr_q : byte_cntr_d;
+-
+-  assign last_write_o      = (last_wrt_cntr == 'h0) & wr_en_o & sr_wr_ready_i;
++  // Timing the last_write pulse for back-to-back transactions is somewhat subtle.
++  // We look at the _early_ byte_cntr_d, to ensure that we properly handle even 1 byte
++  // segments (for which the write to the SR coincides with the loading of the byte counter).
++  // This also holds for CPHA=1, since the delayed byte_ending pulse of the previous segment
++  // no longer overlaps with the first write of the following segment.
++  assign last_write_o      = (byte_cntr_d == 'h0) & wr_en_o & sr_wr_ready_i;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin

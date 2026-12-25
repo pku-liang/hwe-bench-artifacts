@@ -1,0 +1,245 @@
+diff --git a/src/main/scala/xiangshan/Bundle.scala b/src/main/scala/xiangshan/Bundle.scala
+index d88924125..c462fda1a 100644
+--- a/src/main/scala/xiangshan/Bundle.scala
++++ b/src/main/scala/xiangshan/Bundle.scala
+@@ -610,6 +610,7 @@ class CustomCSRCtrlIO(implicit p: Parameters) extends XSBundle {
+   val distribute_csr = new DistributedCSRIO()
+   // TODO: move it to a new bundle, since single step is not a custom control signal
+   val singlestep = Output(Bool())
++  val fsIsOff = Output(Bool())
+   val frontend_trigger = new FrontendTdataDistributeIO()
+   val mem_trigger = new MemTdataDistributeIO()
+   // Virtualization Mode
+diff --git a/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala b/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
+index 8ecac7460..0176a0428 100644
+--- a/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
++++ b/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
+@@ -348,6 +348,7 @@ class CSR(cfg: FuConfig)(implicit p: Parameters) extends FuncUnit(cfg)
+       custom.distribute_csr.w.bits.data := wdata
+       // rename single step
+       custom.singlestep := csrMod.io.status.singleStepFlag
++      custom.fsIsOff := csrMod.io.toDecode.illegalInst.fsIsOff
+       // trigger
+       custom.frontend_trigger := csrMod.io.status.frontendTrigger
+       custom.mem_trigger      := csrMod.io.status.memTrigger
+diff --git a/src/main/scala/xiangshan/frontend/Frontend.scala b/src/main/scala/xiangshan/frontend/Frontend.scala
+index c91839cf9..5b0291f44 100644
+--- a/src/main/scala/xiangshan/frontend/Frontend.scala
++++ b/src/main/scala/xiangshan/frontend/Frontend.scala
+@@ -102,6 +102,8 @@ class FrontendInlinedImp(outer: FrontendInlined) extends LazyModuleImp(outer)
+   val csrCtrl = DelayN(io.csrCtrl, 2)
+   val sfence  = RegNext(RegNext(io.sfence))
+ 
++  ifu.io.fsIsOff := csrCtrl.fsIsOff
++
+   // trigger
+   ifu.io.frontendTrigger := csrCtrl.frontend_trigger
+ 
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index b50a70c8a..d789e1224 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -76,6 +76,7 @@ class NewIFUIO(implicit p: Parameters) extends XSBundle {
+   val toBackend       = new IfuToBackendIO
+   val uncacheInter    = new UncacheInterface
+   val frontendTrigger = Flipped(new FrontendTdataDistributeIO)
++  val fsIsOff         = Input(Bool())
+   val rob_commits     = Flipped(Vec(CommitWidth, Valid(new RobCommitInfo)))
+   val iTLBInter       = new TlbRequestIO
+   val pmp             = new ICachePMPBundle
+@@ -524,12 +525,9 @@ class NewIFU(implicit p: Parameters) extends XSModule
+ 
+   expanders.zipWithIndex.foreach { case (expander, i) =>
+     expander.io.in := f3_instr(i)
++    expander.io.fsIsOff := io.fsIsOff
+   }
+-  // Use expanded instruction only when input is legal.
+-  // Otherwise use origin illegal RVC instruction.
+-  val f3_expd_instr = VecInit(expanders.map { expander: RVCExpander =>
+-    Mux(expander.io.ill, expander.io.in, expander.io.out.bits)
+-  })
++  val f3_expd_instr = VecInit(expanders.map(_.io.out.bits))
+   val f3_ill = VecInit(expanders.map(_.io.ill))
+ 
+   val f3_pd_wire                 = RegEnable(f2_pd, f2_fire)
+@@ -920,6 +918,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+ 
+   val mmioRVCExpander = Module(new RVCExpander)
+   mmioRVCExpander.io.in := Mux(f3_req_is_mmio, Cat(f3_mmio_data(1), f3_mmio_data(0)), 0.U)
++  mmioRVCExpander.io.fsIsOff := io.fsIsOff
+ 
+   /** external predecode for MMIO instruction */
+   when(f3_req_is_mmio) {
+@@ -930,7 +929,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+     val jalOffset                        = jal_offset(inst, currentIsRVC)
+     val brOffset                         = br_offset(inst, currentIsRVC)
+ 
+-    io.toIbuffer.bits.instrs(0) := Mux(mmioRVCExpander.io.ill, mmioRVCExpander.io.in, mmioRVCExpander.io.out.bits)
++    io.toIbuffer.bits.instrs(0) := mmioRVCExpander.io.out.bits
+ 
+     io.toIbuffer.bits.pd(0).valid  := true.B
+     io.toIbuffer.bits.pd(0).isRVC  := currentIsRVC
+diff --git a/src/main/scala/xiangshan/frontend/PreDecode.scala b/src/main/scala/xiangshan/frontend/PreDecode.scala
+index c645db22a..af7aaddfe 100644
+--- a/src/main/scala/xiangshan/frontend/PreDecode.scala
++++ b/src/main/scala/xiangshan/frontend/PreDecode.scala
+@@ -281,16 +281,20 @@ class F3Predecoder(implicit p: Parameters) extends XSModule with HasPdConst {
+ 
+ class RVCExpander(implicit p: Parameters) extends XSModule {
+   val io = IO(new Bundle {
+-    val in  = Input(UInt(32.W))
+-    val out = Output(new ExpandedInstruction)
+-    val ill = Output(Bool())
++    val in      = Input(UInt(32.W))
++    val fsIsOff = Input(Bool())
++    val out     = Output(new ExpandedInstruction)
++    val ill     = Output(Bool())
+   })
+ 
+   val decoder = new RVCDecoder(io.in, XLEN, fLen, useAddiForMv = true)
+ 
+   if (HasCExtension) {
+-    io.out := decoder.decode
+-    io.ill := decoder.ill
++    // With FS=Off, use the legality checks for a core without floating-point state.
++    val fpOffDecoder = new RVCDecoder(io.in, XLEN, 0, useAddiForMv = true)
++    io.ill := Mux(io.fsIsOff, fpOffDecoder.ill, decoder.ill)
++    // Preserve illegal RVC encodings so trap reporting sees the original instruction.
++    io.out := Mux(io.ill, decoder.passthrough, decoder.decode)
+   } else {
+     io.out := decoder.passthrough
+     io.ill := false.B
+diff --git a/src/test/scala/xiangshan/frontend/RVCExpanderTest.scala b/src/test/scala/xiangshan/frontend/RVCExpanderTest.scala
+new file mode 100644
+index 000000000..b338e5d64
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/RVCExpanderTest.scala
+@@ -0,0 +1,128 @@
++package xiangshan.frontend
++
++import chisel3._
++import chisel3.util._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import xiangshan.{XSCoreParamsKey, XSTester}
++import xiangshan.backend.fu.NewCSR.TrapInstMod
++
++class RVCTrapHarness(implicit p: Parameters) extends Module {
++  val io = IO(new Bundle {
++    val in = Input(UInt(32.W))
++    val fsIsOff = Input(Bool())
++    val trapInst = Output(Valid(UInt(32.W)))
++  })
++
++  val expander = Module(new RVCExpander)
++  expander.io.in := io.in
++  expander.io.fsIsOff := io.fsIsOff
++
++  val trap = Module(new TrapInstMod)
++  trap.io.fromDecode.trapInstInfo := 0.U.asTypeOf(trap.io.fromDecode.trapInstInfo)
++  trap.io.fromDecode.trapInstInfo.valid := expander.io.ill
++  trap.io.fromDecode.trapInstInfo.bits.instr := expander.io.out.bits
++  trap.io.fromRob.flush := 0.U.asTypeOf(trap.io.fromRob.flush)
++  trap.io.faultCsrUop := 0.U.asTypeOf(trap.io.faultCsrUop)
++  trap.io.readClear := false.B
++  io.trapInst := trap.io.currentTrapInst
++}
++
++class RVCExpanderTest extends XSTester {
++  behavior of "RVCExpander"
++
++  // Encodings assembled with rv64gc, paired with their uncompressed forms.
++  private val fpInstructions = Seq(
++    ("c.fldsp fa0, 288(sp)", 0x3512, 0x12013507),
++    ("c.fsdsp fa0, 288(sp)", 0xb22a, 0x12a13027),
++    ("c.fld fa0, 0(a0)",    0x2108, 0x00053507),
++    ("c.fsd fa0, 0(a0)",    0xa108, 0x00a53027),
++    ("c.fldsp f0, 0(sp)",   0x2002, 0x00013007),
++    ("c.fsdsp f0, 0(sp)",   0xa002, 0x00013027)
++  )
++
++  it should "preserve compressed FP instructions only when FS is off" in {
++    test(new RVCExpander) { dut =>
++      for {
++        fsIsOff <- Seq(false, true, false)
++        (name, compressed, expanded) <- fpInstructions
++      } {
++        withClue(s"$name, fsIsOff=$fsIsOff: ") {
++          val raw = (BigInt(0xdead) << 16) | compressed
++          dut.io.in.poke(raw.U)
++          dut.io.fsIsOff.poke(fsIsOff.B)
++          dut.io.ill.expect(fsIsOff.B)
++          dut.io.out.bits.expect((if (fsIsOff) raw else BigInt(expanded)).U)
++        }
++      }
++    }
++  }
++
++  it should "keep compressed integer instructions legal for either FS state" in {
++    val instructions = Seq(
++      (0x7512, 0x12013503), // c.ldsp a0, 288(sp)
++      (0xf22a, 0x12a13023), // c.sdsp a0, 288(sp)
++      (0x6108, 0x00053503), // c.ld a0, 0(a0)
++      (0xe108, 0x00a53023), // c.sd a0, 0(a0)
++      (0x4502, 0x00012503), // c.lwsp a0, 0(sp)
++      (0xc02a, 0x00a12023), // c.swsp a0, 0(sp)
++      (0x2501, 0x0005051b), // c.addiw a0, 0
++      (0xa001, 0x0000006f)  // c.j 0
++    )
++    test(new RVCExpander) { dut =>
++      for (fsIsOff <- Seq(false, true); (compressed, expanded) <- instructions) {
++        dut.io.fsIsOff.poke(fsIsOff.B)
++        dut.io.in.poke(compressed.U)
++        dut.io.ill.expect(false.B)
++        dut.io.out.bits.expect(expanded.U)
++      }
++    }
++  }
++
++  it should "preserve reserved compressed encodings for either FS state" in {
++    test(new RVCExpander) { dut =>
++      for (fsIsOff <- Seq(false, true); compressed <- Seq(0x0000, 0x4002, 0x6002)) {
++        dut.io.fsIsOff.poke(fsIsOff.B)
++        dut.io.in.poke(compressed.U)
++        dut.io.ill.expect(true.B)
++        dut.io.out.bits.expect(compressed.U)
++      }
++    }
++  }
++
++  it should "pass uncompressed instructions through for backend legality checks" in {
++    test(new RVCExpander) { dut =>
++      for (fsIsOff <- Seq(false, true); instr <- Seq(0x12013507, 0x12a13027, 0x00000013)) {
++        dut.io.fsIsOff.poke(fsIsOff.B)
++        dut.io.in.poke(instr.U)
++        dut.io.ill.expect(false.B)
++        dut.io.out.bits.expect(instr.U)
++      }
++    }
++  }
++
++  it should "pass instructions through when the C extension is disabled" in {
++    val noCConfig = config.alterPartial {
++      case XSCoreParamsKey => config(XSCoreParamsKey).copy(HasCExtension = false)
++    }
++    test(new RVCExpander()(noCConfig)) { dut =>
++      for (fsIsOff <- Seq(false, true); instr <- Seq(0x3512, 0x0000, 0x12013507)) {
++        dut.io.fsIsOff.poke(fsIsOff.B)
++        dut.io.in.poke(instr.U)
++        dut.io.ill.expect(false.B)
++        dut.io.out.bits.expect(instr.U)
++      }
++    }
++  }
++
++  it should "report the original 16-bit c.fldsp encoding to the CSR trap path" in {
++    test(new RVCTrapHarness) { dut =>
++      // The upper halfword belongs to the next instruction and must not reach tval.
++      dut.io.in.poke("hdead3512".U)
++      dut.io.fsIsOff.poke(true.B)
++      dut.clock.step()
++      dut.io.trapInst.valid.expect(true.B)
++      dut.io.trapInst.bits.expect("h00003512".U)
++    }
++  }
++}

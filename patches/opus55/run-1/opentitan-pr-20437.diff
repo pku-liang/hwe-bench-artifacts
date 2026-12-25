@@ -1,0 +1,717 @@
+diff --git a/hw/ip/mbx/data/mbx.hjson b/hw/ip/mbx/data/mbx.hjson
+index 7618f7540..1de64b1d6 100644
+--- a/hw/ip/mbx/data/mbx.hjson
++++ b/hw/ip/mbx/data/mbx.hjson
+@@ -88,7 +88,11 @@
+         hwext: "true"
+         fields: [
+           { name: "abort"
+-            desc: "Alias of the DoE mailbox abort bit"
++            desc: '''
++                  Alias of the DoE mailbox abort bit.
++                  Writing 1 acknowledges the abort and returns the mailbox to its idle state, regardless of its current state.
++                  Firmware may also write 1 without a pending abort request to reset the mailbox, e.g., to recover from a communication failure or timeout.
++                  '''
+             bits: "0"
+             resval: "0x0"
+             swaccess: "rw"
+diff --git a/hw/ip/mbx/dv/env/mbx_env.core b/hw/ip/mbx/dv/env/mbx_env.core
+index c430c74d7..8113bf19e 100644
+--- a/hw/ip/mbx/dv/env/mbx_env.core
++++ b/hw/ip/mbx/dv/env/mbx_env.core
+@@ -22,6 +22,7 @@ filesets:
+       - seq_lib/mbx_base_vseq.sv: {is_include_file: true}
+       - seq_lib/mbx_common_vseq.sv: {is_include_file: true}
+       - seq_lib/mbx_smoke_vseq.sv: {is_include_file: true}
++      - seq_lib/mbx_fw_reset_vseq.sv: {is_include_file: true}
+       - seq_lib/mbx_vseq_list.sv: {is_include_file: true}
+     file_type: systemVerilogSource
+ 
+diff --git a/hw/ip/mbx/dv/env/mbx_env_cfg.sv b/hw/ip/mbx/dv/env/mbx_env_cfg.sv
+index 5a89887de..305630a74 100644
+--- a/hw/ip/mbx/dv/env/mbx_env_cfg.sv
++++ b/hw/ip/mbx/dv/env/mbx_env_cfg.sv
+@@ -9,7 +9,7 @@ class mbx_env_cfg extends cip_base_env_cfg #(
+   string mbx_mem_ral_name = "mbx_mem_reg_block";
+   string mbx_soc_ral_name = "mbx_soc_reg_block";
+ 
+-  intr_vif intr_soc_vif;
++  dv_utils_pkg::intr_vif intr_soc_vif;
+ 
+   `uvm_object_utils(mbx_env_cfg)
+ 
+diff --git a/hw/ip/mbx/dv/env/seq_lib/mbx_base_vseq.sv b/hw/ip/mbx/dv/env/seq_lib/mbx_base_vseq.sv
+index d8cb7ef43..3e7a0ff2d 100644
+--- a/hw/ip/mbx/dv/env/seq_lib/mbx_base_vseq.sv
++++ b/hw/ip/mbx/dv/env/seq_lib/mbx_base_vseq.sv
+@@ -153,7 +153,7 @@ class mbx_base_vseq extends cip_base_vseq #(
+       disable fork;
+     end join
+     `uvm_info(`gfn, $sformatf("wait_for_soc_interrupt -- End"), UVM_DEBUG)
+-  endtask: wait_for_core_interrupt
++  endtask: wait_for_soc_interrupt
+ 
+   virtual task body();
+     `uvm_info(get_full_name(), "body -- Start", UVM_DEBUG)
+diff --git a/hw/ip/mbx/dv/env/seq_lib/mbx_fw_reset_vseq.sv b/hw/ip/mbx/dv/env/seq_lib/mbx_fw_reset_vseq.sv
+new file mode 100644
+index 000000000..fcfbe74bc
+--- /dev/null
++++ b/hw/ip/mbx/dv/env/seq_lib/mbx_fw_reset_vseq.sv
+@@ -0,0 +1,300 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// The RoT firmware acknowledges an abort without a preceding abort request of the SoC, i.e., it
++// uses the acknowledgement to reset the mailbox. This is done in the different phases of a
++// transaction. After each reset, the mailbox must be idle and a complete transaction must succeed.
++// For comparison, the regular abort handshake initiated by the SoC is exercised as well.
++class mbx_fw_reset_vseq extends mbx_base_vseq;
++
++  // Phase of the transaction in which the RoT firmware resets the mailbox
++  typedef enum {
++    ResetNone,              // Complete the transaction without a reset
++    ResetIdle,              // Mailbox is idle
++    ResetDuringRequest,     // SoC has written a part of the request
++    ResetAfterGo,           // Request is complete and being processed by the RoT
++    ResetAfterError,        // RoT has signaled an error for the request
++    ResetResponseStart,     // Shortly after the RoT has provided the response
++    ResetResponseReady,     // Response is ready, but the SoC has not started reading it
++    ResetDuringResponse,    // SoC has read a part of the response
++    SocAbortDuringRequest,  // SoC aborts after having written a part of the request
++    SocAbortDuringResponse  // SoC aborts after having read a part of the response
++  } reset_phase_e;
++
++  localparam int unsigned MaxDwords = 16;
++
++  // TODO: move to appropriate location; package?
++  localparam int unsigned MBX_SOC_WDATA_BASE = 'h10;
++  localparam int unsigned MBX_SOC_RDATA_BASE = 'h14;
++
++  rand int unsigned num_iters;
++  constraint num_iters_c { num_iters inside {[10:20]}; }
++
++  `uvm_object_utils(mbx_fw_reset_vseq)
++
++  `uvm_object_new
++
++  // SoC writes a DWORD of the request
++  virtual task soc_wr_wdata(bit [31:0] data);
++    tl_access(.addr(m_mbx_soc_ral.get_addr_from_offset(MBX_SOC_WDATA_BASE)),
++              .write(1'b1), .data(data), .mask(4'hF), .blocking(1),
++              .tl_sequencer_h(p_sequencer.tl_sequencer_hs[cfg.mbx_soc_ral_name]));
++  endtask
++
++  // SoC reads a DWORD of the response, and writes RDATA to advance to the next one
++  virtual task soc_rd_rdata(output bit [31:0] data);
++    bit [31:0] rd_data, wr_data = $urandom;
++    tl_access(.addr(m_mbx_soc_ral.get_addr_from_offset(MBX_SOC_RDATA_BASE)),
++              .write(1'b0), .data(rd_data), .mask(4'hF), .compare_mask(0), .blocking(1),
++              .tl_sequencer_h(p_sequencer.tl_sequencer_hs[cfg.mbx_soc_ral_name]));
++    tl_access(.addr(m_mbx_soc_ral.get_addr_from_offset(MBX_SOC_RDATA_BASE)),
++              .write(1'b1), .data(wr_data), .mask(4'hF), .blocking(1),
++              .tl_sequencer_h(p_sequencer.tl_sequencer_hs[cfg.mbx_soc_ral_name]));
++    data = rd_data;
++  endtask
++
++  // SoC writes the given number of request DWORDs, with random gaps
++  virtual task soc_wr_request(const ref bit [31:0] req[$], input int unsigned num_dw);
++    for (int unsigned ii = 0; ii < num_dw; ii++) begin
++      cfg.clk_rst_vif.wait_clks($urandom_range(0, 4));
++      soc_wr_wdata(req[ii]);
++    end
++  endtask
++
++  // SoC reads the given number of response DWORDs, with random gaps, optionally checking them
++  virtual task soc_rd_response(const ref bit [31:0] rsp[$], input int unsigned num_dw,
++                               input bit check);
++    for (int unsigned ii = 0; ii < num_dw; ii++) begin
++      bit [31:0] data;
++      cfg.clk_rst_vif.wait_clks($urandom_range(0, 4));
++      soc_rd_rdata(data);
++      if (check) begin
++        `DV_CHECK_EQ(data, rsp[ii], $sformatf("Response DWORD %0d mismatch", ii))
++      end
++    end
++  endtask
++
++  // SoC hands over the request to the RoT
++  virtual task soc_go();
++    csr_wr(m_mbx_soc_ral.soc_control, 32'h8000_0000);
++  endtask
++
++  // RoT waits for the request and checks it
++  virtual task rot_rd_request(const ref bit [31:0] req[$]);
++    byte q[$];
++    csr_spinwait(.ptr(ral.intr_state.mbx_ready), .exp_data(1'b1));
++    read_mem(ibmbx_base_addr, req.size() << 2, q);
++    foreach (req[ii]) begin
++      bit [31:0] qd = {q[ii*4+3], q[ii*4+2], q[ii*4+1], q[ii*4]};
++      `DV_CHECK_EQ(qd, req[ii], $sformatf("Request DWORD %0d mismatch", ii))
++    end
++  endtask
++
++  // RoT provides the response
++  virtual task rot_wr_response(const ref bit [31:0] rsp[$]);
++    byte q[$];
++    foreach (rsp[ii]) begin
++      for (int b = 0; b < 4; b++) q.push_back(rsp[ii][b*8 +: 8]);
++    end
++    write_mem(obmbx_base_addr, q);
++    csr_wr(ral.outbound_object_size, rsp.size());
++  endtask
++
++  // RoT firmware acknowledges an abort, without the SoC having requested one
++  virtual task rot_fw_reset();
++    `uvm_info(`gfn, "RoT firmware resets the mailbox", UVM_MEDIUM)
++    csr_wr(ral.control, 32'h1);
++  endtask
++
++  // SoC requests an abort, which the RoT firmware acknowledges upon the abort interrupt
++  virtual task soc_abort();
++    uvm_reg_data_t data;
++    `uvm_info(`gfn, "SoC aborts the transaction", UVM_MEDIUM)
++    csr_wr(m_mbx_soc_ral.soc_control, 32'h1);
++    csr_spinwait(.ptr(ral.intr_state.mbx_abort), .exp_data(1'b1));
++    csr_rd(m_mbx_soc_ral.soc_status, data);
++    `DV_CHECK_EQ(data[0], 1'b1, "SoC Busy not set while abort is handled")
++    `DV_CHECK_EQ(data[2], 1'b0, "SoC Error not cleared by abort")
++    csr_wr(ral.control, 32'h1);
++    csr_wr(ral.intr_state, '1);
++  endtask
++
++  // Check that the mailbox has returned to idle and the aborted transaction is cleared
++  virtual task check_mbx_idle();
++    uvm_reg_data_t data;
++    bit [31:0] rdata;
++
++    // Let any SRAM access of the aborted transaction complete
++    cfg.clk_rst_vif.wait_clks(50);
++
++    csr_rd(m_mbx_soc_ral.soc_status, data);
++    `DV_CHECK_EQ(data[0], 1'b0, "SoC Busy still set after reset")
++    `DV_CHECK_EQ(data[31], 1'b0, "SoC Ready still set after reset")
++    csr_rd(ral.status, data);
++    `DV_CHECK_EQ(data[0], 1'b0, "Core Busy still set after reset")
++    csr_rd(ral.control, data);
++    `DV_CHECK_EQ(data[0], 1'b0, "Abort still set after reset")
++    csr_rd(ral.inbound_write_ptr, data);
++    `DV_CHECK_EQ(data, ibmbx_base_addr, "Inbound write pointer not re-initialized")
++    csr_rd(ral.outbound_read_ptr, data);
++    `DV_CHECK_EQ(data, obmbx_base_addr, "Outbound read pointer not re-initialized")
++    csr_rd(ral.outbound_object_size, data);
++    `DV_CHECK_EQ(data, 0, "Outbound object size not cleared")
++    // Without a ready response, reading RDATA returns zero and writing it has no effect
++    soc_rd_rdata(rdata);
++    `DV_CHECK_EQ(rdata, 0, "RDATA not zero after reset")
++    csr_rd(m_mbx_soc_ral.soc_status, data);
++    `DV_CHECK_EQ(data[31], 1'b0, "SoC Ready set after RDATA access")
++  endtask
++
++  virtual task body();
++    int unsigned req_size_limit, rsp_size_limit;
++
++    // TODO: gross change to prevent explosions on accessing RDATA, since it does not behave like
++    // a regular memory
++    cfg.en_scb_mem_chk = 1'b0;
++
++    `uvm_info(`gfn, "body -- Start", UVM_DEBUG)
++    super.body();
++
++    csr_wr(ral.address_range_valid, 1'b1);
++    csr_spinwait(.ptr(m_mbx_soc_ral.soc_status.busy), .exp_data(1'b0));
++
++    // Note: limit addresses are inclusive
++    req_size_limit = ((ibmbx_limit_addr - ibmbx_base_addr) >> 2) + 1;
++    rsp_size_limit = ((obmbx_limit_addr - obmbx_base_addr) >> 2) + 1;
++    if (req_size_limit > MaxDwords) req_size_limit = MaxDwords;
++    if (rsp_size_limit > MaxDwords) rsp_size_limit = MaxDwords;
++
++    for (int unsigned iter = 0; iter < num_iters; iter++) begin
++      reset_phase_e phase;
++      bit [31:0] req[$], rsp[$];
++      int unsigned req_size = $urandom_range(1, req_size_limit);
++      int unsigned rsp_size = $urandom_range(1, rsp_size_limit);
++      // Race the reset against the activity of the SoC instead of resetting while it is stalled
++      bit concurrent = $urandom_range(0, 1);
++
++      `DV_CHECK_STD_RANDOMIZE_FATAL(phase)
++      `uvm_info(`gfn, $sformatf("Iteration %0d: %s (concurrent %0b), req %0d, rsp %0d DWORDs",
++                                iter, phase.name(), concurrent, req_size, rsp_size), UVM_LOW)
++      repeat (req_size) req.push_back($urandom);
++      repeat (rsp_size) rsp.push_back($urandom);
++
++      csr_wr(ral.intr_state, '1);
++
++      if (phase == ResetIdle) begin
++        rot_fw_reset();
++        check_mbx_idle();
++      end
++
++      if (phase == SocAbortDuringRequest) begin
++        soc_wr_request(req, $urandom_range(1, req_size));
++        soc_abort();
++        check_mbx_idle();
++      end
++
++      if (phase == ResetDuringRequest) begin
++        int unsigned num_dw = $urandom_range(1, req_size);
++        if (concurrent) begin
++          fork
++            soc_wr_request(req, num_dw);
++            begin
++              cfg.clk_rst_vif.wait_clks($urandom_range(0, 8 * num_dw));
++              rot_fw_reset();
++            end
++          join
++          // Words written after the reset start a new request, discard that as well
++          rot_fw_reset();
++        end else begin
++          soc_wr_request(req, num_dw);
++          rot_fw_reset();
++        end
++        check_mbx_idle();
++      end
++
++      // Complete transaction, unless it is reset in one of the phases below
++      soc_wr_request(req, req_size);
++      soc_go();
++      rot_rd_request(req);
++      if (phase inside {ResetAfterGo, ResetAfterError}) begin
++        if (phase == ResetAfterError) begin
++          uvm_reg_data_t data;
++          csr_wr(ral.control, 32'h2);
++          csr_rd(m_mbx_soc_ral.soc_status, data);
++          `DV_CHECK_EQ(data[2], 1'b1, "SoC Error not set")
++          rot_fw_reset();
++          check_mbx_idle();
++          // The reset does not clear the error, only an abort of the SoC does
++          csr_rd(m_mbx_soc_ral.soc_status, data);
++          `DV_CHECK_EQ(data[2], 1'b1, "SoC Error cleared by reset")
++          soc_abort();
++        end else begin
++          rot_fw_reset();
++        end
++        check_mbx_idle();
++        // Restart the transaction
++        csr_wr(ral.intr_state, '1);
++        soc_wr_request(req, req_size);
++        soc_go();
++        rot_rd_request(req);
++      end
++
++      rot_wr_response(rsp);
++      if (phase == ResetResponseStart) begin
++        cfg.clk_rst_vif.wait_clks($urandom_range(0, 20));
++        rot_fw_reset();
++        check_mbx_idle();
++        rot_wr_response(rsp);
++      end
++
++      csr_spinwait(.ptr(m_mbx_soc_ral.soc_status.ready), .exp_data(1'b1));
++      if (phase == ResetResponseReady) begin
++        rot_fw_reset();
++        check_mbx_idle();
++        rot_wr_response(rsp);
++        csr_spinwait(.ptr(m_mbx_soc_ral.soc_status.ready), .exp_data(1'b1));
++      end
++
++      if (phase == SocAbortDuringResponse) begin
++        soc_rd_response(rsp, $urandom_range(0, rsp_size - 1), 1'b1);
++        // Let the SRAM read triggered by the last RDATA write complete before aborting
++        cfg.clk_rst_vif.wait_clks(50);
++        soc_abort();
++        check_mbx_idle();
++        // Restart the transaction
++        soc_wr_request(req, req_size);
++        soc_go();
++        rot_rd_request(req);
++        rot_wr_response(rsp);
++        csr_spinwait(.ptr(m_mbx_soc_ral.soc_status.ready), .exp_data(1'b1));
++      end
++
++      if (phase == ResetDuringResponse) begin
++        if (concurrent) begin
++          // The SoC tries to read the complete response, but the data is only valid until the
++          // reset, which may hit an SRAM read in flight
++          fork
++            soc_rd_response(rsp, rsp_size, 1'b0);
++            begin
++              cfg.clk_rst_vif.wait_clks($urandom_range(0, 16 * rsp_size));
++              rot_fw_reset();
++            end
++          join
++        end else begin
++          soc_rd_response(rsp, $urandom_range(0, rsp_size - 1), 1'b1);
++          rot_fw_reset();
++        end
++        check_mbx_idle();
++        rot_wr_response(rsp);
++        csr_spinwait(.ptr(m_mbx_soc_ral.soc_status.ready), .exp_data(1'b1));
++      end
++
++      soc_rd_response(rsp, rsp_size, 1'b1);
++      // The mailbox returns to idle after the complete response has been read
++      check_mbx_idle();
++    end
++    `uvm_info(`gfn, "body -- End", UVM_DEBUG)
++  endtask: body
++
++endclass: mbx_fw_reset_vseq
+diff --git a/hw/ip/mbx/dv/env/seq_lib/mbx_vseq_list.sv b/hw/ip/mbx/dv/env/seq_lib/mbx_vseq_list.sv
+index 0c29e1238..4aa83acee 100644
+--- a/hw/ip/mbx/dv/env/seq_lib/mbx_vseq_list.sv
++++ b/hw/ip/mbx/dv/env/seq_lib/mbx_vseq_list.sv
+@@ -7,3 +7,4 @@
+ `include "mbx_base_vseq.sv"
+ `include "mbx_common_vseq.sv"
+ `include "mbx_smoke_vseq.sv"
++`include "mbx_fw_reset_vseq.sv"
+diff --git a/hw/ip/mbx/dv/mbx_sim_cfg.hjson b/hw/ip/mbx/dv/mbx_sim_cfg.hjson
+index f88b42156..faac1c123 100644
+--- a/hw/ip/mbx/dv/mbx_sim_cfg.hjson
++++ b/hw/ip/mbx/dv/mbx_sim_cfg.hjson
+@@ -73,6 +73,10 @@
+       name: mbx_smoke
+       uvm_test_seq: mbx_smoke_vseq
+     }
++    {
++      name: mbx_fw_reset
++      uvm_test_seq: mbx_fw_reset_vseq
++    }
+ 
+   ]
+ 
+diff --git a/hw/ip/mbx/dv/tb.sv b/hw/ip/mbx/dv/tb.sv
+index 224c7671d..6cad7fca5 100644
+--- a/hw/ip/mbx/dv/tb.sv
++++ b/hw/ip/mbx/dv/tb.sv
+@@ -16,6 +16,7 @@ module tb;
+ 
+   wire clk, rst_n;
+   wire [NUM_MAX_INTERRUPTS-1:0] interrupts;
++  wire [NUM_MAX_INTERRUPTS-1:0] soc_interrupts;
+   wire intr_doe;
+   wire intr_ready;
+   wire intr_abort;
+@@ -26,7 +27,7 @@ module tb;
+   tl_if i_tl_agxb_mbx_core_if(.clk(clk), .rst_n(rst_n));
+   tl_if i_tl_mbx_agxb_device_if(.clk(clk), .rst_n(rst_n));
+   pins_if #(NUM_MAX_INTERRUPTS) i_intr_core_if(interrupts);
+-  pins_if #(NUM_MAX_INTERRUPTS) i_intr_soc_if({intr_doe});
++  pins_if #(NUM_MAX_INTERRUPTS) i_intr_soc_if(soc_interrupts);
+ 
+   `DV_ALERT_IF_CONNECT()
+ 
+@@ -58,6 +59,7 @@ module tb;
+   assign interrupts[MbxCoreReady] = intr_ready;
+   assign interrupts[MbxCoreAbort] = intr_abort;
+   assign interrupts[MbxCoreError] = intr_error;
++  assign soc_interrupts[0] = intr_doe;
+ 
+   initial begin
+     // drive clk and rst_n from clk_if
+diff --git a/hw/ip/mbx/rtl/mbx_fsm.sv b/hw/ip/mbx/rtl/mbx_fsm.sv
+index 1e51dfd21..8d482cd87 100644
+--- a/hw/ip/mbx/rtl/mbx_fsm.sv
++++ b/hw/ip/mbx/rtl/mbx_fsm.sv
+@@ -72,12 +72,15 @@ module mbx_fsm #(
+                             & mbx_idle
+                             & mbx_range_valid_i
+                             & writer_close_mbx_i
+-                            & ~sysif_control_abort_set_i;
++                            & ~sysif_control_abort_set_i
++                            & ~hostif_abort_ack_i;
+ 
+   // MbxRead is a common state for imbx and ombx
+   // Exit of MbxRead is used to clear imbx.Busy and ombx.Ready
++  // The host acknowledging an abort returns the FSM to MbxIdle and thus also clears ombx.Ready
+   assign ombx_clear_ready = CfgOmbx & (mbx_error_set_i |
+                                        sysif_control_abort_set_i |
++                                       hostif_abort_ack_i |
+                                        mbx_read_o & sys_read_all_i);
+ 
+   assign mbx_ready_update_o = CfgOmbx & (ombx_set_ready | ombx_clear_ready);  // MUTEX(set,clr)
+@@ -157,10 +160,7 @@ module mbx_fsm #(
+       end
+ 
+       MbxSysAbortHost: begin
+-        // Wait for the host to acknowledge the abort
+-        if (hostif_abort_ack_i) begin
+-          ctrl_state_d = MbxIdle;
+-        end
++        // Wait for the host to acknowledge the abort, which is handled below
+       end
+ 
+       default: begin
+@@ -169,5 +169,13 @@ module mbx_fsm #(
+         mbx_state_error_o = 1'b1;
+       end
+     endcase
++
++    // The host acknowledging the abort returns the FSM to MbxIdle from any state. Besides
++    // completing an abort requested by the system, this allows the host firmware to reset the
++    // mailbox after a communication failure or timeout, even if the system is stalled and cannot
++    // request an abort itself. A new abort request of the system takes precedence to not lose it.
++    if (hostif_abort_ack_i & ~sysif_control_abort_set_i) begin
++      ctrl_state_d = MbxIdle;
++    end
+   end
+ endmodule
+diff --git a/hw/ip/mbx/rtl/mbx_imbx.sv b/hw/ip/mbx/rtl/mbx_imbx.sv
+index e54e62689..0d16b3f73 100644
+--- a/hw/ip/mbx/rtl/mbx_imbx.sv
++++ b/hw/ip/mbx/rtl/mbx_imbx.sv
+@@ -43,7 +43,7 @@ module mbx_imbx #(
+   logic [CfgSramAddrWidth-1:0] sram_write_ptr_d, sram_write_ptr_q;
+ 
+   // Status signals from the FSM
+-  logic mbx_empty, mbx_write, mbx_read, mbx_sys_abort;
++  logic mbx_empty, mbx_write, mbx_read;
+ 
+   // hostif_sram_write_req_o is actually sticky because the sys-side TLUL_adapter_reg is
+   // NOT ack'ed until the command is granted by the host-side TLUL_adapter_host
+@@ -69,9 +69,12 @@ module mbx_imbx #(
+     .q_o   ( req_q                                              )
+   );
+ 
+-  // The abort requested was handled by the host. This re-initialzes the write pointer
++  // The host acknowledged the abort, which returns the FSM to MbxIdle from any state. This
++  // re-initializes the write pointer. The address of a pending write request is not altered
++  // though. In that case, the write pointer gets re-initialized in MbxIdle after the grant, before
++  // the next write can be requested.
+   logic host_clear_abort;
+-  assign host_clear_abort = hostif_control_abort_clear_i & mbx_sys_abort;
++  assign host_clear_abort = hostif_control_abort_clear_i & ~hostif_sram_write_req_o;
+ 
+   logic load_write_ptr, advance_write_ptr;
+ 
+@@ -124,11 +127,12 @@ module mbx_imbx #(
+   // Busy logic
+   logic imbx_set_busy, imbx_clear_busy;
+   // Busy is set when the requester asserts the go bit and we are not at the same time
+-  // getting an abort or error request. Busy also gets set when there is an abort
+-  // request, as this needs to be handled, and initially when the mailbox memory ranges
+-  // are not yet configured
++  // getting an abort or error request, or an abort acknowledgement of the host. Busy also gets
++  // set when there is an abort request, as this needs to be handled, and initially when the
++  // mailbox memory ranges are not yet configured
+   assign imbx_set_busy  =
+-   (mbx_write & sysif_control_go_set_i & ~mbx_error_set_i & ~sysif_control_abort_set_i) |
++   (mbx_write & sysif_control_go_set_i & ~mbx_error_set_i & ~sysif_control_abort_set_i &
++    ~hostif_control_abort_clear_i) |
+    sysif_control_abort_set_i | ~hostif_range_valid_i;
+ 
+   // Clear the busy signal if
+@@ -160,7 +164,7 @@ module mbx_imbx #(
+     .mbx_empty_o               ( mbx_empty                    ),
+     .mbx_write_o               ( mbx_write                    ),
+     .mbx_read_o                ( mbx_read                     ),
+-    .mbx_sys_abort_o           ( mbx_sys_abort                ),
++    .mbx_sys_abort_o           (                              ),
+     .mbx_ready_update_o        (                              ),
+     .mbx_ready_o               (                              ),
+     .mbx_irq_ready_o           ( imbx_irq_ready_o             ),
+diff --git a/hw/ip/mbx/rtl/mbx_ombx.sv b/hw/ip/mbx/rtl/mbx_ombx.sv
+index 8e56245ab..27a8cc65d 100644
+--- a/hw/ip/mbx/rtl/mbx_ombx.sv
++++ b/hw/ip/mbx/rtl/mbx_ombx.sv
+@@ -49,16 +49,21 @@ module mbx_ombx #(
+   logic [CfgSramAddrWidth-1:0] sram_read_ptr_limit_d, sram_read_ptr_limit_q;
+ 
+   // Status signals from the FSM
+-  logic mbx_empty, mbx_read, mbx_sys_abort;
++  logic mbx_empty, mbx_read;
+   logic set_first_req, clear_first_req;
+ 
++  // A read which is still in flight when the host acknowledges an abort belongs to the aborted
++  // transaction. The request is still completed on the bus, but the read is discarded.
++  logic discard_read_q;
++
+   // Generate the read request
+   // - Mbx reader ACK the current read data and initate the first request
+   // First is initiated by mbx owner writes object size register
+   // Note that pointer comparison with hostif_limit_i is inclusive, while comparison with internal
+   // limit of the object size is exclusive
++  // The first request is held back until a discarded read has completed
+   logic read_req, first_req_q;
+-  assign read_req = first_req_q |
++  assign read_req = (first_req_q & ~discard_read_q) |
+                     (mbx_read & sysif_read_data_write_valid_i   &
+                     (sram_read_ptr_q <= hostif_limit_i)         &
+                     (sram_read_ptr_q < sram_read_ptr_limit_q));
+@@ -76,6 +81,34 @@ module mbx_ombx #(
+     .q_o   ( req_q                                        )
+   );
+ 
++  // A granted read is outstanding until its response is received
++  logic read_outstanding_q;
++  prim_flop #(
++    .Width(1)
++  ) u_read_outstanding (
++    .clk_i ( clk_i                                                ),
++    .rst_ni( rst_ni                                               ),
++    .d_i   ( (ombx_sram_read_req_o & ombx_sram_read_gnt_i) |
++             (read_outstanding_q & ~ombx_sram_read_resp_valid_i)  ),
++    .q_o   ( read_outstanding_q                                   )
++  );
++
++  // Discard a read which is requested or outstanding when the host acknowledges an abort until
++  // its response has been received
++  logic read_in_flight;
++  assign read_in_flight = ombx_sram_read_req_o |
++                          (read_outstanding_q & ~ombx_sram_read_resp_valid_i);
++
++  prim_flop #(
++    .Width(1)
++  ) u_discard_read (
++    .clk_i ( clk_i                                                 ),
++    .rst_ni( rst_ni                                                ),
++    .d_i   ( (hostif_control_abort_clear_i & read_in_flight) |
++             (discard_read_q & ~ombx_sram_read_resp_valid_i)       ),
++    .q_o   ( discard_read_q                                        )
++  );
++
+   // Backpressure the next read data until the current write data brings back the data from SRAM
+   // Exclude last ack
+   logic set_pending, clear_pending;
+@@ -99,16 +132,20 @@ module mbx_ombx #(
+ 
+   logic writer_close_mbx;
+   // move FSM to MbxRead (Ready) after the 1st read comes back
+-  assign writer_close_mbx = mbx_empty & ombx_sram_read_resp_valid_i;
++  // A discarded read must not re-open the aborted transaction
++  assign writer_close_mbx = mbx_empty & ombx_sram_read_resp_valid_i & ~discard_read_q;
+ 
+   // Terminate mbx_read state (Ready = 1 -> 0) if ombx is already drained (sram_read is not issued)
+   assign sys_read_all_o = mbx_read                       &
+                           sysif_read_data_write_valid_i  &
+                           (sram_read_ptr_q == sram_read_ptr_limit_q);
+ 
+-  // The abort requestet was handled by the host. This re-initialzes the read pointer
++  // The host acknowledged the abort, which returns the FSM to MbxIdle from any state. This
++  // re-initializes the read pointer. The address of a pending read request is not altered though.
++  // In that case, the read pointer gets re-initialized once the discarded read has completed.
+   logic host_clear_abort;
+-  assign host_clear_abort = hostif_control_abort_clear_i & mbx_sys_abort;
++  assign host_clear_abort = (hostif_control_abort_clear_i & ~ombx_sram_read_req_o) |
++                            (discard_read_q & ombx_sram_read_resp_valid_i);
+ 
+   // SRAM read pointer management
+   logic load_read_ptr, advance_read_ptr;
+@@ -120,8 +157,8 @@ module mbx_ombx #(
+   // Rewind the read pointer to the base
+   assign load_read_ptr = range_valid_set | set_first_req | sys_read_all_o | host_clear_abort;
+ 
+-  // Advance the read pointer when one request went through
+-  assign advance_read_ptr = ombx_sram_read_req_o & ombx_sram_read_gnt_i;
++  // Advance the read pointer when one request went through, unless the read is discarded
++  assign advance_read_ptr = ombx_sram_read_req_o & ombx_sram_read_gnt_i & ~discard_read_q;
+ 
+   always_comb begin
+     sram_read_ptr_d = sram_read_ptr_q;
+@@ -145,20 +182,21 @@ module mbx_ombx #(
+   assign ombx_sram_read_ptr_o = sram_read_ptr_q;
+ 
+   // Clear ombx read data register in case of all data is read, an error happens,
+-  // or the requester aborts the transaction
++  // the requester aborts the transaction, or the host acknowledges an abort
+   logic clear_read_data;
+   assign clear_read_data = sys_read_all_o             |
+                            mbx_error_set_i            |
+-                           sysif_control_abort_set_i;
++                           sysif_control_abort_set_i  |
++                           hostif_control_abort_clear_i;
+   // Advance the SRAM read response to read data
+   prim_generic_flop_en #(
+     .Width(CfgSramDataWidth)
+   ) u_sram_read_data (
+-    .clk_i ( clk_i                                                        ),
+-    .rst_ni( rst_ni                                                       ),
+-    .en_i  ( ombx_sram_read_resp_valid_i | clear_read_data                ),
+-    .d_i   ( {CfgSramDataWidth{~clear_read_data}} & ombx_sram_read_resp_i ),
+-    .q_o   ( ombx_read_data_o                                             )
++    .clk_i ( clk_i                                                             ),
++    .rst_ni( rst_ni                                                            ),
++    .en_i  ( (ombx_sram_read_resp_valid_i & ~discard_read_q) | clear_read_data ),
++    .d_i   ( {CfgSramDataWidth{~clear_read_data}} & ombx_sram_read_resp_i      ),
++    .q_o   ( ombx_read_data_o                                                  )
+   );
+ 
+   // The following logic creates the status signals to update the hostif.object_size register,
+@@ -183,11 +221,13 @@ module mbx_ombx #(
+ 
+   logic [CfgObjectSizeWidth-1:0] hostif_ob_object_size_minus_one;
+   // Update the hostif.object_size register on every transaction or when aborting the transaction
+-  assign hostif_ombx_object_size_update_o = (ombx_sram_read_req_o & ombx_sram_read_gnt_i) |
+-                                             sysif_control_abort_set_i;
++  assign hostif_ombx_object_size_update_o = advance_read_ptr             |
++                                            sysif_control_abort_set_i    |
++                                            hostif_control_abort_clear_i;
+   // The updated value is the decremented by 1 size or zero-ed out if the transaction is aborted
+   assign hostif_ob_object_size_minus_one = hostif_ombx_object_size_i - 1;
+-  assign hostif_ombx_object_size_o       = {CfgObjectSizeWidth{~sysif_control_abort_set_i}} &
++  assign hostif_ombx_object_size_o       = {CfgObjectSizeWidth{~(sysif_control_abort_set_i |
++                                                                 hostif_control_abort_clear_i)}} &
+                                            hostif_ob_object_size_minus_one;
+ 
+   prim_flop #(
+@@ -218,8 +258,11 @@ module mbx_ombx #(
+   // Only starts the transmitting if the mailbox is configured properly
+   // (SRAM range is valid and the object size has been written to a non-zero)
+   // value. mbx_empty means there hasn't been read anything but range is valid.
+-  assign set_first_req   = mbx_empty & host_write_object_size_q & (|hostif_ombx_object_size_i);
+-  assign clear_first_req = ombx_sram_read_gnt_i;
++  // The host acknowledging an abort cancels the first read, and a discarded read does not
++  // complete it.
++  assign set_first_req   = mbx_empty & host_write_object_size_q & (|hostif_ombx_object_size_i) &
++                           ~hostif_control_abort_clear_i;
++  assign clear_first_req = (ombx_sram_read_gnt_i & ~discard_read_q) | hostif_control_abort_clear_i;
+ 
+   prim_flop #(
+     .Width(1)
+@@ -250,7 +293,7 @@ module mbx_ombx #(
+     .mbx_empty_o               ( mbx_empty                    ),
+     .mbx_write_o               (                              ),
+     .mbx_read_o                ( mbx_read                     ),
+-    .mbx_sys_abort_o           ( mbx_sys_abort                ),
++    .mbx_sys_abort_o           (                              ),
+     .mbx_ready_update_o        ( ombx_status_ready_update_o   ),
+     .mbx_ready_o               ( ombx_status_ready_o          ),
+     .mbx_irq_ready_o           (                              ),
+@@ -268,17 +311,18 @@ module mbx_ombx #(
+   // Assertions
+   //////////////////////////////////////////////////////////////////////////////
+ 
+-  // When reading from the ombx doe_status.ready must have been asserted
++  // When reading from the ombx doe_status.ready must have been asserted, unless the read is
++  // discarded
+   `ASSERT_NEVER(ReadyAssertedWhenRead_A, ombx_sram_read_req_o &
+-                ~(first_req_q | sysif_status_ready_i))
++                ~(first_req_q | sysif_status_ready_i | discard_read_q))
+   // System write-to-read data is non-posted.  No subsequential read or write comes before the
+   // write is ACKed
+   `ASSERT_NEVER(NoReadBeforeWriteAcked_A, ombx_pending_o &
+                 (sysif_read_data_read_valid_i | sysif_read_data_write_valid_i))
+-  // Never read the SRAM if it is empty
++  // Never read the SRAM if it is empty, unless the read is discarded
+   logic ombx_is_empty;
+   assign ombx_is_empty = (sram_read_ptr_q == sram_read_ptr_limit_q);
+-  `ASSERT_NEVER(NeverReadWhenEmpty_A, ombx_sram_read_req_o & ombx_is_empty)
++  `ASSERT_NEVER(NeverReadWhenEmpty_A, ombx_sram_read_req_o & ~discard_read_q & ombx_is_empty)
+   // Never let the read pointer run out of the limit, but allow the range to be redefined whilst
+   // the mailbox is not active
+   `ASSERT_NEVER(NeverRunOutOfLimit_A, |{first_req_q, mbx_read} &
+@@ -295,9 +339,9 @@ module mbx_ombx #(
+     .q_o   ( sram_read_ptr_assert_q )
+   );
+ 
+-  // A granted read by the host adapter must advance the read pointer
++  // A granted read by the host adapter must advance the read pointer, unless it is discarded
+   `ASSERT_IF(GntMustAdvanceWritePtr_A, advance_read_ptr &
+              (sram_read_ptr_d == sram_read_ptr_assert_q + LCFG_SRM_ADDRINC),
+-             ombx_sram_read_gnt_i)
++             ombx_sram_read_gnt_i & ~discard_read_q)
+ `endif
+ endmodule

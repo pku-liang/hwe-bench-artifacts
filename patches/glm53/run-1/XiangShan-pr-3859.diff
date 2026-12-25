@@ -1,0 +1,124 @@
+diff --git a/src/main/scala/xiangshan/Bundle.scala b/src/main/scala/xiangshan/Bundle.scala
+index d88924125..2c1e3e369 100644
+--- a/src/main/scala/xiangshan/Bundle.scala
++++ b/src/main/scala/xiangshan/Bundle.scala
+@@ -614,6 +614,11 @@ class CustomCSRCtrlIO(implicit p: Parameters) extends XSBundle {
+   val mem_trigger = new MemTdataDistributeIO()
+   // Virtualization Mode
+   val virtMode = Output(Bool())
++  // Floating-point state is off (mstatus.FS = Off, or vsstatus.FS = Off in VS/VU-mode).
++  // Compressed floating-point instructions must be marked illegal in the
++  // frontend RVC predecode/expansion path to keep the original 16-bit
++  // encoding for exception reporting (e.g. mtval).
++  val fsIsOff = Output(Bool())
+ }
+ 
+ class DistributedCSRIO(implicit p: Parameters) extends XSBundle {
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
+index a48191c43..587c79e1c 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
+@@ -990,7 +990,11 @@ class NewCSR(implicit val p: Parameters) extends Module
+ 
+   io.status.privState := privState
+   io.status.fpState.frm := fcsr.frm
+-  io.status.fpState.off := mstatus.regOut.FS === ContextStatus.Off
++  // Effective FS Off state of the current privilege mode:
++  // mstatus.FS for M/HS/HU-mode, vsstatus.FS for VS/VU-mode.
++  // Used to mark compressed floating-point instructions illegal in the frontend
++  // so that the original 16-bit encoding is preserved for exception reporting.
++  io.status.fpState.off := mstatus.regOut.FS === ContextStatus.Off || (isModeVS || isModeVU) && vsstatus.regOut.FS === ContextStatus.Off
+   io.status.vecState.vstart := vstart.rdata.asUInt
+   io.status.vecState.vxsat := vcsr.vxsat
+   io.status.vecState.vxrm := vcsr.vxrm
+diff --git a/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala b/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
+index 8ecac7460..6c014db0f 100644
+--- a/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
++++ b/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
+@@ -353,6 +353,8 @@ class CSR(cfg: FuConfig)(implicit p: Parameters) extends FuncUnit(cfg)
+       custom.mem_trigger      := csrMod.io.status.memTrigger
+       // virtual mode
+       custom.virtMode := csrMod.io.status.privState.V.asBool
++      // floating-point state off, used by the frontend RVC expander
++      custom.fsIsOff := csrMod.io.status.fpState.off
+   }
+ 
+   csrOut.instrAddrTransType := csrMod.io.status.instrAddrTransType
+diff --git a/src/main/scala/xiangshan/frontend/Frontend.scala b/src/main/scala/xiangshan/frontend/Frontend.scala
+index c91839cf9..5c8167932 100644
+--- a/src/main/scala/xiangshan/frontend/Frontend.scala
++++ b/src/main/scala/xiangshan/frontend/Frontend.scala
+@@ -105,6 +105,10 @@ class FrontendInlinedImp(outer: FrontendInlined) extends LazyModuleImp(outer)
+   // trigger
+   ifu.io.frontendTrigger := csrCtrl.frontend_trigger
+ 
++  // floating-point state off, used to mark compressed fp instructions
++  // (e.g. c.fldsp) illegal in the RVC predecode/expansion path
++  ifu.io.fsIsOff := csrCtrl.fsIsOff
++
+   // bpu ctrl
+   bpu.io.ctrl         := csrCtrl.bp_ctrl
+   bpu.io.reset_vector := io.reset_vector
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index b50a70c8a..8fb4b8383 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -80,6 +80,10 @@ class NewIFUIO(implicit p: Parameters) extends XSBundle {
+   val iTLBInter       = new TlbRequestIO
+   val pmp             = new ICachePMPBundle
+   val mmioCommitRead  = new mmioCommitRead
++  // Floating-point state is off. Compressed floating-point instructions
++  // (e.g. c.fldsp) must be marked illegal during RVC predecode/expansion so
++  // that the original compressed encoding is preserved for exceptions.
++  val fsIsOff         = Input(Bool())
+ }
+ 
+ // record the situation in which fallThruAddr falls into
+@@ -524,6 +528,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+ 
+   expanders.zipWithIndex.foreach { case (expander, i) =>
+     expander.io.in := f3_instr(i)
++    expander.io.fsIsOff := io.fsIsOff
+   }
+   // Use expanded instruction only when input is legal.
+   // Otherwise use origin illegal RVC instruction.
+@@ -920,6 +925,7 @@ class NewIFU(implicit p: Parameters) extends XSModule
+ 
+   val mmioRVCExpander = Module(new RVCExpander)
+   mmioRVCExpander.io.in := Mux(f3_req_is_mmio, Cat(f3_mmio_data(1), f3_mmio_data(0)), 0.U)
++  mmioRVCExpander.io.fsIsOff := io.fsIsOff
+ 
+   /** external predecode for MMIO instruction */
+   when(f3_req_is_mmio) {
+diff --git a/src/main/scala/xiangshan/frontend/PreDecode.scala b/src/main/scala/xiangshan/frontend/PreDecode.scala
+index c645db22a..900d3f7b1 100644
+--- a/src/main/scala/xiangshan/frontend/PreDecode.scala
++++ b/src/main/scala/xiangshan/frontend/PreDecode.scala
+@@ -284,13 +284,25 @@ class RVCExpander(implicit p: Parameters) extends XSModule {
+     val in  = Input(UInt(32.W))
+     val out = Output(new ExpandedInstruction)
+     val ill = Output(Bool())
++    // Floating-point state is off (mstatus.FS = Off, or vsstatus.FS = Off in VS/VU-mode).
++    // When set, compressed floating-point loads/stores (e.g. c.fldsp) must be
++    // marked illegal here so that the original 16-bit compressed encoding is
++    // kept instead of the expanded 32-bit one, and is used for exception
++    // reporting (e.g. mtval).
++    val fsIsOff = Input(Bool())
+   })
+ 
+   val decoder = new RVCDecoder(io.in, XLEN, fLen, useAddiForMv = true)
+ 
+   if (HasCExtension) {
+-    io.out := decoder.decode
+-    io.ill := decoder.ill
++    val decoded = decoder.decode
++    io.out := decoded
++    // A compressed instruction that expands to a floating-point load/store
++    // (opcode LOAD-FP / STORE-FP) accesses the f registers, so it is illegal
++    // when the floating-point state is off.
++    val isRVC         = io.in(1, 0) =/= 3.U
++    val isFpLoadStore = decoded.bits(6, 0) === "b0000111".U(7.W) || decoded.bits(6, 0) === "b0100111".U(7.W)
++    io.ill := decoder.ill || io.fsIsOff && isRVC && isFpLoadStore
+   } else {
+     io.out := decoder.passthrough
+     io.ill := false.B

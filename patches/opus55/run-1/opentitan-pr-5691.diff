@@ -1,0 +1,200 @@
+diff --git a/hw/ip/tlul/adapter_sram.core b/hw/ip/tlul/adapter_sram.core
+index aad1537bb..60750fbe4 100644
+--- a/hw/ip/tlul/adapter_sram.core
++++ b/hw/ip/tlul/adapter_sram.core
+@@ -11,6 +11,7 @@ filesets:
+       - lowrisc:prim:util
+       - lowrisc:prim:assert
+       - lowrisc:tlul:common
++      - lowrisc:tlul:trans_intg
+     files:
+       - rtl/tlul_adapter_sram.sv
+     file_type: systemVerilogSource
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index 4d6b1505d..393e8844c 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -10,6 +10,14 @@
+  * - Intentionally omitted BaseAddr in case of multiple memory maps are used in a SoC,
+  *   it means that aliasing can happen if target device size in TL-UL crossbar is bigger
+  *   than SRAM size
++ * - With EnableDataIntgPt, the data integrity bits of the bus are stored in the SRAM along with
++ *   the data they cover, for SRAMs with pre-existing word-level integrity. Every TL-UL word in an
++ *   SRAM word then occupies TL_DW + DataIntgWidth bits, laid out as {integrity, data} (e.g. 39b
++ *   for a 32b TL-UL word), which widens the SRAM data interface to DataOutW bits. SramDw still
++ *   only counts the data bits. As the integrity bits cover the whole TL-UL word, this is meant
++ *   for word-level accesses: only full word writes update the integrity bits (sub-word writes
++ *   should thus be prohibited with ByteAccess = 0), and the integrity bits returned on reads only
++ *   match the data of full word reads.
+  */
+ module tlul_adapter_sram import tlul_pkg::*; #(
+   parameter int SramAw            = 12,
+@@ -20,36 +28,41 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   parameter bit ErrOnRead         = 0,  // 1: Reads not allowed, automatically error
+   parameter bit CmdIntgCheck      = 0,  // 1: Enable command integrity check
+   parameter bit EnableRspIntgGen  = 0,  // 1: Generate response integrity
+-  parameter bit EnableDataIntgGen = 0   // 1: Generate data integrity
++  parameter bit EnableDataIntgGen = 0,  // 1: Generate data integrity
++  parameter bit EnableDataIntgPt  = 0,  // 1: Pass data integrity through to/from the SRAM
++  localparam int WidthMult        = SramDw / top_pkg::TL_DW,
++  localparam int IntgWidth        = tlul_pkg::DataIntgWidth * WidthMult,
++  localparam int DataOutW         = EnableDataIntgPt ? SramDw + IntgWidth : SramDw
+ ) (
+   input   clk_i,
+   input   rst_ni,
+ 
+   // TL-UL interface
+-  input   tl_h2d_t          tl_i,
+-  output  tl_d2h_t          tl_o,
++  input   tl_h2d_t            tl_i,
++  output  tl_d2h_t            tl_o,
+ 
+   // control interface
+-  input   tl_instr_en_e     en_ifetch_i,
++  input   tl_instr_en_e       en_ifetch_i,
+ 
+   // SRAM interface
+-  output logic              req_o,
+-  input                     gnt_i,
+-  output logic              we_o,
+-  output logic [SramAw-1:0] addr_o,
+-  output logic [SramDw-1:0] wdata_o,
+-  output logic [SramDw-1:0] wmask_o,
+-  output logic              intg_error_o,
+-  input        [SramDw-1:0] rdata_i,
+-  input                     rvalid_i,
+-  input        [1:0]        rerror_i // 2 bit error [1]: Uncorrectable, [0]: Correctable
++  output logic                req_o,
++  input                       gnt_i,
++  output logic                we_o,
++  output logic [SramAw-1:0]   addr_o,
++  output logic [DataOutW-1:0] wdata_o,
++  output logic [DataOutW-1:0] wmask_o,
++  output logic                intg_error_o,
++  input        [DataOutW-1:0] rdata_i,
++  input                       rvalid_i,
++  input        [1:0]          rerror_i // 2 bit error [1]: Uncorrectable, [0]: Correctable
+ );
+ 
+   localparam int SramByte = SramDw/8;
+   localparam int DataBitWidth = prim_util_pkg::vbits(SramByte);
+-  localparam int WidthMult = SramDw / top_pkg::TL_DW;
+   localparam int WoffsetWidth = (SramByte == top_pkg::TL_DBW) ? 1 :
+                                 DataBitWidth - prim_util_pkg::vbits(top_pkg::TL_DBW);
++  // Width of a TL-UL word in the SRAM, including its integrity bits if they are passed through
++  localparam int TlWordWidth = EnableDataIntgPt ? top_pkg::TL_DW + DataIntgWidth : top_pkg::TL_DW;
+ 
+   typedef struct packed {
+     logic [top_pkg::TL_DBW-1:0] mask ; // Byte mask within the TL-UL word
+@@ -71,6 +84,7 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+ 
+   typedef struct packed {
+     logic [top_pkg::TL_DW-1:0] data ;
++    logic [DataIntgWidth-1:0]  data_intg ; // Only used if data integrity is passed through
+     logic                      error ;
+   } rsp_t ;
+ 
+@@ -142,6 +156,10 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   end
+ 
+ 
++  // Read data, along with its integrity if passed through, is only returned on read responses
++  logic d_rdata_valid;
++  assign d_rdata_valid = d_valid && rspfifo_rvalid && reqfifo_rdata.op == OpRead;
++
+   tl_d2h_t tl_out;
+   assign tl_out = '{
+       d_valid  : d_valid ,
+@@ -150,9 +168,8 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+       d_size   : (d_valid) ? reqfifo_rdata.size : '0,
+       d_source : (d_valid) ? reqfifo_rdata.source : '0,
+       d_sink   : 1'b0,
+-      d_data   : (d_valid && rspfifo_rvalid && reqfifo_rdata.op == OpRead)
+-                 ? rspfifo_rdata.data : '0,
+-      d_user   : TL_D_USER_DEFAULT,
++      d_data   : d_rdata_valid ? rspfifo_rdata.data : '0,
++      d_user   : '{default: '0, data_intg: d_rdata_valid ? rspfifo_rdata.data_intg : '0},
+       d_error  : d_valid && d_error,
+ 
+       a_ready  : (gnt_i | error_internal) & reqfifo_wready & sramreqfifo_wready
+@@ -204,8 +221,28 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+     end
+   end
+ 
+-  assign wmask_o = wmask_int;
+-  assign wdata_o = wdata_int;
++  // Add the integrity bits to the SRAM data if they are passed through
++  logic [WidthMult-1:0][TlWordWidth-1:0] wmask_ext;
++  logic [WidthMult-1:0][TlWordWidth-1:0] wdata_ext;
++
++  if (EnableDataIntgPt) begin : gen_wdata_intg_pt
++    // Store the integrity bits from the bus along with each TL-UL word. As they cover the whole
++    // word, they are only written (and only forwarded) along with a full word.
++    for (genvar i = 0; i < WidthMult; i++) begin : gen_words
++      logic full_word;
++      logic [DataIntgWidth-1:0] wintg;
++      assign full_word = &wmask_int[i];
++      assign wintg = (full_word && we_o) ? tl_i.a_user.data_intg : '0;
++      assign wmask_ext[i] = {{DataIntgWidth{full_word}}, wmask_int[i]};
++      assign wdata_ext[i] = {wintg, wdata_int[i]};
++    end
++  end else begin : gen_wdata_no_intg_pt
++    assign wmask_ext = wmask_int;
++    assign wdata_ext = wdata_int;
++  end
++
++  assign wmask_o = wmask_ext;
++  assign wdata_o = wdata_ext;
+ 
+   // Begin: Request Error Detection
+ 
+@@ -286,6 +323,21 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+ 
+   assign rspfifo_wvalid = rvalid_i & reqfifo_rvalid;
+ 
++  // Split the SRAM read data into its TL-UL words and the integrity bits stored along with them
++  logic [WidthMult-1:0][TlWordWidth-1:0]    rdata_ext;
++  logic [WidthMult-1:0][top_pkg::TL_DW-1:0] rdata_words;
++  logic [WidthMult-1:0][DataIntgWidth-1:0]  rintg_words;
++  assign rdata_ext = rdata_i;
++
++  if (EnableDataIntgPt) begin : gen_rdata_intg_pt
++    for (genvar i = 0; i < WidthMult; i++) begin : gen_words
++      assign {rintg_words[i], rdata_words[i]} = rdata_ext[i];
++    end
++  end else begin : gen_rdata_no_intg_pt
++    assign rdata_words = rdata_ext;
++    assign rintg_words = '0;
++  end
++
+   // Make sure only requested bytes are forwarded
+   logic [WidthMult-1:0][top_pkg::TL_DW-1:0] rdata;
+   logic [WidthMult-1:0][top_pkg::TL_DW-1:0] rmask;
+@@ -299,12 +351,14 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+     end
+   end
+ 
+-  assign rdata = rdata_i & rmask;
++  assign rdata = rdata_words & rmask;
+   assign rdata_tlword = rdata[sramreqfifo_rdata.woffset];
+ 
++  // Passed through integrity bits are returned as stored, i.e. they only match full word reads
+   assign rspfifo_wdata  = '{
+-    data : rdata_tlword,
+-    error: rerror_i[1] // Only care for Uncorrectable error
++    data      : rdata_tlword,
++    data_intg : rintg_words[sramreqfifo_rdata.woffset],
++    error     : rerror_i[1] // Only care for Uncorrectable error
+   };
+   assign rspfifo_rready = (reqfifo_rdata.op == OpRead & ~reqfifo_rdata.error)
+                         ? reqfifo_rready : 1'b0 ;
+@@ -407,6 +461,9 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   `ASSERT_INIT(SramDwHasByteGranularity_A, SramDw % 8 == 0)
+   `ASSERT_INIT(SramDwIsMultipleOfTlUlWidth_A, SramDw % top_pkg::TL_DW == 0)
+ 
++  // Response data integrity can either be generated or passed through, but not both
++  `ASSERT_INIT(DataIntgGenOrPt_A, !(EnableDataIntgGen && EnableDataIntgPt))
++
+   // make sure outputs are defined
+   `ASSERT_KNOWN(TlOutKnown_A,    tl_o   )
+   `ASSERT_KNOWN(ReqOutKnown_A,   req_o  )

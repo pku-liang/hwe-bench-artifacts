@@ -1,0 +1,137 @@
+diff --git a/hw/ip/hmac/dv/env/hmac_scoreboard.sv b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+index a819661f64..ecc776fcb5 100644
+--- a/hw/ip/hmac/dv/env/hmac_scoreboard.sv
++++ b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+@@ -85,6 +85,18 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+         bit do_predict = 1'b1;
+         case (csr_name)
+           "cmd": begin
++            // An invalid configuration takes precedence over all other start-time
++            // errors, so determine it before considering SHA being disabled or a
++            // hash operation already being active.
++            if (item.a_data[HashStart]) begin
++              invalid_cfg = (ral.cfg.digest_size.get_mirrored_value() == SHA2_None) |
++                            ((ral.cfg.key_length.get_mirrored_value() == Key_None)  &
++                              ral.cfg.hmac_en.get_mirrored_value())                  |
++                            ((ral.cfg.digest_size.get_mirrored_value() == SHA2_256) &
++                             (ral.cfg.key_length.get_mirrored_value() == Key_1024) &
++                              ral.cfg.hmac_en.get_mirrored_value());
++            end
++
+             if (sha_en && !(hmac_start && item.a_data[HashStart])) begin
+               if (item.a_data[HashProcess] && hmac_start) begin
+                 {hmac_process, hmac_start} = item.a_data[1:0];
+@@ -100,18 +112,11 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                 end
+               end else if (item.a_data[HashStart]) begin
+                 {hmac_process, hmac_start} = item.a_data[1:0];
+-                // check that HMAC is configured correctly before starting
+-                invalid_cfg = (ral.cfg.digest_size.get_mirrored_value() == SHA2_None) |
+-                              ((ral.cfg.key_length.get_mirrored_value() == Key_None)  &
+-                                ral.cfg.hmac_en.get_mirrored_value())                  |
+-                              ((ral.cfg.digest_size.get_mirrored_value() == SHA2_256) &
+-                               (ral.cfg.key_length.get_mirrored_value() == Key_1024) &
+-                                ral.cfg.hmac_en.get_mirrored_value());
+-
+                 `uvm_info(`gfn, $sformatf("invalid config at starting: %1b", invalid_cfg), UVM_LOW)
+ 
+                 if (invalid_cfg) begin
+-                  // TODO: check if we need to update_err_intro_code and block hmac_start here
++                  // SwInvalidConfig is the first error predicted when the
++                  // interrupt state is read; do not start the hash operation.
+                 end else begin
+                   check_idle_o(1'b0);
+                   msg_q.delete(); // make sure next transaction won't include this msg_q
+@@ -126,7 +131,9 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                 end
+               end
+             end else if (item.a_data[HashStart] == 1) begin
+-              if (!sha_en) begin
++              if (invalid_cfg) begin
++                update_err_intr_code(SwInvalidConfig);
++              end else if (!sha_en) begin
+                 update_err_intr_code(SwHashStartWhenShaDisabled);
+               end else begin
+                 update_err_intr_code(SwHashStartWhenActive);
+diff --git a/hw/ip/hmac/dv/env/seq_lib/hmac_base_vseq.sv b/hw/ip/hmac/dv/env/seq_lib/hmac_base_vseq.sv
+index 1baf06d898..5f7bd9444d 100644
+--- a/hw/ip/hmac/dv/env/seq_lib/hmac_base_vseq.sv
++++ b/hw/ip/hmac/dv/env/seq_lib/hmac_base_vseq.sv
+@@ -136,11 +136,23 @@ class hmac_base_vseq extends cip_base_vseq #(.CFG_T               (hmac_env_cfg)
+   // start hash computations
+   virtual task trigger_hash();
+     csr_wr(.ptr(ral.cmd), .value(1'b1 << HashStart));
+-    // If SHA is not enabled, check that an error is signaled.
++    // If SHA is not enabled, check that an error is signaled. An invalid
++    // configuration takes precedence over the SHA-disabled error, so the
++    // caller is responsible for checking the error in that case.
+     `uvm_info(`gfn, "triggering hash to start", UVM_LOW)
+-    if (!ral.cfg.sha_en.get_mirrored_value()) check_error_code();
++    if (!ral.cfg.sha_en.get_mirrored_value() && !is_invalid_config()) check_error_code();
+   endtask
+ 
++  // Returns true if the currently configured HMAC/SHA-2 configuration is invalid.
++  virtual function bit is_invalid_config();
++    bit [3:0] cfg_digest_size = ral.cfg.digest_size.get_mirrored_value();
++    bit [5:0] cfg_key_length  = ral.cfg.key_length.get_mirrored_value();
++    return (cfg_digest_size == SHA2_None) ||
++           ((cfg_key_length == Key_None) && ral.cfg.hmac_en.get_mirrored_value()) ||
++           ((cfg_digest_size == SHA2_256) && (cfg_key_length == Key_1024) &&
++            ral.cfg.hmac_en.get_mirrored_value());
++  endfunction
++
+   // continue hash computations
+   virtual task trigger_hash_continue();
+     csr_wr(.ptr(ral.cmd), .value(1'b1 << HashContinue));
+diff --git a/hw/ip/hmac/rtl/hmac.sv b/hw/ip/hmac/rtl/hmac.sv
+index dd5ff77a70..259efd5cb1 100644
+--- a/hw/ip/hmac/rtl/hmac.sv
++++ b/hw/ip/hmac/rtl/hmac.sv
+@@ -806,31 +806,22 @@ module hmac
+ 
+   always_comb begin
+     err_code = NoError;
+-    unique case (1'b1)
+-      hash_start_sha_disabled: begin
+-        err_code = SwHashStartWhenShaDisabled;
+-      end
+-
+-      update_seckey_inprocess: begin
+-        err_code = SwUpdateSecretKeyInProcess;
+-      end
+-
+-      hash_start_active: begin
+-        err_code = SwHashStartWhenActive;
+-      end
+-
+-      msg_push_not_allowed: begin
+-        err_code = SwPushMsgWhenDisallowed;
+-      end
+-
+-      invalid_config_atstart: begin
+-        err_code = SwInvalidConfig;
+-      end
+-
+-      default: begin
+-        err_code = NoError;
+-      end
+-    endcase
++    // An invalid configuration at the start of a hash operation must always be
++    // reported as SwInvalidConfig, even if another start error condition (e.g.
++    // SHA being disabled or a hash operation already being active) is present
++    // at the same time. Give this error the highest priority and use a
++    // priority-style if/else chain so the result is deterministic.
++    if (invalid_config_atstart) begin
++      err_code = SwInvalidConfig;
++    end else if (hash_start_sha_disabled) begin
++      err_code = SwHashStartWhenShaDisabled;
++    end else if (update_seckey_inprocess) begin
++      err_code = SwUpdateSecretKeyInProcess;
++    end else if (hash_start_active) begin
++      err_code = SwHashStartWhenActive;
++    end else if (msg_push_not_allowed) begin
++      err_code = SwPushMsgWhenDisallowed;
++    end
+   end
+ 
+   /////////////////////

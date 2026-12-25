@@ -1,0 +1,301 @@
+diff --git a/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala b/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala
+index 2d9c8e31d..5edcd7fbe 100644
+--- a/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala
++++ b/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala
+@@ -100,6 +100,19 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
+     gpfEntry.bits  := 0.U.asTypeOf(new WayLookupGpfEntry)
+   }
+ 
++  // once an entry with itlb exception is written, the following requests are on the wrong path,
++  // as there must be a flush after it, so we should stall write (and bypass) until flushed.
++  // since write is stalled, the entry with exception is always the tail one, i.e. tailFtqIdx is its ftqIdx.
++  // NOTE: it might have been read by mainPipe (i.e. empty), and flushed by bp3 there,
++  // in this case we should also clear exceptionValid, otherwise the re-sent request will never be accepted.
++  private val exceptionValid = RegInit(false.B)
++
++  when(io.flush || io.flushFromBpu.shouldFlushByStage3(tailFtqIdx, exceptionValid)) {
++    exceptionValid := false.B
++  }.elsewhen(io.write.fire && io.write.bits.itlbException.hasException) {
++    exceptionValid := true.B
++  }
++
+   /* *** update *** */
+   private val entryUpdate = VecInit(entries.map { entry =>
+     (0 until PortNumber).map { i =>
+@@ -124,7 +137,8 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
+ 
+   /* *** read *** */
+   // if the entry is empty, but there is a valid write, we can bypass it to read port (maybe timing critical)
+-  private val canBypass = empty && io.write.valid
++  // if write is stalled by exception, it should not be bypassed either
++  private val canBypass = empty && io.write.valid && !exceptionValid
+   private val canRead   = !empty && !updateStall
+   io.read.valid := canRead || canBypass
+   when(canBypass) {
+@@ -149,7 +163,8 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
+     */
+   // if there is a valid gpf to be read, we should stall write
+   private val gpfStall = gpfEntry.valid && !(io.read.fire && gpfHit)
+-  io.write.ready := !full && !gpfStall
++  // if an entry with exception has been written, we should stall write until flushed
++  io.write.ready := !full && !gpfStall && !exceptionValid
+   when(io.write.fire) {
+     entries(writePtr.value) := io.write.bits.entry
+     when(io.write.bits.itlbException.isGpf) {
+diff --git a/src/test/scala/xiangshan/frontend/icache/ICacheWayLookupExceptionStallTest.scala b/src/test/scala/xiangshan/frontend/icache/ICacheWayLookupExceptionStallTest.scala
+new file mode 100644
+index 000000000..893a4afb3
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/icache/ICacheWayLookupExceptionStallTest.scala
+@@ -0,0 +1,251 @@
++package xiangshan.frontend.icache
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import org.scalatest.matchers.must.Matchers
++import top.DefaultConfig
++import utility.LogUtilsOptions
++import utility.LogUtilsOptionsKey
++import utility.PerfCounterOptions
++import utility.PerfCounterOptionsKey
++import utility.XSPerfLevel
++import xiangshan.XSCoreParameters
++import xiangshan.XSCoreParamsKey
++
++class ICacheWayLookupExceptionStallTest extends AnyFlatSpec with ChiselScalatestTester with Matchers {
++  implicit val p: Parameters = (new DefaultConfig).alterPartial {
++    case XSCoreParamsKey => XSCoreParameters()
++    case LogUtilsOptionsKey =>
++      LogUtilsOptions(enableDebug = false, enablePerf = false, fpgaPlatform = false, enableXMR = false)
++    case PerfCounterOptionsKey =>
++      PerfCounterOptions(enablePerfPrint = false, enablePerfDB = false, XSPerfLevel.VERBOSE, perfDBHartID = 0)
++  }
++
++  // encoding of ExceptionType.Value, which is private
++  private val ExcpNone = 0
++  private val ExcpGpf  = 2
++  private val ExcpAf   = 3
++
++  private def init(m: ICacheWayLookup): Unit = {
++    m.io.flush.poke(false.B)
++    m.io.flushFromBpu.s3.valid.poke(false.B)
++    m.io.flushFromBpu.s3.bits.flag.poke(false.B)
++    m.io.flushFromBpu.s3.bits.value.poke(0.U)
++    m.io.read.ready.poke(false.B)
++    m.io.write.valid.poke(false.B)
++    m.io.update.valid.poke(false.B)
++    m.io.update.bits.corrupt.poke(false.B)
++    m.io.write.bits.gpf.gpAddr.addr.poke(0.U)
++    m.io.write.bits.gpf.isForVSnonLeafPTE.poke(false.B)
++    m.io.write.bits.entry.vSetIdx.foreach(_.poke(0.U))
++    m.io.write.bits.entry.waymask.foreach(_.poke(0.U))
++    m.io.write.bits.entry.maybeRvcMap.foreach(_.poke(0.U))
++    m.io.write.bits.entry.metaCodes.foreach(_.poke(0.U))
++    m.io.write.bits.entry.itlbPbmt.poke(0.U)
++  }
++
++  // pTag is used to identify entries
++  private def pokeWrite(m: ICacheWayLookup, ftqIdx: Int, pTag: Int, exception: Int): Unit = {
++    m.io.write.valid.poke(true.B)
++    m.io.write.bits.ftqIdx.flag.poke(false.B)
++    m.io.write.bits.ftqIdx.value.poke(ftqIdx.U)
++    m.io.write.bits.entry.pTag.poke(pTag.U)
++    m.io.write.bits.entry.itlbException.value.poke(exception.U)
++  }
++
++  private def bpuS3Flush(m: ICacheWayLookup, ftqIdx: Int): Unit = {
++    m.io.flushFromBpu.s3.valid.poke(true.B)
++    m.io.flushFromBpu.s3.bits.flag.poke(false.B)
++    m.io.flushFromBpu.s3.bits.value.poke(ftqIdx.U)
++    m.clock.step()
++    m.io.flushFromBpu.s3.valid.poke(false.B)
++  }
++
++  private def flush(m: ICacheWayLookup): Unit = {
++    m.io.flush.poke(true.B)
++    m.clock.step()
++    m.io.flush.poke(false.B)
++  }
++
++  private def expectRead(m: ICacheWayLookup, pTag: Int, exception: Int): Unit = {
++    m.io.read.valid.expect(true.B)
++    m.io.read.bits.entry.pTag.expect(pTag.U)
++    m.io.read.bits.entry.itlbException.value.expect(exception.U)
++  }
++
++  behavior of "ICacheWayLookup"
++
++  it should "block write after an entry with exception is accepted, until flushed" in {
++    test(new ICacheWayLookup) { m =>
++      init(m)
++
++      pokeWrite(m, ftqIdx = 0, pTag = 1, ExcpNone)
++      m.io.write.ready.expect(true.B)
++      m.clock.step()
++      pokeWrite(m, ftqIdx = 1, pTag = 2, ExcpAf)
++      m.io.write.ready.expect(true.B)
++      m.clock.step()
++
++      // following requests are on the wrong path, they should not be accepted
++      pokeWrite(m, ftqIdx = 2, pTag = 3, ExcpNone)
++      for (_ <- 0 until 4) {
++        m.io.write.ready.expect(false.B)
++        m.clock.step()
++      }
++
++      // entries already accepted can still be read
++      m.io.read.ready.poke(true.B)
++      expectRead(m, pTag = 1, ExcpNone)
++      m.clock.step()
++      expectRead(m, pTag = 2, ExcpAf)
++      m.clock.step()
++
++      // queue is empty now, the blocked write should not be bypassed either
++      for (_ <- 0 until 4) {
++        m.io.write.ready.expect(false.B)
++        m.io.read.valid.expect(false.B)
++        m.clock.step()
++      }
++
++      m.io.write.valid.poke(false.B)
++      flush(m)
++
++      pokeWrite(m, ftqIdx = 0, pTag = 4, ExcpNone)
++      m.io.write.ready.expect(true.B)
++      expectRead(m, pTag = 4, ExcpNone)
++      m.clock.step()
++    }
++  }
++
++  it should "block write after an entry with exception is bypassed, until flushed" in {
++    test(new ICacheWayLookup) { m =>
++      init(m)
++      m.io.read.ready.poke(true.B)
++
++      pokeWrite(m, ftqIdx = 0, pTag = 1, ExcpAf)
++      m.io.write.ready.expect(true.B)
++      expectRead(m, pTag = 1, ExcpAf)
++      m.clock.step()
++
++      pokeWrite(m, ftqIdx = 1, pTag = 2, ExcpNone)
++      for (_ <- 0 until 4) {
++        m.io.write.ready.expect(false.B)
++        m.io.read.valid.expect(false.B)
++        m.clock.step()
++      }
++
++      m.io.write.valid.poke(false.B)
++      flush(m)
++
++      pokeWrite(m, ftqIdx = 0, pTag = 3, ExcpNone)
++      m.io.write.ready.expect(true.B)
++      expectRead(m, pTag = 3, ExcpNone)
++      m.clock.step()
++    }
++  }
++
++  it should "keep blocking write after a gpf entry is read, until flushed" in {
++    test(new ICacheWayLookup) { m =>
++      init(m)
++
++      pokeWrite(m, ftqIdx = 0, pTag = 1, ExcpGpf)
++      m.io.write.bits.gpf.gpAddr.addr.poke(0x1234.U)
++      m.clock.step()
++      m.io.write.bits.gpf.gpAddr.addr.poke(0.U)
++
++      pokeWrite(m, ftqIdx = 1, pTag = 2, ExcpNone)
++      m.io.write.ready.expect(false.B)
++      m.io.read.ready.poke(true.B)
++      expectRead(m, pTag = 1, ExcpGpf)
++      m.io.read.bits.gpf.gpAddr.addr.expect(0x1234.U)
++      m.clock.step()
++
++      for (_ <- 0 until 4) {
++        m.io.write.ready.expect(false.B)
++        m.io.read.valid.expect(false.B)
++        m.clock.step()
++      }
++
++      m.io.write.valid.poke(false.B)
++      flush(m)
++
++      pokeWrite(m, ftqIdx = 0, pTag = 3, ExcpNone)
++      m.io.write.ready.expect(true.B)
++      m.clock.step()
++    }
++  }
++
++  it should "unblock write if the entry with exception is flushed by bpu s3 before being read" in {
++    test(new ICacheWayLookup) { m =>
++      init(m)
++
++      pokeWrite(m, ftqIdx = 4, pTag = 1, ExcpNone)
++      m.clock.step()
++      pokeWrite(m, ftqIdx = 5, pTag = 2, ExcpAf)
++      m.clock.step()
++      m.io.write.valid.poke(false.B)
++
++      // flushing a younger request does not affect the entry with exception
++      bpuS3Flush(m, ftqIdx = 6)
++      pokeWrite(m, ftqIdx = 6, pTag = 3, ExcpNone)
++      m.io.write.ready.expect(false.B)
++      m.io.write.valid.poke(false.B)
++
++      // flushing the entry with exception itself
++      bpuS3Flush(m, ftqIdx = 5)
++      pokeWrite(m, ftqIdx = 5, pTag = 4, ExcpNone)
++      m.io.write.ready.expect(true.B)
++      m.clock.step()
++      m.io.write.valid.poke(false.B)
++
++      // the entry with exception is dropped, and the re-sent one is accepted
++      m.io.read.ready.poke(true.B)
++      expectRead(m, pTag = 1, ExcpNone)
++      m.clock.step()
++      expectRead(m, pTag = 4, ExcpNone)
++      m.clock.step()
++      m.io.read.valid.expect(false.B)
++    }
++  }
++
++  it should "unblock write if the entry with exception is flushed by bpu s3 after being read" in {
++    test(new ICacheWayLookup) { m =>
++      init(m)
++      m.io.read.ready.poke(true.B)
++
++      pokeWrite(m, ftqIdx = 5, pTag = 1, ExcpAf)
++      expectRead(m, pTag = 1, ExcpAf)
++      m.clock.step()
++      m.io.write.valid.poke(false.B)
++
++      // e.g. flushed in mainPipe s1, the re-sent request should be accepted, otherwise frontend will hang
++      bpuS3Flush(m, ftqIdx = 5)
++      pokeWrite(m, ftqIdx = 5, pTag = 2, ExcpNone)
++      m.io.write.ready.expect(true.B)
++      expectRead(m, pTag = 2, ExcpNone)
++      m.clock.step()
++    }
++  }
++
++  it should "accept writes without exception back-to-back" in {
++    test(new ICacheWayLookup) { m =>
++      init(m)
++
++      for (i <- 0 until 4) {
++        pokeWrite(m, ftqIdx = i, pTag = i + 1, ExcpNone)
++        m.io.write.ready.expect(true.B)
++        m.clock.step()
++      }
++      m.io.write.valid.poke(false.B)
++
++      m.io.read.ready.poke(true.B)
++      for (i <- 0 until 4) {
++        expectRead(m, pTag = i + 1, ExcpNone)
++        m.clock.step()
++      }
++      m.io.read.valid.expect(false.B)
++    }
++  }
++}

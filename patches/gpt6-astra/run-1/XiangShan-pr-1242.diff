@@ -1,0 +1,412 @@
+diff --git a/src/main/scala/xiangshan/Bundle.scala b/src/main/scala/xiangshan/Bundle.scala
+index b78cf4d9..97bcf44f 100644
+--- a/src/main/scala/xiangshan/Bundle.scala
++++ b/src/main/scala/xiangshan/Bundle.scala
+@@ -117,7 +117,7 @@ class CtrlFlow(implicit p: Parameters) extends XSBundle {
+   val pred_taken = Bool()
+   val crossPageIPFFix = Bool()
+   val storeSetHit = Bool() // inst has been allocated an store set
+-  val waitForSqIdx = new SqPtr // store set predicted previous store sqIdx
++  val waitForRobIdx = new RobPtr // store set predicted previous store robIdx
+   // Load wait is needed
+   // load inst will not be executed until former store (predicted by mdp) addr calcuated
+   val loadWaitBit = Bool() 
+diff --git a/src/main/scala/xiangshan/backend/decode/StoreSet.scala b/src/main/scala/xiangshan/backend/decode/StoreSet.scala
+index 63a4c419..97f9eba1 100644
+--- a/src/main/scala/xiangshan/backend/decode/StoreSet.scala
++++ b/src/main/scala/xiangshan/backend/decode/StoreSet.scala
+@@ -21,7 +21,6 @@ import chisel3._
+ import chisel3.util._
+ import xiangshan._
+ import utils._
+-import xiangshan.mem.{LqPtr, SqPtr}
+ import xiangshan.backend.rob.RobPtr
+ 
+ // store set load violation predictor
+@@ -164,12 +163,10 @@ class SSIT(implicit p: Parameters) extends XSModule {
+ // Last Fetched Store Table Entry
+ class LFSTEntry(implicit p: Parameters) extends XSBundle  {
+   val valid = Bool()
+-  val sqIdx = new SqPtr
+   val robIdx = new RobPtr
+ }
+ 
+ class DispatchToLFST(implicit p: Parameters) extends XSBundle  {
+-  val sqIdx = new SqPtr
+   val robIdx = new RobPtr
+   val ssid = UInt(SSIDWidth.W)
+ }
+@@ -178,7 +175,7 @@ class LookupLFST(implicit p: Parameters) extends XSBundle  {
+   val raddr = Vec(DecodeWidth, Input(UInt(SSIDWidth.W))) // use ssid to llokup LFST
+   val ren = Vec(DecodeWidth, Input(Bool())) // ren iff uop.cf.storeSetHit
+   val rdata = Vec(DecodeWidth, Output(Bool()))
+-  val sqIdx = Vec(DecodeWidth, Output(new SqPtr))
++  val robIdx = Vec(DecodeWidth, Output(new RobPtr))
+ }
+ 
+ // Last Fetched Store Table
+@@ -197,9 +194,9 @@ class LFST(implicit p: Parameters) extends XSModule  {
+ 
+   // TODO: use MemTemplate
+   val validVec = RegInit(VecInit(Seq.fill(LFSTSize)(VecInit(Seq.fill(LFSTWidth)(false.B)))))
+-  val sqIdxVec = Reg(Vec(LFSTSize, Vec(LFSTWidth, new SqPtr)))
+-  val lastSqIdx = Reg(Vec(LFSTSize, new SqPtr))
+   val robIdxVec = Reg(Vec(LFSTSize, Vec(LFSTWidth, new RobPtr)))
++  // SQ indices are allocated after the LFST lookup, so identify stores by ROB pointer.
++  val lastRobIdx = Reg(Vec(LFSTSize, new RobPtr))
+   val allocPtr = RegInit(VecInit(Seq.fill(LFSTSize)(0.U(log2Up(LFSTWidth).W))))
+   val valid = Wire(Vec(LFSTSize, Bool()))
+   (0 until LFSTSize).map(i => {
+@@ -222,11 +219,11 @@ class LFST(implicit p: Parameters) extends XSModule  {
+         (valid(io.lookup.raddr(i)) || hitInDispatchBundle) && io.lookup.ren(i) ||
+         io.csrCtrl.no_spec_load // set loadWaitBit for all loads
+       ) && !io.csrCtrl.lvpred_disable
+-    io.lookup.sqIdx(i) := lastSqIdx(io.lookup.raddr(i))
++    io.lookup.robIdx(i) := lastRobIdx(io.lookup.raddr(i))
+     if(i > 0){
+       (0 until i).map(j =>
+         when(hitInDispatchBundleVec(j)){
+-          io.lookup.sqIdx(i) := io.dispatch(j).bits.sqIdx
++          io.lookup.robIdx(i) := io.dispatch(j).bits.robIdx
+         }
+       )
+     }
+@@ -236,7 +233,7 @@ class LFST(implicit p: Parameters) extends XSModule  {
+   (0 until exuParameters.StuCnt).map(i => {
+     // TODO: opt timing
+     (0 until LFSTWidth).map(j => {
+-      when(io.storeIssue(i).valid && io.storeIssue(i).bits.uop.sqIdx.value === sqIdxVec(io.storeIssue(i).bits.uop.cf.ssid)(j).value){
++      when(io.storeIssue(i).valid && io.storeIssue(i).bits.uop.robIdx === robIdxVec(io.storeIssue(i).bits.uop.cf.ssid)(j)){
+         validVec(io.storeIssue(i).bits.uop.cf.ssid)(j) := false.B
+       }
+     })
+@@ -249,9 +246,8 @@ class LFST(implicit p: Parameters) extends XSModule  {
+       val wptr = allocPtr(waddr)
+       allocPtr(waddr) := allocPtr(waddr) + 1.U
+       validVec(waddr)(wptr) := true.B
+-      sqIdxVec(waddr)(wptr) := io.dispatch(i).bits.sqIdx
+       robIdxVec(waddr)(wptr) := io.dispatch(i).bits.robIdx
+-      lastSqIdx(waddr) := io.dispatch(i).bits.sqIdx
++      lastRobIdx(waddr) := io.dispatch(i).bits.robIdx
+     }
+   })
+ 
+@@ -263,4 +259,4 @@ class LFST(implicit p: Parameters) extends XSModule  {
+       }
+     })
+   })
+-}
+\ No newline at end of file
++}
+diff --git a/src/main/scala/xiangshan/backend/dispatch/Dispatch.scala b/src/main/scala/xiangshan/backend/dispatch/Dispatch.scala
+index 511deed1..e2e4b7a6 100644
+--- a/src/main/scala/xiangshan/backend/dispatch/Dispatch.scala
++++ b/src/main/scala/xiangshan/backend/dispatch/Dispatch.scala
+@@ -142,16 +142,15 @@ class Dispatch(implicit p: Parameters) extends XSModule with HasExceptionNO {
+     if(StoreSetEnable) {
+       updatedUop(i).cf.loadWaitBit := lfst.io.lookup.rdata(i) && 
+         (!isStore(i) || io.csrCtrl.storeset_wait_store)
+-      updatedUop(i).cf.waitForSqIdx := lfst.io.lookup.sqIdx(i)
++      updatedUop(i).cf.waitForRobIdx := lfst.io.lookup.robIdx(i)
+     } else {
+       updatedUop(i).cf.loadWaitBit := io.fromRename(i).bits.cf.loadWaitBit && !isStore(i) // wait table does not require store to be delayed
+-      updatedUop(i).cf.waitForSqIdx := DontCare
++      updatedUop(i).cf.waitForRobIdx := DontCare
+     }
+     // update store set LFST
+     io.lfst(i).valid := io.fromRename(i).fire() && updatedUop(i).cf.storeSetHit && isStore(i)
+     // or io.fromRename(i).ready && updatedUop(i).cf.storeSetHit && isStore(i), which is much slower
+     io.lfst(i).bits.robIdx := updatedUop(i).robIdx
+-    io.lfst(i).bits.sqIdx := updatedUop(i).sqIdx
+     io.lfst(i).bits.ssid := updatedUop(i).cf.ssid
+ 
+     // update singleStep
+diff --git a/src/main/scala/xiangshan/backend/issue/ReservationStation.scala b/src/main/scala/xiangshan/backend/issue/ReservationStation.scala
+index 082a134a..d03a3859 100644
+--- a/src/main/scala/xiangshan/backend/issue/ReservationStation.scala
++++ b/src/main/scala/xiangshan/backend/issue/ReservationStation.scala
+@@ -286,7 +286,8 @@ class ReservationStation(params: RSParams)(implicit p: Parameters) extends XSMod
+     statusArray.io.update(i).data.srcType := VecInit(io.fromDispatch(i).bits.ctrl.srcType.take(params.numSrc))
+     statusArray.io.update(i).data.robIdx := io.fromDispatch(i).bits.robIdx
+     statusArray.io.update(i).data.sqIdx := io.fromDispatch(i).bits.sqIdx
+-    statusArray.io.update(i).data.waitForSqIdx := io.fromDispatch(i).bits.cf.waitForSqIdx
++    statusArray.io.update(i).data.waitForRobIdx := io.fromDispatch(i).bits.cf.waitForRobIdx
++    statusArray.io.update(i).data.waitForSqIdx := DontCare
+     statusArray.io.update(i).data.waitForStoreData := false.B
+     statusArray.io.update(i).data.strictWait := io.fromDispatch(i).bits.cf.loadWaitStrict
+     statusArray.io.update(i).data.isFirstIssue := true.B
+diff --git a/src/main/scala/xiangshan/backend/issue/StatusArray.scala b/src/main/scala/xiangshan/backend/issue/StatusArray.scala
+index ec71173e..87694328 100644
+--- a/src/main/scala/xiangshan/backend/issue/StatusArray.scala
++++ b/src/main/scala/xiangshan/backend/issue/StatusArray.scala
+@@ -50,7 +50,8 @@ class StatusEntry(params: RSParams)(implicit p: Parameters) extends XSBundle {
+   val psrc = Vec(params.numSrc, UInt(params.dataIdBits.W))
+   val srcType = Vec(params.numSrc, SrcType())
+   val robIdx = new RobPtr
+-  val waitForSqIdx = new SqPtr // generated by store set
++  val waitForRobIdx = new RobPtr // generated by store set
++  val waitForSqIdx = new SqPtr // store-data dependency from replay feedback
+   val waitForStoreData = Bool()
+   val strictWait = Bool()
+   val sqIdx = new SqPtr
+@@ -198,7 +199,7 @@ class StatusArray(params: RSParams)(implicit p: Parameters) extends XSModule
+       val blockNotReleased = isAfter(statusNext.sqIdx, io.stIssuePtr)
+       val storeAddrWaitforIsIssuing = VecInit((0 until StorePipelineWidth).map(i => {
+         io.memWaitUpdateReq.staIssue(i).valid && 
+-        io.memWaitUpdateReq.staIssue(i).bits.uop.sqIdx.value === statusNext.waitForSqIdx.value
++        io.memWaitUpdateReq.staIssue(i).bits.uop.robIdx === statusNext.waitForRobIdx
+       })).asUInt.orR && !statusNext.waitForStoreData && !statusNext.strictWait // is waiting for store addr ready
+       val storeDataWaitforIsIssuing = VecInit((0 until StorePipelineWidth).map(i => {
+         io.memWaitUpdateReq.stdIssue(i).valid && 
+@@ -247,6 +248,7 @@ class StatusArray(params: RSParams)(implicit p: Parameters) extends XSModule
+     statusNext.psrc := Mux(updateValid(i), updateVal(i).psrc, status.psrc)
+     statusNext.srcType := Mux(updateValid(i), updateVal(i).srcType, status.srcType)
+     statusNext.robIdx := Mux(updateValid(i), updateVal(i).robIdx, status.robIdx)
++    statusNext.waitForRobIdx := Mux(updateValid(i), updateVal(i).waitForRobIdx, status.waitForRobIdx)
+     statusNext.sqIdx := Mux(updateValid(i), updateVal(i).sqIdx, status.sqIdx)
+ 
+     // isFirstIssue: indicate whether the entry has been issued before
+diff --git a/src/main/scala/xiangshan/frontend/Ibuffer.scala b/src/main/scala/xiangshan/frontend/Ibuffer.scala
+index e9794881..72eaea7f 100644
+--- a/src/main/scala/xiangshan/frontend/Ibuffer.scala
++++ b/src/main/scala/xiangshan/frontend/Ibuffer.scala
+@@ -132,7 +132,7 @@ class Ibuffer(implicit p: Parameters) extends XSModule with HasCircularQueuePtrH
+     io.out(i).bits.crossPageIPFFix := outWire.crossPageIPFFix
+     io.out(i).bits.foldpc := outWire.foldpc
+     io.out(i).bits.loadWaitBit := DontCare
+-    io.out(i).bits.waitForSqIdx := DontCare
++    io.out(i).bits.waitForRobIdx := DontCare
+     io.out(i).bits.storeSetHit := DontCare
+     io.out(i).bits.loadWaitStrict := DontCare
+     io.out(i).bits.ssid := DontCare
+diff --git a/src/test/scala/issue/StoreSetWakeupTest.scala b/src/test/scala/issue/StoreSetWakeupTest.scala
+new file mode 100644
+index 00000000..958135ad
+--- /dev/null
++++ b/src/test/scala/issue/StoreSetWakeupTest.scala
+@@ -0,0 +1,225 @@
++/***************************************************************************************
++* Copyright (c) 2020-2021 Institute of Computing Technology, Chinese Academy of Sciences
++* Copyright (c) 2020-2021 Peng Cheng Laboratory
++*
++* XiangShan is licensed under Mulan PSL v2.
++* You can use this software according to the terms and conditions of the Mulan PSL v2.
++* You may obtain a copy of Mulan PSL v2 at:
++*          http://license.coscl.org.cn/MulanPSL2
++*
++* THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
++* EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
++* MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
++*
++* See the Mulan PSL v2 for more details.
++***************************************************************************************/
++
++package xiangshan.backend.issue
++
++import chipsalliance.rocketchip.config.Parameters
++import chisel3._
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import top.MinimalConfig
++import xiangshan._
++import xiangshan.backend.decode.LFST
++
++class StoreSetWakeupTest extends AnyFlatSpec with ChiselScalatestTester {
++  private val baseParams = new MinimalConfig()
++  private implicit val p: Parameters = baseParams.alterPartial {
++    case XSCoreParamsKey => baseParams(XSTileKey).head
++    case DebugOptionsKey => DebugOptions(FPGAPlatform = true, EnablePerfDebug = false)
++  }
++
++  private def rsParams = RSParams(
++    numEntries = 2, numEnq = 1, numDeq = 1, numSrc = 2,
++    dataBits = 64, dataIdBits = 6, numWakeup = 1,
++    hasFeedback = true, checkWaitBit = true, isLoad = true,
++    exuCfg = Some(LdExeUnitCfg)
++  )
++
++  private def clear(data: Data): Unit = data match {
++    case b: Bool => b.poke(false.B)
++    case u: UInt => u.poke(0.U)
++    case s: SInt => s.poke(0.S)
++    case v: Vec[_] => v.foreach(clear)
++    case r: Record => r.elements.values.foreach(clear)
++    case _ => throw new IllegalArgumentException(s"Unsupported test input: $data")
++  }
++
++  private def initialize(c: StatusArray): Unit = {
++    Seq(c.io.redirect, c.io.update, c.io.wakeup, c.io.issueGranted,
++      c.io.updateMidState, c.io.deqResp, c.io.stIssuePtr, c.io.memWaitUpdateReq).foreach(clear)
++    c.reset.poke(true.B)
++    c.clock.step(2)
++    c.reset.poke(false.B)
++  }
++
++  private def enqueue(c: StatusArray, blocked: Boolean = true, strict: Boolean = false): Unit = {
++    val update = c.io.update(0)
++    update.enable.poke(true.B)
++    update.addr.poke(1.U)
++    update.data.valid.poke(true.B)
++    update.data.blocked.poke(blocked.B)
++    update.data.strictWait.poke(strict.B)
++    update.data.srcState.foreach(_.poke(true.B))
++    update.data.robIdx.value.poke(20.U)
++    update.data.sqIdx.value.poke(8.U)
++    update.data.waitForRobIdx.value.poke(12.U)
++    update.data.waitForSqIdx.value.poke(1.U)
++  }
++
++  behavior of "store-set address wakeup"
++
++  it should "retain the predicted ROB pointer and wake on either address pipeline despite a different SQ index" in {
++    test(new StatusArray(rsParams)) { c =>
++      for (lane <- c.io.memWaitUpdateReq.staIssue.indices) {
++        initialize(c)
++        enqueue(c)
++        c.io.canIssue.expect(0.U)
++        c.clock.step()
++        c.io.update(0).enable.poke(false.B)
++        c.io.update(0).data.waitForRobIdx.value.poke(9.U)
++        c.clock.step(2)
++
++        val issue = c.io.memWaitUpdateReq.staIssue(lane)
++        issue.bits.uop.sqIdx.value.poke(7.U)
++        issue.bits.uop.robIdx.value.poke(12.U)
++        c.io.canIssue.expect(0.U) // A matching but invalid event must not wake the load.
++        issue.valid.poke(true.B)
++        issue.bits.uop.robIdx.value.poke(13.U)
++        c.io.canIssue.expect(0.U)
++        c.clock.step()
++        issue.bits.uop.robIdx.value.poke(12.U)
++        issue.bits.uop.robIdx.flag.poke(true.B)
++        c.io.canIssue.expect(0.U) // The same ROB slot in another wrap is a different store.
++        c.clock.step()
++        issue.bits.uop.robIdx.flag.poke(false.B)
++        c.io.canIssue.expect(1.U)
++        c.clock.step()
++        issue.valid.poke(false.B)
++        c.io.canIssue.expect(1.U)
++      }
++    }
++  }
++
++  it should "wake a load when the predicted store issues in the enqueue cycle" in {
++    test(new StatusArray(rsParams)) { c =>
++      initialize(c)
++      enqueue(c)
++      val issue = c.io.memWaitUpdateReq.staIssue(0)
++      issue.valid.poke(true.B)
++      issue.bits.uop.robIdx.value.poke(12.U)
++      issue.bits.uop.sqIdx.value.poke(7.U)
++      c.io.canIssue.expect(1.U)
++      c.clock.step()
++      c.io.update(0).enable.poke(false.B)
++      issue.valid.poke(false.B)
++      c.io.canIssue.expect(1.U)
++    }
++  }
++
++  it should "keep strict waits blocked until all older store addresses have issued" in {
++    test(new StatusArray(rsParams)) { c =>
++      initialize(c)
++      enqueue(c, strict = true)
++      c.clock.step()
++      c.io.update(0).enable.poke(false.B)
++      val issue = c.io.memWaitUpdateReq.staIssue(0)
++      issue.valid.poke(true.B)
++      issue.bits.uop.robIdx.value.poke(12.U)
++      issue.bits.uop.sqIdx.value.poke(7.U)
++      c.io.canIssue.expect(0.U)
++      c.clock.step()
++      issue.valid.poke(false.B)
++      c.io.stIssuePtr.value.poke(8.U)
++      c.io.canIssue.expect(1.U)
++    }
++  }
++
++  it should "continue waking store-data replays by their feedback SQ index" in {
++    test(new StatusArray(rsParams)) { c =>
++      initialize(c)
++      enqueue(c, blocked = false)
++      c.clock.step()
++      c.io.update(0).enable.poke(false.B)
++      c.io.canIssue.expect(1.U)
++      c.io.issueGranted(0).valid.poke(true.B)
++      c.io.issueGranted(0).bits.poke(1.U)
++      c.clock.step()
++      c.io.issueGranted(0).valid.poke(false.B)
++
++      val feedback = c.io.deqResp(0)
++      feedback.valid.poke(true.B)
++      feedback.bits.rsMask.poke(1.U)
++      feedback.bits.resptype.poke(RSFeedbackType.dataInvalid)
++      feedback.bits.dataInvalidSqIdx.value.poke(4.U)
++      c.clock.step()
++      feedback.valid.poke(false.B)
++
++      val address = c.io.memWaitUpdateReq.staIssue(0)
++      address.valid.poke(true.B)
++      address.bits.uop.robIdx.value.poke(12.U)
++      address.bits.uop.sqIdx.value.poke(4.U)
++      c.io.canIssue.expect(0.U)
++      c.clock.step()
++
++      val data = c.io.memWaitUpdateReq.stdIssue(0)
++      data.valid.poke(true.B)
++      data.bits.uop.robIdx.value.poke(12.U)
++      data.bits.uop.sqIdx.value.poke(3.U)
++      c.io.canIssue.expect(0.U)
++      c.clock.step()
++      data.bits.uop.robIdx.value.poke(15.U)
++      data.bits.uop.sqIdx.value.poke(4.U)
++      c.io.canIssue.expect(1.U)
++      c.clock.step()
++      address.valid.poke(false.B)
++      data.valid.poke(false.B)
++      c.io.canIssue.expect(1.U)
++    }
++  }
++
++  behavior of "LFST store identity"
++
++  it should "forward and retain ROB pointers and invalidate only the matching in-flight store" in {
++    test(new LFST) { c =>
++      Seq(c.io.lookup.raddr, c.io.lookup.ren, c.io.redirect,
++        c.io.dispatch, c.io.storeIssue, c.io.csrCtrl).foreach(clear)
++      c.reset.poke(true.B)
++      c.clock.step(2)
++      c.reset.poke(false.B)
++      c.io.lookup.raddr(1).poke(1.U)
++      c.io.lookup.ren(1).poke(true.B)
++      c.io.lookup.rdata(1).expect(false.B)
++
++      val dispatch = c.io.dispatch(0)
++      dispatch.valid.poke(true.B)
++      dispatch.bits.ssid.poke(1.U)
++      dispatch.bits.robIdx.value.poke(12.U)
++      c.io.lookup.rdata(1).expect(true.B)
++      c.io.lookup.robIdx(1).value.expect(12.U)
++      c.io.lookup.robIdx(1).flag.expect(false.B)
++      c.clock.step()
++      dispatch.valid.poke(false.B)
++      dispatch.bits.robIdx.value.poke(9.U)
++      c.io.lookup.rdata(1).expect(true.B)
++      c.io.lookup.robIdx(1).value.expect(12.U)
++
++      val issue = c.io.storeIssue(0)
++      issue.valid.poke(true.B)
++      issue.bits.uop.cf.ssid.poke(1.U)
++      issue.bits.uop.sqIdx.value.poke(7.U)
++      issue.bits.uop.robIdx.value.poke(13.U)
++      c.clock.step()
++      c.io.lookup.rdata(1).expect(true.B)
++      issue.bits.uop.robIdx.value.poke(12.U)
++      issue.bits.uop.robIdx.flag.poke(true.B)
++      c.clock.step()
++      c.io.lookup.rdata(1).expect(true.B)
++      issue.bits.uop.robIdx.flag.poke(false.B)
++      c.clock.step()
++      c.io.lookup.rdata(1).expect(false.B)
++    }
++  }
++}

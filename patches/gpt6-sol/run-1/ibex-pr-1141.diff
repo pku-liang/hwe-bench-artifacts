@@ -1,0 +1,208 @@
+diff --git a/dv/cs_registers/tb/tb_cs_registers.sv b/dv/cs_registers/tb/tb_cs_registers.sv
+index 9a9fd2a..810e0de 100644
+--- a/dv/cs_registers/tb/tb_cs_registers.sv
++++ b/dv/cs_registers/tb/tb_cs_registers.sv
+@@ -74,7 +74,8 @@ module tb_cs_registers #(
+     .csr_op_i           (csr_op_i),
+     .csr_op_en_i        (csr_op_en_i),
+     .csr_rdata_o        (csr_rdata_o),
+-    .illegal_csr_insn_o (illegal_csr_insn_o)
++    .illegal_csr_insn_o (illegal_csr_insn_o),
++    .instr_ret_bypass_i (1'b0)
+   );
+   /* verilator lint_on PINMISSING */
+ 
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index b59833d..42dfd33 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -59,6 +59,7 @@ module ibex_controller #(
+     input  logic                  load_err_i,
+     input  logic                  store_err_i,
+     output logic                  wb_exception_o,          // Instruction in WB taking an exception
++    output logic                  id_exception_o,          // Instruction in ID taking an exception
+ 
+     // jump/branch signals
+     input  logic                  branch_set_i,            // branch set signal (branch definitely
+@@ -211,6 +212,7 @@ module ibex_controller #(
+   // All terms in this expression are qualified by instr_valid_i
+   assign exc_req_d = (ecall_insn | ebrk_insn | illegal_insn_d | instr_fetch_err) &
+                      (ctrl_fsm_cs != FLUSH);
++  assign id_exception_o = exc_req_d;
+ 
+   // LSU exception requests
+   assign exc_req_lsu = store_err_i | load_err_i;
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 4ea3cd0..0fb82b0 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -300,6 +300,9 @@ module ibex_core #(
+   logic        instr_id_done;
+   logic        instr_id_done_compressed;
+   logic        instr_done_wb;
++  logic        instr_ret_id;
++  logic        instr_ret;
++  logic        instr_ret_compressed;
+ 
+   logic        perf_iside_wait;
+   logic        perf_dside_wait;
+@@ -628,12 +631,36 @@ module ibex_core #(
+       .perf_mul_wait_o              ( perf_mul_wait            ),
+       .perf_div_wait_o              ( perf_div_wait            ),
+       .instr_id_done_o              ( instr_id_done            ),
+-      .instr_id_done_compressed_o   ( instr_id_done_compressed )
++      .instr_id_done_compressed_o   ( instr_id_done_compressed ),
++      .instr_ret_o                  ( instr_ret_id             )
+   );
+ 
+   // for RVFI only
+   assign unused_illegal_insn_id = illegal_insn_id;
+ 
++  if (WritebackStage) begin : gen_instr_ret_wb
++    logic instr_ret_wb_q;
++    logic instr_compressed_wb_q;
++
++    // An instruction can leave ID before a load/store fault is known. Keep its retirement
++    // eligibility until it finishes in WB, where the LSU error can be checked.
++    always_ff @(posedge clk or negedge rst_ni) begin
++      if (!rst_ni) begin
++        instr_ret_wb_q        <= 1'b0;
++        instr_compressed_wb_q <= 1'b0;
++      end else if (instr_id_done) begin
++        instr_ret_wb_q        <= instr_ret_id;
++        instr_compressed_wb_q <= instr_id_done_compressed;
++      end
++    end
++
++    assign instr_ret = instr_done_wb & instr_ret_wb_q & ~lsu_load_err & ~lsu_store_err;
++    assign instr_ret_compressed = instr_ret & instr_compressed_wb_q;
++  end else begin : gen_instr_ret_id
++    assign instr_ret = instr_ret_id & ~lsu_load_err & ~lsu_store_err;
++    assign instr_ret_compressed = instr_ret & instr_id_done_compressed;
++  end
++
+   ibex_ex_block #(
+       .RV32M                    ( RV32M                    ),
+       .RV32B                    ( RV32B                    ),
+@@ -1041,8 +1068,9 @@ module ibex_core #(
+       .illegal_csr_insn_o      ( illegal_csr_insn_id      ),
+ 
+       // performance counter related signals
+-      .instr_ret_i             ( instr_id_done            ),
+-      .instr_ret_compressed_i  ( instr_id_done_compressed ),
++      .instr_ret_i             ( instr_ret                ),
++      .instr_ret_compressed_i  ( instr_ret_compressed     ),
++      .instr_ret_bypass_i      ( WritebackStage           ),
+       .iside_wait_i            ( perf_iside_wait          ),
+       .jump_i                  ( perf_jump                ),
+       .branch_i                ( perf_branch              ),
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 16a8acd..d6ab114 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -104,8 +104,9 @@ module ibex_cs_registers #(
+                                                          // with wrong priviledge level, or
+                                                          // missing write permissions
+     // Performance Counters
+-    input  logic                 instr_ret_i,            // instr retired in ID/EX stage
++    input  logic                 instr_ret_i,            // instr retired this cycle
+     input  logic                 instr_ret_compressed_i, // compressed instr retired
++    input  logic                 instr_ret_bypass_i,     // retirement is from older WB instruction
+     input  logic                 iside_wait_i,           // core waiting for the iside
+     input  logic                 jump_i,                 // jump instr seen (j, jr, jal, jalr)
+     input  logic                 branch_i,               // branch instr seen (bf, bnf)
+@@ -228,6 +229,9 @@ module ibex_cs_registers #(
+   // on MHPMCounterNum/MHPMCounterWidth. This signal connects to the Q output of these flops
+   // where they exist and is otherwise 0.
+   logic [63:0] mhpmcounter [32];
++  logic [63:0] minstret_read;
++  logic [63:0] compressed_ret_read;
++  logic [MHPMCounterWidth-1:0] compressed_ret_read_narrow;
+   logic [31:0] mhpmcounter_we;
+   logic [31:0] mhpmcounterh_we;
+   logic [31:0] mhpmcounter_incr;
+@@ -253,6 +257,16 @@ module ibex_cs_registers #(
+   logic        csr_we_int;
+   logic        csr_wreq;
+ 
++  // A CSR instruction in ID can read the counters in the same cycle an older instruction
++  // retires in WB. Include that pending increment in the value seen by the CSR instruction.
++  // With no WB stage the retirement pulse belongs to the current instruction instead.
++  assign minstret_read = mhpmcounter[2] +
++      {63'b0, (instr_ret_bypass_i & instr_ret_i & ~mcountinhibit[2])};
++  assign compressed_ret_read_narrow = mhpmcounter[10][MHPMCounterWidth-1:0] +
++      {{MHPMCounterWidth-1{1'b0}},
++       (instr_ret_bypass_i & instr_ret_compressed_i & ~mcountinhibit[10])};
++  assign compressed_ret_read = {{64-MHPMCounterWidth{1'b0}}, compressed_ret_read_narrow};
++
+   // Access violation signals
+   logic        illegal_csr;
+   logic        illegal_csr_priv;
+@@ -393,11 +407,15 @@ module ibex_cs_registers #(
+         csr_rdata_int = mhpmevent[mhpmcounter_idx];
+       end
+ 
++      CSR_MINSTRET:       csr_rdata_int = minstret_read[31:0];
++      CSR_MINSTRETH:      csr_rdata_int = minstret_read[63:32];
++      CSR_MHPMCOUNTER10:  csr_rdata_int = compressed_ret_read[31:0];
++      CSR_MHPMCOUNTER10H: csr_rdata_int = compressed_ret_read[63:32];
++
+       CSR_MCYCLE,
+-      CSR_MINSTRET,
+       CSR_MHPMCOUNTER3,
+       CSR_MHPMCOUNTER4,  CSR_MHPMCOUNTER5,  CSR_MHPMCOUNTER6,  CSR_MHPMCOUNTER7,
+-      CSR_MHPMCOUNTER8,  CSR_MHPMCOUNTER9,  CSR_MHPMCOUNTER10, CSR_MHPMCOUNTER11,
++      CSR_MHPMCOUNTER8,  CSR_MHPMCOUNTER9,  CSR_MHPMCOUNTER11,
+       CSR_MHPMCOUNTER12, CSR_MHPMCOUNTER13, CSR_MHPMCOUNTER14, CSR_MHPMCOUNTER15,
+       CSR_MHPMCOUNTER16, CSR_MHPMCOUNTER17, CSR_MHPMCOUNTER18, CSR_MHPMCOUNTER19,
+       CSR_MHPMCOUNTER20, CSR_MHPMCOUNTER21, CSR_MHPMCOUNTER22, CSR_MHPMCOUNTER23,
+@@ -407,10 +425,9 @@ module ibex_cs_registers #(
+       end
+ 
+       CSR_MCYCLEH,
+-      CSR_MINSTRETH,
+       CSR_MHPMCOUNTER3H,
+       CSR_MHPMCOUNTER4H,  CSR_MHPMCOUNTER5H,  CSR_MHPMCOUNTER6H,  CSR_MHPMCOUNTER7H,
+-      CSR_MHPMCOUNTER8H,  CSR_MHPMCOUNTER9H,  CSR_MHPMCOUNTER10H, CSR_MHPMCOUNTER11H,
++      CSR_MHPMCOUNTER8H,  CSR_MHPMCOUNTER9H,  CSR_MHPMCOUNTER11H,
+       CSR_MHPMCOUNTER12H, CSR_MHPMCOUNTER13H, CSR_MHPMCOUNTER14H, CSR_MHPMCOUNTER15H,
+       CSR_MHPMCOUNTER16H, CSR_MHPMCOUNTER17H, CSR_MHPMCOUNTER18H, CSR_MHPMCOUNTER19H,
+       CSR_MHPMCOUNTER20H, CSR_MHPMCOUNTER21H, CSR_MHPMCOUNTER22H, CSR_MHPMCOUNTER23H,
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index fb65298..1d30414 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -180,7 +180,8 @@ module ibex_id_stage #(
+     output logic                      perf_mul_wait_o,
+     output logic                      perf_div_wait_o,
+     output logic                      instr_id_done_o,
+-    output logic                      instr_id_done_compressed_o
++    output logic                      instr_id_done_compressed_o,
++    output logic                      instr_ret_o
+ );
+ 
+   import ibex_pkg::*;
+@@ -194,6 +195,7 @@ module ibex_id_stage #(
+   logic        wfi_insn_dec;
+ 
+   logic        wb_exception;
++  logic        id_exception;
+ 
+   logic        branch_in_dec;
+   logic        branch_spec, branch_set_spec;
+@@ -569,6 +571,7 @@ module ibex_id_stage #(
+       .load_err_i                     ( lsu_load_err_i          ),
+       .store_err_i                    ( lsu_store_err_i         ),
+       .wb_exception_o                 ( wb_exception            ),
++      .id_exception_o                 ( id_exception            ),
+ 
+       // jump/branch control
+       .branch_set_i                   ( branch_set              ),
+@@ -985,6 +988,7 @@ module ibex_id_stage #(
+   assign perf_div_wait_o = stall_multdiv & div_en_dec;
+ 
+   assign instr_id_done_compressed_o = instr_id_done_o & instr_is_compressed_i;
++  assign instr_ret_o = instr_id_done_o & ~id_exception;
+ 
+   ////////////////
+   // Assertions //

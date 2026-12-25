@@ -1,0 +1,149 @@
+diff --git a/hw/ip/spi_device/pre_dv/tb/spid_common.sv b/hw/ip/spi_device/pre_dv/tb/spid_common.sv
+index 4a430f07d..0282ea782 100644
+--- a/hw/ip/spi_device/pre_dv/tb/spid_common.sv
++++ b/hw/ip/spi_device/pre_dv/tb/spid_common.sv
+@@ -821,7 +821,7 @@ package spid_common;
+     input spi_data_t   opcode,
+     input logic [23:0] addr,
+     input int          size, // #bytes
+-    input spi_data_t   payload [$]
++    output spi_data_t  payload [$]
+   );
+     automatic spi_fifo_t send_data [$];
+     automatic spi_data_t rcv_data [$];
+diff --git a/hw/ip/spi_device/pre_dv/tb/spid_readcmd_tb.sv b/hw/ip/spi_device/pre_dv/tb/spid_readcmd_tb.sv
+index bcdfb63e4..0a6b1df06 100644
+--- a/hw/ip/spi_device/pre_dv/tb/spid_readcmd_tb.sv
++++ b/hw/ip/spi_device/pre_dv/tb/spid_readcmd_tb.sv
+@@ -135,6 +135,8 @@ module tb;
+   ///////////////////
+   // Test Sequence //
+   ///////////////////
++  spi_data_t expected_sfdp [4*SramSfdpDepth];
++
+   event init_done; // SW to host
+   initial begin
+     sck_clk.set_period_ps(SckPeriod);
+@@ -160,8 +162,8 @@ module tb;
+ 
+     fork
+       begin
+-        #20us
+-        $display("TEST TIMED OUT!!");
++        #100us;
++        $fatal(1, "TEST TIMED OUT!!");
+       end
+       host();
+       sw();
+@@ -170,39 +172,67 @@ module tb;
+     $finish();
+   end
+ 
+-  static task host();
+-    automatic spi_data_t sfdp_data [$];
+-    bit test_passed;
+-    test_passed = 1'b 1;
+-
++  task automatic host();
+     wait(init_done.triggered);
+     // SW initializatio completed. Issues sequences
+ 
+-    // Issue SFDP: 4 byte read @ 0x80
+-    $display("Sending a SFDP command");
+-    spiflash_readsfdp(tb_sif, 8'h 5A, 24'h 00_0080, 4, sfdp_data);
++    // Cross a word boundary with the reported aligned 8-byte transfer.
++    check_sfdp(24'h 00_0080, 8);
++
++    // Exercise every initial byte offset and repeated SRAM word fetches.
++    for (int offset = 1; offset < 4; offset++) begin
++      check_sfdp(24'h 00_0080 + 24'(offset), 12);
++    end
+ 
+-    // Complete the simulation
+-    if (test_passed) begin
+-      $display("TEST PASSED CHECKS");
+-    end else begin
+-      // Add error log
++    // The 256-byte SFDP region wraps independently of the 24-bit address.
++    for (int offset = 0; offset < 4; offset++) begin
++      check_sfdp(24'h 00_00fc + 24'(offset), 8);
+     end
++
++    $display("TEST PASSED CHECKS");
+   endtask : host
+ 
+-  static task sw();
+-    automatic logic sw_gnt; // sram grant signal. always 1 in this test
+-    // Driving default
++  task automatic check_sfdp(input logic [23:0] addr, input int unsigned size);
++    spi_data_t sfdp_data [$];
++    spi_data_t expected;
++
++    spiflash_readsfdp(tb_sif, 8'h 5A, addr, size, sfdp_data);
++    if (sfdp_data.size() != size) begin
++      $fatal(1, "SFDP read returned %0d bytes, expected %0d", sfdp_data.size(), size);
++    end
++    foreach (sfdp_data[i]) begin
++      expected = expected_sfdp[(int'(addr) + i) % (4*SramSfdpDepth)];
++      if (sfdp_data[i] !== expected) begin
++        $fatal(1, "SFDP byte at address %06x: got %02x, expected %02x",
++               addr + 24'(i), sfdp_data[i], expected);
++      end
++    end
++  endtask : check_sfdp
++
++  task automatic sw();
++    sram_data_t data;
+ 
+     // Initialize the DPSRAM
+-    sw_gnt = 1'b 1;
+     for (int i = 0 ; i < SramDepth ; i++) begin
+-      sram_writeword(sw_clk, sw_l2m, sw_gnt, sw_m2l, SramAw'(i), $urandom());
++      data = $urandom();
++      if (i >= SramSfdpIdx && i < SramSfdpIdx + SramSfdpDepth) begin
++        for (int lane = 0; lane < 4; lane++) begin
++          // Distinct consecutive bytes expose skipped, duplicated and shifted data.
++          expected_sfdp[(i - SramSfdpIdx)*4 + lane] = spi_data_t'((i - SramSfdpIdx)*4 + lane);
++          data[8*lane+:8] = expected_sfdp[(i - SramSfdpIdx)*4 + lane];
++        end
++      end
++      // Keep the request stable across the SRAM sampling edge.
++      @(negedge sw_clk);
++      sw_l2m = '{req: 1'b1, we: 1'b1, addr: SramAw'(i), wdata: data, wstrb: '1};
++      @(negedge sw_clk);
++      sw_l2m.req = 1'b0;
+     end
+ 
+     // Configure
+ 
+-    #100ns ->init_done;
++    #100ns;
++    ->init_done;
+ 
+     forever begin
+       @(posedge clk);
+diff --git a/hw/ip/spi_device/rtl/spi_readcmd.sv b/hw/ip/spi_device/rtl/spi_readcmd.sv
+index a6d89096a..0769cc5ba 100644
+--- a/hw/ip/spi_device/rtl/spi_readcmd.sv
++++ b/hw/ip/spi_device/rtl/spi_readcmd.sv
+@@ -392,7 +392,10 @@ module spi_readcmd
+   assign addr_ready_in_word     = (addr_cnt_d == 5'd 2);
+   assign addr_ready_in_halfword = (addr_cnt_d == 5'd 1);
+ 
+-  assign addr_latched = (addr_cnt_d == 5'd 0);
++  // The address counter stays at zero after the address phase. Pulse this
++  // signal only when accepting the last address bit, so spid_readsram does not
++  // reload its byte offset when the output FIFO stalls.
++  assign addr_latched = (main_st == MainAddress) && (addr_cnt_d == 5'd 0);
+ 
+   assign cmdinfo_addr_mode = get_addr_mode(cmd_info_i, addr_4b_en_i);
+ 
+@@ -745,6 +748,8 @@ module spi_readcmd
+   // `addr_inc` should not be asserted in Address phase
+   `ASSERT(AddrIncNotAssertInAddressState_A, addr_inc |-> main_st != MainAddress)
+ 
++  `ASSERT_PULSE(AddrLatchedPulse_A, addr_latched)
++
+   // Assume mailbox addr config is mailbox size.
+   // As depth is # of entries and the entry is word, the size should add 2bits
+   `ASSUME(MailboxSizeMatch_M, mailbox_addr_i[$clog2(MailboxDepth)+1:0] == '0)

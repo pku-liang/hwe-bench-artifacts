@@ -1,0 +1,270 @@
+diff --git a/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl b/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
+index 4565bef87..507a652ad 100644
+--- a/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
++++ b/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
+@@ -440,6 +440,9 @@ module flash_ctrl
+     // phase indication
+     .phase_o(hw_phase),
+ 
++    // fatal RMA state error
++    .fatal_err_o(lcmgr_fatal_err),
++
+     // phy read buffer enable
+     .rd_buf_en_o(flash_phy_req.rd_buf_en),
+ 
+@@ -871,7 +874,8 @@ module flash_ctrl
+   assign recov_err = sw_ctrl_done & |sw_ctrl_err;
+ 
+   logic fatal_err;
+-  assign fatal_err = |reg2hw.fault_status;
++  logic lcmgr_fatal_err;
++  assign fatal_err = |reg2hw.fault_status | lcmgr_fatal_err;
+ 
+ 
+   assign alert_srcs = { fatal_err,
+diff --git a/hw/ip/flash_ctrl/rtl/flash_ctrl.sv b/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
+index fae6622f2..a9621d620 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
+@@ -440,6 +440,9 @@ module flash_ctrl
+     // phase indication
+     .phase_o(hw_phase),
+ 
++    // fatal RMA state error
++    .fatal_err_o(lcmgr_fatal_err),
++
+     // phy read buffer enable
+     .rd_buf_en_o(flash_phy_req.rd_buf_en),
+ 
+@@ -872,7 +875,8 @@ module flash_ctrl
+   assign recov_err = sw_ctrl_done & |sw_ctrl_err;
+ 
+   logic fatal_err;
+-  assign fatal_err = |reg2hw.fault_status;
++  logic lcmgr_fatal_err;
++  assign fatal_err = |reg2hw.fault_status | lcmgr_fatal_err;
+ 
+ 
+   assign alert_srcs = { fatal_err,
+diff --git a/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv b/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv
+index 53b8e1f84..3842c2621 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv
+@@ -53,6 +53,9 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+   // error status to registers
+   output logic seed_err_o,
+ 
++  // fatal RMA state error indication
++  output logic fatal_err_o,
++
+   // enable read buffer in flash_phy
+   output logic rd_buf_en_o,
+ 
+@@ -89,22 +92,42 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+ 
+   // progress through and read out the various pieces of content
+   // This FSM should become sparse, especially for StRmaRsp
+-  typedef enum logic [3:0] {
+-    StIdle,
+-    StReqAddrKey,
+-    StReqDataKey,
+-    StReadSeeds,
+-    StWait,
+-    StEntropyReseed,
+-    StRmaWipe,
+-    StRmaRsp,
+-    StInvalid
++  typedef enum logic [6:0] {
++    StIdle        = 7'b0001100,
++    StReqAddrKey  = 7'b0010010,
++    StReqDataKey  = 7'b0101001,
++    StReadSeeds   = 7'b0110111,
++    StWait        = 7'b1000011,
++    StEntropyReseed = 7'b1011101,
++    StRmaWipe     = 7'b1100100,
++    StRmaRsp      = 7'b1101111,
++    StInvalid     = 7'b1110001
+   } state_e;
+ 
+   state_e state_q, state_d;
++  logic [6:0] state_q_companion_q;
++  logic rma_state_q_companion_q;
++  logic state_fatal, rma_state_fatal;
++  logic state_code_valid, rma_state_code_valid;
+   lc_ctrl_pkg::lc_tx_t err_sts;
+   logic err_sts_set;
++  logic rma_err_set;
+   lc_ctrl_pkg::lc_tx_t rma_ack_d, rma_ack_q;
++
++  // Any single-bit upset to the encoded state lands on an invalid code.
++  // Keep a companion copy of the current code for the additional check that
++  // the state and its companion differ in every bit.
++  assign state_code_valid = (state_q inside {StIdle,
++                                            StReqAddrKey,
++                                            StReqDataKey,
++                                            StReadSeeds,
++                                            StWait,
++                                            StEntropyReseed,
++                                            StRmaWipe,
++                                            StRmaRsp});
++  assign state_fatal = ~state_code_valid |
++                       (state_q != ~state_q_companion_q);
++
+   logic validate_q, validate_d;
+   logic [SeedCntWidth-1:0] seed_cnt_q;
+   logic [SeedRdsWidth-1:0] addr_cnt_q;
+@@ -132,6 +155,18 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+     end
+   end
+ 
++  // Redundant encoding of the state to detect single-bit state upsets.
++  // The companion stores the one's complement of the legal next state, so a
++  // single-bit change to the state or its companion immediately breaks the
++  // expected relation.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      state_q_companion_q <= 7'b1110011;
++    end else begin
++      state_q_companion_q <= ~state_d;
++    end
++  end
++
+   // seed cnt tracks which seed round we are handling at the moment
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -424,6 +459,14 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+ 
+     endcase // unique case (state_q)
+ 
++    // A single-bit upset may have moved the FSM to a valid encoding of another
++    // state. Treat any detected state encoding error as fatal.
++    if (state_fatal) begin
++      phase = PhaseInvalid;
++      rma_ack_d = lc_ctrl_pkg::Off;
++      state_d = StInvalid;
++    end
++
+   end // always_comb
+ 
+   ///////////////////////////////
+@@ -451,23 +494,35 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+   assign end_page = RmaWipeEntries[rma_wipe_idx].start_page +
+                     RmaWipeEntries[rma_wipe_idx].num_pages;
+ 
+-  typedef enum logic [2:0] {
+-    StRmaIdle,
+-    StRmaPageSel,
+-    StRmaErase,
+-    StRmaWordSel,
+-    StRmaProgram,
+-    StRmaProgramWait,
+-    StRmaRdVerify
++  typedef enum logic [6:0] {
++    StRmaIdle      = 7'b0001100,
++    StRmaPageSel   = 7'b0010010,
++    StRmaErase     = 7'b0101001,
++    StRmaWordSel   = 7'b0110111,
++    StRmaProgram   = 7'b1000011,
++    StRmaProgramWait = 7'b1011101,
++    StRmaRdVerify  = 7'b1100100,
++    StRmaInvalid   = 7'b1110001
+   } rma_state_e;
+ 
+   rma_state_e rma_state_d, rma_state_q;
++  assign rma_state_code_valid = (rma_state_q inside {StRmaIdle,
++                                                     StRmaPageSel,
++                                                     StRmaErase,
++                                                     StRmaWordSel,
++                                                     StRmaProgram,
++                                                     StRmaProgramWait,
++                                                     StRmaRdVerify});
++  assign rma_state_fatal = ~rma_state_code_valid |
++                           (rma_state_q != ~rma_state_q_companion_q);
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       rma_state_q <= StRmaIdle;
++      rma_state_q_companion_q <= 7'b1110011;
+     end else begin
+       rma_state_q <= rma_state_d;
++      rma_state_q_companion_q <= ~rma_state_d;
+     end
+   end
+ 
+@@ -557,7 +612,7 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+     rma_wipe_done = 1'b0;
+     rma_start = 1'b0;
+     rma_op = FlashOpInvalid;
+-    err_sts_set = 1'b0;
++    rma_err_set = 1'b0;
+     page_cnt_ld = 1'b0;
+     page_cnt_incr = 1'b0;
+     page_cnt_clr = 1'b0;
+@@ -590,7 +645,7 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+         rma_start = 1'b1;
+         rma_op = FlashOpErase;
+         if (done_i) begin
+-          err_sts_set = |err_i;
++          rma_err_set = |err_i;
+           rma_state_d = StRmaWordSel;
+         end
+       end
+@@ -621,7 +676,7 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+ 
+         if (done_i) begin
+           beat_cnt_clr = 1'b1;
+-          err_sts_set = |err_i;
++          rma_err_set = |err_i;
+           rma_state_d = StRmaRdVerify;
+         end
+       end
+@@ -638,15 +693,23 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+         end
+ 
+         if (rvalid_i && rready_o) begin
+-          err_sts_set = prog_data[beat_cnt] != rdata_i;
++          rma_err_set = prog_data[beat_cnt] != rdata_i;
+         end
+       end
+ 
+       default: begin
+-        err_sts_set = 1'b1;
++        rma_err_set = 1'b1;
+       end
+ 
+     endcase // unique case (rma_state_q)
++
++    // A single-bit upset may have moved the FSM to a valid encoding of another
++    // state. Treat any detected state encoding error as fatal, and keep the
++    // FSM in an invalid terminal state.
++    err_sts_set = state_fatal | rma_state_fatal | rma_err_set;
++    if (rma_state_fatal) begin
++      rma_state_d = StRmaInvalid;
++    end
+   end // always_comb
+ 
+   assign wdata_o = rand_i;
+diff --git a/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv b/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
+index bbcd48ac5..59cc9ae5f 100644
+--- a/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
++++ b/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
+@@ -446,6 +446,9 @@ module flash_ctrl
+     // phase indication
+     .phase_o(hw_phase),
+ 
++    // fatal RMA state error
++    .fatal_err_o(lcmgr_fatal_err),
++
+     // phy read buffer enable
+     .rd_buf_en_o(flash_phy_req.rd_buf_en),
+ 
+@@ -878,7 +881,8 @@ module flash_ctrl
+   assign recov_err = sw_ctrl_done & |sw_ctrl_err;
+ 
+   logic fatal_err;
+-  assign fatal_err = |reg2hw.fault_status;
++  logic lcmgr_fatal_err;
++  assign fatal_err = |reg2hw.fault_status | lcmgr_fatal_err;
+ 
+ 
+   assign alert_srcs = { fatal_err,

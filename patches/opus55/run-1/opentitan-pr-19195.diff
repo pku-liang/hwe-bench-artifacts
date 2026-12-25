@@ -1,0 +1,113 @@
+diff --git a/hw/ip/usbdev/doc/theory_of_operation.md b/hw/ip/usbdev/doc/theory_of_operation.md
+index da851ff42..0e8e18b71 100644
+--- a/hw/ip/usbdev/doc/theory_of_operation.md
++++ b/hw/ip/usbdev/doc/theory_of_operation.md
+@@ -150,6 +150,7 @@ The USB 2.0 Full-Speed Protocol Engine is provided by the common USB interface c
+ 
+ At the lowest level of the USB stack the transmit bitstream is serialized, converted to non-return-to-zero inverted (NRZI) encoding with bit-stuffing and sent to the transmitter.
+ The received bitstream is recovered, clock aligned and decoded and has bit-stuffing removed.
++A PRE PID, which the host sends at full speed ahead of each packet for a low speed device, ends the received packet; the low speed signaling that follows it is ignored and does not raise any receive errors.
+ The recovered clock alignment is used for transmission.
+ 
+ The higher level protocol engine forms the bitstream into packets, performs CRC checking and recognizes IN, OUT and SETUP transactions.
+diff --git a/hw/ip/usbdev/rtl/usb_consts_pkg.sv b/hw/ip/usbdev/rtl/usb_consts_pkg.sv
+index fcb931343..dcabe7b9a 100644
+--- a/hw/ip/usbdev/rtl/usb_consts_pkg.sv
++++ b/hw/ip/usbdev/rtl/usb_consts_pkg.sv
+@@ -30,7 +30,9 @@ package usb_consts_pkg;
+     UsbPidAck   = 4'b0010,
+     UsbPidNak   = 4'b1010,
+     UsbPidStall = 4'b1110,
+-    UsbPidNyet  = 4'b0110
++    UsbPidNyet  = 4'b0110,
++    // SPECIAL
++    UsbPidPre   = 4'b1100  // Reused as ERR, which is only valid for High Speed
+   } usb_pid_e;
+ 
+ 
+diff --git a/hw/ip/usbdev/rtl/usb_fs_rx.sv b/hw/ip/usbdev/rtl/usb_fs_rx.sv
+index 1c086c6e6..eff175f05 100644
+--- a/hw/ip/usbdev/rtl/usb_fs_rx.sv
++++ b/hw/ip/usbdev/rtl/usb_fs_rx.sv
+@@ -56,6 +56,8 @@ module usb_fs_rx (
+   output logic bitstuff_error_o
+ );
+ 
++  import usb_consts_pkg::*;
++
+   logic [6:0] bitstuff_history_q, bitstuff_history_d;
+   logic       bitstuff_error;
+   logic       bitstuff_error_q, bitstuff_error_d;
+@@ -267,8 +269,9 @@ module usb_fs_rx (
+ 
+   logic [11:0] line_history_q, line_history_d;
+   logic packet_valid_q, packet_valid_d;
+-  logic see_sop, see_eop, packet_start, packet_end;
++  logic see_sop, see_eop, see_pre, packet_start, packet_end;
+   logic in_packet_d, in_packet_q;
++  logic ignore_ls_d, ignore_ls_q;
+ 
+   // A bit of a misnomer: packet_start pulses when the PID begins, not SOP.
+   assign packet_start = packet_valid_d & ~packet_valid_q;
+@@ -281,7 +284,7 @@ module usb_fs_rx (
+     || (line_history_q[3:0] == 4'b0000) || bitstuff_error_q;
+ 
+   // SOP is the transition from idle (J) to K
+-  assign see_sop = (line_history_q[3:0] == 4'b1001) & ~tx_en_i & ~in_packet_q;
++  assign see_sop = (line_history_q[3:0] == 4'b1001) & ~tx_en_i & ~in_packet_q & ~ignore_ls_q;
+   assign in_packet_d = see_eop ? 1'b0 :
+                        see_sop ? 1'b1 : in_packet_q;
+ 
+@@ -293,6 +296,27 @@ module usb_fs_rx (
+     end
+   end
+ 
++  // After a PRE PID has ended the packet, the low speed signaling that follows
++  // cannot contain a full speed SYNC pattern, but it must not be reported as an
++  // SOP either, until the EOP of the low speed packet. A transition may coincide
++  // with the sampling point and then be recorded as a single SE0, so this EOP
++  // requires two SE0 samples irrespective of cfg_eop_single_bit_i. Should it be
++  // missed, the start of the next full speed packet also ends this state.
++  assign ignore_ls_d = ((line_history_q[3:0] == 4'b0000) || packet_start) ? 1'b0 :
++                       (packet_end && see_pre) ? 1'b1 : ignore_ls_q;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin : proc_reg_ignore_ls
++    if (!rst_ni) begin
++      ignore_ls_q <= 1'b0;
++    end else begin
++      if (link_reset_i) begin
++        ignore_ls_q <= 1'b0;
++      end else begin
++        ignore_ls_q <= ignore_ls_d;
++      end
++    end
++  end
++
+   always_comb begin : proc_packet_valid_d
+     if (line_state_valid) begin
+       // If the differential K and J symbols are not valid, reject the
+@@ -304,8 +328,8 @@ module usb_fs_rx (
+         packet_valid_d = 1;
+       end
+ 
+-      // check for packet end: SE0 SE0
+-      else if (packet_valid_q && see_eop) begin
++      // check for packet end: SE0 SE0, or a PRE PID (see below)
++      else if (packet_valid_q && (see_eop || see_pre)) begin
+         packet_valid_d = 0;
+ 
+       end else begin
+@@ -454,6 +478,13 @@ module usb_fs_rx (
+   assign pid_valid    = full_pid_q[4:1] == ~full_pid_q[8:5];
+   assign pid_complete = full_pid_q[0];
+ 
++  // The host precedes each packet that it sends to a low speed device with a
++  // PRE PID at full speed. There is no EOP after the PRE PID, and the low speed
++  // signaling that follows is also repeated by hubs on their full speed ports;
++  // decoded at full speed, it would yield bit stuffing errors. A valid PRE PID
++  // therefore ends the packet, and the low speed signaling is then ignored.
++  assign see_pre = pid_complete && pid_valid && (usb_pid_e'(full_pid_q[4:1]) == UsbPidPre);
++
+   always_comb begin : proc_full_pid_d
+     if (dvalid && !pid_complete) begin
+       full_pid_d = {din, full_pid_q[8:1]};

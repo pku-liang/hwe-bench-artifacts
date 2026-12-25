@@ -1,0 +1,520 @@
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl_scrmbl.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl_scrmbl.sv
+index 993262d1..66464ab3 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl_scrmbl.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl_scrmbl.sv
+@@ -4,10 +4,12 @@
+ 
+ // This module contains the scrambling datapath for the OTP controller. It basically consists of
+ // two single-round PRESENT primitives (one for encryption and one for decryption mode), a counter
+-// with a simple FSM and four working registers, as listed below.
++// with a simple FSM and five working registers, as listed below.
+ //
+ // key_state_q (128bit): working register to hold the round key (needed for the key schedule).
+ //
++// idx_state_q (5bit): working register to hold the round index (needed for the key schedule).
++//
+ // data_state_q (64bit): working register to hold the data state in between rounds.
+ //
+ // data_shadow_q (64bit): shadow register for holding a second 64bit block of input data. This is
+@@ -66,6 +68,8 @@
+ //             - http://www.lightweightcrypto.org/present/present_ches2007.pdf
+ //
+ 
++`include "prim_assert.sv"
++
+ module otp_ctrl_scrmbl import otp_ctrl_pkg::*; (
+   input                               clk_i,
+   input                               rst_ni,
+@@ -117,10 +121,12 @@ module otp_ctrl_scrmbl import otp_ctrl_pkg::*; (
+   //////////////
+ 
+   logic [ScrmblKeyWidth-1:0]    key_state_d, key_state_q;
++  logic [4:0]                   idx_state_d, idx_state_q;
+   logic [ScrmblBlockWidth-1:0]  data_state_d, data_state_q, data_shadow_q;
+   logic [ScrmblBlockWidth-1:0]  digest_state_d, digest_state_q;
+   logic [ScrmblBlockWidth-1:0]  enc_data_out, dec_data_out;
+   logic [ScrmblKeyWidth-1:0]    dec_key_out, enc_key_out;
++  logic [4:0]                   dec_idx_out, enc_idx_out;
+   logic [ScrmblKeyWidth-1:0]    otp_digest_const_mux, otp_enc_key_mux, otp_dec_key_mux;
+   logic [ScrmblBlockWidth-1:0]  otp_digest_iv_mux;
+ 
+@@ -173,6 +179,13 @@ module otp_ctrl_scrmbl import otp_ctrl_pkg::*; (
+                            (key_state_sel == SelDigestChained)  ? {data_state_q, data_shadow_q} :
+                                                                   {data_i, data_shadow_q};
+ 
++  // The round index counts up from 1 for all operations that use the encryption
++  // primitive, and down from NumPresentRounds for the decrypt operation.
++  assign idx_state_d     = (key_state_sel == SelDecKeyOut)  ? dec_idx_out :
++                           (key_state_sel == SelEncKeyOut)  ? enc_idx_out :
++                           (key_state_sel == SelDecKeyInit) ? 5'(unsigned'(NumPresentRounds)) :
++                                                              5'd1;
++
+   assign digest_state_d  = enc_data_out;
+ 
+   assign data_o = data_state_q;
+@@ -367,23 +380,29 @@ module otp_ctrl_scrmbl import otp_ctrl_pkg::*; (
+ 
+   prim_present #(
+     .KeyWidth(128),
+-    .NumRounds(1)
++    .NumRounds(NumPresentRounds),
++    .NumPhysRounds(1)
+   ) u_prim_present_enc (
+     .data_i ( data_state_q ),
+     .key_i  ( key_state_q  ),
++    .idx_i  ( idx_state_q  ),
+     .data_o ( enc_data_out ),
+-    .key_o  ( enc_key_out  )
++    .key_o  ( enc_key_out  ),
++    .idx_o  ( enc_idx_out  )
+   );
+ 
+   prim_present #(
+     .KeyWidth(128),
+-    .NumRounds(1),
++    .NumRounds(NumPresentRounds),
++    .NumPhysRounds(1),
+     .Decrypt(1)
+   ) u_prim_present_dec (
+     .data_i ( data_state_q ),
+     .key_i  ( key_state_q  ),
++    .idx_i  ( idx_state_q  ),
+     .data_o ( dec_data_out ),
+-    .key_o  ( dec_key_out  )
++    .key_o  ( dec_key_out  ),
++    .idx_o  ( dec_idx_out  )
+   );
+ 
+   ///////////////
+@@ -406,6 +425,7 @@ module otp_ctrl_scrmbl import otp_ctrl_pkg::*; (
+     if (!rst_ni) begin
+       cnt_q          <= '0;
+       key_state_q    <= '0;
++      idx_state_q    <= '0;
+       data_state_q   <= '0;
+       data_shadow_q  <= '0;
+       digest_state_q <= '0;
+@@ -423,6 +443,7 @@ module otp_ctrl_scrmbl import otp_ctrl_pkg::*; (
+       // enable regs
+       if (key_state_en) begin
+         key_state_q  <= key_state_d;
++        idx_state_q  <= idx_state_d;
+       end
+       if (data_state_en) begin
+         data_state_q <= data_state_d;
+diff --git a/hw/ip/prim/doc/prim_present.md b/hw/ip/prim/doc/prim_present.md
+index da7856ee..0ec14edd 100644
+--- a/hw/ip/prim/doc/prim_present.md
++++ b/hw/ip/prim/doc/prim_present.md
+@@ -7,17 +7,20 @@ title: "Primitive Component: PRESENT Scrambler"
+ `prim_present` is an (unhardened) implementation of the encryption pass of the [64bit PRESENT block cipher](https://en.wikipedia.org/wiki/PRESENT).
+ It is a fully unrolled combinational implementation that supports both key lengths specified in the paper (80bit and 128bit).
+ Further, the number of rounds is fully configurable, and the primitive supports a 32bit block cipher flavor which is not specified in the original paper.
++The primitive can also be used to construct [iterative implementations]({{< relref "#iterative-implementations" >}}).
+ 
+ It should be noted, however, that reduced-round and/or 32bit versions **are not secure** and must not be used in a setting where cryptographic cipher strength is required.
+ I.e., this primitive is only intended to be used as a lightweight data scrambling device.
+ 
+ ## Parameters
+ 
+-Name         | type   | Description
+--------------|--------|----------------------------------------------------------
+-DataWidth    | int    | Block size, can be 32 or 64
+-KeyWidth     | int    | Key size, can be 64, 80 or 128
+-NumRounds    | int    | Number of PRESENT rounds, has to be greater than 0
++Name          | type   | Description
++--------------|--------|----------------------------------------------------------
++DataWidth     | int    | Block size, can be 32 or 64
++KeyWidth      | int    | Key size, can be 64, 80 or 128
++NumRounds     | int    | Total number of PRESENT rounds, has to be greater than 0
++NumPhysRounds | int    | Number of physically instantiated PRESENT rounds, defaults to NumRounds. Has to be greater than 0 and a divisor of NumRounds
++Decrypt       | bit    | 0: encrypt, 1: decrypt
+ 
+ ## Signal Interfaces
+ 
+@@ -25,7 +28,10 @@ Name         | In/Out | Description
+ -------------|--------|---------------------------------
+ data_i       | input  | Plaintext input
+ key_i        | input  | Key input
++idx_i        | input  | Index of the first round to be performed, not used in fully unrolled instances
+ data_o       | output | Output of the ciphertext
++key_o        | output | Key output after the key schedule updates of all physical rounds
++idx_o        | output | Index of the next round
+ 
+ # Theory of Operations
+ 
+@@ -33,19 +39,22 @@ data_o       | output | Output of the ciphertext
+              /---------------\
+              |               |
+              |    PRESENT    |
+-key_i        |               |
+-=====/======>|   DataWidth   |
+- [KeyWidth]  |   KeyWidth    |
++key_i        |               |  key_o
++=====/======>|   DataWidth   |=====/=======>
++ [KeyWidth]  |   KeyWidth    |  [KeyWidth]
+              |   NumRounds   |
+-data_i       |               |  data_o
+-=====/======>|               |=====/=======>
++data_i       | NumPhysRounds |  data_o
++=====/======>|   Decrypt     |=====/=======>
+  [DataWidth] |               |  [DataWidth]
+              |               |
++idx_i        |               |  idx_o
++=====/======>|               |=====/=======>
++ [5]         |               |  [5]
+              \---------------/
+ ```
+ 
+-The PRESENT module is fully unrolled and combinational, meaning that it does not have any clock, reset or handshaking inputs.
+-The only inputs are the key and the plaintext, and the only output is the ciphertext.
++The PRESENT module is combinational, meaning that it does not have any clock, reset or handshaking inputs.
++By default it is fully unrolled, which means that the ciphertext is available at `data_o` for a given key and plaintext, and that `idx_i` is not used.
+ 
+ The internal construction follows the the algorithm described in the original [paper](http://www.lightweightcrypto.org/present/present_ches2007.pdf).
+ The block size is 64bit and the key size can be either 80bit or 128bit, depending on the security requirements.
+@@ -68,3 +77,15 @@ data_o = state ^ round_keys[32];
+ 
+ The reduced 32bit block-size variant implemented is non-standard and should only be used for scrambling purposes, since it **is not secure**.
+ It leverages the same crypto primitives and key derivation functions as the 64bit variant, with the difference that the permutation layer is formulated for 32 instead of 64 elements.
++
++## Iterative Implementations
++
++An iterative implementation can be constructed by setting `NumPhysRounds` to a value smaller than `NumRounds`, e.g. `NumRounds = 31` and `NumPhysRounds = 1` for an implementation that performs one round per cycle.
++The instantiating module has to provide the state registers that feed `data_o`, `key_o` and `idx_o` back into `data_i`, `key_i` and `idx_i`.
++
++For an encryption, `idx_i` has to be initialized with 1, and the round index counts up.
++For a decryption, `idx_i` has to be initialized with `NumRounds`, and the round index counts down.
++In addition, the key input of a decryption has to be initialized with the key obtained after performing `NumRounds` key schedule updates (see `present_get_dec_key*` in `prim_cipher_pkg`).
++
++The final key addition is only applied in the last iteration, since it would otherwise cancel out the key addition at the beginning of the next iteration.
++Hence, `data_o` only holds the final result once `idx_i` has reached the last round.
+diff --git a/hw/ip/prim/dv/prim_present/data/prim_present_testplan.hjson b/hw/ip/prim/dv/prim_present/data/prim_present_testplan.hjson
+index 9ff63283..1847315f 100644
+--- a/hw/ip/prim/dv/prim_present/data/prim_present_testplan.hjson
++++ b/hw/ip/prim/dv/prim_present/data/prim_present_testplan.hjson
+@@ -9,7 +9,9 @@
+       name: sanity
+       desc: '''Simple PRESENT test - feed golden and random testvectors into
+                both the encryption and decryption algorithms and verify that all
+-               outputs match those from the reference model.'''
++               outputs match those from the reference model. This is done for
++               fully unrolled instances, and for iterative instances with one
++               physical round.'''
+       milestone: V2
+       tests: ["prim_present_sanity"]
+     }
+diff --git a/hw/ip/prim/dv/prim_present/tb/prim_present_tb.sv b/hw/ip/prim/dv/prim_present/tb/prim_present_tb.sv
+index cf0d556d..0a2f2e72 100644
+--- a/hw/ip/prim/dv/prim_present/tb/prim_present_tb.sv
++++ b/hw/ip/prim/dv/prim_present/tb/prim_present_tb.sv
+@@ -4,7 +4,8 @@
+ //
+ // Testbench module for prim_present, drives various test vectors into all
+ // implementations and compares intermediate and final output against
+-// C-reference model, for both encryption and decryption.
++// C-reference model, for both encryption and decryption. This is done for
++// fully unrolled instances, and for iterative instances with one physical round.
+ //
+ // This testbench only tests the PRESENT block cipher in its 64-bit data
+ // and 128-bit key configuration, other configurations with different sets of
+@@ -64,8 +65,39 @@ module prim_present_tb;
+       ) dut (
+         .data_i     ( data_in[j][k]  ),
+         .key_i      ( key_in[j][k]   ),
++        // The round index is not used in fully unrolled instances.
++        .idx_i      ( '0             ),
+         .data_o     ( data_out[j][k] ),
+-        .key_o      ( key_out[j][k]  )
++        .key_o      ( key_out[j][k]  ),
++        .idx_o      (                )
++      );
++    end
++  end
++
++  // Same scheme as above, but for iterative instances that only have one physical round.
++  // These are stepped by the testbench, see run_iterative().
++  logic [1:0][NumRounds-1:0][DataWidth-1:0] iter_data_in;
++  logic [1:0][NumRounds-1:0][KeyWidth-1 :0] iter_key_in;
++  logic [1:0][NumRounds-1:0][4:0]           iter_idx_in;
++  logic [1:0][NumRounds-1:0][DataWidth-1:0] iter_data_out;
++  logic [1:0][NumRounds-1:0][KeyWidth-1 :0] iter_key_out;
++  logic [1:0][NumRounds-1:0][4:0]           iter_idx_out;
++
++  for (genvar j = 0; j < 2; j++) begin : gen_iter_encrypt_decrypt
++    for (genvar k = 0; k < NumRounds; k++) begin : gen_duts
++      prim_present #(
++        .DataWidth     ( DataWidth ),
++        .KeyWidth      ( KeyWidth  ),
++        .NumRounds     ( k+1       ),
++        .NumPhysRounds ( 1         ),
++        .Decrypt       ( j         )
++      ) dut (
++        .data_i        ( iter_data_in[j][k]  ),
++        .key_i         ( iter_key_in[j][k]   ),
++        .idx_i         ( iter_idx_in[j][k]   ),
++        .data_o        ( iter_data_out[j][k] ),
++        .key_o         ( iter_key_out[j][k]  ),
++        .idx_o         ( iter_idx_out[j][k]  )
+       );
+     end
+   end
+@@ -117,6 +149,11 @@ module prim_present_tb;
+ 
+     check_output(key_schedule[NumRounds:1], expected_ciphertext,
+                  key_out[Encrypt], data_out[Encrypt], "Encryption");
++
++    run_iterative(Encrypt);
++
++    check_output(key_schedule[NumRounds:1], expected_ciphertext,
++                 iter_key_out[Encrypt], iter_data_out[Encrypt], "Iterative encryption");
+   endtask
+ 
+ 
+@@ -148,6 +185,37 @@ module prim_present_tb;
+ 
+     check_output(expected_key, expected_plaintext,
+                  key_out[Decrypt], data_out[Decrypt], "Decryption");
++
++    run_iterative(Decrypt);
++
++    check_output(expected_key, expected_plaintext,
++                 iter_key_out[Decrypt], iter_data_out[Decrypt], "Iterative decryption");
++  endtask
++
++
++  // Helper task to drive the inputs of the fully unrolled instances into the iterative instances.
++  // Acts as the state registers of an iterative implementation by feeding the outputs of each
++  // instance back into its inputs, until that instance has performed all of its rounds.
++  task run_iterative(input bit mode);
++
++    iter_data_in[mode] = data_in[mode];
++    iter_key_in[mode]  = key_in[mode];
++    for (int unsigned i = 0; i < NumRounds; i++) begin
++      iter_idx_in[mode][i] = (mode == Encrypt) ? 5'd1 : 5'(i + 1);
++    end
++
++    for (int unsigned i = 0; i < NumRounds; i++) begin
++      // Wait a bit for the DUTs to finish calculations.
++      #1ns;
++      // The instance at index i has i + 1 rounds and is hence finished at this point.
++      for (int unsigned k = i + 1; k < NumRounds; k++) begin
++        iter_data_in[mode][k] = iter_data_out[mode][k];
++        iter_key_in[mode][k]  = iter_key_out[mode][k];
++        iter_idx_in[mode][k]  = iter_idx_out[mode][k];
++      end
++    end
++
++    #1ns;
+   endtask
+ 
+ 
+diff --git a/hw/ip/prim/rtl/prim_cipher_pkg.sv b/hw/ip/prim/rtl/prim_cipher_pkg.sv
+index 0638bd98..cb6437ff 100644
+--- a/hw/ip/prim/rtl/prim_cipher_pkg.sv
++++ b/hw/ip/prim/rtl/prim_cipher_pkg.sv
+@@ -243,14 +243,13 @@ package prim_cipher_pkg;
+   endfunction : present_update_key128
+ 
+ 
+-  // inverse key schedule
++  // inverse key schedule, round_idx is the index that has been
++  // used in the forward key schedule step that is being reverted.
+   function automatic logic [63:0] present_inv_update_key64(logic [63:0] key_in,
+-                                                           logic [4:0]  round_idx,
+-                                                           // total number of rounds employed
+-                                                           logic [4:0]  round_cnt);
++                                                           logic [4:0]  round_idx);
+     logic [63:0] key_out = key_in;
+     // xor in round counter on bits 19 to 15
+-    key_out[19:15] ^= round_cnt + 1 - round_idx;
++    key_out[19:15] ^= round_idx;
+     // sbox on uppermost 4 bits
+     key_out[63 -: 4] = PRESENT_SBOX4_INV[key_out[63 -: 4]];
+     // rotate by 61 to the right
+@@ -259,12 +258,10 @@ package prim_cipher_pkg;
+   endfunction : present_inv_update_key64
+ 
+   function automatic logic [79:0] present_inv_update_key80(logic [79:0] key_in,
+-                                                           logic [4:0]  round_idx,
+-                                                           // total number of rounds employed
+-                                                           logic [4:0]  round_cnt);
++                                                           logic [4:0]  round_idx);
+     logic [79:0] key_out = key_in;
+     // xor in round counter on bits 19 to 15
+-    key_out[19:15] ^= round_cnt + 1 - round_idx;
++    key_out[19:15] ^= round_idx;
+     // sbox on uppermost 4 bits
+     key_out[79 -: 4] = PRESENT_SBOX4_INV[key_out[79 -: 4]];
+     // rotate by 61 to the right
+@@ -273,12 +270,10 @@ package prim_cipher_pkg;
+   endfunction : present_inv_update_key80
+ 
+   function automatic logic [127:0] present_inv_update_key128(logic [127:0] key_in,
+-                                                             logic [4:0]   round_idx,
+-                                                             // total number of rounds employed
+-                                                             logic [4:0]   round_cnt);
++                                                             logic [4:0]   round_idx);
+     logic [127:0] key_out = key_in;
+     // xor in round counter on bits 66 to 62
+-    key_out[66:62] ^= round_cnt + 1 - round_idx;
++    key_out[66:62] ^= round_idx;
+     // sbox on second highest nibble
+     key_out[123 -: 4] = PRESENT_SBOX4_INV[key_out[123 -: 4]];
+     // sbox on uppermost 4 bits
+diff --git a/hw/ip/prim/rtl/prim_present.sv b/hw/ip/prim/rtl/prim_present.sv
+index 7ab029b8..2ef4365f 100644
+--- a/hw/ip/prim/rtl/prim_present.sv
++++ b/hw/ip/prim/rtl/prim_present.sv
+@@ -12,6 +12,10 @@
+ // 32bit variant is only intended to be used as a lightweight data scrambling
+ // device.
+ //
++// The primitive can also be used to construct an iterative implementation by
++// instantiating fewer physical rounds than the cipher has rounds, and feeding
++// the data, key and round index outputs back into the corresponding inputs.
++//
+ // See also: prim_prince, prim_cipher_pkg
+ //
+ // References: - https://en.wikipedia.org/wiki/PRESENT
+@@ -25,29 +29,50 @@
+ module prim_present #(
+   parameter int DataWidth = 64,  // {32, 64}
+   parameter int KeyWidth  = 128, // {64, 80, 128}
++  // Total number of cipher rounds
+   parameter int NumRounds = 31,  // > 0
++  // Number of physically instantiated rounds. This can be used to construct an
++  // iterative implementation, e.g. by setting NumRounds = 31 and NumPhysRounds = 1.
++  parameter int NumPhysRounds = NumRounds, // > 0, <= NumRounds, has to divide NumRounds
+   // Note that the decryption pass needs a modified key,
+   // to be calculated by performing NumRounds key updates
+   parameter bit Decrypt   = 0    // 0: encrypt, 1: decrypt
+ ) (
+   input        [DataWidth-1:0] data_i,
+   input        [KeyWidth-1:0]  key_i,
++  // Index of the first round to be performed by this instance. Encryption starts at
++  // round 1 and counts up, decryption starts at round NumRounds and counts down.
++  // This is only used in iterative implementations (NumPhysRounds < NumRounds), since
++  // a fully unrolled instance always performs all rounds.
++  input        [4:0]           idx_i,
+   output logic [DataWidth-1:0] data_o,
+-  output logic [KeyWidth-1:0]  key_o
++  output logic [KeyWidth-1:0]  key_o,
++  // Index of the next round (encryption: idx_i + NumPhysRounds, decryption: idx_i - NumPhysRounds)
++  output logic [4:0]           idx_o
+ );
+ 
+   //////////////
+   // datapath //
+   //////////////
+ 
+-  logic [NumRounds:0][DataWidth-1:0] data_state;
+-  logic [NumRounds:0][KeyWidth-1:0]  round_key;
++  logic [NumPhysRounds:0][DataWidth-1:0] data_state;
++  logic [NumPhysRounds:0][KeyWidth-1:0]  round_key;
++  logic [NumPhysRounds:0][4:0]           round_idx;
+ 
+   // initialize
+   assign data_state[0] = data_i;
+   assign round_key[0]  = key_i;
+ 
+-  for (genvar k = 0; k < NumRounds; k++) begin : gen_round
++  if (NumPhysRounds == NumRounds) begin : gen_unrolled_idx
++    assign round_idx[0] = (Decrypt) ? 5'(NumRounds) : 5'd1;
++
++    logic [4:0] unused_idx;
++    assign unused_idx = idx_i;
++  end else begin : gen_iterative_idx
++    assign round_idx[0] = idx_i;
++  end
++
++  for (genvar k = 0; k < NumPhysRounds; k++) begin : gen_round
+     logic [DataWidth-1:0] data_state_xor, data_state_sbox;
+     // cipher layers
+     assign data_state_xor  = data_state[k] ^ round_key[k][KeyWidth-1 : KeyWidth-DataWidth];
+@@ -55,6 +80,7 @@ module prim_present #(
+     ////////////////////////////////
+     // decryption pass, performs inverse permutation, sbox and keyschedule
+     if (Decrypt) begin : gen_dec
++      assign round_idx[k+1] = round_idx[k] - 5'd1;
+       // original 64bit variant
+       if (DataWidth == 64) begin : gen_d64
+         assign data_state_sbox = prim_cipher_pkg::perm_64bit(data_state_xor,
+@@ -68,26 +94,24 @@ module prim_present #(
+         assign data_state[k+1] = prim_cipher_pkg::sbox4_32bit(data_state_sbox,
+                                                               prim_cipher_pkg::PRESENT_SBOX4_INV);
+       end
+-      // update round key, count goes from 1 to 31 (max)
++      // update round key, count goes from NumRounds to 1
+       // original 128bit key variant
+       if (KeyWidth == 128) begin : gen_k128
+         assign round_key[k+1]  = prim_cipher_pkg::present_inv_update_key128(round_key[k],
+-                                                                            5'(k + 1),
+-                                                                            5'(NumRounds));
++                                                                            round_idx[k]);
+       // original 80bit key variant
+       end else if (KeyWidth == 80) begin : gen_k80
+         assign round_key[k+1]  = prim_cipher_pkg::present_inv_update_key80(round_key[k],
+-                                                                           5'(k + 1),
+-                                                                           5'(NumRounds));
++                                                                           round_idx[k]);
+       // reduced 64bit key variant
+       end else begin : gen_k64
+         assign round_key[k+1]  = prim_cipher_pkg::present_inv_update_key64(round_key[k],
+-                                                                           5'(k + 1),
+-                                                                           5'(NumRounds));
++                                                                           round_idx[k]);
+       end
+     ////////////////////////////////
+     // encryption pass
+     end else begin : gen_enc
++      assign round_idx[k+1] = round_idx[k] + 5'd1;
+       // original 64bit variant
+       if (DataWidth == 64) begin : gen_d64
+         assign data_state_sbox = prim_cipher_pkg::sbox4_64bit(data_state_xor,
+@@ -104,21 +128,30 @@ module prim_present #(
+       // update round key, count goes from 1 to 31 (max)
+       // original 128bit key variant
+       if (KeyWidth == 128) begin : gen_k128
+-        assign round_key[k+1]  = prim_cipher_pkg::present_update_key128(round_key[k], 5'(k + 1));
++        assign round_key[k+1]  = prim_cipher_pkg::present_update_key128(round_key[k], round_idx[k]);
+       // original 80bit key variant
+       end else if (KeyWidth == 80) begin : gen_k80
+-        assign round_key[k+1]  = prim_cipher_pkg::present_update_key80(round_key[k], 5'(k + 1));
++        assign round_key[k+1]  = prim_cipher_pkg::present_update_key80(round_key[k], round_idx[k]);
+       // reduced 64bit key variant
+       end else begin : gen_k64
+-        assign round_key[k+1]  = prim_cipher_pkg::present_update_key64(round_key[k], 5'(k + 1));
++        assign round_key[k+1]  = prim_cipher_pkg::present_update_key64(round_key[k], round_idx[k]);
+       end
+     end // gen_enc
+     ////////////////////////////////
+   end // gen_round
+ 
+   // finalize
+-  assign data_o = data_state[NumRounds] ^ round_key[NumRounds][KeyWidth-1 : KeyWidth-DataWidth];
+-  assign key_o  = round_key[NumRounds];
++  // The final key addition must only be applied after the last cipher round, since it would
++  // otherwise cancel out the key addition at the beginning of the next iteration. Note that
++  // the 5bit encryption index wraps around to 0 after round 31.
++  localparam logic [4:0] LastRoundIdx = (Decrypt) ? 5'd0 : 5'(NumRounds + 1);
++
++  assign data_o = (idx_o == LastRoundIdx) ?
++                  data_state[NumPhysRounds] ^
++                  round_key[NumPhysRounds][KeyWidth-1 : KeyWidth-DataWidth] :
++                  data_state[NumPhysRounds];
++  assign key_o  = round_key[NumPhysRounds];
++  assign idx_o  = round_idx[NumPhysRounds];
+ 
+   ////////////////
+   // assertions //
+@@ -127,5 +160,9 @@ module prim_present #(
+   `ASSERT_INIT(SupportedWidths_A, (DataWidth == 64 && KeyWidth inside {80, 128}) ||
+                                   (DataWidth == 32 && KeyWidth == 64))
+   `ASSERT_INIT(SupportedNumRounds_A, NumRounds > 0 && NumRounds <= 31)
++  `ASSERT_INIT(SupportedNumPhysRounds_A, NumPhysRounds > 0 && NumPhysRounds <= NumRounds)
++  // The round index has to land exactly on the last round, otherwise
++  // the final key addition would never be applied.
++  `ASSERT_INIT(NumPhysRoundsDivNumRounds_A, NumRounds % NumPhysRounds == 0)
+ 
+ endmodule : prim_present

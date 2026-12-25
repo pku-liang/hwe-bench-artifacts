@@ -1,0 +1,136 @@
+diff --git a/src/main/scala/xiangshan/frontend/FrontendBundle.scala b/src/main/scala/xiangshan/frontend/FrontendBundle.scala
+index a7acc677b..35e5dc60b 100644
+--- a/src/main/scala/xiangshan/frontend/FrontendBundle.scala
++++ b/src/main/scala/xiangshan/frontend/FrontendBundle.scala
+@@ -48,13 +48,12 @@ class FetchRequestBundle(implicit p: Parameters) extends XSBundle with HasICache
+     this.startAddr := b.startAddr
+     this.nextlineStart := b.nextLineAddr
+     when (b.fallThruError) {
+-      val nextBlockHigherTemp = Mux(startAddr(log2Ceil(PredictWidth)+instOffsetBits), b.startAddr, b.nextLineAddr)
++      val nextBlockHigherTemp = Mux(startAddr(log2Ceil(PredictWidth)+instOffsetBits), b.nextLineAddr, b.startAddr)
+       val nextBlockHigher = nextBlockHigherTemp(VAddrBits-1, log2Ceil(PredictWidth)+instOffsetBits+1)
+       this.nextStartAddr :=
+         Cat(nextBlockHigher,
+           startAddr(log2Ceil(PredictWidth)+instOffsetBits) ^ 1.U(1.W),
+-          startAddr(log2Ceil(PredictWidth)+instOffsetBits-1, instOffsetBits),
+-          0.U(instOffsetBits.W)
++          0.U((log2Ceil(PredictWidth)+instOffsetBits).W)
+         )
+     }
+     this
+@@ -542,7 +541,7 @@ class FullBranchPrediction(implicit p: Parameters) extends XSBundle with HasBPUC
+ 
+     val startLower        = Cat(0.U(1.W),    pc(instOffsetBits+log2Ceil(PredictWidth)-1, instOffsetBits))
+     val endLowerwithCarry = Cat(entry.carry, entry.pftAddr)
+-    fallThroughErr := startLower >= endLowerwithCarry
++    fallThroughErr := startLower >= endLowerwithCarry || (endLowerwithCarry - startLower) > PredictWidth.U
+     fallThroughAddr := Mux(fallThroughErr, pc + (FetchWidth * 4).U, entry.getFallThrough(pc, last_stage_entry))
+   }
+ 
+diff --git a/src/test/scala/xiangshan/frontend/FallThroughRecoveryTest.scala b/src/test/scala/xiangshan/frontend/FallThroughRecoveryTest.scala
+new file mode 100644
+index 000000000..55901eedd
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/FallThroughRecoveryTest.scala
+@@ -0,0 +1,101 @@
++package xiangshan.frontend
++
++import chisel3._
++import chisel3.util.log2Ceil
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import xiangshan.{XSCoreParamsKey, XSModule, XSTester}
++
++class FallThroughRecoveryHarness(implicit p: Parameters) extends XSModule {
++  val io = IO(new Bundle {
++    val pc = Input(UInt(VAddrBits.W))
++    val pftAddr = Input(UInt(log2Ceil(PredictWidth).W))
++    val carry = Input(Bool())
++    val hit = Input(Bool())
++    val defaultNextStartAddr = Input(UInt(VAddrBits.W))
++    val fallThroughErr = Output(Bool())
++    val fallThruError = Output(Bool())
++    val fallThroughAddr = Output(UInt(VAddrBits.W))
++    val nextStartAddr = Output(UInt(VAddrBits.W))
++  })
++
++  val entry = Wire(new FTBEntry)
++  entry := 0.U.asTypeOf(new FTBEntry)
++  entry.pftAddr := io.pftAddr
++  entry.carry := io.carry
++
++  val prediction = Wire(new FullBranchPrediction)
++  prediction := 0.U.asTypeOf(new FullBranchPrediction)
++  prediction.hit := io.hit
++  prediction.fromFtbEntry(entry, io.pc)
++
++  val ftqPc = Wire(new Ftq_RF_Components)
++  ftqPc := 0.U.asTypeOf(new Ftq_RF_Components)
++  ftqPc.startAddr := io.pc
++  ftqPc.nextLineAddr := io.pc + (FetchWidth * 4 * 2).U
++  ftqPc.fallThruError := prediction.fallThruError
++
++  val request = Wire(new FetchRequestBundle)
++  request := 0.U.asTypeOf(new FetchRequestBundle)
++  request.nextStartAddr := io.defaultNextStartAddr
++  request.fromFtqPcBundle(ftqPc)
++
++  io.fallThroughErr := prediction.fallThroughErr
++  io.fallThruError := prediction.fallThruError
++  io.fallThroughAddr := prediction.fallThroughAddr
++  io.nextStartAddr := request.nextStartAddr
++}
++
++class FallThroughRecoveryTest extends XSTester {
++  behavior of "FTB fall-through recovery"
++
++  for (fetchWidth <- Seq(4, 8)) {
++    val parameters = config.alterPartial {
++      case XSCoreParamsKey => config(XSCoreParamsKey).copy(FetchWidth = fetchWidth)
++    }
++    val predictWidth = fetchWidth * 2
++    val fetchBytes = fetchWidth * 4
++    val defaultTarget = BigInt(0x4000)
++
++    it should s"validate every encoded fall-through for fetch width $fetchWidth" in {
++      test(new FallThroughRecoveryHarness()(parameters)) { dut =>
++        dut.io.hit.poke(true.B)
++        dut.io.defaultNextStartAddr.poke(defaultTarget.U)
++
++        for {
++          block <- Seq(0x1000, 0x1000 + fetchBytes, 0x2000 - fetchBytes)
++          offset <- 0 until predictWidth
++          carry <- Seq(false, true)
++          pft <- 0 until predictWidth
++        } {
++          val pc = BigInt(block + offset * 2)
++          val encodedTarget = BigInt(block + (if (carry) fetchBytes else 0) + pft * 2)
++          val error = encodedTarget <= pc || encodedTarget > pc + fetchBytes
++          val nextBlock = BigInt(block + fetchBytes)
++
++          dut.io.pc.poke(pc.U)
++          dut.io.pftAddr.poke(pft.U)
++          dut.io.carry.poke(carry.B)
++          dut.io.fallThroughErr.expect(error.B)
++          dut.io.fallThruError.expect(error.B)
++          dut.io.fallThroughAddr.expect((if (error) pc + fetchBytes else encodedTarget).U)
++          dut.io.nextStartAddr.expect((if (error) nextBlock else defaultTarget).U)
++        }
++      }
++    }
++
++    it should s"preserve the fetch target on an FTB miss for fetch width $fetchWidth" in {
++      test(new FallThroughRecoveryHarness()(parameters)) { dut =>
++        dut.io.pc.poke(0x1000.U)
++        dut.io.pftAddr.poke(1.U)
++        dut.io.carry.poke(true.B)
++        dut.io.hit.poke(false.B)
++        dut.io.defaultNextStartAddr.poke(defaultTarget.U)
++        dut.io.fallThroughErr.expect(true.B)
++        dut.io.fallThruError.expect(false.B)
++        dut.io.fallThroughAddr.expect((0x1000 + fetchBytes).U)
++        dut.io.nextStartAddr.expect(defaultTarget.U)
++      }
++    }
++  }
++}

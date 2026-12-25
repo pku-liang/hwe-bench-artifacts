@@ -1,0 +1,565 @@
+diff --git a/doc/instruction_fetch.rst b/doc/instruction_fetch.rst
+index 3c62b85..8e4c4b0 100644
+--- a/doc/instruction_fetch.rst
++++ b/doc/instruction_fetch.rst
+@@ -18,7 +18,7 @@ The main difference is that the instruction interface does not allow for write t
+ | ``instr_req_o``         | output    | Request valid, must stay high until           |
+ |                         |           | ``instr_gnt_i`` is high for one cycle         |
+ +-------------------------+-----------+-----------------------------------------------+
+-| ``instr_addr_o[31:0]``  | output    | Address, word aligned                         |
++| ``instr_addr_o[31:0]``  | output    | Word-aligned address, stable until granted    |
+ +-------------------------+-----------+-----------------------------------------------+
+ | ``instr_gnt_i``         | input     | The other side accepted the request.          |
+ |                         |           | ``instr_req_o`` may be deasserted in the next |
+@@ -49,25 +49,22 @@ Protocol
+ The protocol used to communicate with the instruction cache or the instruction memory is very similar to the protocol used by the LSU on the data interface of Ibex.
+ See the description of the LSU in :ref:`LSU Protocol<lsu-protocol>` for details about this protocol.
+ 
+-.. caution::
++The request and word-aligned address remain stable until the request is granted.
++If a branch occurs while a request is waiting for a grant, the prefetcher saves the branch target and completes the pending request first.
++The response to that request is discarded, and fetching resumes at the branch target.
+ 
+-   The IF protocol differs from the LSU protocol in that the address can change while the request is valid (``instr_req_o`` is high).
+-   This allows the core to immediately update the instruction fetch address when a branch occurs.
+-   As depicted in :numref:`if_timing_difference`, care has to be taken when working with the address.
+-   The data returned must match the address during the grant cycle.
++.. wavedrom::
++   :name: if_timing_difference
++   :caption: Memory transaction with wait states
+ 
+-   .. wavedrom::
+-      :name: if_timing_difference
+-      :caption: Memory transaction with wait states
+-
+-      {"signal":
+-        [
+-          {"name": "clk", "wave": "p......"},
+-          {"name": "instr_req_o", "wave": "01..0.."},
+-          {"name": "instr_addr_o", "wave": "x=.=xxx", "data": ["Addr1", "Addr2"]},
+-          {"name": "instr_gnt_i", "wave": "0..10.."},
+-          {"name": "instr_rvalid_i", "wave": "0....10"},
+-          {"name": "instr_rdata_i", "wave": "xxxxx=x", "data": ["RData2"]}
+-        ],
+-        "config": { "hscale": 2 }
+-      }
++   {"signal":
++     [
++       {"name": "clk", "wave": "p......"},
++       {"name": "instr_req_o", "wave": "01..0.."},
++       {"name": "instr_addr_o", "wave": "x=..xxx", "data": ["Addr"]},
++       {"name": "instr_gnt_i", "wave": "0..10.."},
++       {"name": "instr_rvalid_i", "wave": "0....10"},
++       {"name": "instr_rdata_i", "wave": "xxxxx=x", "data": ["RData"]}
++     ],
++     "config": { "hscale": 2 }
++   }
+diff --git a/dv/verilator/prefetch_buffer/Makefile b/dv/verilator/prefetch_buffer/Makefile
+new file mode 100644
+index 0000000..5da4b5a
+--- /dev/null
++++ b/dv/verilator/prefetch_buffer/Makefile
+@@ -0,0 +1,15 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++ROOT := $(abspath ../../..)
++BUILD := $(ROOT)/build/prefetch_buffer
++VERILATOR ?= verilator
++
++.PHONY: test
++test:
++	mkdir -p $(BUILD)
++	$(VERILATOR) --cc --exe --build -Wall --top-module ibex_prefetch_buffer \
++		--Mdir $(BUILD) $(ROOT)/rtl/ibex_prefetch_buffer.sv \
++		$(ROOT)/rtl/ibex_fetch_fifo.sv $(CURDIR)/prefetch_buffer_test.cc
++	$(BUILD)/Vibex_prefetch_buffer
+diff --git a/dv/verilator/prefetch_buffer/prefetch_buffer_test.cc b/dv/verilator/prefetch_buffer/prefetch_buffer_test.cc
+new file mode 100644
+index 0000000..5569773
+--- /dev/null
++++ b/dv/verilator/prefetch_buffer/prefetch_buffer_test.cc
+@@ -0,0 +1,238 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <deque>
++#include <random>
++
++#include "Vibex_prefetch_buffer.h"
++#include "verilated.h"
++
++class PrefetchTest {
++ public:
++  Vibex_prefetch_buffer dut;
++  unsigned retired = 0;
++
++  explicit PrefetchTest(bool compressed = false, bool errors = false)
++      : compressed_(compressed), errors_(errors) {
++    dut.clk_i = 0;
++    dut.rst_ni = 0;
++    dut.req_i = 0;
++    dut.branch_i = 0;
++    dut.addr_i = 0;
++    dut.ready_i = 1;
++    dut.instr_gnt_i = 0;
++    dut.instr_rvalid_i = 0;
++    dut.instr_rdata_i = 0;
++    dut.instr_err_i = 0;
++    dut.instr_pmp_err_i = 0;
++    dut.eval();
++    dut.clk_i = 1;
++    dut.eval();
++    dut.clk_i = 0;
++    dut.rst_ni = 1;
++    dut.req_i = 1;
++  }
++
++  ~PrefetchTest() { dut.final(); }
++
++  void check(bool condition, const char *message) const {
++    if (!condition) {
++      std::fprintf(stderr,
++                   "Cycle %u: %s (request=%u, address=%08x, pc=%08x, data=%08x, "
++                   "expected pc=%08x, data=%08x)\n",
++                   cycle_, message, dut.instr_req_o, dut.instr_addr_o, dut.addr_o,
++                   dut.rdata_o, next_pc_, data(next_pc_ & ~3u));
++      std::exit(1);
++    }
++  }
++
++  void tick(bool grant = false, bool respond = false, bool branch = false,
++            uint32_t target = 0) {
++    dut.clk_i = 0;
++    dut.branch_i = branch;
++    dut.addr_i = target;
++    dut.instr_gnt_i = 0;
++    dut.instr_rvalid_i = respond && !responses_.empty();
++    dut.instr_rdata_i = dut.instr_rvalid_i ? data(responses_.front()) : 0x13;
++    dut.instr_err_i = dut.instr_rvalid_i && bus_error(responses_.front());
++    dut.eval();
++    dut.instr_pmp_err_i = pmp_error(dut.instr_addr_o);
++    dut.eval();
++
++    if (branch) {
++      next_fetch_ = target & ~3u;
++      next_pc_ = target;
++      pending_aborted_ = pending_;
++    }
++    if (pending_) {
++      check(dut.instr_req_o, "request dropped before grant");
++      check(dut.instr_addr_o == held_addr_, "address changed before grant");
++      check(dut.busy_o, "pending request must keep the prefetcher busy");
++    }
++    if (dut.instr_req_o) {
++      check((dut.instr_addr_o & 3) == 0, "fetch address is not word aligned");
++      if (!pending_aborted_) {
++        check(dut.instr_addr_o == next_fetch_, "unexpected fetch address");
++      }
++    }
++
++    dut.instr_gnt_i = grant && dut.instr_req_o && !dut.instr_pmp_err_i;
++    dut.eval();
++    // The controller also saves this PC when taking an interrupt during a fetch stall.
++    if (!branch) check(dut.addr_o == next_pc_, "incorrect PC while waiting for a fetch");
++    if (dut.valid_o && dut.ready_i && !branch) {
++      check(dut.addr_o == next_pc_, "response associated with the wrong PC");
++      const uint32_t mask = compressed_ ? 0xffff : 0xffffffff;
++      check(dut.err_o || (dut.rdata_o & mask) == (data(next_pc_ & ~3u) & mask),
++            "incorrect instruction data");
++      check(dut.err_o == (pmp_error(next_pc_ & ~3u) || bus_error(next_pc_ & ~3u)),
++            "incorrect fetch error status");
++      next_pc_ += compressed_ ? 2 : 4;
++      ++retired;
++    }
++    if (dut.instr_rvalid_i) responses_.pop_front();
++    if (dut.instr_req_o && dut.instr_gnt_i) {
++      responses_.push_back(dut.instr_addr_o);
++    }
++    if (dut.instr_req_o && (dut.instr_gnt_i || dut.instr_pmp_err_i)) {
++      if (!pending_aborted_) next_fetch_ += 4;
++    }
++    held_addr_ = dut.instr_addr_o;
++    pending_ = dut.instr_req_o && !dut.instr_gnt_i && !dut.instr_pmp_err_i;
++    pending_aborted_ &= pending_;
++
++    dut.clk_i = 1;
++    dut.eval();
++    ++cycle_;
++  }
++
++ private:
++  uint32_t data(uint32_t address) const {
++    return compressed_ ? 0x00010001 : (address << 8) | 0x13;
++  }
++
++  bool pmp_error(uint32_t address) const {
++    return errors_ && (address & 0xff) == 0x20;
++  }
++
++  bool bus_error(uint32_t address) const {
++    return errors_ && (address & 0xff) == 0x40;
++  }
++
++  bool compressed_;
++  bool errors_;
++  unsigned cycle_ = 0;
++  bool pending_ = false;
++  bool pending_aborted_ = false;
++  uint32_t held_addr_ = 0;
++  uint32_t next_fetch_ = 0;
++  uint32_t next_pc_ = 0;
++  std::deque<uint32_t> responses_;
++};
++
++static void delayed_sequential() {
++  PrefetchTest t;
++  t.tick(true, false, true, 0x100);
++  // The sequential request waits both before and after the branch response.
++  t.tick();
++  t.tick();
++  t.tick(false, true);
++  t.tick();
++  t.tick();
++  t.dut.req_i = 0;
++  t.tick();
++  t.tick(true);
++  t.tick(false, true);
++  t.check(t.retired == 2, "delayed sequential fetch did not complete");
++}
++
++static void delayed_branch() {
++  PrefetchTest t;
++  t.tick(false, false, true, 0x200);
++  t.dut.req_i = 0;
++  for (int i = 0; i < 5; ++i) t.tick();
++  t.tick(true);
++  t.tick(false, true);
++  t.check(t.retired == 1, "delayed branch fetch did not complete");
++}
++
++static void fifo_backpressure() {
++  PrefetchTest t;
++  t.dut.ready_i = 0;
++  t.tick(true, false, true, 0x400);
++  t.tick(true);
++  t.tick();
++  t.tick(false, true);
++  t.tick(false, true);
++  // Both older responses are now in the FIFO, while another request is pending.
++  t.dut.req_i = 0;
++  for (int i = 0; i < 4; ++i) t.tick();
++  t.tick(true);
++  t.tick(false, true);
++  t.dut.ready_i = 1;
++  for (int i = 0; i < 4; ++i) t.tick();
++  t.check(t.retired == 3, "FIFO backpressure lost a fetch");
++}
++
++static void redirect_pending() {
++  PrefetchTest t;
++  t.tick(true, false, true, 0x100);
++  t.tick();
++  t.tick(false, false, true, 0x500);
++  t.tick(false, true);
++  t.tick(false, false, true, 0x600);
++  t.tick(true);
++  t.tick(true, true);
++  t.dut.req_i = 0;
++  t.tick(false, true);
++  t.check(t.retired == 1, "branch did not discard the stale fetch");
++}
++
++static void pmp_behind_pending_response() {
++  PrefetchTest t(false, true);
++  t.tick(true, false, true, 0x11c);
++  t.tick(); // The next address (0x120) is denied by PMP; no external grant.
++  t.dut.req_i = 0;
++  for (int i = 0; i < 4; ++i) t.tick();
++  t.check(t.retired == 0, "PMP error overtook an older response");
++  t.tick(false, true);
++  t.tick();
++  t.check(t.retired == 2, "PMP error response was lost");
++  t.check(!t.dut.busy_o, "PMP error left an outstanding fetch");
++}
++
++static void random_delays(bool compressed, bool errors = false) {
++  PrefetchTest t(compressed, errors);
++  std::mt19937 random(0x1be);
++  t.tick(true, false, true, compressed ? 0x102 : 0x100);
++  for (unsigned i = 0; i < 10000; ++i) {
++    t.dut.req_i = random() % 4 != 0;
++    t.dut.ready_i = random() % 4 != 0;
++    const bool branch = random() % 71 == 0;
++    const uint32_t target = ((random() % 1024) * 4) + (compressed ? 2 : 0);
++    t.tick(random() % 3 == 0, random() % 3 == 0, branch, target);
++  }
++  t.dut.req_i = 0;
++  t.dut.ready_i = 1;
++  for (unsigned i = 0; i < 10; ++i) t.tick(true, true);
++  t.check(t.retired > 1000, "random delayed fetches stopped making progress");
++  t.check(!t.dut.busy_o, "requests remain outstanding after draining");
++}
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  delayed_sequential();
++  delayed_branch();
++  fifo_backpressure();
++  redirect_pending();
++  pmp_behind_pending_response();
++  random_delays(false);
++  random_delays(true);
++  random_delays(false, true);
++  std::puts("PASS: prefetch request, address and response regressions");
++  return 0;
++}
+diff --git a/rtl/ibex_prefetch_buffer.sv b/rtl/ibex_prefetch_buffer.sv
+index 649ec22..53cc2a8 100644
+--- a/rtl/ibex_prefetch_buffer.sv
++++ b/rtl/ibex_prefetch_buffer.sv
+@@ -39,24 +39,27 @@ module ibex_prefetch_buffer (
+     output logic        busy_o
+ );
+ 
+-  // Changes to the address flops would be required for > 2 outstanding requests
++  // Maximum number of outstanding instruction fetches
+   localparam int unsigned NUM_REQS = 2;
+ 
+   logic                valid_req;
+   logic                valid_req_d, valid_req_q;
++  logic                discard_req;
++  logic                branch_discard_d, branch_discard_q;
+   logic                gnt_or_pmp_err, rvalid_or_pmp_err;
+   logic [NUM_REQS-1:0] rdata_outstanding_n, rdata_outstanding_s, rdata_outstanding_q;
+   logic [NUM_REQS-1:0] branch_abort_n, branch_abort_s, branch_abort_q;
++  logic [NUM_REQS-1:0] pmp_err_n, pmp_err_s, pmp_err_q;
++  logic [NUM_REQS-1:0][31:0] rdata_addr_n, rdata_addr_s, rdata_addr_q;
+ 
+-  logic [31:0]         instr_addr_q, fetch_addr;
++  logic [31:0]         stored_addr_q, fetch_addr_q;
+   logic [31:0]         instr_addr, instr_addr_w_aligned;
+-  logic                addr_valid;
+-  logic                pmp_err_q;
+   logic                instr_or_pmp_err;
+ 
+   logic                fifo_valid;
+   logic                fifo_ready;
+   logic                fifo_clear;
++  logic [31:0]         fifo_addr;
+ 
+   ////////////////////////////
+   // Prefetch buffer status //
+@@ -70,11 +73,22 @@ module ibex_prefetch_buffer (
+ 
+   // Instruction fetch errors are valid on the data phase of a request
+   // PMP errors are generated in the address phase, and registered into a fake data phase
+-  assign instr_or_pmp_err = instr_err_i | pmp_err_q;
++  assign instr_or_pmp_err = instr_err_i | pmp_err_q[0];
+ 
+   // A branch will invalidate any previously fetched instructions
+   assign fifo_clear = branch_i;
+ 
++  // The FIFO address is also the next PC saved by the controller on an interrupt. Keep it
++  // pointing at the oldest live fetch even when no response is available yet.
++  always_comb begin
++    fifo_addr = (valid_req_q & ~branch_discard_q) ? stored_addr_q : fetch_addr_q;
++    for (int i = NUM_REQS-1; i >= 0; i--) begin
++      if (rdata_outstanding_q[i] & ~branch_abort_q[i]) begin
++        fifo_addr = rdata_addr_q[i];
++      end
++    end
++  end
++
+   ibex_fetch_fifo fifo_i (
+       .clk_i                 ( clk_i             ),
+       .rst_ni                ( rst_ni            ),
+@@ -82,7 +96,7 @@ module ibex_prefetch_buffer (
+       .clear_i               ( fifo_clear        ),
+ 
+       .in_valid_i            ( fifo_valid        ),
+-      .in_addr_i             ( instr_addr_q      ),
++      .in_addr_i             ( fifo_addr         ),
+       .in_rdata_i            ( instr_rdata_i     ),
+       .in_err_i              ( instr_or_pmp_err  ),
+       .in_ready_o            ( fifo_ready        ),
+@@ -99,52 +113,37 @@ module ibex_prefetch_buffer (
+   // Requests //
+   //////////////
+ 
+-  // Make a new request any time there is space in the FIFO, and space in the request queue
+-  assign valid_req = req_i & (fifo_ready | branch_i) &
+-                     ~&rdata_outstanding_q;
++  // Make a new request any time there is space in the FIFO and request queue. Once issued,
++  // a request must be held until granted, even if fetching is paused or the FIFO fills up.
++  assign valid_req = valid_req_q |
++                    (req_i & (fifo_ready | branch_i) & ~&rdata_outstanding_q);
+ 
+   // If a request address triggers a PMP error, the external bus request is suppressed. We might
+   // therefore never receive a grant for such a request. The grant is faked in this case to make
+-  // sure the request proceeds and the error is pushed to the FIFO.
+-  // We always use the registered version of the signal since it will be held stable throughout
+-  // the request, and the penalty of waiting for an extra cycle to consume the error is irrelevant.
+-  // A branch could update the address (and therefore data_pmp_err_i) on the cycle a request is
+-  // issued, in which case we must ignore the registered version.
+-  assign gnt_or_pmp_err = instr_gnt_i | (pmp_err_q & ~branch_i);
++  // sure the request proceeds and the error is pushed to the FIFO. Record the error alongside
++  // the accepted address so that it is returned after any older outstanding responses.
++  assign gnt_or_pmp_err = instr_gnt_i | instr_pmp_err_i;
+ 
+   // As with the grant, the rvalid must be faked for a PMP error, since the request was suppressed.
+-  // Since the pmp_err_q flop is only updated when the address updates, it will always point to the
+-  // PMP error status of the oldest outstanding request
+-  assign rvalid_or_pmp_err = instr_rvalid_i | pmp_err_q;
++  assign rvalid_or_pmp_err = instr_rvalid_i | (rdata_outstanding_q[0] & pmp_err_q[0]);
++
++  // Remember every ungranted request, including sequential fetches.
++  assign valid_req_d = valid_req & ~gnt_or_pmp_err;
+ 
+-  // Hold the address stable for requests that couldn't be issued, or didn't get granted
+-  assign valid_req_d = (branch_i | valid_req_q) & ~(valid_req & instr_gnt_i);
++  // A branch cannot replace an ungranted bus request. Complete that request and discard its
++  // response, then fetch the saved branch target.
++  assign discard_req = valid_req_q & (branch_i | branch_discard_q);
++  assign branch_discard_d = valid_req_d & discard_req;
+ 
+   ////////////////
+   // Fetch addr //
+   ////////////////
+ 
+-  // The address flop is used to hold the address steady for ungranted requests and also to 
+-  // push the address to the FIFO for completed requests. For this reason, the address is only
+-  // updated once a request is the oldest outstanding to ensure that newer requests do not
+-  // overwrite the addresses of older ones. Branches are an exception to this, since all older
+-  // addresses will be discarded due to the branch.
+-
+-  // Update the addr_q flop on any branch, or
+-  assign addr_valid = branch_i |
+-                      // A new request which will be the oldest, or
+-                      (req_i & fifo_ready & ~rdata_outstanding_q[0]) |
+-                      // each time a valid request becomes the oldest
+-                      (rvalid_or_pmp_err & ~branch_abort_q[0] &
+-                       ((valid_req & instr_gnt_i) | rdata_outstanding_q[1]));
+-
+-  // Fetch the next word-aligned instruction address
+-  assign fetch_addr = {instr_addr_q[31:2], 2'b00} + 32'd4;
+-
+-  // Address mux
+-  assign instr_addr = branch_i    ? addr_i :
+-                      valid_req_q ? instr_addr_q :
+-                                    fetch_addr;
++  // Keep the bus address separate from the addresses awaiting responses. In particular, a
++  // response to an older fetch must not advance an ungranted sequential request.
++  assign instr_addr = valid_req_q ? stored_addr_q :
++                      branch_i    ? addr_i :
++                                    fetch_addr_q;
+ 
+   assign instr_addr_w_aligned = {instr_addr[31:2], 2'b00};
+ 
+@@ -153,24 +152,26 @@ module ibex_prefetch_buffer (
+   ///////////////////////////////
+ 
+   for (genvar i = 0; i < NUM_REQS; i++) begin : g_outstanding_reqs
++    logic new_req;
++
+     // Request 0 (always the oldest outstanding request)
+     if (i == 0) begin : g_req0
+       // A request becomes outstanding once granted, and is cleared once the rvalid is received.
+-      // Outstanding requests shift down the queue towards entry 0. Entry 0 considers the PMP
+-      // error cases while newer entries do not (pmp_err_q is only valid for entry 0)
+-      assign rdata_outstanding_n[i] = (valid_req & gnt_or_pmp_err) |
+-                                      rdata_outstanding_q[i];
+-      // If a branch is received at any point while a request is outstanding, it must be tracked
+-      // to ensure we discard the data once received
+-      assign branch_abort_n[i]      = (branch_i & rdata_outstanding_q[i]) | branch_abort_q[i];
+-
++      // Outstanding requests shift down the queue towards entry 0.
++      assign new_req = valid_req & gnt_or_pmp_err & ~rdata_outstanding_q[i];
+     end else begin : g_reqtop
+-
+-      assign rdata_outstanding_n[i] = (valid_req & instr_gnt_i &
+-                                       (&rdata_outstanding_q[i-1:0])) |
+-                                      rdata_outstanding_q[i];
+-      assign branch_abort_n[i]      = (branch_i & rdata_outstanding_q[i]) | branch_abort_q[i];
++      assign new_req = valid_req & gnt_or_pmp_err & ~rdata_outstanding_q[i] &
++                       (&rdata_outstanding_q[i-1:0]);
+     end
++
++    assign rdata_outstanding_n[i] = new_req | rdata_outstanding_q[i];
++    assign rdata_addr_n[i] = new_req ? instr_addr : rdata_addr_q[i];
++    assign pmp_err_n[i] = new_req ? instr_pmp_err_i : pmp_err_q[i];
++
++    // Discard requests invalidated by a branch, including a request that was still waiting
++    // for its grant when the branch occurred.
++    assign branch_abort_n[i] = new_req ? discard_req :
++                              (branch_i & rdata_outstanding_q[i]) | branch_abort_q[i];
+   end
+ 
+   // Shift the entries down on each instr_rvalid_i
+@@ -178,6 +179,10 @@ module ibex_prefetch_buffer (
+                                                    rdata_outstanding_n;
+   assign branch_abort_s      = rvalid_or_pmp_err ? {1'b0,branch_abort_n[NUM_REQS-1:1]} :
+                                                    branch_abort_n;
++  assign rdata_addr_s        = rvalid_or_pmp_err ? {32'b0,rdata_addr_n[NUM_REQS-1:1]} :
++                                                   rdata_addr_n;
++  assign pmp_err_s           = rvalid_or_pmp_err ? {1'b0,pmp_err_n[NUM_REQS-1:1]} :
++                                                   pmp_err_n;
+ 
+   // Push a new entry to the FIFO once complete (and not aborted by a branch)
+   assign fifo_valid = rdata_outstanding_q[0] & ~branch_abort_q[0] & rvalid_or_pmp_err;
+@@ -189,20 +194,31 @@ module ibex_prefetch_buffer (
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       valid_req_q          <= 1'b0;
++      branch_discard_q     <= 1'b0;
+       rdata_outstanding_q  <= 'b0;
+       branch_abort_q       <= 'b0;
++      pmp_err_q            <= 'b0;
+     end else begin
+       valid_req_q          <= valid_req_d;
++      branch_discard_q     <= branch_discard_d;
+       rdata_outstanding_q  <= rdata_outstanding_s;
+       branch_abort_q       <= branch_abort_s;
++      pmp_err_q            <= pmp_err_s;
+     end
+   end
+ 
+   // CPU resets with a branch, so no need to reset these
+   always_ff @(posedge clk_i) begin
+-    if (addr_valid) begin
+-      instr_addr_q <= instr_addr;
+-      pmp_err_q    <= instr_pmp_err_i;
++    rdata_addr_q <= rdata_addr_s;
++    if (valid_req & ~valid_req_q) begin
++      stored_addr_q <= instr_addr;
++    end
++    // Advance only when the current fetch is accepted. An aborted request must not overwrite
++    // a branch target saved while waiting for its grant.
++    if (valid_req & gnt_or_pmp_err & ~discard_req) begin
++      fetch_addr_q <= {instr_addr[31:2], 2'b00} + 32'd4;
++    end else if (branch_i) begin
++      fetch_addr_q <= addr_i;
+     end
+   end
+ 
+@@ -218,10 +234,14 @@ module ibex_prefetch_buffer (
+   ////////////////
+ 
+ `ifndef VERILATOR
+-  // Code changes required to support > 2 outstanding requests
++  // The fetch FIFO has capacity for at most two outstanding requests.
+   assert property (
+     @(posedge clk_i) disable iff (!rst_ni)
+     (NUM_REQS <= 2) );
++
++  assert property (
++    @(posedge clk_i) disable iff (!rst_ni)
++    (instr_req_o & ~gnt_or_pmp_err) |=> (instr_req_o & $stable(instr_addr_o)) );
+ `endif
+ 
+ endmodule

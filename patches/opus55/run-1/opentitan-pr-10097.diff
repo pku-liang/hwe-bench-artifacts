@@ -1,0 +1,267 @@
+diff --git a/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv b/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv
+index bdeefa7de..4a6506277 100644
+--- a/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv
++++ b/hw/ip/spi_device/pre_dv/tb/spid_upload_tb.sv
+@@ -73,7 +73,7 @@ module spid_upload_tb;
+   logic [SramDw-1:0] bus_mem_rdata;
+   logic [1:0]        bus_mem_rerror;
+ 
+-  localparam int unsigned ArbCnt = 3; // CmdAddr, Payload, Sw
++  localparam int unsigned ArbCnt = 3; // CmdFifo, AddrFifo, Sw
+   logic [ArbCnt-1:0] arb_req           ;
+   logic [ArbCnt-1:0] arb_gnt           ;
+   logic [ArbCnt-1:0] arb_write         ;
+@@ -104,9 +104,18 @@ module spid_upload_tb;
+   spi_device_pkg::sram_l2m_t sck_l2m;
+   spi_device_pkg::sram_m2l_t sck_m2l;
+ 
++  // Model the arbiter not granting CmdFifo/AddrFifo right away by randomly
++  // hiding their requests from it. The SW port is not stalled as read_sram()
++  // does not wait for the grant.
++  logic [ArbCnt-1:0] arb_stall;
++  always_ff @(posedge clk or negedge rst_n) begin
++    if (!rst_n) arb_stall <= '0;
++    else        arb_stall <= {1'b 0, $urandom_range(3) != 0, $urandom_range(3) != 0};
++  end
++
+   // Connection arb
+   for (genvar i = 0 ; i < ArbCnt ; i++) begin: g_arb
+-    assign arb_req  [i] = arb_l2m[i].req;
++    assign arb_req  [i] = arb_l2m[i].req && !arb_stall[i];
+     assign arb_write[i] = arb_l2m[i].we;
+     assign arb_addr [i] = arb_l2m[i].addr;
+     assign arb_wdata[i] = arb_l2m[i].wdata;
+@@ -145,6 +154,11 @@ module spid_upload_tb;
+   // Upload module signals
+   logic cfg_addr_4b_en;
+ 
++  // Entries host() uploaded that sw() has not read yet
++  logic [ 7:0] exp_cmd  [$];
++  logic [31:0] exp_addr [$];
++  bit          error = 1'b 0;
++
+ 
+   initial begin
+     sck_clk.set_period_ps(SckPeriod);
+@@ -177,6 +191,13 @@ module spid_upload_tb;
+       sw();
+     join_any
+ 
++    if (exp_cmd.size() != 0 || exp_addr.size() != 0) begin
++      $display("ERROR: %0d Cmd and %0d Addr entries are not read",
++        exp_cmd.size(), exp_addr.size());
++      error = 1'b 1;
++    end
++
++    dv_test_status_pkg::dv_test_status(.passed(!error));
+     $finish();
+   end
+ 
+@@ -185,14 +206,19 @@ module spid_upload_tb;
+     #200ns
+ 
+     // Issue CmdOnly command
++    exp_cmd.push_back(8'h C7);
+     spiflash_chiperase(sif.tb, 8'h C7);
+ 
+     // Issue Cmd/Addr command
+     repeat (10) @(sck_clk.cbn);
++    exp_cmd.push_back(8'h 52);
++    exp_addr.push_back(32'h 00DE_ADBE);
+     spiflash_blockerase(sif.tb, 8'h 52, 32'h 00DE_ADBE, 1'b 0); // 32kB
+ 
+     // Issue Cmd/Addr/Payload command
+     repeat (30) @(sck_clk.cbn);
++    exp_cmd.push_back(8'h 02);
++    exp_addr.push_back(32'h 00AD_BEEF);
+     spiflash_program(
+       sif.tb,
+       8'h 02,         // opcode
+@@ -233,9 +259,13 @@ module spid_upload_tb;
+       @(posedge clk iff (cmdfifo_rvalid == 1'b 1));
+       cmd = cmdfifo_rdata;
+       $display("Cmd %x is uploaded", cmd);
+-      cmdfifo_rready = 1'b 1;
++      if (cmd !== exp_cmd.pop_front()) begin
++        $display("ERROR: Cmd %x is not expected", cmd);
++        error = 1'b 1;
++      end
++      cmdfifo_rready <= 1'b 1;
+       @(posedge clk);
+-      cmdfifo_rready = 1'b 0;
++      cmdfifo_rready <= 1'b 0;
+ 
+       // Decode command to check if addr/payload fields
+       case (cmd) inside
+@@ -249,9 +279,10 @@ module spid_upload_tb;
+           @(posedge clk iff (addrfifo_notempty == 1'b 1));
+           addr = addrfifo_rdata;
+           $display("Addr %x is received", addr);
+-          addrfifo_rready = 1'b 1;
++          check_addr(addr);
++          addrfifo_rready <= 1'b 1;
+           @(posedge clk);
+-          addrfifo_rready = 1'b 0;
++          addrfifo_rready <= 1'b 0;
+         end
+ 
+         8'h 01, 8'h 11: begin
+@@ -271,9 +302,10 @@ module spid_upload_tb;
+           @(posedge clk iff (addrfifo_notempty == 1'b 1));
+           addr = addrfifo_rdata;
+           $display("Addr %x is received", addr);
+-          addrfifo_rready = 1'b 1;
++          check_addr(addr);
++          addrfifo_rready <= 1'b 1;
+           @(posedge clk);
+-          addrfifo_rready = 1'b 0;
++          addrfifo_rready <= 1'b 0;
+ 
+           // Payload
+           // Wait until CSb deasserted
+@@ -360,9 +392,11 @@ module spid_upload_tb;
+ 
+     .sys_cmdfifo_sram_o (arb_l2m[0]),
+     .sys_cmdfifo_sram_i (arb_m2l[0]),
++    .sys_cmdfifo_gnt_i  (arb_gnt[0]),
+ 
+     .sys_addrfifo_sram_o (arb_l2m[1]),
+     .sys_addrfifo_sram_i (arb_m2l[1]),
++    .sys_addrfifo_gnt_i  (arb_gnt[1]),
+ 
+     // SYS clock FIFO interface
+     .sys_cmdfifo_rvalid_o (cmdfifo_rvalid),
+@@ -497,10 +531,9 @@ module spid_upload_tb;
+   );
+ 
+   // Arbiter for bus clock
+-  // 0: cmdaddr_sram
+-  // 1: payload_sram
++  // 0: cmdfifo_sram
++  // 1: addrfifo_sram
+   // 2: sw_sram
+-  // condition, should be one-hot0 for the requests
+   prim_sram_arbiter #(
+     .N      (ArbCnt),
+     .SramDw (SramDw),
+@@ -530,6 +563,13 @@ module spid_upload_tb;
+     .sram_rerror_i (bus_mem_rerror)
+   );
+ 
++  function automatic void check_addr(logic [31:0] addr);
++    if (addr !== exp_addr.pop_front()) begin
++      $display("ERROR: Addr %x is not expected", addr);
++      error = 1'b 1;
++    end
++  endfunction : check_addr
++
+   static task read_sram(
+     ref       sram_l2m_t l2m,
+     const ref sram_m2l_t m2l,
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index b5600db24..0116662d7 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -139,6 +139,7 @@ module spi_device
+ 
+   sram_l2m_t sys_sram_l2m [SysSramEnd]; // FW, CMDFIFO, ADDRFIFO
+   sram_m2l_t sys_sram_m2l [SysSramEnd];
++  logic [SysSramEnd-1:0] sys_sram_gnt;
+ 
+   logic       cmdfifo_rvalid, cmdfifo_rready;
+   logic [7:0] cmdfifo_rdata;
+@@ -1389,9 +1390,11 @@ module spi_device
+ 
+     .sys_cmdfifo_sram_o (sys_sram_l2m[SysSramCmdFifo]),
+     .sys_cmdfifo_sram_i (sys_sram_m2l[SysSramCmdFifo]),
++    .sys_cmdfifo_gnt_i  (sys_sram_gnt[SysSramCmdFifo]),
+ 
+     .sys_addrfifo_sram_o (sys_sram_l2m[SysSramAddrFifo]),
+     .sys_addrfifo_sram_i (sys_sram_m2l[SysSramAddrFifo]),
++    .sys_addrfifo_gnt_i  (sys_sram_gnt[SysSramAddrFifo]),
+ 
+     // SYS clock FIFO interface
+     .sys_cmdfifo_rvalid_o (cmdfifo_rvalid),
+@@ -1672,7 +1675,6 @@ module spi_device
+   ////////////////////
+   // Arbiter among Upload CmdFifo/AddrFifo & FW access
+   logic [SysSramEnd-1:0] sys_sram_req                ;
+-  logic [SysSramEnd-1:0] sys_sram_gnt                ;
+   logic                  sys_sram_fw_gnt             ;
+   logic [SramAw-1:0]     sys_sram_addr   [SysSramEnd];
+   logic [SysSramEnd-1:0] sys_sram_write              ;
+@@ -1726,8 +1728,15 @@ module spi_device
+           end
+         end
+       end
++
++      // SW request is lowered while HW requests, so it is always granted.
++      `ASSERT(ReqAlwaysAccepted_A, sys_sram_req[i] |-> sys_sram_gnt[i])
+     end else begin : g_sram_req_hw
+       assign sys_sram_req[i] = sys_sram_l2m[i].req;
++
++      // CmdFifo and AddrFifo compete with each other, so a request may not be
++      // granted right away. It should stay asserted until the grant arrives.
++      `ASSERT(ReqHeldUntilGranted_A, sys_sram_req[i] && !sys_sram_gnt[i] |=> sys_sram_req[i])
+     end
+     assign sys_sram_addr  [i] = sys_sram_l2m[i].addr;
+     assign sys_sram_write [i] = sys_sram_l2m[i].we;
+@@ -1737,17 +1746,8 @@ module spi_device
+     assign sys_sram_m2l[i].rvalid = sys_sram_rvalid[i];
+     assign sys_sram_m2l[i].rdata  = sys_sram_rdata[i];
+     assign sys_sram_m2l[i].rerror = sys_sram_rerror[i];
+-
+-    // Other than SYS access (tlul), other requesters can't wait the grant.
+-    // It should be instantly available to not introduce the latency.
+-    // If prim_sram_arbiter has fixed arbitration, then FW access should be
+-    // lowest priority.
+-    `ASSERT(ReqAlwaysAccepted_A, sys_sram_req[i] |-> sys_sram_gnt[i])
+   end : g_sram_connect
+ 
+-  logic unused_sys_sram_gnt;
+-  assign unused_sys_sram_gnt = ^sys_sram_gnt;
+-
+   prim_sram_arbiter #(
+     .N      (SysSramEnd),
+     .SramDw (SramDw),
+diff --git a/hw/ip/spi_device/rtl/spid_upload.sv b/hw/ip/spi_device/rtl/spid_upload.sv
+index eae612730..a9ea04e1d 100644
+--- a/hw/ip/spi_device/rtl/spid_upload.sv
++++ b/hw/ip/spi_device/rtl/spid_upload.sv
+@@ -66,8 +66,10 @@ module spid_upload
+   // Arbiter among these + SW access is in the SPID top module
+   output sram_l2m_t sys_cmdfifo_sram_o,
+   input  sram_m2l_t sys_cmdfifo_sram_i,
++  input  logic      sys_cmdfifo_gnt_i,
+   output sram_l2m_t sys_addrfifo_sram_o,
+   input  sram_m2l_t sys_addrfifo_sram_i,
++  input  logic      sys_addrfifo_gnt_i,
+ 
+   // FIFO access in sys_clk (CMDFIFO/ ADDRFIFO)
+   output logic       sys_cmdfifo_rvalid_o,
+@@ -451,7 +453,7 @@ module spid_upload
+   assign sys_sram_rvalid [SramCmdFifo] = sys_cmdfifo_sram_i.rvalid;
+   assign sys_sram_rdata  [SramCmdFifo] = sys_cmdfifo_sram_i.rdata ;
+   assign sys_sram_rerror [SramCmdFifo] = sys_cmdfifo_sram_i.rerror;
+-  assign sys_sram_gnt    [SramCmdFifo] = sys_sram_req[SramCmdFifo];
++  assign sys_sram_gnt    [SramCmdFifo] = sys_cmdfifo_gnt_i;
+ 
+   // AddrFifo
+   prim_fifo_async_sram_adapter #(
+@@ -511,7 +513,7 @@ module spid_upload
+   assign sys_sram_rvalid [SramAddrFifo] = sys_addrfifo_sram_i.rvalid;
+   assign sys_sram_rdata  [SramAddrFifo] = sys_addrfifo_sram_i.rdata ;
+   assign sys_sram_rerror [SramAddrFifo] = sys_addrfifo_sram_i.rerror;
+-  assign sys_sram_gnt    [SramAddrFifo] = sys_sram_req[SramAddrFifo];
++  assign sys_sram_gnt    [SramAddrFifo] = sys_addrfifo_gnt_i;
+ 
+   // Payload Buffer
+   spid_fifo2sram_adapter #(
+@@ -592,6 +594,6 @@ module spid_upload
+   `ASSERT(FifosOnlyOneValid_A,
+     $onehot0({cmdfifo_wvalid, addrfifo_wvalid, payload_wvalid}))
+ 
+-  // Sram Arbiter does not have a push back mechanism. Assume grant is always 1
++  // SCK Sram Arbiter does not have a push back mechanism. Assume grant is always 1
+ 
+ endmodule : spid_upload

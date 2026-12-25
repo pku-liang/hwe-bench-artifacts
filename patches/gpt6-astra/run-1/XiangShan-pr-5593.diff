@@ -1,0 +1,240 @@
+diff --git a/src/main/scala/xiangshan/cache/dcache/Uncache.scala b/src/main/scala/xiangshan/cache/dcache/Uncache.scala
+index e27534062..875c442c0 100644
+--- a/src/main/scala/xiangshan/cache/dcache/Uncache.scala
++++ b/src/main/scala/xiangshan/cache/dcache/Uncache.scala
+@@ -342,6 +342,7 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+ 
+   val e0_mergeVec = Wire(Vec(UncacheBufferSize, Bool()))
+   val e0_allocWaitSameVec = Wire(Vec(UncacheBufferSize, Bool()))
++  val e0_conflictVec = Wire(Vec(UncacheBufferSize, Bool()))
+   sizeForeach(i => {
+     val valid = e0_req_valid && states(i).isValid()
+     val isAddrMatch = addrMatch(e0_req, entries(i))
+@@ -349,6 +350,7 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+     val canMerge2 = canMergeSecondary(i.U)
+     e0_mergeVec(i) := valid && isAddrMatch && canMerge1 && canMerge2
+     e0_allocWaitSameVec(i) := valid && isAddrMatch && canMerge1 && !canMerge2
++    e0_conflictVec(i) := valid && isAddrMatch && !canMerge1
+   })
+   assert(PopCount(e0_mergeVec) <= 1.U, "Uncache buffer should not merge multiple entries")
+ 
+@@ -357,7 +359,9 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+   val (e0_allocIdx, e0_canAlloc) = PriorityEncoderWithFlag(e0_invalidVec)
+   val e0_allocWaitSame = e0_allocWaitSameVec.reduce(_ || _)
+   val e0_sid = Mux(e0_canMerge, e0_mergeIdx, e0_allocIdx)
+-  val e0_reject = do_uarch_drain || (!e0_canMerge && !e0_canAlloc)
++  // A free entry cannot accept a store that conflicts with a buffered word.
++  val e0_storeConflict = isStore(e0_req.cmd) && e0_conflictVec.asUInt.orR
++  val e0_reject = do_uarch_drain || e0_storeConflict || (!e0_canMerge && !e0_canAlloc)
+ 
+   // e0_fire is used to guarantee that it will not be rejected
+   when(e0_canMerge && e0_fire){
+diff --git a/src/test/scala/cache/UncacheTest.scala b/src/test/scala/cache/UncacheTest.scala
+new file mode 100644
+index 000000000..e7dea210e
+--- /dev/null
++++ b/src/test/scala/cache/UncacheTest.scala
+@@ -0,0 +1,203 @@
++package cache
++
++import chisel3._
++import chiseltest._
++import freechips.rocketchip.diplomacy._
++import freechips.rocketchip.tilelink._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility._
++import xiangshan._
++import xiangshan.cache.{MemoryOpConstants, Uncache, UncacheWordIO}
++
++class UncacheTestHarness(implicit p: Parameters) extends LazyModule {
++  val uncache = LazyModule(new Uncache())
++  val manager = TLManagerNode(Seq(TLSlavePortParameters.v1(
++    managers = Seq(TLSlaveParameters.v1(
++      address = Seq(AddressSet(0, 0xffffL)),
++      supportsGet = TransferSizes(1, 8),
++      supportsPutFull = TransferSizes(1, 8),
++      supportsPutPartial = TransferSizes(1, 8)
++    )),
++    beatBytes = 8,
++    minLatency = 1
++  )))
++  manager := uncache.clientNode
++
++  lazy val module = new UncacheTestHarnessImp(this)
++}
++
++class UncacheTestHarnessImp(outer: UncacheTestHarness) extends LazyModuleImp(outer) {
++  val (bus, edge) = outer.manager.in.head
++  val io = IO(new Bundle {
++    val lsq = Flipped(new UncacheWordIO)
++    val mem = new TLBundle(edge.bundle)
++    val enableOutstanding = Input(Bool())
++    val empty = Output(Bool())
++  })
++  val uncache = outer.uncache.module
++  io.lsq <> uncache.io.lsq
++  io.mem <> bus
++  io.empty := uncache.io.flush.empty
++  uncache.io.hartId := 0.U
++  uncache.io.enableOutstanding := io.enableOutstanding
++  uncache.io.flush.valid := false.B
++  uncache.io.wfi.wfiReq := false.B
++  uncache.io.forward.foreach { f =>
++    f.valid := false.B
++    f.vaddr := 0.U
++    f.paddr := 0.U
++    f.mask := 0.U
++    f.uop := 0.U.asTypeOf(f.uop)
++    f.pc := 0.U
++    f.sqIdx := 0.U.asTypeOf(f.sqIdx)
++  }
++}
++
++class UncacheTest extends AnyFlatSpec with ChiselScalatestTester {
++  private val defaultConfig = new DefaultConfig
++  private implicit val config: Parameters = defaultConfig.alterPartial {
++    case XSCoreParamsKey => defaultConfig(XSTileKey).head.copy(UncacheBufferSize = 2)
++    case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = false, fpgaPlatform = false)
++    case PerfCounterOptionsKey => PerfCounterOptions(
++      enablePerfPrint = false, enablePerfDB = false, perfLevel = XSPerfLevel.NORMAL, perfDBHartID = 0
++    )
++  }
++
++  private def withUncache(body: UncacheTestHarnessImp => Unit): Unit = {
++    val dut = DisableMonitors(p => LazyModule(new UncacheTestHarness()(p)))(config)
++    test(dut.module) { c =>
++      c.io.enableOutstanding.poke(true.B)
++      c.io.lsq.req.valid.poke(false.B)
++      c.io.lsq.resp.ready.poke(false.B)
++      c.io.mem.a.ready.poke(false.B)
++      c.io.mem.d.valid.poke(false.B)
++      c.io.mem.d.bits.opcode.poke(TLMessages.AccessAck)
++      c.io.mem.d.bits.param.poke(0.U)
++      c.io.mem.d.bits.size.poke(0.U)
++      c.io.mem.d.bits.sink.poke(0.U)
++      c.io.mem.d.bits.denied.poke(false.B)
++      c.io.mem.d.bits.corrupt.poke(false.B)
++      c.io.mem.d.bits.data.poke(0.U)
++      c.clock.step()
++      body(c)
++    }
++  }
++
++  private def store(c: UncacheTestHarnessImp, addr: Int, mask: Int, id: Int): Unit = {
++    c.io.lsq.req.valid.poke(true.B)
++    c.io.lsq.req.bits.cmd.poke(MemoryOpConstants.M_XWR)
++    c.io.lsq.req.bits.addr.poke(addr.U)
++    c.io.lsq.req.bits.vaddr.poke(addr.U)
++    c.io.lsq.req.bits.mask.poke(mask.U)
++    c.io.lsq.req.bits.data.poke("h8877665544332211".U)
++    c.io.lsq.req.bits.id.poke(id.U)
++    c.io.lsq.req.bits.nc.poke(true.B)
++    c.io.lsq.req.bits.memBackTypeMM.poke(true.B)
++  }
++
++  private def accept(c: UncacheTestHarnessImp, id: Int): BigInt = {
++    c.io.lsq.req.ready.expect(true.B)
++    c.clock.step()
++    c.io.lsq.req.valid.poke(false.B)
++    c.io.lsq.idResp.valid.expect(true.B)
++    c.io.lsq.idResp.bits.mid.expect(id.U)
++    c.io.lsq.idResp.bits.sid.peek().litValue
++  }
++
++  private def respond(c: UncacheTestHarnessImp, sid: BigInt): Unit = {
++    c.io.mem.d.bits.source.poke(sid.U)
++    c.io.mem.d.valid.poke(true.B)
++    c.io.mem.d.ready.expect(true.B)
++    c.clock.step()
++    c.io.mem.d.valid.poke(false.B)
++  }
++
++  behavior of "DCache Uncache admission"
++
++  it should "backpressure conflicting masks until the buffered store retires" in withUncache { c =>
++    store(c, 0x1000, 0x01, 1)
++    val firstSid = accept(c, 1)
++    c.clock.step()
++
++    // Both byte stores are legal, but their combined mask (0x05) cannot merge.
++    store(c, 0x1002, 0x04, 2)
++    for (_ <- 0 until 3) {
++      c.io.lsq.req.ready.expect(false.B)
++      c.io.lsq.idResp.valid.expect(false.B)
++      c.io.mem.a.valid.expect(true.B)
++      c.io.mem.a.bits.address.expect(0x1000.U)
++      c.io.mem.a.bits.mask.expect(0x01.U)
++      c.clock.step()
++    }
++
++    c.io.mem.a.ready.poke(true.B)
++    c.clock.step()
++    for (_ <- 0 until 3) {
++      c.io.lsq.req.ready.expect(false.B)
++      c.io.lsq.idResp.valid.expect(false.B)
++      c.io.mem.a.valid.expect(false.B)
++      c.clock.step()
++    }
++
++    respond(c, firstSid)
++    // Keep the first entry in waitReturn to check the entire buffered lifetime.
++    for (_ <- 0 until 3) {
++      c.io.lsq.resp.valid.expect(true.B)
++      c.io.lsq.resp.bits.id.expect(firstSid.U)
++      c.io.lsq.req.ready.expect(false.B)
++      c.io.lsq.idResp.valid.expect(false.B)
++      c.io.mem.a.valid.expect(false.B)
++      c.clock.step()
++    }
++
++    c.io.lsq.resp.ready.poke(true.B)
++    c.clock.step()
++    c.io.empty.expect(true.B)
++    val secondSid = accept(c, 2)
++    c.io.mem.a.valid.expect(true.B)
++    c.io.mem.a.bits.address.expect(0x1002.U)
++    c.io.mem.a.bits.mask.expect(0x04.U)
++    c.clock.step()
++    c.io.lsq.idResp.valid.expect(false.B)
++    respond(c, secondSid)
++    c.clock.step()
++    c.io.empty.expect(true.B)
++    c.io.mem.a.valid.expect(false.B)
++  }
++
++  it should "admit a mergeable store behind an outstanding store of the same word" in withUncache { c =>
++    c.io.mem.a.ready.poke(true.B)
++    store(c, 0x1000, 0x01, 1)
++    val firstSid = accept(c, 1)
++    c.clock.step()
++
++    store(c, 0x1001, 0x02, 2)
++    val secondSid = accept(c, 2)
++    assert(secondSid != firstSid)
++    c.clock.step()
++    c.io.lsq.idResp.valid.expect(false.B)
++    c.io.mem.a.valid.expect(false.B)
++    respond(c, firstSid)
++    c.io.mem.a.valid.expect(true.B)
++    c.io.mem.a.bits.address.expect(0x1001.U)
++    c.io.mem.a.bits.mask.expect(0x02.U)
++  }
++
++  it should "admit different words and merge compatible stores into a queued entry" in withUncache { c =>
++    c.io.enableOutstanding.poke(false.B)
++    c.io.mem.a.ready.poke(true.B)
++    store(c, 0x2000, 0x01, 1)
++    accept(c, 1)
++    c.clock.step()
++
++    // The outstanding request prevents this different-word entry from issuing.
++    store(c, 0x1000, 0x01, 2)
++    val queuedSid = accept(c, 2)
++    c.clock.step()
++    store(c, 0x1001, 0x02, 3)
++    assert(accept(c, 3) == queuedSid)
++    c.io.mem.a.valid.expect(false.B)
++  }
++}

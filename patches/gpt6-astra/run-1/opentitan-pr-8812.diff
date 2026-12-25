@@ -1,0 +1,454 @@
+diff --git a/hw/ip/rstmgr/doc/_index.md b/hw/ip/rstmgr/doc/_index.md
+index 37e793d7e..7c3844c4e 100644
+--- a/hw/ip/rstmgr/doc/_index.md
++++ b/hw/ip/rstmgr/doc/_index.md
+@@ -152,20 +152,25 @@ Every leaf reset in the system has an associated consistency checker.
+ The consistency check ensures that when a leaf reset asserts, either its parent reset must have asserted, or the software request, if available, has asserted.
+ While this sounds simple in principle, the check itself crosses up to 3 clock domains and must be carefully managed.
+ 
+-First, the parent and leaf resets are used to asynchronously assert a flag indication.
+-This flag indication is then synchronized into the reset manager's local clock domain.
++First, the software request is stretched by asynchronously asserting it and synchronizing its release into the leaf clock domain.
++This keeps a short software request aligned with the reset it causes, even after the CSR request has been released.
++The parent reset, leaf reset, and software request are then used to asynchronously assert flag indications.
++These flag indications are synchronized into the reset manager's local clock domain.
+ 
+ The reset manager then checks as follows:
+-- If a leaf reset has asserted, check to see either its parent or software request (synchronous to the local domain) has asserted.
++- If a leaf reset has asserted, check to see either its parent or synchronized software request has asserted.
+ 
+-- If the condition is not true, it is possible the parent reset indication is still being synchronized, thus we wait for the parent indication.
++- If the condition is not true, the parent reset or software request indication may still be synchronizing, so wait for either source indication.
+ 
+-- It is also possible the parent indication was seen first, but the leaf condition was not, in this case, we wait for the leaf indication.
++- If the parent indication is seen first, wait for the leaf indication.
++  A software request alone does not require a child indication, since a short CSR pulse may not be sampled by the leaf clock.
+ 
+ - A timeout period corresponding to the maximum synchronization delay is used to cover both waits.
+   - If the appropriate pairing is not seen in the given amount of time, signal an error, as the leaf reset asserted without cause.
+ 
+ - If all reset conditions are satisfied, wait for the reset release to gracefully complete the cycle.
++  The stretched software source may release after the leaf.
++  This wait is timed using child clock acknowledgments, allowing the software cause to clear even when the leaf clock is slow or stopped.
+ 
+ ## Hardware Interfaces
+ 
+diff --git a/hw/ip/rstmgr/doc/dv/index.md b/hw/ip/rstmgr/doc/dv/index.md
+index 35bbde141..0ebea2e0f 100644
+--- a/hw/ip/rstmgr/doc/dv/index.md
++++ b/hw/ip/rstmgr/doc/dv/index.md
+@@ -130,5 +130,11 @@ Here's how to run a smoke test:
+ $ $REPO_TOP/util/dvsim/dvsim.py $REPO_TOP/hw/ip/rstmgr/dv/rstmgr_sim_cfg.hjson -i rstmgr_smoke
+ ```
+ 
++The standalone leaf-reset regression checks short software requests, repeated requests,
++clock-domain synchronization delays, and consistency fault detection. Run it from the repository root:
++```console
++$ fusesoc --cores-root=. run --target=leaf_rst --flag=fileset_top lowrisc:dv:rstmgr_sim:0.1
++```
++
+ ## Testplan
+ {{< incGenFromIpDesc "../../data/rstmgr_testplan.hjson" "testplan" >}}
+diff --git a/hw/ip/rstmgr/dv/rstmgr_leaf_rst_tb.sv b/hw/ip/rstmgr/dv/rstmgr_leaf_rst_tb.sv
+new file mode 100644
+index 000000000..7d37c1b29
+--- /dev/null
++++ b/hw/ip/rstmgr/dv/rstmgr_leaf_rst_tb.sv
+@@ -0,0 +1,196 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Standalone regression for software reset causes crossing the leaf clock domain.
++module rstmgr_leaf_rst_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  logic clk = 0;
++  logic leaf_clk = 0;
++  logic rst_n = 0;
++  logic parent_rst_n = 0;
++  logic sw_rst_req_n = 1;
++  logic leaf_rst_n, err;
++  prim_mubi_pkg::mubi4_t rst_en;
++  time leaf_half_period = 3ns;
++  bit leaf_clk_en = 1;
++  bit expect_error = 0;
++  int leaf_assertions = 0;
++  int late_child_cycles = 0;
++
++  always #5ns clk = ~clk;
++  always begin
++    #(leaf_half_period);
++    if (leaf_clk_en) leaf_clk = ~leaf_clk;
++    else leaf_clk = 0;
++  end
++
++  always @(negedge leaf_rst_n) begin
++    if (rst_n) leaf_assertions++;
++  end
++
++  always @(negedge clk) begin
++    if (rst_n && !expect_error) begin
++      if (err !== 1'b0) $fatal(1, "Unexpected reset consistency error at %0t", $time);
++      if (parent_rst_n && sw_rst_req_n && dut.u_rst_chk.sync_child_rst) late_child_cycles++;
++    end
++  end
++
++  rstmgr_leaf_rst dut (
++    .clk_i(clk),
++    .rst_ni(rst_n),
++    .leaf_clk_i(leaf_clk),
++    .parent_rst_ni(parent_rst_n),
++    .sw_rst_req_ni(sw_rst_req_n),
++    .scan_rst_ni(1'b1),
++    .scan_sel(1'b0),
++    .rst_en_o(rst_en),
++    .leaf_rst_o(leaf_rst_n),
++    .err_o(err)
++  );
++
++  task automatic settle();
++    repeat (30) @(posedge leaf_clk);
++    repeat (30) @(negedge clk);
++    if (!leaf_rst_n) $fatal(1, "Leaf reset did not release");
++    if (dut.u_rst_chk.state_q != dut.u_rst_chk.Idle) begin
++      $fatal(1, "Consistency checker did not return to Idle");
++    end
++  endtask
++
++  task automatic pulse(int cycles);
++    @(negedge clk);
++    sw_rst_req_n = 0;
++    repeat (cycles) @(negedge clk);
++    sw_rst_req_n = 1;
++  endtask
++
++  task automatic reset_checker();
++    @(negedge clk);
++    rst_n = 0;
++    parent_rst_n = 0;
++    sw_rst_req_n = 1;
++    expect_error = 0;
++    repeat (3) @(negedge clk);
++    rst_n = 1;
++    parent_rst_n = 1;
++    settle();
++  endtask
++
++  initial begin
++    reset_checker();
++    late_child_cycles = 0;
++
++    // A one-cycle CSR request ends before the synchronized child indication.
++    // Sweep clock ratios and phases, including leaf clocks slower than clk.
++    for (int ratio = 1; ratio <= 4; ++ratio) begin
++      leaf_half_period = ratio * 3ns;
++      for (int offset = 0; offset < 10; ++offset) begin
++        int before_count;
++        repeat (offset) @(negedge clk);
++        before_count = leaf_assertions;
++        pulse(1);
++        settle();
++        // At this ratio every CSR pulse is sampled by the leaf clock.
++        if (ratio == 1 && leaf_assertions == before_count) begin
++          $fatal(1, "Software request did not assert the leaf reset");
++        end
++      end
++      pulse(15);
++      settle();
++    end
++    if (late_child_cycles == 0) $fatal(1, "Missing short software pulse coverage");
++
++    // A request missed by a stopped leaf clock must not leave a stale cause.
++    @(negedge leaf_clk);
++    leaf_clk_en = 0;
++    pulse(1);
++    repeat (10) @(negedge clk);
++    leaf_clk_en = 1;
++    settle();
++
++    // A request held until the leaf clock resumes must still be accepted.
++    @(negedge leaf_clk);
++    leaf_clk_en = 0;
++    @(negedge clk);
++    sw_rst_req_n = 0;
++    repeat (10) @(negedge clk);
++    leaf_clk_en = 1;
++    repeat (4) @(posedge leaf_clk);
++    @(negedge clk);
++    sw_rst_req_n = 1;
++    settle();
++
++    // Exercise new requests while previous reset indications are still in flight.
++    for (int half_period = 1; half_period <= 20; ++half_period) begin
++      leaf_half_period = half_period * 1ns;
++      for (int gap = 0; gap < 16; ++gap) begin
++        pulse(1);
++        repeat (gap) @(negedge clk);
++        pulse(1);
++        settle();
++      end
++    end
++
++    // Model different synchronization latencies for the cause and child reset.
++    leaf_half_period = 3ns;
++    force dut.u_rst_chk.sw_rst_req_i = 1'b0;
++    fork
++      pulse(10);
++      begin
++        @(negedge leaf_rst_n);
++        repeat (2) @(negedge clk);
++        release dut.u_rst_chk.sw_rst_req_i;
++      end
++    join
++    settle();
++
++    // The child release may also be observed before the source release.
++    fork
++      pulse(10);
++      begin
++        @(negedge leaf_rst_n);
++        force dut.u_rst_chk.sw_rst_req_i = 1'b1;
++        @(posedge leaf_rst_n);
++        repeat (2) @(negedge clk);
++        release dut.u_rst_chk.sw_rst_req_i;
++      end
++    join
++    settle();
++
++    @(negedge clk);
++    parent_rst_n = 0;
++    repeat (10) @(negedge clk);
++    parent_rst_n = 1;
++    settle();
++
++    // Software causes must clear: an unrelated reset must still raise an error.
++    expect_error = 1;
++    force dut.leaf_rst_o = 1'b0;
++    repeat (15) @(negedge clk);
++    if (!err) $fatal(1, "Unexplained leaf reset did not raise an error");
++    release dut.leaf_rst_o;
++    reset_checker();
++
++    // Allowing synchronization skew must not hide a premature child release.
++    @(negedge clk);
++    sw_rst_req_n = 0;
++    repeat (15) @(negedge clk);
++    expect_error = 1;
++    force dut.leaf_rst_o = 1'b1;
++    repeat (150) @(negedge clk);
++    if (!err) $fatal(1, "Premature leaf release did not raise an error");
++    release dut.leaf_rst_o;
++    reset_checker();
++
++    $display("PASS: software reset consistency regression");
++    $finish;
++  end
++
++  initial begin
++    #1ms;
++    $fatal(1, "Test timeout");
++  end
++endmodule
+diff --git a/hw/ip/rstmgr/dv/rstmgr_sim.core b/hw/ip/rstmgr/dv/rstmgr_sim.core
+index ceccbd23a..1fb9b0274 100644
+--- a/hw/ip/rstmgr/dv/rstmgr_sim.core
++++ b/hw/ip/rstmgr/dv/rstmgr_sim.core
+@@ -17,6 +17,11 @@ filesets:
+       - tb.sv
+     file_type: systemVerilogSource
+ 
++  files_leaf_rst_dv:
++    files:
++      - rstmgr_leaf_rst_tb.sv
++    file_type: systemVerilogSource
++
+ targets:
+   sim: &sim_target
+     toplevel: tb
+@@ -28,3 +33,17 @@ targets:
+   # TODO: add a lint check cfg in `hw/top_earlgrey/lint/top_earlgrey_dv_lint_cfgs.hjson`
+   lint:
+     <<: *sim_target
++
++  # Standalone leaf-reset regression; run with --flag=fileset_top.
++  leaf_rst:
++    toplevel: rstmgr_leaf_rst_tb
++    filesets:
++      - files_rtl
++      - files_leaf_rst_dv
++    default_tool: vcs
++    tools:
++      vcs:
++        vcs_options:
++          - '-full64'
++          - '-timescale=1ns/1ps'
++          - '-assert svaext'
+diff --git a/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv b/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
+index afbd8e580..da461682e 100644
+--- a/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
++++ b/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
+@@ -29,7 +29,7 @@ module rstmgr_cnsty_chk
+ 
+   localparam int CntWidth = prim_util_pkg::vbits(MaxSyncDelay + 1);
+ 
+-  // These two flops below are completely async.
++  // These flops below are completely async.
+   // The value from these flops are always fed through synchronizers before use.
+   logic parent_rst_asserted;
+   always_ff @(posedge clk_i or negedge parent_rst_ni) begin
+@@ -49,6 +49,28 @@ module rstmgr_cnsty_chk
+     end
+   end
+ 
++  // The software cause comes from the leaf clock domain. Capture short pulses
++  // just like child resets, then synchronize both indications with equal delay.
++  logic sw_rst_req_asserted;
++  always_ff @(posedge clk_i or posedge sw_rst_req_i) begin
++    if (sw_rst_req_i) begin
++      sw_rst_req_asserted <= 1'b1;
++    end else begin
++      sw_rst_req_asserted <= 1'b0;
++    end
++  end
++
++  logic sync_sw_rst_req;
++  prim_flop_2sync #(
++    .Width(1),
++    .ResetValue(0)
++  ) u_sw_req_sync (
++    .clk_i,
++    .rst_ni,
++    .d_i(sw_rst_req_asserted),
++    .q_o(sync_sw_rst_req)
++  );
++
+   logic sync_parent_rst;
+   prim_flop_2sync #(
+     .Width(1),
+@@ -75,7 +97,7 @@ module rstmgr_cnsty_chk
+   typedef enum logic [2:0] {
+     Reset,
+     Idle,
+-    WaitForParent,
++    WaitForSrc,
+     WaitForChild,
+     WaitForSrcRelease,
+     WaitForChildRelease,
+@@ -99,7 +121,7 @@ module rstmgr_cnsty_chk
+ 
+   // the timeout count is on clk_i because the synchronizers are
+   // also operating on clk_i.  We are mainly trying to wait out the reset assertion delays.
+-  // parent resets are asynchronous assertion so there is at most a one cycle separation.
++  // The source and child indications may be separated by synchronization latency.
+   // if needed we can make this timeout bigger.
+   assign timeout = cnt > MaxSyncDelay;
+ 
+@@ -114,7 +136,7 @@ module rstmgr_cnsty_chk
+   end
+ 
+   logic src_valid;
+-  assign src_valid = sync_parent_rst || sw_rst_req_i;
++  assign src_valid = sync_parent_rst || sync_sw_rst_req;
+ 
+   logic sync_child_ack;
+ 
+@@ -135,25 +157,24 @@ module rstmgr_cnsty_chk
+ 
+       Idle: begin
+         // If a child reset asserts, one of the conditions must be true.
+-        // It is possible for the child to assert but parent to remain de-asserted
+-        // due to CDC latency (or vice versa), wait for the other corresponding reset
+-        // when this occurs.
++        // The child and its source may be observed in either order due to CDC
++        // latency. Wait for the corresponding indication when this occurs.
+         if (sync_child_rst && src_valid) begin
+           state_d = WaitForSrcRelease;
+-        end else if (sync_child_rst && !sync_parent_rst) begin
+-          state_d = WaitForParent;
++        end else if (sync_child_rst && !src_valid) begin
++          state_d = WaitForSrc;
+         end else if (sync_parent_rst && !sync_child_rst) begin
+           state_d = WaitForChild;
+         end
+       end
+ 
+-      // parent reset must show up within timeout region
+-      WaitForParent: begin
++      // A parent reset or software request must show up within the timeout.
++      WaitForSrc: begin
+         cnt_inc = 1'b1;
+ 
+-        if (timeout && !sync_parent_rst) begin
++        if (timeout && !src_valid) begin
+           state_d = Error;
+-        end else if (sync_parent_rst) begin
++        end else if (src_valid) begin
+           state_d = WaitForSrcRelease;
+           cnt_clr = 1'b1;
+         end
+@@ -171,15 +192,24 @@ module rstmgr_cnsty_chk
+         end
+       end
+ 
+-      // waiting for parent reset to release
++      // waiting for the reset source to release
+       WaitForSrcRelease: begin
+-        // it is not possible for the child reset to release
+-        // ahead of the parent reset
+-        if (!sync_child_rst && src_valid) begin
++        // A child cannot release ahead of its parent. The software cause is
++        // stretched in the child clock domain, so it may outlast a child reset.
++        // Count child clock acknowledgments, as in WaitForChildRelease, to allow
++        // that stretch to end even when the child clock is slower than clk_i.
++        if (!sync_child_rst && sync_parent_rst) begin
+           state_d = Error;
++        end else if (!sync_child_rst && sync_sw_rst_req) begin
++          if (sync_child_ack) begin
++            cnt_inc = 1'b1;
++            if (timeout) state_d = Error;
++          end
+         end else if (!src_valid) begin
+           cnt_clr = 1'b1;
+           state_d = WaitForChildRelease;
++        end else begin
++          cnt_clr = 1'b1;
+         end
+       end
+ 
+diff --git a/hw/ip/rstmgr/rtl/rstmgr_leaf_rst.sv b/hw/ip/rstmgr/rtl/rstmgr_leaf_rst.sv
+index 6d2b114c2..6a21a1619 100644
+--- a/hw/ip/rstmgr/rtl/rstmgr_leaf_rst.sv
++++ b/hw/ip/rstmgr/rtl/rstmgr_leaf_rst.sv
+@@ -35,6 +35,21 @@ module rstmgr_leaf_rst
+     .q_o(leaf_rst_sync)
+   );
+ 
++  // Stretch the software cause until its release has crossed the leaf clock
++  // domain. Assert asynchronously so even a request shorter than a leaf clock
++  // cycle is captured. Release follows the same delay as reset generation, so
++  // the cause remains visible when the child reset is synchronized back to clk_i.
++  logic sw_rst_req_sync_n;
++  prim_flop_2sync #(
++    .Width(1),
++    .ResetValue(1'b0)
++  ) u_sw_rst_sync (
++    .clk_i(leaf_clk_i),
++    .rst_ni(sw_rst_req_ni),
++    .d_i(1'b1),
++    .q_o(sw_rst_req_sync_n)
++  );
++
+   prim_clock_mux2 #(
+     .NoFpgaBufG(1'b1)
+   ) u_rst_mux (
+@@ -50,7 +65,7 @@ module rstmgr_leaf_rst
+     .child_clk_i(leaf_clk_i),
+     .child_rst_ni(leaf_rst_o),
+     .parent_rst_ni,
+-    .sw_rst_req_i(~sw_rst_req_ni),
++    .sw_rst_req_i(~sw_rst_req_sync_n),
+     .err_o
+   );
+ 

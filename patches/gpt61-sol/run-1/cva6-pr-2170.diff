@@ -1,0 +1,326 @@
+diff --git a/core/cache_subsystem/cache_ctrl.sv b/core/cache_subsystem/cache_ctrl.sv
+index 02899e02..99b5b3c7 100644
+--- a/core/cache_subsystem/cache_ctrl.sv
++++ b/core/cache_subsystem/cache_ctrl.sv
+@@ -362,6 +362,14 @@ module cache_ctrl
+         miss_req_o.we = mem_req_q.we;
+         miss_req_o.wdata = mem_req_q.wdata;
+ 
++        // RV32 store data and byte enables are aligned within a 32-bit word.
++        // Select the upper lane when bypassing to a 64-bit AXI data bus.
++        if (CVA6Cfg.XLEN == 32 && CVA6Cfg.AxiDataWidth == 64 &&
++            mem_req_q.bypass && mem_req_q.we && mem_req_q.index[2]) begin
++          miss_req_o.be = {mem_req_q.be[3:0], 4'b0};
++          miss_req_o.wdata = {mem_req_q.wdata[31:0], 32'b0};
++        end
++
+         // got a grant so go to valid
+         if (bypass_gnt_i) begin
+           state_d = WAIT_REFILL_VALID;
+diff --git a/corev_apu/tb/tb_wb_dcache/.gitignore b/corev_apu/tb/tb_wb_dcache/.gitignore
+index f8cb6546..2a955b40 100644
+--- a/corev_apu/tb/tb_wb_dcache/.gitignore
++++ b/corev_apu/tb/tb_wb_dcache/.gitignore
+@@ -4,4 +4,4 @@ transcript
+ *.ini
+ *.wlf
+ *.log
+-
++obj_dir_uncached_store/
+diff --git a/corev_apu/tb/tb_wb_dcache/Makefile b/corev_apu/tb/tb_wb_dcache/Makefile
+index 81c6d411..307327b9 100755
+--- a/corev_apu/tb/tb_wb_dcache/Makefile
++++ b/corev_apu/tb/tb_wb_dcache/Makefile
+@@ -21,6 +21,8 @@ compile_flag += +cover+i_dut -incr -64 -nologo -svinputport=compat -override_tim
+ sim_opts     += -64 -coverage -classdebug -voptargs="+acc"
+ questa_version ?= ${QUESTASIM_VERSION}
+ incdir       += ../common/ ../../../vendor/pulp-platform/axi/include/
++verilator    ?= verilator
++uncached_build ?= obj_dir_uncached_store
+ 
+ # Iterate over all include directories and write them with +incdir+ prefixed
+ # +incdir+ works for Verilator and QuestaSim
+@@ -39,8 +41,16 @@ sim: build
+ simc: build
+ 	vsim${questa_version} -lib $(library) $(toplevel) -c -do "run -all; exit" $(sim_opts)
+ 
++# Directed RV32/RV64 stores through the write-back cache to a 64-bit AXI peripheral.
++sim-uncached-store:
++	$(verilator) --binary --timing --timescale 1ns/1ps --assert -Wno-fatal \
++		--top-module tb_uncached_store \
++		--Mdir $(uncached_build) +incdir+../../../vendor/pulp-platform/axi/include/ \
++		-f uncached_store.list
++	$(uncached_build)/Vtb_uncached_store
++
+ clean:
+ 	rm -rf $(library)
++	rm -rf $(uncached_build)
+ 
+-.PHONY: clean simc sim build
+-
++.PHONY: clean simc sim build sim-uncached-store
+diff --git a/corev_apu/tb/tb_wb_dcache/hdl/tb_uncached_store.sv b/corev_apu/tb/tb_wb_dcache/hdl/tb_uncached_store.sv
+new file mode 100644
+index 00000000..924aadd5
+--- /dev/null
++++ b/corev_apu/tb/tb_wb_dcache/hdl/tb_uncached_store.sv
+@@ -0,0 +1,236 @@
++// Licensed under the Solderpad Hardware Licence, Version 2.0.
++// SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++
++`include "axi/typedef.svh"
++
++module tb_uncached_store_case #(
++    parameter int unsigned Xlen = 32
++) (
++    output logic done_o
++);
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  function automatic config_pkg::cva6_cfg_t make_config();
++    config_pkg::cva6_user_cfg_t cfg = cva6_config_pkg::cva6_cfg;
++    cfg.XLEN = Xlen;
++    cfg.AxiAddrWidth = 64;
++    cfg.AxiDataWidth = 64;
++    cfg.AxiIdWidth = 4;
++    cfg.AxiUserWidth = 1;
++    cfg.DCacheType = config_pkg::WB;
++    cfg.DcacheByteSize = 512;
++    cfg.DcacheSetAssoc = 4;
++    cfg.DcacheLineWidth = 128;
++    cfg.NrCachedRegionRules = 1;
++    cfg.CachedRegionAddrBase = 1024'(64'h1000);
++    cfg.CachedRegionLength = 1024'(64'h1000);
++    return build_config_pkg::build_config(cfg);
++  endfunction
++
++  localparam config_pkg::cva6_cfg_t CVA6Cfg = make_config();
++  localparam int unsigned PeripheralBytes = 64;
++  typedef logic [Xlen-1:0] core_data_t;
++  typedef logic [Xlen/8-1:0] core_be_t;
++
++  typedef struct packed {
++    logic [CVA6Cfg.DCACHE_INDEX_WIDTH-1:0] address_index;
++    logic [CVA6Cfg.DCACHE_TAG_WIDTH-1:0] address_tag;
++    core_data_t data_wdata;
++    logic data_req;
++    logic data_we;
++    core_be_t data_be;
++    logic [1:0] data_size;
++    logic [CVA6Cfg.DcacheIdWidth-1:0] data_id;
++    logic kill_req;
++    logic tag_valid;
++  } dcache_req_t;
++
++  typedef struct packed {
++    logic data_gnt;
++    logic data_rvalid;
++    logic [CVA6Cfg.DcacheIdWidth-1:0] data_rid;
++    core_data_t data_rdata;
++  } dcache_rsp_t;
++
++  `AXI_TYPEDEF_ALL(axi, logic [63:0], logic [3:0], logic [63:0], logic [7:0], logic)
++
++  logic clk = 0;
++  logic rst_n = 0;
++  logic cache_enable;
++  dcache_req_t [2:0] core_req;
++  dcache_rsp_t [2:0] core_rsp;
++  axi_req_t axi_req, refill_req;
++  axi_resp_t axi_rsp;
++  logic [7:0] peripheral [PeripheralBytes];
++  logic [7:0] expected [PeripheralBytes];
++
++  always #5ns clk = ~clk;
++
++  std_nbdcache #(
++      .CVA6Cfg(CVA6Cfg),
++      .dcache_req_i_t(dcache_req_t),
++      .dcache_req_o_t(dcache_rsp_t),
++      .NumPorts(3),
++      .axi_req_t(axi_req_t),
++      .axi_rsp_t(axi_resp_t)
++  ) i_dut (
++      .clk_i(clk),
++      .rst_ni(rst_n),
++      .enable_i(cache_enable),
++      .flush_i(1'b0),
++      .flush_ack_o(),
++      .miss_o(),
++      .amo_req_i('0),
++      .amo_resp_o(),
++      .req_ports_i(core_req),
++      .req_ports_o(core_rsp),
++      .axi_data_o(refill_req),
++      .axi_data_i('0),
++      .axi_bypass_o(axi_req),
++      .axi_bypass_i(axi_rsp)
++  );
++
++  always @(posedge clk) begin
++    if (rst_n && (refill_req.aw_valid || refill_req.ar_valid)) begin
++      $fatal(1, "Uncacheable store used the cache refill port");
++    end
++  end
++
++  // Model a byte-addressed peripheral behind AXI. AW and W can be accepted
++  // together, W first (stall=1), or AW first (stall=2).
++  task automatic store(input int unsigned addr, input logic [1:0] size,
++                       input logic [63:0] value, input int unsigned stall);
++    axi_aw_chan_t aw;
++    axi_w_chan_t w;
++    bit aw_seen, w_seen, core_granted;
++    int unsigned cycles, stall_cycles, bytes;
++    logic [7:0] expected_strb;
++
++    aw_seen = 0;
++    w_seen = 0;
++    core_granted = 0;
++    cycles = 0;
++    stall_cycles = 0;
++    bytes = 1 << size;
++    expected_strb = 8'(((1 << bytes) - 1) << (addr % 8));
++    for (int unsigned i = 0; i < bytes; i++) expected[addr+i] = value[i*8+:8];
++
++    @(negedge clk);
++    core_req[2] = '0;
++    core_req[2].address_index = CVA6Cfg.DCACHE_INDEX_WIDTH'(addr);
++    core_req[2].address_tag = CVA6Cfg.DCACHE_TAG_WIDTH'(64'(addr) >> CVA6Cfg.DCACHE_INDEX_WIDTH);
++    core_req[2].data_wdata = core_data_t'(value) << (8 * (addr % (Xlen / 8)));
++    core_req[2].data_be = core_be_t'(((1 << bytes) - 1) << (addr % (Xlen / 8)));
++    core_req[2].data_size = size;
++    core_req[2].data_we = 1;
++    core_req[2].data_req = 1;
++    core_req[2].tag_valid = 1;
++    axi_rsp.aw_ready = (stall != 1);
++    axi_rsp.w_ready = (stall != 2);
++
++    while (!(aw_seen && w_seen && core_granted)) begin
++      @(posedge clk);
++      if (axi_req.aw_valid || axi_req.w_valid) stall_cycles++;
++      if (axi_req.aw_valid && axi_rsp.aw_ready) begin
++        aw = axi_req.aw;
++        aw_seen = 1;
++      end
++      if (axi_req.w_valid && axi_rsp.w_ready) begin
++        w = axi_req.w;
++        w_seen = 1;
++      end
++      if (core_rsp[2].data_gnt) core_granted = 1;
++      cycles++;
++      if (cycles > 100) $fatal(1, "RV%0d store at %0h timed out", Xlen, addr);
++      @(negedge clk);
++      if (core_granted) core_req[2] = '0;
++      axi_rsp.aw_ready = !aw_seen && ((stall != 1) || stall_cycles >= 3);
++      axi_rsp.w_ready = !w_seen && ((stall != 2) || stall_cycles >= 3);
++    end
++
++    if (aw.addr != 64'(addr) || aw.size != {1'b0, size} || aw.len != 0 || !w.last) begin
++      $fatal(1, "RV%0d store address, size, or burst length changed", Xlen);
++    end
++    for (int unsigned i = 0; i < 8; i++) begin
++      if (w.strb[i]) peripheral[(addr / 8) * 8 + i] = w.data[i*8+:8];
++    end
++
++    // Acknowledge even incorrectly formatted writes, as an AXI peripheral can.
++    axi_rsp.b.id = aw.id;
++    axi_rsp.b.resp = axi_pkg::RESP_OKAY;
++    axi_rsp.b_valid = 1;
++    do @(posedge clk); while (!axi_req.b_ready);
++    @(negedge clk);
++    axi_rsp.b_valid = 0;
++
++    for (int unsigned i = 0; i < PeripheralBytes; i++) begin
++      if (peripheral[i] !== expected[i]) begin
++        $fatal(1, "RV%0d acknowledged store at %0h: byte %0h expected %02h, got %02h",
++               Xlen, addr, i, expected[i], peripheral[i]);
++      end
++    end
++    if (w.strb !== expected_strb) begin
++      $fatal(1, "RV%0d store at %0h: expected strobes %02h, got %02h",
++             Xlen, addr, expected_strb, w.strb);
++    end
++    repeat (2) @(negedge clk);
++  endtask
++
++  initial begin
++    done_o = 0;
++    core_req = '0;
++    axi_rsp = '0;
++    cache_enable = 0;
++    for (int unsigned i = 0; i < PeripheralBytes; i++) begin
++      peripheral[i] = 8'ha5;
++      expected[i] = 8'ha5;
++    end
++    repeat (3) @(negedge clk);
++    rst_n = 1;
++    // Allow the cache to initialize its valid bits.
++    repeat (CVA6Cfg.DCACHE_NUM_WORDS + 2) @(negedge clk);
++
++    for (int unsigned enabled = 0; enabled < 2; enabled++) begin
++      cache_enable = 1'(enabled);
++      for (int unsigned stall = 0; stall < 3; stall++) begin
++        logic [63:0] pattern;
++        pattern = 8 * 64'(enabled) + 64'(stall);
++        store(0, 2'b10, 64'h1234_5678 + pattern, stall);
++        store(4, 2'b10, 64'h89ab_cdef + pattern, stall);
++        store(8, 2'b10, 64'hfedc_ba98 + pattern, stall);
++        store(12, 2'b10, 64'h7654_3210 + pattern, stall);
++        for (int unsigned offset = 0; offset < 8; offset++) begin
++          store(16 + offset, 2'b00, 64'h40 + 64'(offset) + pattern, stall);
++        end
++        for (int unsigned offset = 0; offset < 8; offset += 2) begin
++          store(24 + offset, 2'b01, 64'hab00 + 64'(offset) + pattern, stall);
++        end
++        if (Xlen == 64) begin
++          store(32, 2'b11, 64'h0123_4567_89ab_cdef + pattern, stall);
++        end
++      end
++    end
++    $display("PASS: RV%0d uncacheable stores, both lanes, cache modes and AXI stalls", Xlen);
++    done_o = 1;
++  end
++endmodule
++
++module tb_uncached_store;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  logic done32, done64;
++  tb_uncached_store_case #(.Xlen(32)) i_rv32 (.done_o(done32));
++  tb_uncached_store_case #(.Xlen(64)) i_rv64 (.done_o(done64));
++
++  initial begin
++    wait (done32 && done64);
++    $finish;
++  end
++
++  initial begin
++    #100us;
++    $fatal(1, "Uncacheable store regression timed out");
++  end
++endmodule
+diff --git a/corev_apu/tb/tb_wb_dcache/uncached_store.list b/corev_apu/tb/tb_wb_dcache/uncached_store.list
+new file mode 100644
+index 00000000..a2688d1e
+--- /dev/null
++++ b/corev_apu/tb/tb_wb_dcache/uncached_store.list
+@@ -0,0 +1,17 @@
++../../../core/include/config_pkg.sv
++../../../core/include/cv32a6_imac_sv32_config_pkg.sv
++../../../core/include/riscv_pkg.sv
++../../../vendor/pulp-platform/axi/src/axi_pkg.sv
++../../../core/include/ariane_pkg.sv
++../../../core/include/build_config_pkg.sv
++../../../core/include/std_cache_pkg.sv
++../../../vendor/pulp-platform/tech_cells_generic/src/rtl/tc_sram.sv
++../../../common/local/util/tc_sram_wrapper.sv
++../../../common/local/util/sram.sv
++../../../vendor/pulp-platform/common_cells/src/lfsr_8bit.sv
++../../../core/cache_subsystem/axi_adapter.sv
++../../../core/cache_subsystem/cache_ctrl.sv
++../../../core/cache_subsystem/miss_handler.sv
++../../../core/cache_subsystem/tag_cmp.sv
++../../../core/cache_subsystem/std_nbdcache.sv
++hdl/tb_uncached_store.sv

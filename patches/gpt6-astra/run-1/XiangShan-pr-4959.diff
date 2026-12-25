@@ -1,0 +1,195 @@
+diff --git a/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala b/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala
+index 2d9c8e31d..8baafc91c 100644
+--- a/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala
++++ b/src/main/scala/xiangshan/frontend/icache/ICacheWayLookup.scala
+@@ -89,6 +89,14 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
+     tailFtqIdx := io.write.bits.ftqIdx
+   }
+ 
++  // An accepted fetch exception blocks subsequent writes until the frontend is flushed.
++  private val exceptionPending = RegInit(false.B)
++  when(io.flush) {
++    exceptionPending := false.B
++  }.elsewhen(io.write.fire && io.write.bits.itlbException.hasException) {
++    exceptionPending := true.B
++  }
++
+   private val gpfEntry = RegInit(0.U.asTypeOf(Valid(new WayLookupGpfEntry)))
+   private val gpfPtr   = RegInit(ICacheWayLookupPtr(false.B, 0.U))
+   private val gpfHit   = gpfPtr === readPtr && gpfEntry.valid
+@@ -123,8 +131,8 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
+   private val updateStall = entryUpdate(readPtr.value)
+ 
+   /* *** read *** */
+-  // if the entry is empty, but there is a valid write, we can bypass it to read port (maybe timing critical)
+-  private val canBypass = empty && io.write.valid
++  // if empty, an unblocked valid write can bypass to the read port (maybe timing critical)
++  private val canBypass = empty && io.write.valid && !exceptionPending
+   private val canRead   = !empty && !updateStall
+   io.read.valid := canRead || canBypass
+   when(canBypass) {
+@@ -149,7 +157,7 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
+     */
+   // if there is a valid gpf to be read, we should stall write
+   private val gpfStall = gpfEntry.valid && !(io.read.fire && gpfHit)
+-  io.write.ready := !full && !gpfStall
++  io.write.ready := !full && !gpfStall && !exceptionPending
+   when(io.write.fire) {
+     entries(writePtr.value) := io.write.bits.entry
+     when(io.write.bits.itlbException.isGpf) {
+diff --git a/src/test/scala/xiangshan/frontend/icache/ICacheWayLookupTest.scala b/src/test/scala/xiangshan/frontend/icache/ICacheWayLookupTest.scala
+new file mode 100644
+index 000000000..4e6f0c08f
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/icache/ICacheWayLookupTest.scala
+@@ -0,0 +1,150 @@
++package xiangshan.frontend.icache
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.{PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++
++class ICacheWayLookupTest extends AnyFlatSpec with ChiselScalatestTester {
++  private val defaultConfig = new DefaultConfig
++  private implicit val config: Parameters = defaultConfig.alterPartial {
++    case XSCoreParamsKey => defaultConfig(XSTileKey).head
++    case PerfCounterOptionsKey => PerfCounterOptions(false, false, XSPerfLevel.NORMAL, 0)
++  }
++
++  private def clear(data: Data): Unit = data match {
++    case bool: Bool => bool.poke(false.B)
++    case uint: UInt => uint.poke(0.U)
++    case record: Record => record.elements.values.foreach(clear)
++    case vec: Vec[_] => vec.foreach(clear)
++  }
++
++  private def initialize(dut: ICacheWayLookup): Unit = {
++    clear(dut.io.write.bits)
++    clear(dut.io.update.bits)
++    clear(dut.io.flushFromBpu)
++    dut.io.flush.poke(false.B)
++    dut.io.write.valid.poke(false.B)
++    dut.io.read.ready.poke(false.B)
++    dut.io.update.valid.poke(false.B)
++    dut.reset.poke(true.B)
++    dut.clock.step(2)
++    dut.reset.poke(false.B)
++  }
++
++  behavior of "ICacheWayLookup"
++
++  // ExceptionType encodes page fault, guest page fault, and access fault as 1, 2, and 3.
++  for {
++    (name, exception) <- Seq("page fault" -> 1, "guest page fault" -> 2, "access fault" -> 3)
++    bypass <- Seq(false, true)
++  } {
++    it should s"block writes until flush after an accepted $name (bypass=$bypass)" in {
++      test(new ICacheWayLookup) { dut =>
++        initialize(dut)
++
++        // Ordinary writes can bypass without stopping later writes.
++        dut.io.write.valid.poke(true.B)
++        dut.io.read.ready.poke(true.B)
++        dut.io.write.ready.expect(true.B)
++        dut.io.read.valid.expect(true.B)
++        dut.clock.step()
++        dut.io.perf.empty.expect(true.B)
++
++        dut.io.read.ready.poke(bypass.B)
++        dut.io.write.bits.itlbException.value.poke(exception.U)
++        dut.io.write.bits.pTag.poke(0x22.U)
++        dut.io.write.ready.expect(true.B)
++        dut.io.read.valid.expect(true.B)
++        dut.io.read.bits.itlbException.value.expect(exception.U)
++        dut.clock.step()
++
++        // Keep a subsequent write pending while the exceptional entry is consumed.
++        dut.io.write.bits.itlbException.value.poke(0.U)
++        dut.io.write.bits.pTag.poke(0x33.U)
++        dut.io.write.ready.expect(false.B)
++        if (!bypass) {
++          dut.clock.step(3)
++          dut.io.write.ready.expect(false.B)
++          dut.io.read.ready.poke(true.B)
++          dut.io.read.valid.expect(true.B)
++          dut.io.read.bits.itlbException.value.expect(exception.U)
++          dut.io.read.bits.pTag.expect(0x22.U)
++          dut.io.write.ready.expect(false.B)
++          dut.clock.step()
++        }
++        for (_ <- 0 until 3) {
++          dut.io.write.ready.expect(false.B)
++          dut.io.read.valid.expect(false.B)
++          dut.io.perf.empty.expect(true.B)
++          dut.clock.step()
++        }
++        dut.io.write.valid.poke(false.B)
++        dut.clock.step()
++        dut.io.write.ready.expect(false.B)
++
++        dut.io.flush.poke(true.B)
++        dut.clock.step()
++        dut.io.flush.poke(false.B)
++        dut.io.write.valid.poke(true.B)
++        dut.io.write.ready.expect(true.B)
++        dut.io.read.valid.expect(true.B)
++        dut.io.read.bits.pTag.expect(0x33.U)
++        dut.clock.step()
++        dut.io.perf.empty.expect(true.B)
++        dut.io.write.ready.expect(true.B)
++      }
++    }
++  }
++
++  it should "ignore exceptional inputs unless a write is accepted" in {
++    test(new ICacheWayLookup) { dut =>
++      initialize(dut)
++      dut.io.write.bits.itlbException.value.poke(3.U)
++      dut.clock.step(2)
++      dut.io.write.ready.expect(true.B)
++
++      dut.io.write.bits.itlbException.value.poke(0.U)
++      dut.io.write.valid.poke(true.B)
++      for (_ <- 0 until dut.WayLookupSize) {
++        dut.io.write.ready.expect(true.B)
++        dut.clock.step()
++      }
++      dut.io.write.ready.expect(false.B)
++      dut.io.write.bits.itlbException.value.poke(3.U)
++      dut.clock.step(2)
++
++      // The full queue rejected the exceptional write; draining must restore readiness.
++      dut.io.write.valid.poke(false.B)
++      dut.io.read.ready.poke(true.B)
++      dut.clock.step()
++      dut.io.write.ready.expect(true.B)
++      dut.io.read.ready.poke(false.B)
++      dut.io.write.bits.itlbException.value.poke(0.U)
++      dut.io.write.valid.poke(true.B)
++      dut.clock.step()
++      dut.io.write.ready.expect(false.B)
++    }
++  }
++
++  it should "give flush priority over a simultaneous exceptional write" in {
++    test(new ICacheWayLookup) { dut =>
++      initialize(dut)
++      dut.io.flush.poke(true.B)
++      dut.io.write.valid.poke(true.B)
++      dut.io.write.bits.itlbException.value.poke(3.U)
++      dut.io.write.ready.expect(true.B)
++      dut.clock.step()
++
++      dut.io.flush.poke(false.B)
++      dut.io.write.valid.poke(false.B)
++      dut.io.write.ready.expect(true.B)
++      dut.io.perf.empty.expect(true.B)
++      dut.clock.step()
++      dut.io.write.ready.expect(true.B)
++    }
++  }
++}

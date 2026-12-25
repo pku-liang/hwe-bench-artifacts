@@ -1,0 +1,206 @@
+diff --git a/hw/ip/keymgr/doc/_index.md b/hw/ip/keymgr/doc/_index.md
+index deae032e9..8b0b8ae64 100644
+--- a/hw/ip/keymgr/doc/_index.md
++++ b/hw/ip/keymgr/doc/_index.md
+@@ -141,6 +141,7 @@ When invalidated, the following key manager behavior applies:
+ -  If the key manager has been initialized and is currently in a valid state (including `Disabled`), it immediately wipes its key contents with entropy (working state, sideload keys and software keys) and transitions to `Invalid`.
+    -  Note, unlike a normal software requested disable, this path does not gracefully interact with KMAC, instead the secret contents are forcibly wiped.
+    -  If there is an ongoing transaction with KMAC, the handshake with KMAC is still completed as usual, however the results are discarded and the value sent to KMAC are also not real.
++   -  {{< regref OP_STATUS >}} continues to report the operation as in progress until the handshake completes, at which point the operation fails with an invalid operation error.
+ -  Once the system settles to `Invalid` state, the behavior is consistent with `Disabled` state.
+ 
+ ## Commands in Each State
+diff --git a/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv b/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
+index c30d65fb4..7c9a9c524 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
+@@ -237,6 +237,8 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+     update_result_e update_result;
+     keymgr_pkg::keymgr_ops_e op = get_operation();
+     bit is_final_kdf;
++    // sample now, as current_state is updated below and in process_kmac_data_rsp
++    bit [TL_DW-1:0] err = get_err_code();
+ 
+     // for advance after StReset, it needs 2 KDF. Only update opt_status after the last one
+     if (!(op inside {keymgr_pkg::OpAdvance, keymgr_pkg::OpDisable}) ||
+@@ -251,8 +253,8 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+       begin
+         cfg.clk_rst_vif.wait_n_clks(1);
+         if (is_final_kdf) begin
+-          if (get_err_code()) current_op_status = keymgr_pkg::OpDoneFail;
+-          else                current_op_status = keymgr_pkg::OpDoneSuccess;
++          if (err) current_op_status = keymgr_pkg::OpDoneFail;
++          else     current_op_status = keymgr_pkg::OpDoneSuccess;
+         end
+       end
+     join_none
+@@ -621,8 +623,9 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+   virtual function bit [TL_DW-1:0] get_err_code();
+     bit [TL_DW-1:0] err_code;
+ 
+-    // if keymgr_en is off during an OP, suppress op err
+-    if (cfg.keymgr_vif.get_keymgr_en() || current_state == keymgr_pkg::StInvalid) begin
++    // if keymgr_en is off during an OP, suppress op err, unless the OP is invalid regardless
++    if (cfg.keymgr_vif.get_keymgr_en() ||
++        current_state inside {keymgr_pkg::StDisabled, keymgr_pkg::StInvalid}) begin
+       err_code[keymgr_pkg::ErrInvalidOp]  = get_op_error();
+     end
+ 
+@@ -973,6 +976,9 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+       // design takes 2 cycle to update state
+       update_state(keymgr_pkg::StInvalid, .cyc_dly(2));
+       `uvm_info(`gfn, "Keymgr_en is Off, wipe secret and move state to Invalid", UVM_LOW)
++    end else if (current_state != keymgr_pkg::StReset) begin
++      // design starts to wipe 1 cycle later, from then on the ongoing OP completes as an invalid OP
++      update_state(keymgr_pkg::StInvalid);
+     end
+     fork
+       begin
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_vseq.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_vseq.sv
+index 0d2986573..3ab8a98cd 100644
+--- a/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_vseq.sv
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_vseq.sv
+@@ -23,7 +23,7 @@ class keymgr_lc_disable_vseq extends keymgr_random_vseq;
+     join
+   endtask : body
+ 
+-  // disable keymgr after 3 kinds of random delay
++  // disable keymgr after 4 kinds of random delay
+   virtual task add_random_delay(ref bit regular_vseq_done);
+     uint delay_cycles;
+ 
+@@ -73,6 +73,20 @@ class keymgr_lc_disable_vseq extends keymgr_random_vseq;
+                                                               [11:100] :/ 1};)
+         cfg.clk_rst_vif.wait_clks(delay_cycles);
+       end
++      // wait for a KMAC request, then add some small delay so that lc_disable occurs while it's
++      // being transmitted, including on its last beat
++      1: begin
++        `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(delay_cycles,
++                                           delay_cycles inside {[0:5000]};)
++        cfg.clk_rst_vif.wait_clks(delay_cycles);
++
++        wait(cfg.keymgr_vif.kmac_data_req.valid === 1 || regular_vseq_done);
++        if (regular_vseq_done) return;
++
++        `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(delay_cycles,
++                                           delay_cycles inside {[0:20]};)
++        cfg.clk_rst_vif.wait_clks(delay_cycles);
++      end
+     endcase
+   endtask : add_random_delay
+ 
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index adcc1660e..f9227377a 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -155,6 +155,7 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+   logic op_req;
+   logic op_ack;
+   logic op_update;
++  logic op_busy;
+   logic random_req;
+   logic random_ack;
+ 
+@@ -174,10 +175,18 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+                           !en_i;
+ 
+   // requestion from working state to operation handling FSM
++  // Unlike the selects above, the operation type is not qualified by en_i.  An accepted operation
++  // must keep driving kmac with the same command until it completes, even if keymgr is disabled in
++  // the meantime.  Disabling only affects the stage selection, so that random data is used.
++  // op_i itself cannot change during an operation, as CONTROL is locked by CFG_REGWEN.
++  logic gen_id_op, gen_out_op;
++  assign gen_id_op  = op_i == OpGenId;
++  assign gen_out_op = op_i inside {OpGenSwOut, OpGenHwOut};
++
+   logic adv_req, id_req, gen_req;
+-  assign adv_req    = op_req & (advance_sel | disable_sel);
+-  assign id_req     = op_req & gen_id_sel;
+-  assign gen_req    = op_req & gen_out_sel;
++  assign adv_req    = op_req & ~(gen_id_op | gen_out_op);
++  assign id_req     = op_req & gen_id_op;
++  assign gen_req    = op_req & gen_out_op;
+ 
+   // unlock sw binding configuration whenever an advance call is made without errors
+   assign sw_binding_unlock_o = adv_en_o & op_ack & ~|error_o;
+@@ -508,6 +517,10 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+ 
+         // If the enable is dropped during the middle of a transaction, we clear and wait for that
+         // transaction to gracefully complete (if it can).
++        // Maintain the request until then, so that only its completion can signal done.  A start
++        // with nothing in flight (enable dropped during initialization) completes immediately.
++        op_req = op_start_i & op_busy;
++
+         // There are two scenarios:
+         // 1. the operation completed right when we started wiping, in which case the done would
+         //    clear the start.
+@@ -526,6 +539,12 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+         op_req = op_start_i;
+         invalid_op = op_req;
+         disabled = 1'b1;
++
++        // Unlike a software disable, a life cycle disable must also wipe the keys.
++        // The invalid state has already gone through this.
++        if (!en_i && state_q == StCtrlDisabled) begin
++          state_d = StCtrlWipe;
++        end
+       end
+ 
+       // latch the fault indication and start to wipe the key manager
+@@ -583,6 +602,9 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+     end
+   end
+ 
++  // an accepted operation is in flight with kmac until it is acknowledged
++  assign op_busy = op_state_q inside {StAdv, StAdvAck, StWait};
++
+   always_comb begin
+     op_state_d = op_state_q;
+ 
+@@ -649,8 +671,8 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+       // Not an advanced operation
+       StWait: begin
+ 
+-        id_en_o = id_req;
+-        gen_en_o = gen_req;
++        id_en_o = gen_id_op;
++        gen_en_o = gen_out_op;
+ 
+         if (kmac_done_i) begin
+           op_ack = 1'b1;
+@@ -675,7 +697,9 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+   assign state_intg_err_o = state_intg_err_q;
+ 
+   assign error_o[ErrInvalidOp]     = op_done_o & invalid_op;
+-  assign error_o[ErrInvalidIn]     = op_ack & kmac_input_invalid_i;
++  // Inputs are not relevant once keymgr is disabled.  The stage selection is forced to Disable at
++  // that point, which can fail the input checks even when software supplied valid inputs.
++  assign error_o[ErrInvalidIn]     = op_ack & kmac_input_invalid_i & en_i;
+   assign error_o[ErrShadowUpdate]  = shadowed_update_err_i;
+   assign error_o[ErrInvalidStates] = op_ack & op_fault_err;
+ 
+@@ -803,6 +827,9 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+   // load_key should not be high if there is no ongoing operation
+   `ASSERT(LoadKey_A, key_o.valid |-> op_start_i)
+ 
++  // An operation in flight with kmac can only be completed by kmac
++  `ASSERT(OpBusyDone_A, op_busy & op_done_o |-> op_ack)
++
+   // The count value should always be 0 when a transaction start
+   `ASSERT(CntZero_A, $rose(op_start_i) |-> cnt == '0)
+ 
+diff --git a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+index 54ce29ff5..20d2fbb25 100644
+--- a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
++++ b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+@@ -328,6 +328,9 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+   assign kmac_data_o.last  = last;
+   assign kmac_data_o.strb  = strb;
+ 
++  // every beat sent to kmac must carry data, including the last one
++  `ASSERT(StrbNotZero_A, valid |-> |strb)
++
+   // the enables must be 1 hot
+   logic [2:0] enables, enables_sub;
+   assign enables = {adv_en_i, id_en_i, gen_en_i};

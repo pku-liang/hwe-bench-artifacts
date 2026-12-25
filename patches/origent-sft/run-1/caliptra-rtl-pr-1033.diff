@@ -1,0 +1,122 @@
+diff --git a/src/ecc/formal/properties/fv_ecc_dsa_ctrl.sv b/src/ecc/formal/properties/fv_ecc_dsa_ctrl.sv
+index 54db7eb2..b46ce5b2 100644
+--- a/src/ecc/formal/properties/fv_ecc_dsa_ctrl.sv
++++ b/src/ecc/formal/properties/fv_ecc_dsa_ctrl.sv
+@@ -779,12 +779,19 @@ module fv_ecc_dsa_ctrl_m
+         end
+ 
+ 
+-        // keyvault privkey read ctrl reg is connected to primary input kv_rd_pkey_ctrl
++        // keyvault privkey read ctrl reg is a frozen shadow of kv_rd_pkey_ctrl while ECC is busy
+         property kv_privkey_read_ctrl_reg_p;
+-            ecc_dsa_ctrl.kv_privkey_read_ctrl_reg.rsvd == '0 &&
+-            ecc_dsa_ctrl.kv_privkey_read_ctrl_reg.pcr_hash_extend == hwif_out.ecc_kv_rd_pkey_ctrl.pcr_hash_extend.value &&
+-            ecc_dsa_ctrl.kv_privkey_read_ctrl_reg.read_entry == hwif_out.ecc_kv_rd_pkey_ctrl.read_entry.value &&
+-            ecc_dsa_ctrl.kv_privkey_read_ctrl_reg.read_en == hwif_out.ecc_kv_rd_pkey_ctrl.read_en.value;
++            ((ecc_dsa_ctrl.dsa_busy || !hwif_in.ecc_ready) |->
++                (ecc_dsa_ctrl.kv_privkey_read_ctrl_reg.read_entry == ecc_dsa_ctrl.kv_privkey_read_entry_locked) &&
++                (ecc_dsa_ctrl.kv_privkey_read_ctrl_reg.read_en == ecc_dsa_ctrl.kv_privkey_read_en)
++            ) &&
++            ((!ecc_dsa_ctrl.dsa_busy && hwif_in.ecc_ready) |->
++                (ecc_dsa_ctrl.kv_privkey_read_ctrl_reg.read_entry == hwif_out.ecc_kv_rd_pkey_ctrl.read_entry.value) &&
++                (ecc_dsa_ctrl.kv_privkey_read_ctrl_reg.read_en == hwif_out.ecc_kv_rd_pkey_ctrl.read_en.value)
++            ) &&
++            (ecc_dsa_ctrl.kv_privkey_read_ctrl_reg.rsvd == '0) &&
++            (ecc_dsa_ctrl.kv_privkey_read_ctrl_reg.pcr_hash_extend ==
++             hwif_out.ecc_kv_rd_pkey_ctrl.pcr_hash_extend.value);
+         endproperty
+ 
+         kv_privkey_read_ctrl_reg_a: assert property(kv_privkey_read_ctrl_reg_p);
+diff --git a/src/ecc/rtl/ecc_dsa_ctrl.sv b/src/ecc/rtl/ecc_dsa_ctrl.sv
+index d8a3b11d..7d5a42a0 100644
+--- a/src/ecc/rtl/ecc_dsa_ctrl.sv
++++ b/src/ecc/rtl/ecc_dsa_ctrl.sv
+@@ -185,6 +185,9 @@ module ecc_dsa_ctrl
+     kv_read_ctrl_reg_t kv_seed_read_ctrl_reg;
+     kv_write_ctrl_reg_t kv_write_ctrl_reg;
+ 
++    logic kv_privkey_read_en;
++    logic kv_privkey_read_entry_locked;
++
+     logic pcr_sign_mode;
+     
+     instr_struct_t prog_instr;
+@@ -488,10 +491,37 @@ module ecc_dsa_ctrl
+     end
+ 
+     //keyvault control reg macros for assigning to struct
+-    `CALIPTRA_KV_READ_CTRL_REG2STRUCT(kv_privkey_read_ctrl_reg, ecc_kv_rd_pkey_ctrl)
+     `CALIPTRA_KV_READ_CTRL_REG2STRUCT(kv_seed_read_ctrl_reg, ecc_kv_rd_seed_ctrl)
+     `CALIPTRA_KV_WRITE_CTRL_REG2STRUCT(kv_write_ctrl_reg, ecc_kv_wr_pkey_ctrl)
+ 
++    //Keep the KeyVault private-key selection stable while the ECC engine is busy.
++    //Writes to ECC_KV_RD_PKEY_CTRL are ignored by the register block while ECC is
++    //busy, and the shadow below prevents a concurrent change from affecting the
++    //operation once it has started.
++    always_ff @(posedge clk or negedge reset_n) begin
++        if (!reset_n) begin
++            kv_privkey_read_en <= 1'b0;
++            kv_privkey_read_entry_locked <= '0;
++        end
++        else begin
++            if (~dsa_busy && hwif_in.ecc_ready) begin
++                kv_privkey_read_en        <= hwif_out.ecc_kv_rd_pkey_ctrl.read_en.value;
++                kv_privkey_read_entry_locked <= hwif_out.ecc_kv_rd_pkey_ctrl.read_entry.value;
++            end
++        end
++    end
++
++    always_comb begin
++        kv_privkey_read_ctrl_reg.rsvd = '0;
++        kv_privkey_read_ctrl_reg.pcr_hash_extend = hwif_out.ecc_kv_rd_pkey_ctrl.pcr_hash_extend.value;
++        kv_privkey_read_ctrl_reg.read_entry = (dsa_busy || ~hwif_in.ecc_ready) ?
++                                              kv_privkey_read_entry_locked :
++                                              hwif_out.ecc_kv_rd_pkey_ctrl.read_entry.value;
++        kv_privkey_read_ctrl_reg.read_en = (dsa_busy || ~hwif_in.ecc_ready) ?
++                                              kv_privkey_read_en :
++                                              hwif_out.ecc_kv_rd_pkey_ctrl.read_en.value;
++    end
++
+     //Detect keyvault data coming in to lock api registers and protect outputs
+     always_comb kv_seed_data_present_set = kv_seed_read_ctrl_reg.read_en;
+     always_comb kv_seed_data_present_reset = kv_seed_data_present & ecc_status_done_p;
+diff --git a/src/ecc/rtl/ecc_reg.sv b/src/ecc/rtl/ecc_reg.sv
+index 2e2a54a8..c118d41c 100644
+--- a/src/ecc/rtl/ecc_reg.sv
++++ b/src/ecc/rtl/ecc_reg.sv
+@@ -1116,7 +1116,7 @@ module ecc_reg (
+         automatic logic load_next_c;
+         next_c = field_storage.ecc_kv_rd_pkey_ctrl.read_en.value;
+         load_next_c = '0;
+-        if(decoded_reg_strb.ecc_kv_rd_pkey_ctrl && decoded_req_is_wr) begin // SW write
++        if(decoded_reg_strb.ecc_kv_rd_pkey_ctrl && decoded_req_is_wr && hwif_in.ecc_ready) begin // SW write
+             next_c = (field_storage.ecc_kv_rd_pkey_ctrl.read_en.value & ~decoded_wr_biten[0:0]) | (decoded_wr_data[0:0] & decoded_wr_biten[0:0]);
+             load_next_c = '1;
+         end else if(hwif_in.ecc_kv_rd_pkey_ctrl.read_en.hwclr) begin // HW Clear
+@@ -1140,7 +1140,7 @@ module ecc_reg (
+         automatic logic load_next_c;
+         next_c = field_storage.ecc_kv_rd_pkey_ctrl.read_entry.value;
+         load_next_c = '0;
+-        if(decoded_reg_strb.ecc_kv_rd_pkey_ctrl && decoded_req_is_wr) begin // SW write
++        if(decoded_reg_strb.ecc_kv_rd_pkey_ctrl && decoded_req_is_wr && hwif_in.ecc_ready) begin // SW write
+             next_c = (field_storage.ecc_kv_rd_pkey_ctrl.read_entry.value & ~decoded_wr_biten[5:1]) | (decoded_wr_data[5:1] & decoded_wr_biten[5:1]);
+             load_next_c = '1;
+         end
+@@ -1161,7 +1161,7 @@ module ecc_reg (
+         automatic logic load_next_c;
+         next_c = field_storage.ecc_kv_rd_pkey_ctrl.pcr_hash_extend.value;
+         load_next_c = '0;
+-        if(decoded_reg_strb.ecc_kv_rd_pkey_ctrl && decoded_req_is_wr) begin // SW write
++        if(decoded_reg_strb.ecc_kv_rd_pkey_ctrl && decoded_req_is_wr && hwif_in.ecc_ready) begin // SW write
+             next_c = (field_storage.ecc_kv_rd_pkey_ctrl.pcr_hash_extend.value & ~decoded_wr_biten[6:6]) | (decoded_wr_data[6:6] & decoded_wr_biten[6:6]);
+             load_next_c = '1;
+         end
+@@ -1182,7 +1182,7 @@ module ecc_reg (
+         automatic logic load_next_c;
+         next_c = field_storage.ecc_kv_rd_pkey_ctrl.rsvd.value;
+         load_next_c = '0;
+-        if(decoded_reg_strb.ecc_kv_rd_pkey_ctrl && decoded_req_is_wr) begin // SW write
++        if(decoded_reg_strb.ecc_kv_rd_pkey_ctrl && decoded_req_is_wr && hwif_in.ecc_ready) begin // SW write
+             next_c = (field_storage.ecc_kv_rd_pkey_ctrl.rsvd.value & ~decoded_wr_biten[31:7]) | (decoded_wr_data[31:7] & decoded_wr_biten[31:7]);
+             load_next_c = '1;
+         end

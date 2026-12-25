@@ -1,0 +1,309 @@
+diff --git a/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson b/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson
+index 77ee4416a1..41568f5b63 100644
+--- a/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson
++++ b/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson
+@@ -52,5 +52,11 @@
+       type: "int"
+       default: "2"
+     }
++    {
++      name: "wait_for_external_reset"
++      desc: "Wait for the external SoC/platform reset cycle to complete before resuming boot"
++      type: "int"
++      default: "0"
++    }
+   ]
+ }
+diff --git a/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv b/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv
+index 690e690d61..3a2311ec25 100644
+--- a/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv
+@@ -262,8 +262,15 @@ module pwrmgr
+   logic clr_slow_req;
+   logic usb_ip_clk_en;
+   logic usb_ip_clk_status;
++  logic int_reset_req;
++  logic ext_reset_req;
+   pwrup_cause_e pwrup_cause;
+ 
++  // The internal reset requests are those outside the peripheral slice; the
++  // remaining peripheral requests are treated as external.
++  assign int_reset_req = |reset_reqs_i[TotalResetWidth-1:NumRstReqs];
++  assign ext_reset_req = |reset_reqs_i[NumRstReqs-1:0];
++
+   logic low_power_fall_through;
+   logic low_power_abort;
+ 
+@@ -594,6 +601,8 @@ module pwrmgr
+     .ack_pwrdn_i         (ack_pwrdn),
+     .low_power_entry_i   (low_power_entry),
+     .reset_reqs_i        (peri_reqs_masked.rstreqs),
++    .int_reset_req_i     (int_reset_req),
++    .ext_reset_req_i     (ext_reset_req),
+     .fsm_invalid_i       (fsm_invalid),
+     .clr_slow_req_o      (clr_slow_req),
+     .usb_ip_clk_en_i     (usb_ip_clk_en),
+diff --git a/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv b/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv.tpl
+similarity index 87%
+rename from hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv
+rename to hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv.tpl
+index 1ac7f6b743..1eed66bc7f 100644
+--- a/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv
++++ b/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv.tpl
+@@ -7,7 +7,9 @@
+ 
+ `include "prim_assert.sv"
+ 
+-module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
++module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*; #(
++  parameter logic wait_for_external_reset = 1'b${int(wait_for_external_reset)}
++)(
+   input clk_i,
+   input rst_ni,
+   input clk_slow_i,
+@@ -22,6 +24,10 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   input low_power_entry_i,
+   input main_pd_ni,
+   input [TotalResetWidth-1:0] reset_reqs_i,
++
++  // external reset handoff
++  input logic int_reset_req_i,
++  input logic ext_reset_req_i,
+   input fsm_invalid_i,
+   output logic clr_slow_req_o,
+   input usb_ip_clk_en_i,
+@@ -101,6 +107,11 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   logic hw_rst_req;
+   logic sw_rst_req;
+ 
++  // External reset handoff tracking
++  logic ext_reset_handoff_q, ext_reset_handoff_d;
++  logic ext_reset_seen_q, ext_reset_seen_d;
++  logic ext_reset_hold;
++
+   // strap sample should only happen on cold boot or when the
+   // the system goes through a reset cycle
+   logic strap_sampled;
+@@ -134,6 +145,18 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   // Any reset request was asserted.
+   assign reset_req = |reset_reqs_i;
+ 
++  // The external reset cycle is complete once it has been observed and then
++  // deasserted.
++  logic ext_reset_complete;
++  assign ext_reset_complete = ext_reset_seen_q && !ext_reset_req_i;
++
++  // While the external reset cycle is outstanding, hold the FSM in reset.
++  // The handoff is set as soon as an internal request is seen in the reset
++  // path, then held until the external reset has been observed and released.
++  assign ext_reset_hold = wait_for_external_reset &&
++                          (ext_reset_req_i |
++                           (ext_reset_handoff_q && !ext_reset_complete));
++
+   // Any peripheral triggererd hardware reset request.
+   assign hw_rst_req = |reset_reqs_i[NumRstReqs-1:0];
+ 
+@@ -163,6 +186,8 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+       rst_sys_req_q <= {PowerDomains{1'b1}};
+       reset_cause_q <= ResetUndefined;
+       low_power_q <= 1'b1;
++      ext_reset_handoff_q <= 1'b0;
++      ext_reset_seen_q <= 1'b0;
+     end else begin
+       ack_pwrup_q <= ack_pwrup_d;
+       req_pwrdn_q <= req_pwrdn_d;
+@@ -172,6 +197,8 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+       rst_sys_req_q <= rst_sys_req_d;
+       reset_cause_q <= reset_cause_d;
+       low_power_q <= low_power_d;
++      ext_reset_handoff_q <= ext_reset_handoff_d;
++      ext_reset_seen_q <= ext_reset_seen_d;
+     end
+   end
+ 
+@@ -278,6 +305,31 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+     reset_cause_d = reset_cause_q;
+     low_power_d = low_power_q;
+     fetch_en_d = fetch_en_q;
++    ext_reset_handoff_d = ext_reset_handoff_q;
++    ext_reset_seen_d = ext_reset_seen_q;
++
++    // Track the internal-to-external reset handoff. Once the external reset
++    // cycle has begun, the FSM must remain in reset until the external reset
++    // deasserts, even if the internal request has already cleared.
++    if (wait_for_external_reset &&
++        ((state_q == FastPwrStateActive && reset_req) ||
++         (state_q == FastPwrStateDisClks) ||
++         (state_q == FastPwrStateNvmShutDown) ||
++         (state_q == FastPwrStateResetPrep) ||
++         (state_q == FastPwrStateResetWait))) begin
++      ext_reset_handoff_d = ext_reset_handoff_q |
++                            int_reset_req_i | ext_reset_req_i;
++      ext_reset_seen_d = ext_reset_seen_q | ext_reset_req_i;
++
++      // Clear the handoff once the external reset has been observed to have
++      // completed (asserted and then deasserted).
++      if (ext_reset_seen_q && !ext_reset_req_i) begin
++        ext_reset_handoff_d = 1'b0;
++      end
++    end else begin
++      ext_reset_handoff_d = 1'b0;
++      ext_reset_seen_d = 1'b0;
++    end
+ 
+     unique case(state_q)
+ 
+@@ -471,7 +523,7 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+         // cleared before proceeding.  This also implies if the system is under a persistent
+         // glitch, or if someone just turned off the power before pwrmgr turns it off itself,
+         // we will stay stuck here and perpetually hold the system in reset.
+-        if (reset_valid && !reset_reqs_i[ResetMainPwrIdx]) begin
++        if (reset_valid && !reset_reqs_i[ResetMainPwrIdx] && !ext_reset_hold) begin
+           state_d = FastPwrStateLowPower;
+         end
+       end
+diff --git a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv
+index 690e690d61..3a2311ec25 100644
+--- a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv
+@@ -262,8 +262,15 @@ module pwrmgr
+   logic clr_slow_req;
+   logic usb_ip_clk_en;
+   logic usb_ip_clk_status;
++  logic int_reset_req;
++  logic ext_reset_req;
+   pwrup_cause_e pwrup_cause;
+ 
++  // The internal reset requests are those outside the peripheral slice; the
++  // remaining peripheral requests are treated as external.
++  assign int_reset_req = |reset_reqs_i[TotalResetWidth-1:NumRstReqs];
++  assign ext_reset_req = |reset_reqs_i[NumRstReqs-1:0];
++
+   logic low_power_fall_through;
+   logic low_power_abort;
+ 
+@@ -594,6 +601,8 @@ module pwrmgr
+     .ack_pwrdn_i         (ack_pwrdn),
+     .low_power_entry_i   (low_power_entry),
+     .reset_reqs_i        (peri_reqs_masked.rstreqs),
++    .int_reset_req_i     (int_reset_req),
++    .ext_reset_req_i     (ext_reset_req),
+     .fsm_invalid_i       (fsm_invalid),
+     .clr_slow_req_o      (clr_slow_req),
+     .usb_ip_clk_en_i     (usb_ip_clk_en),
+diff --git a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv
+index 1ac7f6b743..5e9ad3342a 100644
+--- a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv
++++ b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv
+@@ -7,7 +7,9 @@
+ 
+ `include "prim_assert.sv"
+ 
+-module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
++module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*; #(
++  parameter logic wait_for_external_reset = 1'b0
++)(
+   input clk_i,
+   input rst_ni,
+   input clk_slow_i,
+@@ -22,6 +24,10 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   input low_power_entry_i,
+   input main_pd_ni,
+   input [TotalResetWidth-1:0] reset_reqs_i,
++
++  // external reset handoff
++  input logic int_reset_req_i,
++  input logic ext_reset_req_i,
+   input fsm_invalid_i,
+   output logic clr_slow_req_o,
+   input usb_ip_clk_en_i,
+@@ -101,6 +107,11 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   logic hw_rst_req;
+   logic sw_rst_req;
+ 
++  // External reset handoff tracking
++  logic ext_reset_handoff_q, ext_reset_handoff_d;
++  logic ext_reset_seen_q, ext_reset_seen_d;
++  logic ext_reset_hold;
++
+   // strap sample should only happen on cold boot or when the
+   // the system goes through a reset cycle
+   logic strap_sampled;
+@@ -134,6 +145,18 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   // Any reset request was asserted.
+   assign reset_req = |reset_reqs_i;
+ 
++  // The external reset cycle is complete once it has been observed and then
++  // deasserted.
++  logic ext_reset_complete;
++  assign ext_reset_complete = ext_reset_seen_q && !ext_reset_req_i;
++
++  // While the external reset cycle is outstanding, hold the FSM in reset.
++  // The handoff is set as soon as an internal request is seen in the reset
++  // path, then held until the external reset has been observed and released.
++  assign ext_reset_hold = wait_for_external_reset &&
++                          (ext_reset_req_i |
++                           (ext_reset_handoff_q && !ext_reset_complete));
++
+   // Any peripheral triggererd hardware reset request.
+   assign hw_rst_req = |reset_reqs_i[NumRstReqs-1:0];
+ 
+@@ -163,6 +186,8 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+       rst_sys_req_q <= {PowerDomains{1'b1}};
+       reset_cause_q <= ResetUndefined;
+       low_power_q <= 1'b1;
++      ext_reset_handoff_q <= 1'b0;
++      ext_reset_seen_q <= 1'b0;
+     end else begin
+       ack_pwrup_q <= ack_pwrup_d;
+       req_pwrdn_q <= req_pwrdn_d;
+@@ -172,6 +197,8 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+       rst_sys_req_q <= rst_sys_req_d;
+       reset_cause_q <= reset_cause_d;
+       low_power_q <= low_power_d;
++      ext_reset_handoff_q <= ext_reset_handoff_d;
++      ext_reset_seen_q <= ext_reset_seen_d;
+     end
+   end
+ 
+@@ -278,6 +305,31 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+     reset_cause_d = reset_cause_q;
+     low_power_d = low_power_q;
+     fetch_en_d = fetch_en_q;
++    ext_reset_handoff_d = ext_reset_handoff_q;
++    ext_reset_seen_d = ext_reset_seen_q;
++
++    // Track the internal-to-external reset handoff. Once the external reset
++    // cycle has begun, the FSM must remain in reset until the external reset
++    // deasserts, even if the internal request has already cleared.
++    if (wait_for_external_reset &&
++        ((state_q == FastPwrStateActive && reset_req) ||
++         (state_q == FastPwrStateDisClks) ||
++         (state_q == FastPwrStateNvmShutDown) ||
++         (state_q == FastPwrStateResetPrep) ||
++         (state_q == FastPwrStateResetWait))) begin
++      ext_reset_handoff_d = ext_reset_handoff_q |
++                            int_reset_req_i | ext_reset_req_i;
++      ext_reset_seen_d = ext_reset_seen_q | ext_reset_req_i;
++
++      // Clear the handoff once the external reset has been observed to have
++      // completed (asserted and then deasserted).
++      if (ext_reset_seen_q && !ext_reset_req_i) begin
++        ext_reset_handoff_d = 1'b0;
++      end
++    end else begin
++      ext_reset_handoff_d = 1'b0;
++      ext_reset_seen_d = 1'b0;
++    end
+ 
+     unique case(state_q)
+ 
+@@ -471,7 +523,7 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+         // cleared before proceeding.  This also implies if the system is under a persistent
+         // glitch, or if someone just turned off the power before pwrmgr turns it off itself,
+         // we will stay stuck here and perpetually hold the system in reset.
+-        if (reset_valid && !reset_reqs_i[ResetMainPwrIdx]) begin
++        if (reset_valid && !reset_reqs_i[ResetMainPwrIdx] && !ext_reset_hold) begin
+           state_d = FastPwrStateLowPower;
+         end
+       end

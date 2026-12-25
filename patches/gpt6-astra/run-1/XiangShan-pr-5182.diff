@@ -1,0 +1,162 @@
+diff --git a/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala b/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
+index 0564ae95a..f093c15f2 100644
+--- a/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
++++ b/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
+@@ -185,14 +185,16 @@ class TLBFA(
+   }
+ 
+   val sfence = io.sfence
++  val bitmap_enable = (if (HasBitmapCheck) true.B else false.B) && io.csr.mbmc.BME === 1.U && io.csr.mbmc.CMODE === 0.U
+   val sfence_valid = sfence.valid && !sfence.bits.hg && !sfence.bits.hv
+   val sfence_vpn = sfence.bits.addr(VAddrBits - 1, offLen)
+   val sfenceHit = entries.map(_.hit(sfence_vpn, sfence.bits.id, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt))
+   val sfenceHit_noasid = entries.map(_.hit(sfence_vpn, sfence.bits.id, ignoreAsid = true, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt))
+   // Sfence will flush all sectors of an entry when hit
+   when (sfence_valid) {
+-    when (sfence.bits.rs1 || io.csr.priv.virt) { // virtual address *.rs1 <- (rs1===0.U)
++    when (sfence.bits.rs1 || io.csr.priv.virt || bitmap_enable) { // virtual address *.rs1 <- (rs1===0.U)
+       // Note: when virt=1, always flush all addr. See hfence.vvma comment.
++      // Bitmap checking stores large translations as 4 KB entries, so their address match is too narrow for sfence.
+       when (sfence.bits.rs2) { // asid, but i do not want to support asid, *.rs2 <- (rs2===0.U)
+         // all addr and all asid
+         v.zipWithIndex.map{ case(a, i) => a := a && !((io.csr.priv.virt === false.B && entries(i).s2xlate === noS2xlate) ||
+diff --git a/src/test/scala/xiangshan/cache/mmu/TLBFASfenceTest.scala b/src/test/scala/xiangshan/cache/mmu/TLBFASfenceTest.scala
+new file mode 100644
+index 000000000..daa2452d5
+--- /dev/null
++++ b/src/test/scala/xiangshan/cache/mmu/TLBFASfenceTest.scala
+@@ -0,0 +1,134 @@
++package xiangshan.cache.mmu
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility._
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++
++class TLBFASfenceTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "TLBFA sfence.vma"
++
++  private def zero(data: Data): Unit = data match {
++    case b: Bool => b.poke(false.B)
++    case u: UInt => u.poke(0.U)
++    case v: Vec[_] => v.foreach(zero)
++    case r: Record => r.elements.values.foreach(zero)
++    case other => throw new IllegalArgumentException(s"Unexpected input type: $other")
++  }
++
++  for (hasBitmapCheck <- Seq(true, false)) {
++    it should s"invalidate narrowed entries only in bitmap mode (HasBitmapCheck=$hasBitmapCheck)" in {
++      val defaults = new DefaultConfig
++      implicit val p: Parameters = defaults.alterPartial {
++        case XSCoreParamsKey => defaults(XSTileKey).head.copy(HasBitmapCheck = hasBitmapCheck)
++        case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = false, fpgaPlatform = false)
++        case PerfCounterOptionsKey => PerfCounterOptions(false, false, XSPerfLevel.VERBOSE, 0)
++      }
++
++      test(new TLBFA("sfence-test", ports = 1, nDups = 1, nSets = 1, nWays = 4,
++        normalPage = true, superPage = true)) { c =>
++        val asid = 3
++        val otherAsid = 4
++        val vpn = 0x40000
++        val globalVpn = vpn + 0x10
++        val guestVpn = vpn + 0x20
++
++        def refill(way: Int, entryAsid: Int, entryVpn: Int, global: Boolean = false,
++                   guest: Boolean = false): Unit = {
++          zero(c.io.w.bits)
++          c.io.csr.satp.asid.poke(entryAsid.U)
++          c.io.csr.vsatp.asid.poke(entryAsid.U)
++          c.io.w.bits.wayIdx.poke(way.U)
++          c.io.w.bits.data.s2xlate.poke((if (guest) 1 else 0).U)
++          val s1 = c.io.w.bits.data.s1
++          s1.entry.tag.poke((entryVpn >> 3).U)
++          s1.entry.asid.poke(entryAsid.U)
++          s1.entry.vmid.foreach(_.poke(1.U))
++          s1.entry.v.poke(true.B)
++          s1.entry.perm.get.r.poke(true.B)
++          s1.entry.perm.get.a.poke(true.B)
++          s1.entry.perm.get.d.poke(true.B)
++          s1.entry.perm.get.g.poke(global.B)
++          s1.valididx(entryVpn & 7).poke(true.B)
++          s1.pteidx(entryVpn & 7).poke(true.B)
++          c.io.w.valid.poke(true.B)
++          c.clock.step()
++          c.io.w.valid.poke(false.B)
++        }
++
++        def lookup(entryAsid: Int, entryVpn: Int, hit: Boolean, guest: Boolean = false): Unit = {
++          c.io.csr.satp.asid.poke(entryAsid.U)
++          c.io.csr.vsatp.asid.poke(entryAsid.U)
++          c.io.r.req(0).bits.vpn.poke(entryVpn.U)
++          c.io.r.req(0).bits.s2xlate.poke((if (guest) 1 else 0).U)
++          c.io.r.req(0).valid.poke(true.B)
++          c.clock.step()
++          c.io.r.resp(0).valid.expect(true.B)
++          c.io.r.resp(0).bits.hit.expect(hit.B)
++          c.io.r.req(0).valid.poke(false.B)
++        }
++
++        def fence(flushVpn: Int, allAsids: Boolean = false): Unit = {
++          c.io.sfence.bits.addr.poke((BigInt(flushVpn) << 12).U)
++          c.io.sfence.bits.id.poke(asid.U)
++          c.io.sfence.bits.rs2.poke(allAsids.B)
++          c.io.sfence.valid.poke(true.B)
++          c.clock.step()
++          c.io.sfence.valid.poke(false.B)
++        }
++
++        for (bme <- Seq(0, 1); cmode <- Seq(0, 1)) {
++          zero(c.io.csr)
++          zero(c.io.sfence)
++          zero(c.io.w)
++          c.io.r.req(0).valid.poke(false.B)
++          zero(c.io.r.req(0).bits)
++          c.reset.poke(true.B)
++          c.clock.step(2)
++          c.reset.poke(false.B)
++          c.io.csr.mbmc.BME.poke(bme.U)
++          c.io.csr.mbmc.CMODE.poke(cmode.U)
++          c.io.csr.hgatp.vmid.poke(1.U)
++
++          refill(0, asid, vpn)
++          refill(1, otherAsid, vpn)
++          refill(2, asid, globalVpn, global = true)
++          refill(3, asid, guestVpn, guest = true)
++          lookup(asid, vpn, hit = true)
++          lookup(otherAsid, vpn, hit = true)
++          lookup(asid, globalVpn, hit = true)
++          lookup(asid, guestVpn, hit = true, guest = true)
++
++          // Both addresses are within the same 2 MB translation, outside the cached 4 KB page.
++          // The first misses valididx within the sector; the second also misses the sector tag.
++          val bitmapEnabled = hasBitmapCheck && bme == 1 && cmode == 0
++          for (flushVpn <- Seq(vpn + 1, vpn + 8)) {
++            lookup(asid, flushVpn, hit = false)
++            fence(flushVpn)
++            lookup(asid, vpn, hit = !bitmapEnabled)
++            lookup(otherAsid, vpn, hit = true)
++            lookup(asid, globalVpn, hit = true)
++            lookup(asid, guestVpn, hit = true, guest = true)
++            if (bitmapEnabled) refill(0, asid, vpn)
++          }
++
++          // An address hit must still invalidate in every mode, preserving other ASIDs and globals.
++          fence(vpn)
++          lookup(asid, vpn, hit = false)
++          lookup(otherAsid, vpn, hit = true)
++          lookup(asid, globalVpn, hit = true)
++          lookup(asid, guestVpn, hit = true, guest = true)
++
++          // With rs2=x0, bitmap mode invalidates all host ASIDs, including global mappings.
++          fence(vpn + 8, allAsids = true)
++          lookup(otherAsid, vpn, hit = !bitmapEnabled)
++          lookup(asid, globalVpn, hit = !bitmapEnabled)
++          lookup(asid, guestVpn, hit = true, guest = true)
++        }
++      }
++    }
++  }
++}

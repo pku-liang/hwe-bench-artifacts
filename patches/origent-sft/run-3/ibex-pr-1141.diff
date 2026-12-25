@@ -1,0 +1,149 @@
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index b59833d..e39ad0d 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -105,8 +105,11 @@ module ibex_controller #(
+     // performance monitors
+     output logic                  perf_jump_o,             // we are executing a jump
+                                                            // instruction (j, jr, jal, jalr)
+-    output logic                  perf_tbranch_o           // we are executing a taken branch
++    output logic                  perf_tbranch_o,          // we are executing a taken branch
+                                                            // instruction
++
++    // performance counters
++    output logic                  instr_ret_exception_o   // instruction raises an exception
+ );
+   import ibex_pkg::*;
+ 
+@@ -215,6 +218,10 @@ module ibex_controller #(
+   // LSU exception requests
+   assign exc_req_lsu = store_err_i | load_err_i;
+ 
++  // An instruction raises an exception in this cycle or requests a trap from the writeback
++  // stage in this cycle.
++  assign instr_ret_exception_o = exc_req_d | exc_req_lsu;
++
+ 
+   // special requests: special instructions, pipeline flushes, exceptions...
+ 
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 4ea3cd0..8f14a02 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -299,6 +299,9 @@ module ibex_core #(
+   // used by performance counters and RVFI
+   logic        instr_id_done;
+   logic        instr_id_done_compressed;
++  logic        unused_instr_id_done_compressed;
++  logic        instr_ret;
++  logic        instr_ret_compressed;
+   logic        instr_done_wb;
+ 
+   logic        perf_iside_wait;
+@@ -628,11 +631,14 @@ module ibex_core #(
+       .perf_mul_wait_o              ( perf_mul_wait            ),
+       .perf_div_wait_o              ( perf_div_wait            ),
+       .instr_id_done_o              ( instr_id_done            ),
+-      .instr_id_done_compressed_o   ( instr_id_done_compressed )
++      .instr_id_done_compressed_o   ( instr_id_done_compressed ),
++      .instr_ret_o                  ( instr_ret                ),
++      .instr_ret_compressed_o       ( instr_ret_compressed     )
+   );
+ 
+   // for RVFI only
+   assign unused_illegal_insn_id = illegal_insn_id;
++  assign unused_instr_id_done_compressed = instr_id_done_compressed;
+ 
+   ibex_ex_block #(
+       .RV32M                    ( RV32M                    ),
+@@ -1041,8 +1047,8 @@ module ibex_core #(
+       .illegal_csr_insn_o      ( illegal_csr_insn_id      ),
+ 
+       // performance counter related signals
+-      .instr_ret_i             ( instr_id_done            ),
+-      .instr_ret_compressed_i  ( instr_id_done_compressed ),
++      .instr_ret_i             ( instr_ret                ),
++      .instr_ret_compressed_i  ( instr_ret_compressed     ),
+       .iside_wait_i            ( perf_iside_wait          ),
+       .jump_i                  ( perf_jump                ),
+       .branch_i                ( perf_branch              ),
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index fb65298..dd2243e 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -180,7 +180,9 @@ module ibex_id_stage #(
+     output logic                      perf_mul_wait_o,
+     output logic                      perf_div_wait_o,
+     output logic                      instr_id_done_o,
+-    output logic                      instr_id_done_compressed_o
++    output logic                      instr_id_done_compressed_o,
++    output logic                      instr_ret_o,
++    output logic                      instr_ret_compressed_o
+ );
+ 
+   import ibex_pkg::*;
+@@ -217,6 +219,14 @@ module ibex_id_stage #(
+   logic        stall_wb;
+   logic        flush_id;
+   logic        multicycle_done;
++  logic        instr_ret;
++  logic        instr_ret_exception;
++  logic        instr_ret_exception_pend_q;
++  logic        instr_ret_exception_jump0;
++
++  assign instr_ret_exception_jump0 =
++         instr_is_compressed_i ? 1'b0 :
++         (instr_rdata_i[6:0] == 7'b1101111) & (instr_rdata_i[11:7] == 5'b0);
+ 
+   // Immediate decoding and sign extension
+   logic [31:0] imm_i_type;
+@@ -611,7 +621,8 @@ module ibex_id_stage #(
+ 
+       // Performance Counters
+       .perf_jump_o                    ( perf_jump_o             ),
+-      .perf_tbranch_o                 ( perf_tbranch_o          )
++      .perf_tbranch_o                 ( perf_tbranch_o          ),
++      .instr_ret_exception_o          ( instr_ret_exception     )
+   );
+ 
+   assign multdiv_en_dec   = mult_en_dec | div_en_dec;
+@@ -921,6 +932,9 @@ module ibex_id_stage #(
+ 
+     assign instr_id_done_o = en_wb_o & ready_wb_i;
+ 
++    assign instr_ret = instr_id_done_o & ~instr_ret_exception &
++                       ~(instr_ret_exception_pend_q & instr_ret_exception_jump0);
++
+     // Stall ID/EX as instruction in ID/EX cannot proceed to writeback yet
+     assign stall_wb = en_wb_o & ~ready_wb_i;
+ 
+@@ -979,6 +993,19 @@ module ibex_id_stage #(
+ 
+     assign en_wb_o         = 1'b0;
+     assign instr_id_done_o = instr_done;
++
++    assign instr_ret = instr_id_done_o & ~instr_ret_exception &
++                       ~(instr_ret_exception_pend_q & instr_ret_exception_jump0);
++  end
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      instr_ret_exception_pend_q <= 1'b0;
++    end else if (instr_ret_exception) begin
++      instr_ret_exception_pend_q <= 1'b1;
++    end else if (instr_id_done_o) begin
++      instr_ret_exception_pend_q <= 1'b0;
++    end
+   end
+ 
+   assign perf_mul_wait_o = stall_multdiv & mult_en_dec;
+@@ -986,6 +1013,9 @@ module ibex_id_stage #(
+ 
+   assign instr_id_done_compressed_o = instr_id_done_o & instr_is_compressed_i;
+ 
++  assign instr_ret_o = instr_ret;
++  assign instr_ret_compressed_o = instr_ret & instr_is_compressed_i;
++
+   ////////////////
+   // Assertions //
+   ////////////////

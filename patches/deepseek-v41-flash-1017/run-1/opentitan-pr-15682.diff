@@ -1,0 +1,361 @@
+diff --git a/doc/rm/register_tool/index.md b/doc/rm/register_tool/index.md
+index 1ebfe19a8..1ec599ec0 100644
+--- a/doc/rm/register_tool/index.md
++++ b/doc/rm/register_tool/index.md
+@@ -519,6 +519,38 @@ The assumption is that between the hardware setting and software clearing, **sof
+ But if the event is still true (the HW `d` input is still `1`) then the clear should still have effect for one cycle in order to create a new interrupt edge.
+ Since `d` is still `1` the `q` will return to `1` after one cycle, since the clean up was not successful.
+ 
++#### Hardware set priority for RW1C fields
++
++The default precedence above is what interrupt status registers rely on, so it must not be
++changed for them. There are however status registers that report faults which the hardware may
++only assert for a single cycle. For those a software clear that happens to land in the same
++cycle as the fault report would silently swallow the fault, because software wins the conflict.
++Such a field can opt in to the opposite precedence with the optional field key
++`hw_set_prio`:
++
++```hjson
++    { bits: "2",
++      name: "FSM_ERR",
++      desc: "Sparsely encoded fsm error.",
++      resval: "0",
++      hw_set_prio: "true"
++    },
++```
++
++With `hw_set_prio` set, the generated register instance is given `W1CHwSetPrio` and the RW1C
++update becomes
++
++```systemverilog
++q <= we ? ((q & ~wd) | (de ? d : '0)) : (de ? d : q)
++```
++
++so a bit that hardware sets in the same cycle that software writes a `1` to it still ends up as
++`1`, while all the other bits software writes as `1` are cleared as usual. A hardware update
++without a concurrent software write behaves exactly as before, and a software write without a
++concurrent hardware event still clears the bit, so the bit remains clearable by software.
++The key is only valid for fields with `swaccess` `rw1c`, and it is not supported for `hwext`
++registers, whose storage is implemented outside of the generated register block.
++
+ #### HWExt RW1C etc.
+ 
+ It is legal to create `RW1C`, `RW1S`, etc. with `hwext` true.
+diff --git a/hw/ip/prim/rtl/prim_subreg.sv b/hw/ip/prim/rtl/prim_subreg.sv
+index 1215e430f..b194d9268 100644
+--- a/hw/ip/prim/rtl/prim_subreg.sv
++++ b/hw/ip/prim/rtl/prim_subreg.sv
+@@ -7,9 +7,12 @@
+ module prim_subreg
+   import prim_subreg_pkg::*;
+ #(
+-  parameter int            DW       = 32,
+-  parameter sw_access_e    SwAccess = SwAccessRW,
+-  parameter logic [DW-1:0] RESVAL   = '0    // reset value
++  parameter int            DW          = 32,
++  parameter sw_access_e    SwAccess    = SwAccessRW,
++  parameter logic [DW-1:0] RESVAL      = '0,   // reset value
++  // Only relevant for W1C: when set, a hardware set has priority over a
++  // simultaneous software clear of the same bit. See prim_subreg_arb.
++  parameter bit            W1CHwSetPrio = 1'b0
+ ) (
+   input clk_i,
+   input rst_ni,
+@@ -38,8 +41,9 @@ module prim_subreg
+   logic [DW-1:0] wr_data;
+ 
+   prim_subreg_arb #(
+-    .DW       ( DW       ),
+-    .SwAccess ( SwAccess )
++    .DW           ( DW           ),
++    .SwAccess     ( SwAccess     ),
++    .W1CHwSetPrio ( W1CHwSetPrio )
+   ) wr_en_data_arb (
+     .we,
+     .wd,
+diff --git a/hw/ip/prim/rtl/prim_subreg_arb.sv b/hw/ip/prim/rtl/prim_subreg_arb.sv
+index 80033366c..8b9ae1223 100644
+--- a/hw/ip/prim/rtl/prim_subreg_arb.sv
++++ b/hw/ip/prim/rtl/prim_subreg_arb.sv
+@@ -8,7 +8,16 @@ module prim_subreg_arb
+   import prim_subreg_pkg::*;
+ #(
+   parameter int         DW       = 32,
+-  parameter sw_access_e SwAccess = SwAccessRW
++  parameter sw_access_e SwAccess = SwAccessRW,
++  // Only relevant for W1C: when set, a hardware set has priority over a
++  // simultaneous software clear of the same bit. The default preserves the
++  // standard behaviour in which software wins such a conflict, which is what
++  // interrupt status registers rely on to regenerate an interrupt edge.
++  //
++  // Status registers that report faults which may only be asserted for a
++  // single cycle must not lose such an event to a concurrent software clear.
++  // Those registers can set this parameter to make the hardware set win.
++  parameter bit         W1CHwSetPrio = 1'b0
+ ) (
+   // From SW: valid for RW, WO, W1C, W1S, W0C, RC.
+   // In case of RC, top connects read pulse to we.
+@@ -52,9 +61,19 @@ module prim_subreg_arb
+   end else if (SwAccess == SwAccessW1C) begin : gen_w1c
+     // If SwAccess is W1C, then assume hw tries to set.
+     // So, give a chance HW to set when SW tries to clear.
+-    // If both try to set/clr at the same bit pos, SW wins.
+     assign wr_en   = we | de;
+-    assign wr_data = (de ? d : q) & (we ? ~wd : '1);
++    if (W1CHwSetPrio) begin : gen_hw_set_prio
++      // Apply the software clear first, then set every bit hardware asserts in
++      // the same cycle. A hardware event that coincides with a software clear
++      // of the same bit is therefore not lost, while software still clears all
++      // the other bits. This is intended for status registers whose events may
++      // only be asserted for a single cycle. Without a software write the
++      // hardware update keeps the normal W1C+HRW behaviour of driving 'd'.
++      assign wr_data = we ? ((q & ~wd) | (de ? d : '0)) : (de ? d : q);
++    end else begin : gen_sw_prio
++      // If both try to set/clr at the same bit pos, SW wins.
++      assign wr_data = (de ? d : q) & (we ? ~wd : '1);
++    end
+   end else if (SwAccess == SwAccessW0C) begin : gen_w0c
+     assign wr_en   = we | de;
+     assign wr_data = (de ? d : q) & (we ? wd : '1);
+diff --git a/hw/ip/rstmgr/data/rstmgr.hjson.tpl b/hw/ip/rstmgr/data/rstmgr.hjson.tpl
+index 10f892587..8269ac2a7 100644
+--- a/hw/ip/rstmgr/data/rstmgr.hjson.tpl
++++ b/hw/ip/rstmgr/data/rstmgr.hjson.tpl
+@@ -416,7 +416,10 @@
+           desc: '''
+             The register file has experienced an integrity error.
+           '''
+-          resval: "0"
++          resval: "0",
++          // A hardware fault report must not be lost if software clears this
++          // bit in the same cycle that the fault is signalled.
++          hw_set_prio: "true"
+         },
+ 
+         { bits: "1",
+@@ -424,7 +427,10 @@
+           desc: '''
+             A inconsistent parent / child reset was observed.
+           '''
+-          resval: "0"
++          resval: "0",
++          // A hardware fault report must not be lost if software clears this
++          // bit in the same cycle that the fault is signalled.
++          hw_set_prio: "true"
+         },
+ 
+         { bits: "2",
+@@ -432,7 +438,10 @@
+           desc: '''
+             Sparsely encoded fsm error.
+           '''
+-          resval: "0"
++          resval: "0",
++          // The FSM error may only be asserted for a single cycle, so a
++          // concurrent software clear must not swallow it.
++          hw_set_prio: "true"
+         },
+ 
+       ]
+diff --git a/hw/top_earlgrey/ip/rstmgr/data/autogen/rstmgr.hjson b/hw/top_earlgrey/ip/rstmgr/data/autogen/rstmgr.hjson
+index c6b3569ad..72d153a22 100644
+--- a/hw/top_earlgrey/ip/rstmgr/data/autogen/rstmgr.hjson
++++ b/hw/top_earlgrey/ip/rstmgr/data/autogen/rstmgr.hjson
+@@ -496,7 +496,10 @@
+           desc: '''
+             The register file has experienced an integrity error.
+           '''
+-          resval: "0"
++          resval: "0",
++          // A hardware fault report must not be lost if software clears this
++          // bit in the same cycle that the fault is signalled.
++          hw_set_prio: "true"
+         },
+ 
+         { bits: "1",
+@@ -504,7 +507,10 @@
+           desc: '''
+             A inconsistent parent / child reset was observed.
+           '''
+-          resval: "0"
++          resval: "0",
++          // A hardware fault report must not be lost if software clears this
++          // bit in the same cycle that the fault is signalled.
++          hw_set_prio: "true"
+         },
+ 
+         { bits: "2",
+@@ -512,7 +518,10 @@
+           desc: '''
+             Sparsely encoded fsm error.
+           '''
+-          resval: "0"
++          resval: "0",
++          // The FSM error may only be asserted for a single cycle, so a
++          // concurrent software clear must not swallow it.
++          hw_set_prio: "true"
+         },
+ 
+       ]
+diff --git a/hw/top_earlgrey/ip/rstmgr/rtl/autogen/rstmgr_reg_top.sv b/hw/top_earlgrey/ip/rstmgr/rtl/autogen/rstmgr_reg_top.sv
+index 52934d540..26ec7de90 100644
+--- a/hw/top_earlgrey/ip/rstmgr/rtl/autogen/rstmgr_reg_top.sv
++++ b/hw/top_earlgrey/ip/rstmgr/rtl/autogen/rstmgr_reg_top.sv
+@@ -1137,7 +1137,10 @@ module rstmgr_reg_top (
+   prim_subreg #(
+     .DW      (1),
+     .SwAccess(prim_subreg_pkg::SwAccessW1C),
+-    .RESVAL  (1'h0)
++    .RESVAL  (1'h0),
++    // A hardware set has priority over a concurrent software clear of the
++    // same bit, so a hardware event cannot be lost.
++    .W1CHwSetPrio(1'b1)
+   ) u_err_code_reg_intg_err (
+     .clk_i   (clk_i),
+     .rst_ni  (rst_ni),
+@@ -1163,7 +1166,10 @@ module rstmgr_reg_top (
+   prim_subreg #(
+     .DW      (1),
+     .SwAccess(prim_subreg_pkg::SwAccessW1C),
+-    .RESVAL  (1'h0)
++    .RESVAL  (1'h0),
++    // A hardware set has priority over a concurrent software clear of the
++    // same bit, so a hardware event cannot be lost.
++    .W1CHwSetPrio(1'b1)
+   ) u_err_code_reset_consistency_err (
+     .clk_i   (clk_i),
+     .rst_ni  (rst_ni),
+@@ -1189,7 +1195,10 @@ module rstmgr_reg_top (
+   prim_subreg #(
+     .DW      (1),
+     .SwAccess(prim_subreg_pkg::SwAccessW1C),
+-    .RESVAL  (1'h0)
++    .RESVAL  (1'h0),
++    // A hardware set has priority over a concurrent software clear of the
++    // same bit, so a hardware event cannot be lost.
++    .W1CHwSetPrio(1'b1)
+   ) u_err_code_fsm_err (
+     .clk_i   (clk_i),
+     .rst_ni  (rst_ni),
+diff --git a/util/reggen/field.py b/util/reggen/field.py
+index 11e324784..918767c82 100644
+--- a/util/reggen/field.py
++++ b/util/reggen/field.py
+@@ -60,6 +60,13 @@ OPTIONAL_FIELDS = {
+         'b',
+         "boolean flag for whether the field is a multi-bit type"
+     ],
++    'hw_set_prio': [
++        'b',
++        "only relevant for rw1c fields: when true, a hardware set wins over "
++        "a simultaneous software clear of the same bit, so a hardware event "
++        "that is only asserted for one cycle cannot be lost. Defaults to "
++        "false, which gives software priority."
++    ],
+     'auto_split': [
+         'b',
+         "boolean flag which determines whether the field "
+@@ -83,7 +90,8 @@ class Field:
+                  resval: Optional[int],
+                  enum: Optional[List[EnumEntry]],
+                  mubi: bool,
+-                 auto_split: bool):
++                 auto_split: bool,
++                 hw_set_prio: bool = False):
+         self.name = name
+         self.alias_target = alias_target
+         self.desc = desc
+@@ -96,6 +104,7 @@ class Field:
+         self.enum = enum
+         self.mubi = mubi
+         self.auto_split = auto_split
++        self.hw_set_prio = hw_set_prio
+ 
+     @staticmethod
+     def from_raw(reg_name: str,
+@@ -162,6 +171,18 @@ class Field:
+         is_mubi = check_bool(raw_mubi, 'mubi field for {}'.format(where))
+         raw_auto_split = rd.get('auto_split', False)
+         is_auto_split = check_bool(raw_auto_split, 'auto_split field for {}'.format(where))
++        raw_hw_set_prio = rd.get('hw_set_prio', False)
++        hw_set_prio = check_bool(raw_hw_set_prio,
++                                 'hw_set_prio field for {}'.format(where))
++        if hw_set_prio and swaccess.key != 'rw1c':
++            raise ValueError('Field {} has hw_set_prio set, but its swaccess '
++                             'is {}, not rw1c.'
++                             .format(where, swaccess.key))
++        if hw_set_prio and hwext:
++            raise ValueError('Field {} has hw_set_prio set, but hw_set_prio is '
++                             'not supported for hwext registers because their '
++                             'storage is implemented outside of the generated '
++                             'register block.'.format(where))
+ 
+         # Currently internal shadow registers do not support hw write type
+         if not hwext and shadowed and hwaccess.allows_write():
+@@ -249,7 +270,8 @@ class Field:
+                 enum_val_to_name[entry.value] = entry.name
+ 
+         return Field(name, alias_target, desc, tags, swaccess, hwaccess,
+-                     hwqe, bits, resval, enum, is_mubi, is_auto_split)
++                     hwqe, bits, resval, enum, is_mubi, is_auto_split,
++                     hw_set_prio)
+ 
+     def has_incomplete_enum(self) -> bool:
+         return (self.enum is not None and
+@@ -327,7 +349,8 @@ class Field:
+ 
+             ret.append(Field(name, alias_target, desc,
+                              self.tags, self.swaccess, self.hwaccess, self.hwqe,
+-                             bits, self.resval, enum, self.mubi, self.auto_split))
++                             bits, self.resval, enum, self.mubi, self.auto_split,
++                             self.hw_set_prio))
+ 
+         return ret
+ 
+@@ -345,7 +368,8 @@ class Field:
+ 
+         return Field(self.name + suffix, alias_target,
+                      desc, self.tags, self.swaccess, self.hwaccess, self.hwqe,
+-                     self.bits, self.resval, enum, self.mubi, self.auto_split)
++                     self.bits, self.resval, enum, self.mubi, self.auto_split,
++                     self.hw_set_prio)
+ 
+     def _asdict(self) -> Dict[str, object]:
+         rd = {
+@@ -363,6 +387,8 @@ class Field:
+             rd['enum'] = self.enum
+         if self.alias_target is not None:
+             rd['alias_target'] = self.alias_target
++        if self.hw_set_prio:
++            rd['hw_set_prio'] = 'true'
+         return rd
+ 
+     def sw_readable(self) -> bool:
+@@ -379,7 +405,8 @@ class Field:
+         '''
+ 
+         # Attributes to be crosschecked
+-        attrs = ['bits', 'swaccess', 'hwaccess', 'hwqe', 'mubi']
++        attrs = ['bits', 'swaccess', 'hwaccess', 'hwqe', 'mubi',
++                 'hw_set_prio']
+         for attr in attrs:
+             if getattr(self, attr) != getattr(alias_field, attr):
+                 raise ValueError('Value mismatch for attribute {} between '
+diff --git a/util/reggen/reg_top.sv.tpl b/util/reggen/reg_top.sv.tpl
+index 6b3327c19..fa302ea05 100644
+--- a/util/reggen/reg_top.sv.tpl
++++ b/util/reggen/reg_top.sv.tpl
+@@ -989,7 +989,12 @@ ${bits.msb}\
+   ${subreg_block} #(
+     .DW      (${field.bits.width()}),
+     .SwAccess(prim_subreg_pkg::SwAccess${field.swaccess.value[1].name.upper()}),
+-    .RESVAL  (${resval_expr})
++    .RESVAL  (${resval_expr})${"," if field.hw_set_prio and not reg.shadowed else ""}
++    % if field.hw_set_prio and not reg.shadowed:
++    // A hardware set has priority over a concurrent software clear of the
++    // same bit, so a hardware event cannot be lost.
++    .W1CHwSetPrio(1'b1)
++    % endif
+   ) u_${finst_name} (
+       % if reg.sync_clk:
+     // sync clock and reset required for this register

@@ -1,0 +1,184 @@
+diff --git a/hw/ip/spi_host/doc/_index.md b/hw/ip/spi_host/doc/_index.md
+index a80b87002..32f8eba02 100644
+--- a/hw/ip/spi_host/doc/_index.md
++++ b/hw/ip/spi_host/doc/_index.md
+@@ -1048,6 +1048,10 @@ That said, there are two copies of each milestone signal:
+ - the original FSM-driven copy, for use when operating with CPHA=0, and
+ - a delayed copy, for use in CPHA=1 operation.
+ 
++The one exception to this one-transition delay is the `byte_ending` signal, which in CPHA=1 mode is delayed by only one FSM clock cycle (i.e., one cycle of the `clkdiv` counter).
++At the end of a segment with CSAAT set, the next state transition may not occur until a new command arrives, but the final byte of the segment must still be read out right away.
++In all cases, the bit and byte counters are driven by the CPHA=0 milestones, since the FSM transitions are the same regardless of CPHA.
++
+ {{< wavejson >}}
+ {signal: [
+   {name: 'clk', wave: 'p......................'},
+@@ -1099,10 +1103,10 @@ That said, there are two copies of each milestone signal:
+     wave: 'x0....101010..101010...'},
+    {name: 'byte_ending',
+     wave: 'x0..........10......10.'},
+-  {name: 'bit_cntr_q', wave: 'x2...2.2.2.2.2.2.2.2...',
++  {name: 'bit_cntr_q', wave: 'x2.2..2.2.2.2.2.2.2....',
+    data: "0 6 4 2 0 6 4 2 0"},
+   {name: 'byte_cntr_q',
+-   wave: 'x2.2.........2.........',
++   wave: 'x2.2........2..........',
+    data: "0 1 0"},
+   {name:'sd_o',
+    wave:'x0...2.2.2.2.2.2.2.2..0',
+diff --git a/hw/ip/spi_host/rtl/spi_host_fsm.sv b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+index e0d86c074..473127d41 100644
+--- a/hw/ip/spi_host/rtl/spi_host_fsm.sv
++++ b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+@@ -68,6 +68,9 @@ module spi_host_fsm
+   logic             byte_starting, byte_starting_cpha0, byte_starting_cpha1;
+   logic             bit_shifting, bit_shifting_cpha0, bit_shifting_cpha1;
+   logic             byte_ending, byte_ending_cpha0, byte_ending_cpha1;
++  logic             starting_last, starting_last_cpha0, starting_last_cpha1;
++  logic             ending_last, ending_last_cpha0, ending_last_cpha1;
++  logic             ending_rd_en, ending_rd_en_cpha0, ending_rd_en_cpha1;
+ 
+   logic             sample_en_d, sample_en_q, sample_en_q2;
+ 
+@@ -274,10 +277,10 @@ module spi_host_fsm
+           // Insert extra idle cycles when swtiching between CSID, this allows time to switch CPHA,
+           // CPOL and clkdiv settings, as well as guarantee that the idle delay requirements have
+           // been observed for the new device.
++          // The new command has already been accepted, so do not pass through WaitIdle
++          // (which would accept yet another command, discarding this one).
+           if (wait_cntr_q == 4'h0) begin
+             state_d = WaitLead;
+-          end else begin
+-            state_d = WaitIdle;
+           end
+         end
+         IdleCSBActive: begin
+@@ -317,31 +320,73 @@ module spi_host_fsm
+   assign byte_ending_cpha0   = ~sw_rst_i & state_changing &
+                                (state_q == InternalClkHigh & bit_cntr_q == 0);
+ 
++  // Segment details for each byte_starting or byte_ending event:
++  // - starting_last: The byte being started is the last one in its segment.
++  // - ending_last:   The byte being ended is the last one in its segment.
++  // - ending_rd_en:  The byte being ended belongs to a segment with reads enabled.
++  //
++  // The bit and byte counters are always updated at the FSM transitions (i.e., by the CPHA=0
++  // milestones), so when a byte starts, byte_cntr_d holds the number of bytes remaining after it.
++  // When a byte ends, byte_cntr_q and the registered command fields still describe the segment
++  // which is ending, even if the next segment is being accepted on the same transition.
++  assign starting_last_cpha0 = (byte_cntr_d == 9'h0);
++  assign ending_last_cpha0   = last_byte;
++  assign ending_rd_en_cpha0  = cmd_rd_en_q;
++
+   // We can calculate byte transitions for CHPA=1 by noting
+   // that in this implmentation, the sck edges have a 1-1
+   // correspondence with FSM transitions.
+   // New bytes are loaded exactly one state transition behind the time
+   // when they would be loaded if CPHA=0
++  //
++  // Bytes end one fsm_en cycle behind the time when they would end if CPHA=0. (The next state
++  // transition may be arbitrarily delayed if the FSM is waiting for a new command, and the last
++  // byte of a segment must not be held back until then.)
++  //
++  // The delayed milestones are held during stalls, so that no events are lost if the FIFOs are
++  // not ready.  The segment details are delayed along with them, as the FSM may have moved on to
++  // the next segment by the time the CPHA=1 milestones are issued.
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       byte_starting_cpha1 <= 1'b0;
++      bit_shifting_cpha1  <= 1'b0;
++      starting_last_cpha1 <= 1'b0;
+       byte_ending_cpha1   <= 1'b0;
++      ending_last_cpha1   <= 1'b0;
++      ending_rd_en_cpha1  <= 1'b0;
++    end else if (sw_rst_i) begin
++      byte_starting_cpha1 <= 1'b0;
+       bit_shifting_cpha1  <= 1'b0;
+-    end else begin
+-      byte_ending_cpha1   <= (state_changing && !stall) ? byte_ending_cpha0 : 1'b0;
+-      byte_starting_cpha1 <= (state_changing && !stall) ? byte_starting_cpha0 : 1'b0;
+-      bit_shifting_cpha1  <= (state_changing && !stall) ? bit_shifting_cpha0 : 1'b0;
++      starting_last_cpha1 <= 1'b0;
++      byte_ending_cpha1   <= 1'b0;
++      ending_last_cpha1   <= 1'b0;
++      ending_rd_en_cpha1  <= 1'b0;
++    end else if (!stall) begin
++      if (state_changing) begin
++        byte_starting_cpha1 <= byte_starting_cpha0;
++        bit_shifting_cpha1  <= bit_shifting_cpha0;
++        starting_last_cpha1 <= starting_last_cpha0;
++      end
++      if (fsm_en) begin
++        byte_ending_cpha1   <= byte_ending_cpha0;
++        ending_last_cpha1   <= ending_last_cpha0;
++        ending_rd_en_cpha1  <= ending_rd_en_cpha0;
++      end
+     end
+   end
+ 
+   assign byte_starting = (cpha == 1'b0) ? byte_starting_cpha0 :
+-                                          byte_starting_cpha1;
++                                          ~sw_rst_i & state_changing & byte_starting_cpha1;
+ 
+   assign byte_ending   = (cpha == 1'b0) ? byte_ending_cpha0 :
+-                                          byte_ending_cpha1;
++                                          ~sw_rst_i & fsm_en & byte_ending_cpha1;
+ 
+   assign bit_shifting  = (cpha == 1'b0) ? bit_shifting_cpha0 :
+-                                          bit_shifting_cpha1;
++                                          ~sw_rst_i & state_changing & bit_shifting_cpha1;
++
++  assign starting_last = (cpha == 1'b0) ? starting_last_cpha0 : starting_last_cpha1;
++  assign ending_last   = (cpha == 1'b0) ? ending_last_cpha0   : ending_last_cpha1;
++  assign ending_rd_en  = (cpha == 1'b0) ? ending_rd_en_cpha0  : ending_rd_en_cpha1;
+ 
+   logic [2:0] shift_size;
+   logic [2:0] start_bit;
+@@ -378,19 +423,23 @@ module spi_host_fsm
+     end
+   end
+ 
+-  assign bit_cntr_d = sw_rst_i         ? 3'h0 :
+-                      !fsm_en          ? bit_cntr_q :
+-                      byte_starting    ? start_bit :
+-                      bit_shifting     ? bit_cntr_q - shift_size :
++  // The counters track the progress of the FSM, which is the same for either value of CPHA, so
++  // they are always updated using the CPHA=0 milestones. Using the delayed CPHA=1 milestones
++  // here would, for instance, decrement byte_cntr_q for the last byte of a segment *after* it
++  // has been loaded with the length of the next one.
++  assign bit_cntr_d = sw_rst_i            ? 3'h0 :
++                      !fsm_en             ? bit_cntr_q :
++                      byte_starting_cpha0 ? start_bit :
++                      bit_shifting_cpha0  ? bit_cntr_q - shift_size :
+                       bit_cntr_q;
+ 
+   assign last_bit  = (bit_cntr_q == 3'h0);
+   assign last_byte = (byte_cntr_q == 9'h0);
+ 
+-  assign byte_cntr_d = sw_rst_i    ? 9'h0 :
+-                       !fsm_en     ? byte_cntr_q :
+-                       new_command ? cmd_len :
+-                       byte_ending ? byte_cntr_q - 1 :
++  assign byte_cntr_d = sw_rst_i          ? 9'h0 :
++                       !fsm_en           ? byte_cntr_q :
++                       new_command       ? cmd_len :
++                       byte_ending_cpha0 ? byte_cntr_q - 1 :
+                        byte_cntr_q;
+ 
+   always_comb begin
+@@ -439,12 +488,12 @@ module spi_host_fsm
+ 
+   assign wr_en_internal    = byte_starting & cmd_wr_en;
+   assign shift_en_internal = bit_shifting;
+-  assign rd_en_internal    = byte_ending & cmd_rd_en;
++  assign rd_en_internal    = byte_ending & ending_rd_en;
+   assign speed_o           = cmd_speed;
+   assign sample_en_d       = byte_starting | shift_en_o;
+   assign full_cyc_o        = full_cyc;
+-  assign last_read_o       = (byte_cntr_q == 'h1) & rd_en_o & sr_rd_ready_i;
+-  assign last_write_o      = (byte_cntr_q == 'h0) & wr_en_o & sr_wr_ready_i;
++  assign last_read_o       = ending_last & rd_en_o & sr_rd_ready_i;
++  assign last_write_o      = starting_last & wr_en_o & sr_wr_ready_i;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin

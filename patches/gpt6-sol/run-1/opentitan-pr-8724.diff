@@ -1,0 +1,322 @@
+diff --git a/hw/ip/spi_host/doc/_index.md b/hw/ip/spi_host/doc/_index.md
+index a80b87002..920be3a6b 100644
+--- a/hw/ip/spi_host/doc/_index.md
++++ b/hw/ip/spi_host/doc/_index.md
+@@ -1132,7 +1132,7 @@ The size of the decrement also depends on the speed of the current segment:
+ - 2 for Dual-mode
+ - 4 for Quad-mode
+ 
+-The `byte_cntr_q` register is updated from the {{< regref "COMMAND.LEN" >}} register value, at the beginning of each segment, and decremented after each `byte_ending` pulse until the counter reaches zero.
++The `byte_cntr_q` register is updated from the {{< regref "COMMAND.LEN" >}} register value at the beginning of each segment, and decremented at each FSM byte boundary until the counter reaches zero. This boundary is the `byte_ending_cpha0` pulse, regardless of CPHA. The `byte_ending` pulse used to transfer received data is delayed by one cycle for CPHA=1.
+ 
+ This relationship between the milestone signals and the bit and byte counters is also illustrated in the previous waveform.
+ 
+diff --git a/hw/ip/spi_host/dv/tests/spi_host_segment_write_tb.sv b/hw/ip/spi_host/dv/tests/spi_host_segment_write_tb.sv
+new file mode 100644
+index 000000000..4f9acffea
+--- /dev/null
++++ b/hw/ip/spi_host/dv/tests/spi_host_segment_write_tb.sv
+@@ -0,0 +1,210 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Directed regression for a queued, three-segment write with CSAAT handoffs.
++module spi_host_segment_write_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++  import spi_host_cmd_pkg::*;
++
++  logic clk_i = 1'b0;
++  always #5 clk_i = ~clk_i;
++
++  logic rst_ni;
++  logic read_mode;
++  logic cpha;
++  logic [15:0] clkdiv;
++  command_t command;
++  logic command_valid, command_ready;
++  logic [31:0] tx_data;
++  logic [3:0] tx_be;
++  logic tx_valid, tx_ready;
++  logic sck, csb;
++  logic [3:0] sd, sd_en;
++  int command_index, word_index, boundary_accepts, last_writes;
++  int read_bytes, last_reads;
++  int byte_count, bit_count, csb_falls, csb_rises;
++  logic [7:0] shifted_byte;
++
++  spi_host_core u_dut (
++    .clk_i,
++    .rst_ni,
++    .command_i       (command),
++    .command_valid_i (command_valid),
++    .command_ready_o (command_ready),
++    .en_i            (1'b1),
++    .tx_data_i       (tx_data),
++    .tx_be_i         (tx_be),
++    .tx_valid_i      (tx_valid),
++    .tx_ready_o      (tx_ready),
++    .rx_data_o       (),
++    .rx_valid_o      (),
++    .rx_ready_i      (1'b1),
++    .sw_rst_i        (1'b0),
++    .sck_o           (sck),
++    .csb_o           (csb),
++    .sd_o            (sd),
++    .sd_en_o         (sd_en),
++    .sd_i            (4'h0),
++    .rx_stall_o      (),
++    .tx_stall_o      (),
++    .active_o        ()
++  );
++
++  // LEN is the number of bytes minus one. Keep each following command valid
++  // so it can be accepted on the preceding segment's last clock transition.
++  always_comb begin
++    command = '0;
++    command.configopts.cpha = cpha;
++    command.configopts.clkdiv = clkdiv;
++    command.segment.speed = Standard;
++    command.segment.cmd_wr_en = !read_mode;
++    command.segment.cmd_rd_en = read_mode;
++    command.segment.csaat = !read_mode && command_index < 2;
++    case (command_index)
++      0: command.segment.len = read_mode ? 9'd3 : 9'd0; // Four reads or one write
++      1: command.segment.len = 9'd3; // Four bytes
++      default: command.segment.len = 9'd1; // Two bytes
++    endcase
++    command_valid = command_index < (read_mode ? 1 : 3);
++  end
++
++  always_comb begin
++    tx_data = '0;
++    tx_be = '0;
++    case (word_index)
++      0: begin
++        tx_data = 32'h00000011;
++        tx_be = 4'b0001;
++      end
++      1: begin
++        tx_data = 32'h55443322;
++        tx_be = 4'b1111;
++      end
++      2: begin
++        tx_data = 32'h00007766;
++        tx_be = 4'b0011;
++      end
++      default: ;
++    endcase
++    tx_valid = !read_mode && word_index < 3;
++  end
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      command_index <= 0;
++      word_index <= 0;
++      boundary_accepts <= 0;
++      last_writes <= 0;
++      read_bytes <= 0;
++      last_reads <= 0;
++    end else begin
++      if (command_valid && command_ready) begin
++        command_index <= command_index + 1;
++        if (u_dut.u_fsm.byte_ending_cpha0) boundary_accepts <= boundary_accepts + 1;
++      end
++      if (tx_valid && tx_ready) word_index <= word_index + 1;
++      if (u_dut.u_fsm.last_write_o) last_writes <= last_writes + 1;
++      if (u_dut.u_fsm.rd_en_o) read_bytes <= read_bytes + 1;
++      if (u_dut.u_fsm.last_read_o) last_reads <= last_reads + 1;
++    end
++  end
++
++  function automatic logic [7:0] expected_byte(int index);
++    case (index)
++      0: return 8'h11;
++      1: return 8'h22;
++      2: return 8'h33;
++      3: return 8'h44;
++      4: return 8'h55;
++      5: return 8'h66;
++      6: return 8'h77;
++      default: return 8'hxx;
++    endcase
++  endfunction
++
++  task automatic sample_bit();
++    if (rst_ni && !csb && !read_mode) begin
++      if (!sd_en[0]) $fatal(1, "SD0 is not driven during a write");
++      shifted_byte = {shifted_byte[6:0], sd[0]};
++      bit_count++;
++      if (bit_count == 8) begin
++        if (byte_count >= 7 || shifted_byte !== expected_byte(byte_count)) begin
++          $fatal(1, "byte %0d: got %02x, expected %02x", byte_count,
++                 shifted_byte, expected_byte(byte_count));
++        end
++        byte_count++;
++        bit_count = 0;
++      end
++    end
++  endtask
++
++  always @(posedge sck) if (!cpha) sample_bit();
++  always @(negedge sck) if (cpha) sample_bit();
++  always @(negedge csb) if (rst_ni) csb_falls++;
++  always @(posedge csb) if (rst_ni) csb_rises++;
++
++  task automatic run_case(bit phase, logic [15:0] divider);
++    rst_ni = 1'b0;
++    read_mode = 1'b0;
++    cpha = phase;
++    clkdiv = divider;
++    byte_count = 0;
++    bit_count = 0;
++    csb_falls = 0;
++    csb_rises = 0;
++    shifted_byte = '0;
++    repeat (4) @(negedge clk_i);
++    rst_ni = 1'b1;
++
++    for (int cycle = 0; cycle < 5000 && csb_rises == 0; cycle++) @(negedge clk_i);
++    if (csb_rises != 1 || csb_falls != 1 || byte_count != 7 || bit_count != 0 ||
++        command_index != 3 || word_index != 3 || boundary_accepts != 2 ||
++        last_writes != 3) begin
++      $fatal(1, {"CPHA=%0d CLKDIV=%0d: bytes=%0d bits=%0d CSB=%0d/%0d ",
++                 "commands=%0d words=%0d direct handoffs=%0d flushes=%0d"}, phase, divider,
++             byte_count, bit_count, csb_falls, csb_rises,
++             command_index, word_index, boundary_accepts, last_writes);
++    end
++    repeat (4) @(negedge clk_i);
++    if (csb_rises != 1) $fatal(1, "CSB rose again after the final byte");
++  endtask
++
++  // The read marker uses the same byte counter, with a one-cycle pulse delay
++  // in CPHA=1. Check that the counter change still marks the fourth read.
++  task automatic run_read_case(bit phase, logic [15:0] divider);
++    rst_ni = 1'b0;
++    read_mode = 1'b1;
++    cpha = phase;
++    clkdiv = divider;
++    csb_falls = 0;
++    csb_rises = 0;
++    repeat (4) @(negedge clk_i);
++    rst_ni = 1'b1;
++
++    for (int cycle = 0; cycle < 5000 && csb_rises == 0; cycle++) @(negedge clk_i);
++    if (csb_rises != 1 || csb_falls != 1 || command_index != 1 ||
++        read_bytes != 4 || last_reads != 1) begin
++      $fatal(1, "CPHA=%0d CLKDIV=%0d: reads=%0d last reads=%0d CSB=%0d/%0d",
++             phase, divider, read_bytes, last_reads, csb_falls, csb_rises);
++    end
++  endtask
++
++  initial begin
++    rst_ni = 1'b0;
++    read_mode = 1'b0;
++    cpha = 1'b0;
++    clkdiv = '0;
++    run_case(1'b0, 16'd0);
++    run_case(1'b1, 16'd0);
++    run_case(1'b0, 16'd2);
++    run_case(1'b1, 16'd2);
++    run_read_case(1'b0, 16'd0);
++    run_read_case(1'b1, 16'd0);
++    run_read_case(1'b0, 16'd2);
++    run_read_case(1'b1, 16'd2);
++    $display("SPI_HOST segmented write regression passed");
++    $finish;
++  end
++endmodule
+diff --git a/hw/ip/spi_host/dv/tests/spi_host_segment_write_test.core b/hw/ip/spi_host/dv/tests/spi_host_segment_write_test.core
+new file mode 100644
+index 000000000..5238073e9
+--- /dev/null
++++ b/hw/ip/spi_host/dv/tests/spi_host_segment_write_test.core
+@@ -0,0 +1,21 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:spi_host_segment_write_test:0.1"
++description: "Directed SPI_HOST segmented write regression"
++
++filesets:
++  files_dv:
++    depend:
++      - lowrisc:ip:spi_host
++    files:
++      - spi_host_segment_write_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    toplevel: spi_host_segment_write_tb
++    filesets:
++      - files_dv
++    default_tool: vcs
+diff --git a/hw/ip/spi_host/rtl/spi_host_fsm.sv b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+index e0d86c074..2a31bc4fa 100644
+--- a/hw/ip/spi_host/rtl/spi_host_fsm.sv
++++ b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+@@ -63,6 +63,7 @@ module spi_host_fsm
+   logic [8:0]       byte_cntr_d, byte_cntr_q;
+   logic [3:0]       wait_cntr_d, wait_cntr_q;
+   logic             last_bit, last_byte;
++  logic             last_read_cpha1;
+ 
+   logic             state_changing;
+   logic             byte_starting, byte_starting_cpha0, byte_starting_cpha1;
+@@ -378,8 +379,9 @@ module spi_host_fsm
+     end
+   end
+ 
++  // CPHA=1 milestone pulses follow the FSM transition by one core clock and
++  // can occur while the clock divider is waiting for its next FSM enable.
+   assign bit_cntr_d = sw_rst_i         ? 3'h0 :
+-                      !fsm_en          ? bit_cntr_q :
+                       byte_starting    ? start_bit :
+                       bit_shifting     ? bit_cntr_q - shift_size :
+                       bit_cntr_q;
+@@ -387,10 +389,13 @@ module spi_host_fsm
+   assign last_bit  = (bit_cntr_q == 3'h0);
+   assign last_byte = (byte_cntr_q == 9'h0);
+ 
+-  assign byte_cntr_d = sw_rst_i    ? 9'h0 :
+-                       !fsm_en     ? byte_cntr_q :
+-                       new_command ? cmd_len :
+-                       byte_ending ? byte_cntr_q - 1 :
++  // The FSM checks last_byte on this transition, regardless of CPHA.  Count the
++  // byte here as well: the CPHA=1 byte_ending pulse is delayed and can otherwise
++  // decrement the length of a command accepted at this segment boundary.
++  assign byte_cntr_d = sw_rst_i                            ? 9'h0 :
++                       !fsm_en                             ? byte_cntr_q :
++                       new_command                         ? cmd_len :
++                       byte_ending_cpha0 && !last_byte     ? byte_cntr_q - 1 :
+                        byte_cntr_q;
+ 
+   always_comb begin
+@@ -443,8 +448,22 @@ module spi_host_fsm
+   assign speed_o           = cmd_speed;
+   assign sample_en_d       = byte_starting | shift_en_o;
+   assign full_cyc_o        = full_cyc;
+-  assign last_read_o       = (byte_cntr_q == 'h1) & rd_en_o & sr_rd_ready_i;
+-  assign last_write_o      = (byte_cntr_q == 'h0) & wr_en_o & sr_wr_ready_i;
++
++  // For CPHA=1, the read pulse follows the FSM byte boundary by one cycle.
++  // Save the last-byte indication so a following command cannot overwrite it.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      last_read_cpha1 <= 1'b0;
++    end else begin
++      last_read_cpha1 <= byte_ending_cpha0 && last_byte && !stall;
++    end
++  end
++
++  assign last_read_o  = (cpha ? last_read_cpha1 :
++                              (byte_ending_cpha0 && last_byte)) & rd_en_o & sr_rd_ready_i;
++  // A write loads the next byte while the preceding byte is counted.  Use the
++  // next counter value to identify the byte that finishes this segment.
++  assign last_write_o = (byte_cntr_d == 9'h0) & wr_en_o & sr_wr_ready_i;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin

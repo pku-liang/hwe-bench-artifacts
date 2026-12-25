@@ -1,0 +1,345 @@
+diff --git a/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson b/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson
+index 77ee4416a1..7fd2e696ed 100644
+--- a/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson
++++ b/hw/ip_templates/pwrmgr/data/pwrmgr.tpldesc.hjson
+@@ -52,5 +52,11 @@
+       type: "int"
+       default: "2"
+     }
++    {
++      name: "wait_for_external_reset"
++      desc: "Wait for the externally driven SoC/platform reset to complete its assert/deassert cycle before resuming boot after an internally generated non-power-on reset request."
++      type: "bool"
++      default: false
++    }
+   ]
+ }
+diff --git a/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv b/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv
+index 690e690d61..a05037f3f8 100644
+--- a/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/ip_templates/pwrmgr/rtl/pwrmgr.sv
+@@ -580,6 +580,12 @@ module pwrmgr
+   assign low_power_hint = reg2hw.control.low_power_hint.q == LowPower;
+   assign low_power_entry = core_sleeping & low_power_hint;
+ 
++  // Internal non-power-on reset request exported to the SoC/platform, and
++  // the external reset request returned by it. The external request is the
++  // MSB of the peripheral reset requests.
++  logic ext_reset_req;
++  assign ext_reset_req = rstreqs_i[NumRstReqs-1];
++
+   pwrmgr_fsm u_fsm (
+     .clk_i,
+     .rst_ni,
+@@ -594,6 +600,8 @@ module pwrmgr
+     .ack_pwrdn_i         (ack_pwrdn),
+     .low_power_entry_i   (low_power_entry),
+     .reset_reqs_i        (peri_reqs_masked.rstreqs),
++    .int_reset_req_i     (sw_rst_req),
++    .ext_reset_req_i     (ext_reset_req),
+     .fsm_invalid_i       (fsm_invalid),
+     .clr_slow_req_o      (clr_slow_req),
+     .usb_ip_clk_en_i     (usb_ip_clk_en),
+diff --git a/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv b/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv.tpl
+similarity index 80%
+rename from hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv
+rename to hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv.tpl
+index 1ac7f6b743..30856a74bc 100644
+--- a/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv
++++ b/hw/ip_templates/pwrmgr/rtl/pwrmgr_fsm.sv.tpl
+@@ -66,7 +66,15 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   output logic low_power_o,
+ 
+   // processing elements
+-  output lc_ctrl_pkg::lc_tx_t fetch_en_o
++  output lc_ctrl_pkg::lc_tx_t fetch_en_o,
++
++  // External reset handoff. int_reset_req_i is the internally generated
++  // non-power-on reset request exported to the SoC/platform, while
++  // ext_reset_req_i is the resulting external reset request coming back.
++  // Both are level-sensitive and only acted upon when the
++  // wait_for_external_reset template parameter is enabled.
++  input logic int_reset_req_i,
++  input logic ext_reset_req_i
+ );
+ 
+   import prim_mubi_pkg::mubi4_t;
+@@ -107,6 +115,20 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+ 
+   // disable processing element fetching
+   lc_ctrl_pkg::lc_tx_t fetch_en_q, fetch_en_d;
++% if wait_for_external_reset:
++
++  // Track an internal non-power-on reset request until the external reset
++  // cycle triggered by it has completed. The pending flag is set when the
++  // internal request is first observed and is only cleared after the external
++  // reset has been seen asserted and has subsequently deasserted.
++  logic int_reset_req_q;
++  logic ext_reset_pending_q, ext_reset_pending_d;
++  logic ext_reset_asserted_q, ext_reset_asserted_d;
++% else:
++  // External reset waiting is disabled for this instance.
++  logic unused_ext_reset_reqs;
++  assign unused_ext_reset_reqs = int_reset_req_i ^ ext_reset_req_i;
++% endif
+ 
+   fast_pwr_state_e state_d, state_q;
+   logic reset_ongoing_q, reset_ongoing_d;
+@@ -146,6 +168,16 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+ 
+   // Software triggered reset request.
+   assign sw_rst_req = reset_reqs_i[ResetSwReqIdx];
++% if wait_for_external_reset:
++
++  // Accept both the dedicated handoff inputs and the corresponding reset
++  // request bits, so the FSM also works in integrations that only route one of
++  // the two. The external reset request is the MSB of the peripheral requests.
++  logic int_reset_req;
++  logic ext_reset_req;
++  assign int_reset_req = int_reset_req_i | sw_rst_req;
++  assign ext_reset_req = ext_reset_req_i | reset_reqs_i[NumRstReqs-1];
++% endif
+ 
+   // when in low power path, resets are controlled by domain power down
+   // when in reset path, all resets must be asserted
+@@ -178,6 +210,20 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   // SEC_CM: FSM.SPARSE
+   `PRIM_FLOP_SPARSE_FSM(u_state_regs, state_d, state_q, fast_pwr_state_e, FastPwrStateLowPower)
+ 
++% if wait_for_external_reset:
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      int_reset_req_q <= 1'b0;
++      ext_reset_pending_q <= 1'b0;
++      ext_reset_asserted_q <= 1'b0;
++    end else begin
++      int_reset_req_q <= int_reset_req;
++      ext_reset_pending_q <= ext_reset_pending_d;
++      ext_reset_asserted_q <= ext_reset_asserted_d;
++    end
++  end
++
++% endif
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       strap_sampled <= 1'b0;
+@@ -278,6 +324,28 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+     reset_cause_d = reset_cause_q;
+     low_power_d = low_power_q;
+     fetch_en_d = fetch_en_q;
++% if wait_for_external_reset:
++    ext_reset_pending_d = ext_reset_pending_q;
++    ext_reset_asserted_d = ext_reset_asserted_q;
++
++    // Latch a newly observed internal request. The internal request may clear
++    // as soon as it has been handed off to the SoC/platform, possibly before
++    // the external reset has even been asserted. The pending flag must
++    // therefore survive the deassertion of the original request.
++    if (int_reset_req && !int_reset_req_q) begin
++      ext_reset_pending_d = 1'b1;
++      // An external reset that is already asserted counts as the assert phase.
++      ext_reset_asserted_d = ext_reset_req;
++    end else if (ext_reset_pending_q) begin
++      if (ext_reset_req) begin
++        ext_reset_asserted_d = 1'b1;
++      end else if (ext_reset_asserted_q) begin
++        // The complete assert/deassert cycle has been observed.
++        ext_reset_pending_d = 1'b0;
++        ext_reset_asserted_d = 1'b0;
++      end
++    end
++% endif
+ 
+     unique case(state_q)
+ 
+@@ -442,6 +510,12 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+       FastPwrStateNvmShutDown: begin
+         clr_hint_o = 1'b1;
+         reset_ongoing_d = 1'b1;
++% if wait_for_external_reset:
++        if (ext_reset_pending_q || int_reset_req || ext_reset_req) begin
++          rst_sys_req_d = {PowerDomains{1'b1}};
++          fetch_en_d = lc_ctrl_pkg::Off;
++        end
++% endif
+         state_d = FastPwrStateResetPrep;
+       end
+ 
+@@ -453,6 +527,11 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+                                        sw_rst_req) |
+                                       (ndmreset_req &
+                                        lc_ctrl_pkg::lc_tx_test_false_loose(lc_hw_debug_en_i))}};
++% if wait_for_external_reset:
++        if (ext_reset_pending_q || int_reset_req || ext_reset_req) begin
++          rst_sys_req_d = {PowerDomains{1'b1}};
++        end
++% endif
+ 
+ 
+         state_d = FastPwrStateResetWait;
+@@ -460,6 +539,14 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+ 
+       FastPwrStateResetWait: begin
+         rst_lc_req_d = {PowerDomains{1'b1}};
++% if wait_for_external_reset:
++        // Keep the system in reset and keep instruction fetch disabled until
++        // the external reset cycle completes.
++        if (ext_reset_pending_q || int_reset_req || ext_reset_req) begin
++          rst_sys_req_d = {PowerDomains{1'b1}};
++        end
++        fetch_en_d = lc_ctrl_pkg::Off;
++% endif
+         clr_slow_req_o = reset_reqs_i[ResetMainPwrIdx];
+         // The main power reset request is checked here specifically because it is
+         // the only reset request in the system that operates on the POR domain.
+@@ -471,7 +558,14 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+         // cleared before proceeding.  This also implies if the system is under a persistent
+         // glitch, or if someone just turned off the power before pwrmgr turns it off itself,
+         // we will stay stuck here and perpetually hold the system in reset.
++% if wait_for_external_reset:
++        // Do not leave the reset-wait phase while the external reset is
++        // asserted or before its complete assert/deassert cycle has been seen.
++        if (reset_valid && !reset_reqs_i[ResetMainPwrIdx] &&
++            !ext_reset_pending_q) begin
++% else:
+         if (reset_valid && !reset_reqs_i[ResetMainPwrIdx]) begin
++% endif
+           state_d = FastPwrStateLowPower;
+         end
+       end
+diff --git a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv
+index 690e690d61..a05037f3f8 100644
+--- a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr.sv
+@@ -580,6 +580,12 @@ module pwrmgr
+   assign low_power_hint = reg2hw.control.low_power_hint.q == LowPower;
+   assign low_power_entry = core_sleeping & low_power_hint;
+ 
++  // Internal non-power-on reset request exported to the SoC/platform, and
++  // the external reset request returned by it. The external request is the
++  // MSB of the peripheral reset requests.
++  logic ext_reset_req;
++  assign ext_reset_req = rstreqs_i[NumRstReqs-1];
++
+   pwrmgr_fsm u_fsm (
+     .clk_i,
+     .rst_ni,
+@@ -594,6 +600,8 @@ module pwrmgr
+     .ack_pwrdn_i         (ack_pwrdn),
+     .low_power_entry_i   (low_power_entry),
+     .reset_reqs_i        (peri_reqs_masked.rstreqs),
++    .int_reset_req_i     (sw_rst_req),
++    .ext_reset_req_i     (ext_reset_req),
+     .fsm_invalid_i       (fsm_invalid),
+     .clr_slow_req_o      (clr_slow_req),
+     .usb_ip_clk_en_i     (usb_ip_clk_en),
+diff --git a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv
+index 1ac7f6b743..13d31142c2 100644
+--- a/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv
++++ b/hw/top_earlgrey/ip_autogen/pwrmgr/rtl/pwrmgr_fsm.sv
+@@ -66,7 +66,15 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   output logic low_power_o,
+ 
+   // processing elements
+-  output lc_ctrl_pkg::lc_tx_t fetch_en_o
++  output lc_ctrl_pkg::lc_tx_t fetch_en_o,
++
++  // External reset handoff. int_reset_req_i is the internally generated
++  // non-power-on reset request exported to the SoC/platform, while
++  // ext_reset_req_i is the resulting external reset request coming back.
++  // Both are level-sensitive and only acted upon when the
++  // wait_for_external_reset template parameter is enabled.
++  input logic int_reset_req_i,
++  input logic ext_reset_req_i
+ );
+ 
+   import prim_mubi_pkg::mubi4_t;
+@@ -107,6 +115,9 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+ 
+   // disable processing element fetching
+   lc_ctrl_pkg::lc_tx_t fetch_en_q, fetch_en_d;
++  // External reset waiting is disabled for this instance.
++  logic unused_ext_reset_reqs;
++  assign unused_ext_reset_reqs = int_reset_req_i ^ ext_reset_req_i;
+ 
+   fast_pwr_state_e state_d, state_q;
+   logic reset_ongoing_q, reset_ongoing_d;
+diff --git a/util/ipgen/lib.py b/util/ipgen/lib.py
+index 38e33c5e18..ae9aee5050 100644
+--- a/util/ipgen/lib.py
++++ b/util/ipgen/lib.py
+@@ -6,7 +6,8 @@ from pathlib import Path
+ from typing import Any, Dict, Optional, Union
+ 
+ import hjson  # type: ignore
+-from reggen.lib import check_int, check_keys, check_list, check_name, check_str
++from reggen.lib import (check_bool, check_int, check_keys, check_list,
++                        check_name, check_str)
+ from reggen.params import BaseParam, Params
+ 
+ 
+@@ -33,6 +34,7 @@ class TemplateRenderError(Exception):
+ class TemplateParameter(BaseParam):
+     """ A template parameter. """
+     VALID_PARAM_TYPES = (
++        'bool',
+         'int',
+         'string',
+         'object',
+@@ -71,7 +73,10 @@ def _parse_template_parameter(where: str, raw: object) -> TemplateParameter:
+                          f'{", ".join(TemplateParameter.VALID_PARAM_TYPES)}.')
+ 
+     r_default = rd.get('default')
+-    if param_type == 'int':
++    if param_type == 'bool':
++        default = check_bool(
++            r_default, f'default field of {name}, (a boolean parameter)')
++    elif param_type == 'int':
+         default = check_int(
+             r_default, f'default field of {name}, (an integer parameter)')
+     elif param_type == 'string':
+@@ -216,7 +221,7 @@ class IpConfig:
+         Returns the parameter values in typed form if successful, and throws
+         a ValueError otherwise.
+         """
+-        VALID_PARAM_TYPES = ('string', 'int', 'object')
++        VALID_PARAM_TYPES = ('bool', 'string', 'int', 'object')
+ 
+         param_values_typed = {}
+         for key, value in param_values.items():
+@@ -236,7 +241,10 @@ class IpConfig:
+                     f"Unknown template parameter type {param_type!r}. "
+                     "Allowed types: " + ', '.join(VALID_PARAM_TYPES))
+ 
+-            if param_type == 'string':
++            if param_type == 'bool':
++                param_value_typed = check_bool(
++                    value, f"the key {key} of the IP configuration")
++            elif param_type == 'string':
+                 param_value_typed = check_str(
+                     value, f"the key {key} of the IP configuration")
+             elif param_type == 'int':
+diff --git a/util/ipgen/renderer.py b/util/ipgen/renderer.py
+index 643a322fd1..a0d1f31910 100644
+--- a/util/ipgen/renderer.py
++++ b/util/ipgen/renderer.py
+@@ -14,6 +14,7 @@ from mako import exceptions as mako_exceptions  # type: ignore
+ from mako.lookup import TemplateLookup as MakoTemplateLookup  # type: ignore
+ from reggen.countermeasure import CounterMeasure
+ from reggen.ip_block import IpBlock
++from reggen.lib import check_bool
+ 
+ from .lib import IpConfig, IpTemplate, TemplateParameter, TemplateRenderError
+ 
+@@ -60,7 +61,10 @@ class IpTemplateRendererBase:
+ 
+             assert template_param.param_type in TemplateParameter.VALID_PARAM_TYPES
+             try:
+-                if template_param.param_type == 'string':
++                if template_param.param_type == 'bool':
++                    val_typed = check_bool(
++                        val, f'the value of parameter {name}')
++                elif template_param.param_type == 'string':
+                     val_typed = str(val)  # type: Union[int, str, object]
+                 elif template_param.param_type == 'int':
+                     if not isinstance(val, int):

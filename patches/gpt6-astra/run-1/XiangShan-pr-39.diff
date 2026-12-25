@@ -1,0 +1,190 @@
+diff --git a/src/main/scala/xiangshan/backend/issue/IssueQueue.scala b/src/main/scala/xiangshan/backend/issue/IssueQueue.scala
+index 0cc795d..c959a5a 100644
+--- a/src/main/scala/xiangshan/backend/issue/IssueQueue.scala
++++ b/src/main/scala/xiangshan/backend/issue/IssueQueue.scala
+@@ -278,10 +278,10 @@ class IssueQueue(val fuTypeInt: BigInt, val wakeupCnt: Int, val bypassCnt: Int =
+   val brRedirect = io.redirect.valid && !io.redirect.bits.isException
+ 
+   List.tabulate(iqSize)( i =>
+-    when(brRedirect && (UIntToOH(io.redirect.bits.brTag) & brMask(i)).orR && valid(i) ){
+-        validReg(i) := false.B
+-    } .elsewhen(expRedirect) {
++    when(expRedirect || (brRedirect && (UIntToOH(io.redirect.bits.brTag) & brMask(i)).orR)) {
+         validReg(i) := false.B
++        // Exclude flushed entries from selection in the redirect cycle.
++        instRdy(i) := false.B
+     }
+   )
+   //---------------------------------------------------------
+@@ -336,9 +336,9 @@ class IssueQueue(val fuTypeInt: BigInt, val wakeupCnt: Int, val bypassCnt: Int =
+     validFire(dequeueSelect) := true.B
+   }
+ 
+-  val selRegflush = expRedirect || (brRedirect && brRedirectMaskMatch)
+-  selInstRdy := Mux(selRegflush,false.B,CCU_3.io.out.instRdy)
+-  selInstIdx := Mux(selRegflush,0.U,CCU_3.io.out.iqIdx)
++  // The selection circuit already excludes entries flushed by this redirect.
++  selInstRdy := CCU_3.io.out.instRdy
++  selInstIdx := CCU_3.io.out.iqIdx
+   // SelectedUop (bypass / speculative)
+   if(useBypass) {
+     def DelayPipe[T <: Data](a: T, delay: Int = 0) = {
+diff --git a/src/test/scala/xiangshan/backend/issue/IssueQueueRedirectSpec.scala b/src/test/scala/xiangshan/backend/issue/IssueQueueRedirectSpec.scala
+new file mode 100644
+index 0000000..295a1ac
+--- /dev/null
++++ b/src/test/scala/xiangshan/backend/issue/IssueQueueRedirectSpec.scala
+@@ -0,0 +1,153 @@
++package xiangshan.backend.issue
++
++import chisel3._
++import chisel3.iotesters.{Driver, PeekPokeTester}
++import org.scalatest.FlatSpec
++import xiangshan._
++
++class IssueQueueRedirectTester(dut: IssueQueue) extends PeekPokeTester(dut) {
++  def clear(data: Data): Unit = data match {
++    case bits: Bits => poke(bits, 0)
++    case record: Record => record.elements.values.foreach(clear)
++    case vec: Vec[_] => vec.foreach(clear)
++  }
++
++  clear(dut.io.redirect)
++  clear(dut.io.enqCtrl.bits)
++  clear(dut.io.enqData)
++  dut.io.wakeUpPorts.foreach(clear)
++  if (dut.useBypass) {
++    dut.io.bypassUops.foreach(clear)
++    dut.io.bypassData.foreach(clear)
++  }
++
++  def start(): Unit = {
++    poke(dut.io.enqCtrl.valid, 0)
++    poke(dut.io.redirect.valid, 0)
++    poke(dut.io.redirect.bits.isException, 0)
++    poke(dut.io.deq.ready, 0)
++    reset(2)
++  }
++
++  def enqueue(roqIdx: Int, mask: BigInt): Unit = {
++    poke(dut.io.enqCtrl.valid, 1)
++    poke(dut.io.enqCtrl.bits.roqIdx, roqIdx)
++    poke(dut.io.enqCtrl.bits.brMask, mask)
++    poke(dut.io.enqCtrl.bits.src1State, SrcState.rdy.litValue())
++    poke(dut.io.enqCtrl.bits.src2State, SrcState.rdy.litValue())
++    poke(dut.io.enqCtrl.bits.src3State, SrcState.rdy.litValue())
++    expect(dut.io.enqCtrl.ready, 1)
++    step(1)
++    poke(dut.io.enqCtrl.valid, 0)
++  }
++
++  def redirect(tag: Int, exception: Boolean = false): Unit = {
++    poke(dut.io.redirect.bits.brTag, tag)
++    poke(dut.io.redirect.bits.isException, if (exception) 1 else 0)
++    poke(dut.io.redirect.valid, 1)
++  }
++
++  def expectSelected(valid: Int): Unit = {
++    if (dut.useBypass) expect(dut.io.selectedUop.valid, valid)
++  }
++
++  def expectEmpty(): Unit = {
++    for (_ <- 0 until 3) {
++      expect(dut.io.deq.valid, 0, "a flushed entry must not reappear on dequeue")
++      expectSelected(0)
++      step(1)
++    }
++  }
++
++  for (tag <- Seq(0, 5, dut.BrqSize - 1)) {
++    val mask = BigInt(1) << tag
++
++    // Redirect arrives during the first selection of a ready entry.
++    start()
++    enqueue(1, mask)
++    redirect(tag)
++    expectSelected(0)
++    step(1)
++    poke(dut.io.redirect.valid, 0)
++    poke(dut.io.deq.ready, 1)
++    expectEmpty()
++
++    // An unaffected entry dequeues while the next candidate is flushed.
++    start()
++    enqueue(1, 0)
++    enqueue(2, mask)
++    poke(dut.io.deq.ready, 1)
++    redirect(tag)
++    expect(dut.io.deq.valid, 1)
++    expect(dut.io.deq.bits.uop.roqIdx, 1)
++    expectSelected(0)
++    step(1)
++    poke(dut.io.redirect.valid, 0)
++    expectEmpty()
++
++    // Flushing the previous selection must not discard a surviving candidate.
++    start()
++    enqueue(1, mask)
++    enqueue(2, 0)
++    redirect(tag)
++    expect(dut.io.deq.valid, 0)
++    expectSelected(1)
++    step(1)
++    poke(dut.io.redirect.valid, 0)
++    expect(dut.io.deq.valid, 1)
++    expect(dut.io.deq.bits.uop.roqIdx, 2)
++    poke(dut.io.deq.ready, 1)
++    step(1)
++    expectEmpty()
++
++    // A stalled, already selected entry is suppressed during and after redirect.
++    start()
++    enqueue(1, mask)
++    step(1)
++    expect(dut.io.deq.valid, 1)
++    redirect(tag)
++    expect(dut.io.deq.valid, 0)
++    expectSelected(0)
++    step(1)
++    poke(dut.io.redirect.valid, 0)
++    expectEmpty()
++    poke(dut.io.deq.ready, 1)
++    expectEmpty()
++
++    // A nonmatching branch redirect preserves a ready entry.
++    start()
++    enqueue(1, mask)
++    redirect((tag + 1) % dut.BrqSize)
++    expectSelected(1)
++    step(1)
++    poke(dut.io.redirect.valid, 0)
++    expect(dut.io.deq.valid, 1)
++    expect(dut.io.deq.bits.uop.roqIdx, 1)
++    poke(dut.io.deq.ready, 1)
++    step(1)
++    expectEmpty()
++
++    // Exception redirects exclude every entry, regardless of its branch mask.
++    start()
++    enqueue(1, mask)
++    enqueue(2, 0)
++    redirect(tag, exception = true)
++    expect(dut.io.deq.valid, 0)
++    expectSelected(0)
++    step(1)
++    poke(dut.io.redirect.valid, 0)
++    poke(dut.io.deq.ready, 1)
++    expectEmpty()
++  }
++}
++
++class IssueQueueRedirectSpec extends FlatSpec {
++  for (bypassCnt <- Seq(0, 1)) {
++    "IssueQueue" should s"exclude redirected entries with $bypassCnt bypass ports" in {
++      assert(Driver.execute(Array("--backend-name", "firrtl"),
++        () => new IssueQueue(FuType.alu.litValue(), wakeupCnt = 1, bypassCnt = bypassCnt)) {
++        dut => new IssueQueueRedirectTester(dut)
++      })
++    }
++  }
++}

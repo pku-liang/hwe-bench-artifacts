@@ -1,0 +1,246 @@
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 74d5c47493..27f1fd59ff 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -58,6 +58,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   localparam int Clog2EsFifoDepth = $clog2(EsFifoDepth);
+   localparam int PostHTWidth = 32;
+   localparam int RngBusWidth = 4;
++  localparam int EsRngFifoDepth = 2;
+   localparam int HalfRegWidth = 16;
+   localparam int FullRegWidth = 32;
+   localparam int EighthRegWidth = 4;
+@@ -65,7 +66,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   localparam int ObserveFifoWidth = 32;
+   localparam int PreCondWidth = 64;
+   localparam int Clog2ObserveFifoDepth = $clog2(ObserveFifoDepth);
+-  localparam int EsEnableCopies = 20;
++  localparam int EsEnableCopies = 21;
+   localparam int EsEnPulseCopies = 1;
+ 
+   //-----------------------
+@@ -122,6 +123,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                   sfifo_esrng_pop;
+   logic                   sfifo_esrng_clr;
+   logic                   sfifo_esrng_full;
++  logic                   sfifo_esrng_full_next;
++  logic [$clog2(EsRngFifoDepth+1)-1:0] sfifo_esrng_depth;
+   logic                   sfifo_esrng_not_empty;
+   logic                   sfifo_esrng_not_full;
+   logic [2:0]             sfifo_esrng_err;
+@@ -776,9 +779,17 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   //       and requires the AsyncOn parameter to be set.
+ 
+   // rng_enable is being used in other clock domains. Need to latch the
+-  // signal.
++  // signal.  In addition to the module enable, the signal indicates to the RNG source that
++  // entropy_src is ready to receive data: it is deasserted when the esrng input FIFO cannot
++  // accept further data (e.g. because the SHA3 conditioner backpressures the pipeline).  Since
++  // the RNG interface provides no backpressure mechanism for data that is already in flight,
++  // the fullness of the esrng FIFO for the next clock cycle (when the RNG source reacts to the
++  // registered signal) is predicted to make sure that no data gets lost that entropy_src has
++  // signaled readiness for.  The RNG source may still deliver data while rng_enable is low; such
++  // data is dropped at the input FIFO and is not health tested nor conditioned.
+   assign rng_enable_d = es_enable_fo[1] &&
+-                        es_delayed_enable;
++                        es_delayed_enable &&
++                        !sfifo_esrng_full_next;
+ 
+   assign entropy_src_rng_o.rng_enable = rng_enable_q;
+ 
+@@ -1005,7 +1016,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   prim_fifo_sync #(
+     .Width(RngBusWidth),
+     .Pass(0),
+-    .Depth(2),
++    .Depth(EsRngFifoDepth),
+     .OutputZeroIfEmpty(1'b0)
+   ) u_prim_fifo_sync_esrng (
+     .clk_i      (clk_i),
+@@ -1018,7 +1029,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rdata_o    (sfifo_esrng_rdata),
+     .rready_i   (sfifo_esrng_pop),
+     .full_o     (sfifo_esrng_full),
+-    .depth_o    (),
++    .depth_o    (sfifo_esrng_depth),
+     .err_o      ()
+   );
+ 
+@@ -1028,8 +1039,22 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+   assign sfifo_esrng_clr   = ~es_delayed_enable;
+   assign sfifo_esrng_wdata = es_rng_bus;
+-  assign sfifo_esrng_pop   = sfifo_esrng_not_empty & (rng_bit_en ? pfifo_esbit_not_full :
+-                                                                   pfifo_postht_not_full);
++  // Data is only moved out of the esrng FIFO (and thus presented to the health tests) while the
++  // module is enabled. This ensures that no health test samples are taken while the module is
++  // being disabled, even though the delayed enable is kept high for a few cycles to let data that
++  // has already passed the health tests drain towards the conditioner.
++  assign sfifo_esrng_pop   = es_enable_fo[20] && sfifo_esrng_not_empty &
++                             (rng_bit_en ? pfifo_esbit_not_full : pfifo_postht_not_full);
++
++  // Predict if the esrng FIFO will be full in the next clock cycle.  The rng_enable output is
++  // registered, so this prediction is required to guarantee that entropy_src never indicates to
++  // the RNG source that it is ready to receive data that it then has to drop: Since the RNG
++  // interface has no backpressure mechanism for data that is already in flight, entropy_src can
++  // only receive data if it signals readiness one cycle ahead of time.
++  assign sfifo_esrng_full_next =
++         !sfifo_esrng_pop && (sfifo_esrng_full ||
++                              (sfifo_esrng_push &&
++                               (sfifo_esrng_depth == EsRngFifoDepth'(EsRngFifoDepth-1))));
+ 
+   // fifo err
+   // Note: for prim_fifo_sync is not an error to push to a fifo that is full.  In fact, the
+@@ -2336,7 +2361,11 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .depth_o    ()
+   );
+ 
+-  assign pfifo_esbit_push = rng_bit_en && sfifo_esrng_not_empty;
++  // Only push (and health test) the RNG input data if the esbit FIFO can actually accept it.
++  // This keeps the health test data stream aligned with the incoming RNG data even when the
++  // downstream pipeline (e.g. the SHA3 conditioner) applies backpressure.
++  assign pfifo_esbit_push = rng_bit_en && es_enable_fo[20] && sfifo_esrng_not_empty &&
++                            pfifo_esbit_not_full;
+   assign pfifo_esbit_clr = ~es_delayed_enable;
+   assign pfifo_esbit_pop = rng_bit_en && pfifo_esbit_not_empty && pfifo_postht_not_full;
+   assign pfifo_esbit_wdata =
+@@ -2367,7 +2396,12 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .depth_o    ()
+   );
+ 
+-  assign pfifo_postht_push = rng_bit_en ? pfifo_esbit_not_empty : sfifo_esrng_not_empty;
++  // Only push (and health test) the RNG input data if the postht FIFO can actually accept it.
++  // This keeps the health test data stream aligned with the incoming RNG data even when the
++  // downstream pipeline (e.g. the SHA3 conditioner) applies backpressure.
++  assign pfifo_postht_push = rng_bit_en ? pfifo_esbit_not_empty && pfifo_postht_not_full :
++                                          es_enable_fo[20] && sfifo_esrng_not_empty &&
++                                          pfifo_postht_not_full;
+ 
+   assign pfifo_postht_wdata = rng_bit_en ? pfifo_esbit_rdata :
+                               sfifo_esrng_rdata;
+@@ -2390,8 +2424,16 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign pfifo_postht_pop = fw_ov_mode_entropy_insert ? pfifo_postht_not_empty :
+                             // In firmware override mode (observe only) or during normal
+                             // operation, post-health test entropy bits continue to flow
+-                            // through the hardware pipeline.
+-                            es_bypass_mode ? pfifo_bypass_push :
++                            // through the hardware pipeline. In FIPS mode the postht FIFO is
++                            // only popped if the precon FIFO can accept the data, so that
++                            // backpressure from the conditioner never causes post-health test
++                            // entropy to be dropped; it propagates to the esrng FIFO and
++                            // eventually to the rng_enable output instead. In bypass mode the
++                            // postht FIFO is always popped so that the health tests and the
++                            // observe FIFO can continue to monitor the incoming entropy stream
++                            // even when the bypass FIFO holds a complete seed that has not been
++                            // retrieved yet; such data is discarded at the bypass FIFO.
++                            es_bypass_mode ? pfifo_postht_not_empty :
+                             pfifo_precon_push & pfifo_precon_not_full;
+ 
+ 
+@@ -2493,7 +2535,10 @@ module entropy_src_core import entropy_src_pkg::*; #(
+                              fw_ov_mode_entropy_insert ? fw_ov_fifo_wr_pulse :
+                              // Otherwise post-health test entropy bits continue to flow
+                              // downstream. This includes observe-only firmware override mode.
+-                             pfifo_postht_not_empty;
++                             // The push is qualified with the precon FIFO's ready signal so that
++                             // no write attempts are made to a full FIFO when the SHA3
++                             // conditioner backpressures the pipeline.
++                             pfifo_postht_not_empty && pfifo_precon_not_full;
+ 
+   assign pfifo_precon_wdata = fw_ov_mode_entropy_insert ? fw_ov_wr_data :
+                               pfifo_postht_rdata;
+@@ -2647,7 +2692,12 @@ module entropy_src_core import entropy_src_pkg::*; #(
+                              fw_ov_mode_entropy_insert ? fw_ov_fifo_wr_pulse :
+                              // Otherwise post-health test entropy bits continue to flow
+                              // downstream. This includes observe-only firmware override mode.
+-                             pfifo_postht_not_empty;
++                             // The push is qualified with the bypass FIFO's ready signal so that
++                             // no write attempts are made to a full FIFO. Any post-health test
++                             // entropy arriving while the bypass FIFO is full (i.e. when it
++                             // holds a complete seed that has not been retrieved yet) is
++                             // discarded at the postht FIFO pop.
++                             pfifo_postht_not_empty && pfifo_bypass_not_full;
+ 
+   assign pfifo_bypass_wdata = fw_ov_mode_entropy_insert ? fw_ov_wr_data :
+                               pfifo_postht_rdata;
+@@ -2938,9 +2988,13 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic es_delayed_enable_d, es_delayed_enable_q;
+   assign es_delayed_enable_d = es_delayed_enable;
+ 
+-  // Count number of valid bits from RNG input (RNG_BUS_WIDTH wide) while Entropy Source is enabled.
++  // Count number of valid bits from RNG input (RNG_BUS_WIDTH wide) while Entropy Source is enabled
++  // and indicating to the RNG source that it is ready to receive data.  If entropy_src is not
++  // ready, the RNG source may still deliver data (the RNG interface has no backpressure mechanism
++  // for data that is already in flight).  Such data is dropped at the esrng input FIFO and is
++  // neither health tested nor conditioned.
+   logic [63:0] rng_valid_bit_cnt_d, rng_valid_bit_cnt_q;
+-  assign rng_valid_bit_cnt_d = entropy_src_rng_i.rng_valid && es_delayed_enable_q ?
++  assign rng_valid_bit_cnt_d = entropy_src_rng_i.rng_valid && rng_enable_q && es_delayed_enable_q ?
+                                rng_valid_bit_cnt_q + RNG_BUS_WIDTH :
+                                rng_valid_bit_cnt_q;
+ 
+@@ -2951,8 +3005,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+                                 esrng_push_bit_cnt_q;
+ 
+   // Assert that as many bits got pushed into the esrng FIFO (destination) as there were valid RNG
+-  // input bits (source).  RngBusWidth bits may get lost after every re-enable; add a margin to
+-  // account for that.
++  // input bits (source) that entropy_src signaled readiness for.  RngBusWidth bits may get lost
++  // after every re-enable; add a margin to account for that.
+   `ASSERT_AT_RESET_AND_FINAL(ValidRngBitsPushedIntoEsrngFifo_A,
+                              `WITHIN_MARGIN(esrng_push_bit_cnt_q,        // actual
+                                             rng_valid_bit_cnt_q,         // expected
+@@ -2982,13 +3036,16 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   // into the esrng FIFO (source).  The number of bits pushed into the esbit FIFO has to be
+   // multiplied by the output width of the esrng FIFO (RngBusWidth) because only 1 bit gets pushed
+   // into the esbit FIFO for every pop from the esrng FIFO.  Add a margin (allowed less) because:
++  // - the content of the esrng FIFO (up to two symbols) may get lost after every disable event, if
++  //   the postht FIFO cannot accept further data due to backpressure from the conditioner or the
++  //   bypass FIFO
+   // - RngBusWidth bits may get lost after every re-enable
+   // - one entry may just have been pushed into esrng FIFO when the assertion gets evaluated.
+   `ASSERT_AT_RESET_AND_FINAL(EsrngFifoPushedIntoEsbitOrPosthtFifos_A,
+                              `WITHIN_MARGIN((esbit_push_bit_cnt_q * RngBusWidth +
+                                              postht_from_esrng_push_bit_cnt_q), // actual
+                                             esrng_push_bit_cnt_q,               // expected
+-                                            (disable_cnt_q + 1) * RngBusWidth,  // allowed less
++                                            (3 * disable_cnt_q + 1) * RngBusWidth, // allowed less
+                                             0))                                 // allowed more
+ 
+   // Count number of bits pushed into postht FIFO from esbit FIFO.
+@@ -3163,9 +3220,12 @@ module entropy_src_core import entropy_src_pkg::*; #(
+       // the esfinal FIFO.
+       esfinal_post_startup_exp_push_bit_cnt_d += SeedLen;
+     end
+-    if (bsc_state_q != BscStIncomplete && health_test_done_pulse) begin
++    if (bsc_state_q != BscStIncomplete && health_test_done_pulse &&
++        mubi4_test_true_strict(mubi_es_enable)) begin
+       // Once boot and startup checks have completed, (4 * health_test_window) bits are expected to
+-      // have gotten pushed into the precon FIFO.
++      // have gotten pushed into the precon FIFO.  Windows wrapping while the module is being
++      // disabled are not counted here: their data may not fully reach the precon FIFO before the
++      // pipeline is cleared and is accounted for by the reconciliation below.
+       precon_post_startup_exp_push_bit_cnt_d += 4 * health_test_window;
+     end
+     if (ht_state_q == HtStPassed && main_stage_push_raw && !esfinal_exp_drop) begin
+@@ -3180,13 +3240,17 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     if ((bsc_state_q != BscStIncomplete) && (bsc_state_d == BscStIncomplete)) begin
+       logic [63:0] diff_;
+       diff_ = precon_post_startup_push_bit_cnt_q - precon_post_startup_exp_push_bit_cnt_q;
+-      // Assert that the difference is not negative.
++      // Assert that the difference is not negative, except for data of a window that wrapped just
++      // before the disable event and that is still in flight in the postht FIFO (up to
++      // PostHTWidth bits) when the counters freeze.
+       `ASSERT_I(PreconPostStartupDiffNonNegative_A,
+-                rst_ni !== 1'b1 || (precon_post_startup_push_bit_cnt_q >=
++                rst_ni !== 1'b1 || (precon_post_startup_push_bit_cnt_q + PostHTWidth >=
+                                     precon_post_startup_exp_push_bit_cnt_q))
+       // Assert that the difference is smaller than the number of bits that would have sufficed to
+       // get pushed into the conditioner.
+-      `ASSERT_I(PreconPostStartupDiffSmall_A, rst_ni !== 1'b1 || diff_ < (4 * health_test_window))
++      `ASSERT_I(PreconPostStartupDiffSmall_A, rst_ni !== 1'b1 ||
++                (precon_post_startup_push_bit_cnt_q <
++                 (precon_post_startup_exp_push_bit_cnt_q + 4 * health_test_window)))
+       precon_post_startup_exp_push_bit_cnt_d += diff_;
+     end
+   end

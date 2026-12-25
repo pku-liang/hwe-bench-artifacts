@@ -1,0 +1,238 @@
+diff --git a/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala b/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
+index 73acbbf04..8040e1b42 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
+@@ -39,6 +39,7 @@ abstract class BasePredictorIO(implicit p: Parameters) extends BpuBundle {
+   val startVAddr: PrunedAddr = Input(PrunedAddr(VAddrBits))
+   // train
+   val train: Valid[BpuTrain] = Input(Valid(new BpuTrain))
++  val ready: Bool = Output(Bool())
+ }
+ 
+ // The abstract class is used to abstract the setIdx and tag from write requests for updating write buffer entries
+diff --git a/src/main/scala/xiangshan/frontend/bpu/Bpu.scala b/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
+index 82a6f166a..cfa62b6ad 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
+@@ -162,7 +162,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
+   s2_ready := s2_fire || !s2_valid
+   s3_ready := s3_fire || !s3_valid
+ 
+-  private val predictorsReady = true.B // FIXME
++  private val predictorsReady = predictors.map(_.io.ready).reduce(_ && _)
+ 
+   s0_fire := s1_ready && predictorsReady && resetDone
+   s1_fire := s1_valid && s2_ready && io.toFtq.prediction.ready
+diff --git a/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala b/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala
+index 121bf97ee..1dc95fd56 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala
+@@ -54,6 +54,7 @@ class FallThroughPredictor(implicit p: Parameters) extends BasePredictor
+   io.prediction.cfiPosition := (FetchBlockInstNum - 1).U
+   io.prediction.target      := s1_fallThroughAddr
+   io.prediction.attribute   := BranchAttribute.None
++  io.ready                  := true.B
+ 
+   XSPerfAccumulate("crossPage", s1_fire && s1_crossPage)
+   XSPerfAccumulate("crossPageFixed", s1_fire && s1_crossPage && s1_nextBlockAlignedAddr =/= s1_nextPageAlignedAddr)
+diff --git a/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala b/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
+index fc0650d8f..fdd63e89b 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
+@@ -60,12 +60,18 @@ class AheadBtb(implicit p: Parameters) extends BasePredictor with Helpers with B
+   private val s2_valid = RegInit(false.B)
+ 
+   private val predictReqValid = io.enable && io.stageCtrl.s0_fire
++  private val banksReady = banks.map(_.io.readReq.ready).reduce(_ && _)
++  private val powerOnResetState = RegInit(true.B)
+   private val redirectValid   = io.redirectValid
+   private val overrideValid   = io.overrideValid
+ 
+-  s0_fire := predictReqValid && banks.map(_.io.readReq.ready).reduce(_ && _)
+-  s1_fire := s1_valid && s2_ready && predictReqValid
+-  s2_fire := s2_valid
++  when(banksReady) {
++    powerOnResetState := false.B
++  }
++
++  s0_fire := predictReqValid && banksReady && !powerOnResetState
++  s1_fire := s1_valid && s2_ready && predictReqValid && !powerOnResetState
++  s2_fire := s2_valid && !powerOnResetState
+ 
+   s1_ready := s1_fire || !s1_valid
+   s2_ready := s2_fire || !s2_valid
+@@ -91,7 +97,7 @@ class AheadBtb(implicit p: Parameters) extends BasePredictor with Helpers with B
+   private val s0_bankMask = UIntToOH(s0_bankIdx)
+ 
+   banks.zipWithIndex.foreach { case (b, i) =>
+-    b.io.readReq.valid       := predictReqValid && s0_bankMask(i)
++    b.io.readReq.valid       := predictReqValid && !powerOnResetState && s0_bankMask(i)
+     b.io.readReq.bits.setIdx := s0_setIdx
+   }
+ 
+@@ -154,6 +160,7 @@ class AheadBtb(implicit p: Parameters) extends BasePredictor with Helpers with B
+   s2_prediction.attribute   := s2_firstTakenEntry.attribute
+ 
+   io.prediction := s2_prediction
++  io.ready      := !powerOnResetState
+ 
+   // used for check abtb output
+   io.debug_startVaddr := s2_startPc
+@@ -192,8 +199,8 @@ class AheadBtb(implicit p: Parameters) extends BasePredictor with Helpers with B
+      -------------------------------------------------------------------------------------------------------------- */
+ 
+   // delay one cycle for better timing
+-  private val t1_trainValid = RegNext(t0_train.valid)
+-  private val t1_train      = RegEnable(t0_train.bits, t0_train.valid)
++  private val t1_trainValid = RegNext(t0_train.valid && !powerOnResetState)
++  private val t1_train      = RegEnable(t0_train.bits, t0_train.valid && !powerOnResetState)
+ 
+   private val t1_previousPcValid = RegInit(false.B)
+   private val t1_bankIdx         = Reg(UInt(BankIdxWidth.W))
+diff --git a/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala b/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala
+index 0fe7ad685..cffd0aa02 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala
+@@ -414,6 +414,7 @@ class Ittage(implicit p: Parameters) extends XSModule with HasIttageParameters w
+ 
+   // all should be ready for req
+   io.s1_ready := tables.map(_.io.req.ready).reduce(_ && _)
++  io.ready    := io.s1_ready
+ 
+   // Debug and perf info
+   XSPerfAccumulate("ittage_reset_u", updateResetUsefulCnt)
+diff --git a/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala b/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
+index ab3b011b5..a0df008da 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
+@@ -57,6 +57,14 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+     Module(new WriteBuffer(new MainBtbSramWriteReq, WriteBufferSize, NumWay, pipe = true))
+   }
+ 
++  private val sramBanksReady =
++    sramBanks.flatten.flatten.map(_.io.w.req.ready).reduce(_ && _)
++  private val powerOnResetState = RegInit(true.B)
++  when(sramBanksReady) {
++    powerOnResetState := false.B
++  }
++  io.ready := !powerOnResetState
++
+   sramBanks.map(_.map(_.map { m =>
+     m.io.r.req.valid       := false.B
+     m.io.r.req.bits.setIdx := 0.U
+@@ -79,7 +87,7 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+   /* predict stage 0
+    * setup SRAM
+    */
+-  private val s0_fire             = io.stageCtrl.s0_fire && io.enable
++  private val s0_fire = io.stageCtrl.s0_fire && io.enable && !powerOnResetState
+   private val s0_startVAddr       = io.startVAddr
+   private val s0_thisSetIdx       = getSetIndex(s0_startVAddr)
+   private val s0_nextSetIdx       = s0_thisSetIdx + 1.U
+@@ -145,7 +153,7 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+    * map results into a per-slot vec
+    * resolve multi-hit
+    */
+-  private val s2_fire          = io.stageCtrl.s2_fire && io.enable
++  private val s2_fire          = io.stageCtrl.s2_fire && io.enable && !powerOnResetState
+   private val s2_startVAddr    = RegEnable(s1_startVAddr, s1_fire)
+   private val s2_rawBtbEntries = RegEnable(s1_rawBtbEntries, s1_fire)
+   private val s2_tag           = RegEnable(s1_tag, s1_fire)
+@@ -207,7 +215,7 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+     (t1_meta.hitMask zip t1_meta.positions map {
+       case (hit, pos) => hit && pos === t1_train.cfiPosition
+     }).reduce(_ || _)
+-  private val t1_writeValid = t1_train_valid && !t1_updateHit && t1_taken
++  private val t1_writeValid = t1_train_valid && !t1_updateHit && t1_taken && !powerOnResetState
+ 
+   private val t1_writeEntry = Wire(new MainBtbEntry)
+   t1_writeEntry.valid           := true.B   // FIXME: invalidate
+diff --git a/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala b/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala
+index 3f124e064..99f218305 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala
+@@ -78,6 +78,7 @@ class Ras(implicit p: Parameters) extends BasePredictor with HasRasParameters wi
+   io.rasOverride := io.specIn.valid && (io.specIn.bits.target =/= stack.spec.popAddr) && specPop && io.enable
+   io.specMeta    := specMeta
+   io.topRetAddr  := stack.spec.popAddr
++  io.ready       := true.B
+ 
+   private val redirect = RegNextWithEnable(io.redirect)
+   // when we mispredict a call, we must redo a push operation
+diff --git a/src/main/scala/xiangshan/frontend/bpu/sc/Bundles.scala b/src/main/scala/xiangshan/frontend/bpu/sc/Bundles.scala
+index b8c874aaa..953f90bc4 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/sc/Bundles.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/sc/Bundles.scala
+@@ -20,4 +20,4 @@ import chisel3.util._
+ import org.chipsalliance.cde.config.Parameters
+ import xiangshan.frontend.bpu.BasePredictorIO
+ 
+-class ScIO(implicit p: Parameters) extends BasePredictorIO {}
++class ScIO(implicit p: Parameters) extends BasePredictorIO
+diff --git a/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala b/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala
+index de2554770..74a709ec0 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala
+@@ -26,4 +26,5 @@ import xiangshan.frontend.bpu.BasePredictor
+  */
+ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with Helpers {
+   val io: ScIO = IO(new ScIO)
++  io.ready := true.B
+ }
+diff --git a/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala b/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
+index f9d135909..8e9e57b9f 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
+@@ -71,10 +71,19 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+     }
+   }
+ 
++  private val baseTableSramsReady =
++    baseTableSramBanks.flatten.map(_.io.w.req.ready).reduce(_ && _)
++  private val powerOnResetState = RegInit(true.B)
++  when(baseTableSramsReady) {
++    powerOnResetState := false.B
++  }
++
++  io.ready := !powerOnResetState
++
+   /* predict stage 0
+    * setup SRAM
+    */
+-  private val s0_fire           = io.stageCtrl.s0_fire && io.enable
++  private val s0_fire = io.stageCtrl.s0_fire && io.enable && !powerOnResetState
+   private val s0_startVAddr     = io.startVAddr
+   private val s0_baseSetIdx     = getBaseSetIndex(s0_startVAddr)
+   private val s0_nextBaseSetIdx = s0_baseSetIdx + 1.U
+@@ -125,7 +134,7 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   /* predict stage 3
+    * do basically nothing, clean reg out
+    */
+-  private val s3_fire             = io.stageCtrl.s3_fire && io.enable
++  private val s3_fire             = io.stageCtrl.s3_fire && io.enable && !powerOnResetState
+   private val s3_target           = RegEnable(s2_target, s2_fire)
+   private val s3_taken            = RegEnable(s2_taken, s2_fire)
+   private val s3_takenPosition    = RegEnable(s2_takenPosition, s2_fire)
+@@ -143,8 +152,8 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   io.meta.debug_takenPosition := s3_takenPosition
+ 
+   /* training */
+-  private val t1_trainValid                = RegNext(io.train.valid && io.enable)
+-  private val t1_train                     = RegEnable(io.train.bits, io.train.valid && io.enable)
++  private val t1_trainValid                = RegNext(io.train.valid && io.enable && !powerOnResetState)
++  private val t1_train                     = RegEnable(io.train.bits, io.train.valid && io.enable && !powerOnResetState)
+   private val t1_startVAddr                = t1_train.startVAddr
+   private val t1_alignBankIdx              = getAlignBankIndex(t1_startVAddr)
+   private val t1_baseTableInternalBankIdx  = getBaseTableInternalBankIndex(t1_startVAddr)
+diff --git a/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala b/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala
+index b4ea9b291..ecd63fd19 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala
+@@ -69,6 +69,7 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
+   io.prediction.cfiPosition := s1_hitEntry.slot1.position
+   io.prediction.target      := getFullTarget(s1_startVAddr, s1_hitEntry.slot1.target, s1_hitEntry.slot1.targetCarry)
+   io.prediction.attribute   := s1_hitEntry.slot1.attribute
++  io.ready                  := true.B
+ 
+   // update replacer
+   replacer.io.predTouch.valid := s1_hit && s1_fire

@@ -1,0 +1,240 @@
+diff --git a/hw/ip/spi_device/doc/theory_of_operation.md b/hw/ip/spi_device/doc/theory_of_operation.md
+index 279b568aa9..5bcf8dfc3e 100644
+--- a/hw/ip/spi_device/doc/theory_of_operation.md
++++ b/hw/ip/spi_device/doc/theory_of_operation.md
+@@ -68,6 +68,9 @@ SW can configure whether a submodule should process the command while in the pas
+ ### Status Control
+ 
+ If the received command is one of the three read status commands, STATUS control module takes over the SPI interface after the opcode.
++The module returns the status byte selected by the command (e.g. bits `[15:8]` for Read Status 2).
++If the host keeps CSb asserted and continues to clock out data, the module repeatedly returns the same status byte until CSb is de-asserted.
++The returned value does not change within a transaction, as the committed registers described below are updated only when CSb is released.
+ The 3 bytes status register is not reset by CSb.
+ Except BUSY bit and WEL bit, other bits are controlled by SW.
+ 
+diff --git a/hw/ip/spi_device/dv/env/spi_device_scoreboard.sv b/hw/ip/spi_device/dv/env/spi_device_scoreboard.sv
+index 83fabafaba..b675fbaee0 100644
+--- a/hw/ip/spi_device/dv/env/spi_device_scoreboard.sv
++++ b/hw/ip/spi_device/dv/env/spi_device_scoreboard.sv
+@@ -576,20 +576,19 @@ class spi_device_scoreboard extends cip_base_scoreboard #(.CFG_T (spi_device_env
+   endfunction
+ 
+   virtual function void check_internal_processed_read_status(spi_item item);
+-    int start_addr;
++    int offset;
+     bit [23:0] status = `gmv(ral.flash_status); // 3 bytes
+     case (item.opcode)
+-      READ_STATUS_1: start_addr = 0;
+-      READ_STATUS_2: start_addr = 1;
+-      READ_STATUS_3: start_addr = 2;
++      READ_STATUS_1: offset = 0;
++      READ_STATUS_2: offset = 1;
++      READ_STATUS_3: offset = 2;
+       default: `uvm_error(`gfn, $sformatf("unexpected status opcode: 0x%0h", item.opcode))
+     endcase
+     foreach (item.payload_q[i]) begin
+-      // status has 3 bytes, if read OOB, it will wrap
+-      int offset = (start_addr + i) % 3;
++      // the selected status byte is returned repeatedly until CSb is de-asserted
+       `DV_CHECK_CASE_EQ(item.payload_q[i], status[offset * 8 +: 8],
+-          $sformatf("status mismatch, offset %0d, act: 0x%0h, exp: 0x%0h",
+-              offset, item.payload_q[i], status[offset * 8 +: 8]))
++          $sformatf("status mismatch, offset %0d, index %0d, act: 0x%0h, exp: 0x%0h",
++              offset, i, item.payload_q[i], status[offset * 8 +: 8]))
+     end
+ 
+     if (cfg.en_cov) begin
+diff --git a/hw/ip/spi_device/pre_dv/program/spiflash.sv b/hw/ip/spi_device/pre_dv/program/spiflash.sv
+index 8181d6a6fe..687b89e450 100644
+--- a/hw/ip/spi_device/pre_dv/program/spiflash.sv
++++ b/hw/ip/spi_device/pre_dv/program/spiflash.sv
+@@ -425,15 +425,13 @@ program spiflash #(
+   endtask : dummy
+ 
+   task automatic return_status(int unsigned idx);
+-    // Starting from the index and wraps %3 until host releases CSb
+-    automatic int unsigned s_idx = idx;
++    // Return the status byte at the index until host releases CSb
+ 
+     // Copy the status into internal variable to not be corrupted by on-going
+     // backend tasks.
+     automatic spiflash_byte_t [2:0] committed_status = status;
+     forever begin
+-      return_byte(committed_status[s_idx], IoSingle);
+-      s_idx = (s_idx + 1)%3;
++      return_byte(committed_status[idx], IoSingle);
+     end
+   endtask : return_status
+ 
+diff --git a/hw/ip/spi_device/pre_dv/tb/spid_common.sv b/hw/ip/spi_device/pre_dv/tb/spid_common.sv
+index 854fb9f551..23ed979612 100644
+--- a/hw/ip/spi_device/pre_dv/tb/spid_common.sv
++++ b/hw/ip/spi_device/pre_dv/tb/spid_common.sv
+@@ -761,6 +761,33 @@ package spid_common;
+ 
+   endtask : spiflash_readstatus
+ 
++  // Continuous polling: Keep CSb asserted and receive `size` bytes
++  task automatic spiflash_readstatus_cont(
++    virtual spi_if.tb sif,
++    input spi_data_t  opcode,
++    input int         size, // #bytes
++    ref   spi_queue_t status
++  );
++    automatic spi_fifo_t  send_data [$];
++    automatic spi_queue_t rcv_data;
++
++    assert(opcode inside {8'h 05, 8'h 35, 8'h 15});
++
++    send_data.push_back('{data: opcode, dir: DirIn, mode: IoSingle});
++    repeat(size) begin
++      send_data.push_back('{data: '0, dir: DirOut, mode: IoNone});
++    end
++
++    spi_transaction(sif, send_data, rcv_data);
++
++    assert(rcv_data.size() == size);
++
++    $display("Status Received (Continuous): %p", rcv_data);
++
++    status = rcv_data;
++
++  endtask : spiflash_readstatus_cont
++
+   task automatic spiflash_oponly(
+     virtual spi_if.tb sif,
+     input spi_byte_t opcode
+diff --git a/hw/ip/spi_device/pre_dv/tb/spid_status_tb.sv b/hw/ip/spi_device/pre_dv/tb/spid_status_tb.sv
+index 619733461c..0abdc73763 100644
+--- a/hw/ip/spi_device/pre_dv/tb/spid_status_tb.sv
++++ b/hw/ip/spi_device/pre_dv/tb/spid_status_tb.sv
+@@ -47,7 +47,7 @@ module spid_status_tb;
+   logic rst_spi_n;
+   assign rst_spi_n = sck_rst_n && ~sif.csb;
+ 
+-  sel_datapath_e dut_sel_dp;
++  sel_datapath_e dut_sel_dp, dut_cmd_only_sel_dp;
+   // Command info for Read Status
+   // CmdReadStauts1, CmdReadStatus2, CmdReadStatus3
+   logic [CmdInfoIdxW-1:0] cmd_info_idx;
+@@ -94,6 +94,7 @@ module spid_status_tb;
+ 
+   task host();
+     spi_data_t data;
++    spi_queue_t status_q;
+ 
+     // Initial config
+     spi_mode = FlashMode;
+@@ -155,6 +156,23 @@ module spid_status_tb;
+     assert(data[1] == 1'b 1);
+     repeat(20) @(sck_clk.cbn);
+ 
++    // Continuous polling: Host keeps CSb asserted and clocks out multiple
++    // bytes. Each Read Status command should return its own status byte on
++    // every beat until CSb is de-asserted.
++    // The committed STATUS is the last SW update (sys_status_in) here.
++    $display("Continuous Read Status tests");
++    spiflash_readstatus_cont(tb_sif, 8'h 05, 10, status_q);
++    foreach (status_q[i]) assert(status_q[i] == sys_status_in[7:0]);
++    repeat(20) @(sck_clk.cbn);
++
++    spiflash_readstatus_cont(tb_sif, 8'h 35, 10, status_q);
++    foreach (status_q[i]) assert(status_q[i] == sys_status_in[15:8]);
++    repeat(20) @(sck_clk.cbn);
++
++    spiflash_readstatus_cont(tb_sif, 8'h 15, 10, status_q);
++    foreach (status_q[i]) assert(status_q[i] == sys_status_in[23:16]);
++    repeat(20) @(sck_clk.cbn);
++
+ 
+     $display("TEST PASSED CHECKS");
+   endtask : host
+@@ -250,9 +268,10 @@ module spid_status_tb;
+ 
+     .io_mode_o    (s2p_iomode),
+ 
+-    .sel_dp_o       (dut_sel_dp),
+-    .cmd_info_o     (cmd_info),
+-    .cmd_info_idx_o (cmd_info_idx),
++    .sel_dp_o          (dut_sel_dp),
++    .cmd_only_sel_dp_o (dut_cmd_only_sel_dp),
++    .cmd_info_o        (cmd_info),
++    .cmd_info_idx_o    (cmd_info_idx),
+ 
+     // CFG: Intercept
+     .cfg_intercept_en_status_i (1'b 1),
+@@ -268,8 +287,8 @@ module spid_status_tb;
+     .cmd_config_idx_o ()
+   );
+ 
+-  assign sck_we_set = (dut_sel_dp == DpWrEn);
+-  assign sck_we_clr = (dut_sel_dp == DpWrDi);
++  assign sck_we_set = (dut_cmd_only_sel_dp == DpWrEn);
++  assign sck_we_clr = (dut_cmd_only_sel_dp == DpWrDi);
+ 
+   spi_s2p s2p (
+     .clk_i  (gated_sck),
+@@ -279,7 +298,6 @@ module spid_status_tb;
+ 
+     .data_valid_o (s2p_valid),
+     .data_o       (s2p_data),
+-    .bitcnt_o     (),
+ 
+     .order_i      (1'b 0),
+     .io_mode_i    (s2p_iomode)
+diff --git a/hw/ip/spi_device/rtl/spid_status.sv b/hw/ip/spi_device/rtl/spid_status.sv
+index 9ed71220d4..4b33bf040d 100644
+--- a/hw/ip/spi_device/rtl/spid_status.sv
++++ b/hw/ip/spi_device/rtl/spid_status.sv
+@@ -231,8 +231,13 @@ module spid_status
+   end
+ 
+   // cmd_idx to data selector
++  //
++  // byte_sel is latched when the Read Status command is received and held
++  // until CSb is de-asserted. If the host keeps CSb asserted to continuously
++  // poll the status register, the logic returns the same status byte that the
++  // command selected (e.g. Read Status 2 returns only STATUS[15:8]).
+   logic [1:0] byte_sel_d, byte_sel_q;
+-  logic byte_sel_update, byte_sel_inc;
++  logic byte_sel_update;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -254,13 +259,6 @@ module spid_status
+           byte_sel_d = i;
+         end
+       end
+-    end else if (byte_sel_inc) begin
+-      unique case (byte_sel_q)
+-        2'b 00:  byte_sel_d = 2'b 01;
+-        2'b 01:  byte_sel_d = 2'b 10;
+-        2'b 10:  byte_sel_d = 2'b 00;
+-        default: byte_sel_d = 2'b 00;
+-      endcase
+     end
+   end : byte_sel_input
+ 
+@@ -279,7 +277,6 @@ module spid_status
+     st_d = st_q;
+ 
+     byte_sel_update = 1'b 0;
+-    byte_sel_inc    = 1'b 0;
+ 
+     p2s_valid_inclk = 1'b 0;
+ 
+@@ -296,13 +293,7 @@ module spid_status
+       StActive: begin
+         p2s_valid_inclk = 1'b 1;
+         // deadend state
+-        // Everytime a byte sent out, shift to next.
+-
+-        // Check if the byte_sel_inc to be delayed a cycle
+-        // p2s_sent is asserted at 7th beat not 8th beat.
+-        // But the spi_p2s module stores prev data into its 8bit register.
+-        // So increasing the selection signal does not affect current SPI byte.
+-        if (outclk_p2s_sent_i) byte_sel_inc = 1'b 1;
++        // Keep sending the selected status byte until CSb is de-asserted.
+       end
+ 
+       default: begin

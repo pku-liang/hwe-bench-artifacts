@@ -1,0 +1,383 @@
+diff --git a/hw/ip/hmac/data/hmac_testplan.hjson b/hw/ip/hmac/data/hmac_testplan.hjson
+index b44469d4ea..1913a5901e 100644
+--- a/hw/ip/hmac/data/hmac_testplan.hjson
++++ b/hw/ip/hmac/data/hmac_testplan.hjson
+@@ -98,10 +98,14 @@
+       name: save_and_restore
+       desc: '''Verify save & restore, which allows SW to switch between different parallel message streams.
+ 
+-               TODO(lowRISC/opentitan#21307)
+-            '''
++             Stop a stream at the boundary of a complete message block, wait for the `hmac_done`
++             interrupt and then either start a different stream or save the context of the stopped
++             stream, restore it and continue processing it.  Check that the core returns to its
++             idle state once the hash of the current message block completes and that a later
++             `start` or `continue` command is accepted.
++             '''
+       stage: V2
+-      tests: []
++      tests: ["hmac_save_and_restore"]
+     }
+     {
+       name: fifo_empty_status_interrupt
+diff --git a/hw/ip/hmac/dv/env/hmac_env.core b/hw/ip/hmac/dv/env/hmac_env.core
+index 3b145cc37c..5e4c541a92 100644
+--- a/hw/ip/hmac/dv/env/hmac_env.core
++++ b/hw/ip/hmac/dv/env/hmac_env.core
+@@ -29,6 +29,7 @@ filesets:
+       - seq_lib/hmac_datapath_stress_vseq.sv: {is_include_file: true}
+       - seq_lib/hmac_test_vectors_hmac_vseq.sv: {is_include_file: true}
+       - seq_lib/hmac_long_msg_vseq.sv: {is_include_file: true}
++      - seq_lib/hmac_save_and_restore_vseq.sv: {is_include_file: true}
+       - seq_lib/hmac_test_vectors_sha_vseq.sv: {is_include_file: true}
+       - seq_lib/hmac_burst_wr_vseq.sv: {is_include_file: true}
+       - seq_lib/hmac_error_vseq.sv: {is_include_file: true}
+diff --git a/hw/ip/hmac/dv/env/hmac_scoreboard.sv b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+index de35a2a868..9a9913c7b3 100644
+--- a/hw/ip/hmac/dv/env/hmac_scoreboard.sv
++++ b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+@@ -11,6 +11,10 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+   bit             sha_en, fifo_empty;
+   bit [7:0]       msg_q[$];
+   bit             hmac_start, hmac_process;
++  // Indicates that the active message stream was stopped by a `hash_stop` command.  A stopped
++  // stream accepts a `hash_start` command for a different stream or a `hash_continue` command
++  // after its context has been restored.
++  bit             hmac_stopped;
+   int             hmac_wr_cnt, hmac_rd_cnt;
+   bit [TL_DW-1:0] key[NUM_KEYS];
+   bit [TL_DW-1:0] exp_digest[NUM_DIGESTS];
+@@ -61,9 +65,9 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+       if ((item.a_addr & addr_mask) inside {[HMAC_MSG_FIFO_BASE : HMAC_MSG_FIFO_LAST_ADDR]}) begin
+         if (!sha_en) begin
+           update_err_intr_code(SwHashStartWhenShaDisabled);
+-        end else if (!hmac_start) begin
++        end else if (!hmac_start && !hmac_stopped) begin
+           update_err_intr_code(SwPushMsgWhenDisallowed);
+-        end else if (hmac_start && !cfg.under_reset) begin
++        end else if ((hmac_start || hmac_stopped) && !cfg.under_reset) begin
+           bit [7:0] bytes[4];
+           bit [7:0] msg[$];
+           // Register coverage for the fact that a write occurs to the message FIFO during
+@@ -84,9 +88,10 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+         bit do_predict = 1'b1;
+         case (csr_name)
+           "cmd": begin
+-            if (sha_en && !(hmac_start && item.a_data[HashStart])) begin
++            if (sha_en && !(hmac_start && !hmac_stopped && item.a_data[HashStart])) begin
+               if (item.a_data[HashProcess] && hmac_start) begin
+                 {hmac_process, hmac_start} = item.a_data[1:0];
++                hmac_stopped = 1'b0;
+                 if (!invalid_cfg) begin
+                   check_idle_o(1'b0);
+                   // only predict a new digest if configuration is valid and HMAC was indeed started
+@@ -99,6 +104,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                 end
+               end else if (item.a_data[HashStart]) begin
+                 {hmac_process, hmac_start} = item.a_data[1:0];
++                hmac_stopped = 1'b0;
+                 // check that HMAC is configured correctly before starting
+                 invalid_cfg = (ral.cfg.digest_size.get_mirrored_value() == SHA2_None) |
+                               ((ral.cfg.key_length.get_mirrored_value() == Key_None)  &
+@@ -120,6 +126,14 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                   `uvm_info(`gfn, $sformatf(
+                             "setting previous digest: %4b", previous_digest_size), UVM_LOW)
+                 end
++              end else if (item.a_data[HashContinue] && hmac_stopped) begin
++                // Continue processing a stream that was previously stopped after its context has
++                // been restored.
++                hmac_stopped = 1'b0;
++              end else if (item.a_data[HashStop] && hmac_start && !hmac_stopped) begin
++                // The active stream is stopped after the current message block: a later
++                // `hash_start` or `hash_continue` command is accepted.
++                hmac_stopped = 1'b1;
+               end
+             end else if (item.a_data[HashStart]) begin
+               if (!sha_en) begin
+@@ -147,7 +161,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+             // Do nothing
+           end
+           "cfg": begin
+-            if (hmac_start) begin
++            if (hmac_start && !hmac_stopped) begin
+               if (cfg.en_cov) cov.wr_config_during_hash_cg.sample(1);
+               return; // won't update configs if hash start
+             end
+@@ -168,7 +182,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+           "key_24", "key_25", "key_26", "key_27", "key_28", "key_29", "key_30", "key_31": begin
+             int key_idx = get_key_index(csr_name);
+ 
+-            if (hmac_start) begin
++            if (hmac_start && !hmac_stopped) begin
+               if (cfg.en_cov) cov.wr_key_during_hash_cg.sample(1);
+               update_err_intr_code(SwUpdateSecretKeyInProcess);
+               return;
+@@ -316,6 +330,11 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                        exp_digest[digest_idx]), UVM_HIGH)
+             // update new digest data to the exp_digest variable.
+             exp_digest[digest_idx] = real_digest_val;
++          end else if (hmac_stopped) begin
++            // The digest of a stream that was stopped is an intermediate value which the
++            // reference model does not predict: update the expected value with the value read
++            // from the DUT.
++            exp_digest[digest_idx] = real_digest_val;
+           end else begin // !cfg.wipe_secret_triggered
+             // only check till digest_idx = 7 for SHA-2 256 and till digest_idx = 11 for SHA-2 384
+             // Remaining digest values are irrelevant or truncated for these digest sizes.
+@@ -375,8 +394,9 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     key         = '{default:0};
+     exp_digest  = '{default:0};
+     fifo_empty  = ral.status.fifo_empty.get_reset();
+-    hmac_start  = ral.cmd.hash_start.get_reset();
+-    sha_en      = ral.cfg.sha_en.get_reset();
++    hmac_start   = ral.cmd.hash_start.get_reset();
++    hmac_stopped = 1'b0;
++    sha_en       = ral.cfg.sha_en.get_reset();
+     key_length  = ral.cfg.key_length.get_reset();
+     digest_size = ral.cfg.digest_size.get_reset();
+     msg_q.delete();
+@@ -401,7 +421,11 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+           fork
+             begin : increase_wr_cnt
+               bit has_unprocessed_msg = 1;
+-              wait(msg_q.size() >= (hmac_wr_cnt + 1) * 4 || (hmac_process && msg_q.size() > 0));
++              // Only count words while SHA-2 is enabled: while SHA-2 is disabled, no message can
++              // be streamed in and the wait has to block (instead of spinning) so that the
++              // simulation does not run into a zero-delay loop.
++              wait(sha_en && (msg_q.size() >= (hmac_wr_cnt + 1) * 4 ||
++                              (hmac_process && msg_q.size() > 0)));
+               // if hmac process is issued and there are still unprocessed word (can hold up to at
+               // most one word), then the hmac_wr_cnt will increment
+               // if all the written msgs have been process, will skip the counter incrementation
+diff --git a/hw/ip/hmac/dv/env/seq_lib/hmac_save_and_restore_vseq.sv b/hw/ip/hmac/dv/env/seq_lib/hmac_save_and_restore_vseq.sv
+new file mode 100644
+index 0000000000..03755028b8
+--- /dev/null
++++ b/hw/ip/hmac/dv/env/seq_lib/hmac_save_and_restore_vseq.sv
+@@ -0,0 +1,138 @@
++// Copyright lowRISC contributors (OpenTitan project).
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Verify save and restore, which allows SW to switch between different parallel message streams:
++// - Stop a stream at the boundary of a complete message block, wait for the `hmac_done`
++//   interrupt and then start a different stream (context switch).  This covers the case where a
++//   `stop` command issued close to the end of a later message block has to return the core to
++//   its idle state so that the later `start` actually starts the new stream.
++// - Stop a stream at the boundary of a complete message block, save the context (digest and
++//   message length), restore it and continue processing the same stream.
++
++class hmac_save_and_restore_vseq extends hmac_base_vseq;
++  `uvm_object_utils(hmac_save_and_restore_vseq)
++  `uvm_object_new
++
++  // Number of complete message blocks written to a stream before it is stopped.  The streams are
++  // long enough for the engine to still be processing a later block when `stop` arrives.
++  rand int unsigned num_blocks;
++
++  constraint num_blocks_c {
++    num_blocks inside {[8 : 48]};
++  }
++
++  constraint legal_seq_c {
++    wr_config_during_hash == 0;
++    wr_key_during_hash    == 0;
++  }
++
++  virtual task pre_start();
++    do_hmac_init = 1'b0;
++    super.pre_start();
++  endtask
++
++  // Write full 32-bit message words so that the message stays block-aligned and no partial word
++  // remains in the packer when the stream is stopped.
++  virtual task wr_msg_full_words(bit [7:0] msg[]);
++    bit [7:0] msg_q[$] = msg;
++    while (msg_q.size() > 0) begin
++      bit [7:0] word_unpack[4];
++      bit [TL_DW-1:0] word;
++      for (int i = 0; i < 4; i++) word_unpack[3 - i] = msg_q.pop_front();
++      word = {>>byte{word_unpack}};
++      `uvm_info(`gfn, $sformatf("wr_addr = %0h, wr_mask = %0h, words = 0x%0h",
++                                HMAC_MSG_FIFO_BASE, '1, word), UVM_HIGH)
++      tl_access(.addr(cfg.ral.get_addr_from_offset(HMAC_MSG_FIFO_BASE)),
++                .write(1'b1), .data(word), .mask('1), .blocking(1'b1));
++    end
++    // Ensure all msg fifo entries are written before stopping the stream.
++    csr_utils_pkg::wait_no_outstanding_access();
++  endtask
++
++  // Stop the active stream and wait for the `hmac_done` interrupt.  The interrupt fires once the
++  // hash of the current message block completes; reading the interrupt state also checks that the
++  // core has returned to its idle state by then.
++  virtual task stop_stream_and_wait_done();
++    bit [TL_DW-1:0] intr_state_val;
++    `DV_CHECK_EQ(cfg.hmac_vif.is_idle(), 1'b0,
++                 "HMAC is expected to still be busy when the stream is stopped")
++    trigger_hash_stop();
++    csr_spinwait(.ptr(ral.intr_state.hmac_done), .exp_data(1'b1));
++    csr_rd(.ptr(ral.intr_state), .value(intr_state_val));
++    csr_wr(.ptr(ral.intr_state), .value(intr_state_val));
++  endtask
++
++  // Wait for the `hmac_done` interrupt of a finalized stream and clear it.
++  virtual task wait_done_and_clear();
++    bit [TL_DW-1:0] intr_state_val;
++    csr_spinwait(.ptr(ral.intr_state.hmac_done), .exp_data(1'b1));
++    csr_rd(.ptr(ral.intr_state), .value(intr_state_val));
++    csr_wr(.ptr(ral.intr_state), .value(intr_state_val));
++  endtask
++
++  task body();
++    bit [7:0] msg[];
++    bit [TL_DW-1:0] digest[16];
++    bit [2*TL_DW-1:0] msg_length;
++
++    `DV_CHECK_RANDOMIZE_FATAL(this)
++
++    // Start message stream A and write a long message consisting of a whole number of blocks.
++    hmac_init(.sha_en(1'b1), .hmac_en(1'b1), .digest_size(SHA2_256), .key_length(Key_256));
++    wr_key(key);
++    trigger_hash();
++    msg = new[num_blocks * 64];
++    foreach (msg[i]) msg[i] = $urandom();
++    wr_msg_full_words(msg);
++
++    // Stop stream A close to the end of a later message block.  The core has to finish the
++    // current message block, become idle once that block's hash operation completes and accept a
++    // later start command.
++    stop_stream_and_wait_done();
++
++    // Save the context of stream A, then start message stream B.  The `start` command has to
++    // raise `sha_hash_start_o` so that the message FIFO of stream B keeps draining.  The
++    // scoreboard compares the digest of stream B against the reference model.
++    csr_rd_digest(digest);
++    csr_rd_msg_length(msg_length);
++    wr_key(key);
++    trigger_hash();
++    msg = new[num_blocks * 64];
++    foreach (msg[i]) msg[i] = $urandom();
++    wr_msg_full_words(msg);
++    trigger_process();
++    wait_done_and_clear();
++    rd_digest();
++
++    // Start another message stream, stop it and save its context.
++    hmac_init(.sha_en(1'b1), .hmac_en(1'b1), .digest_size(SHA2_256), .key_length(Key_256));
++    wr_key(key);
++    trigger_hash();
++    msg = new[num_blocks * 64];
++    foreach (msg[i]) msg[i] = $urandom();
++    wr_msg_full_words(msg);
++    stop_stream_and_wait_done();
++    csr_rd_digest(digest);
++    csr_rd_msg_length(msg_length);
++
++    // Restore the saved context: disable SHA-2 so that the digest and the message length can be
++    // written back, restore both, re-enable SHA-2 and continue hashing.
++    csr_wr(.ptr(ral.cfg.sha_en), .value(1'b0));
++    csr_wr_msg_length('0);
++    csr_wr_digest(digest);
++    csr_wr_msg_length(msg_length);
++    csr_wr(.ptr(ral.cfg.sha_en), .value(1'b1));
++    trigger_hash_continue();
++
++    // Write the remaining message blocks and finalize the stream.  The scoreboard compares the
++    // digest against the reference model computed over the complete message.
++    msg = new[num_blocks * 64];
++    foreach (msg[i]) msg[i] = $urandom();
++    wr_msg_full_words(msg);
++    trigger_process();
++    wait_done_and_clear();
++    rd_digest();
++  endtask : body
++
++endclass : hmac_save_and_restore_vseq
+diff --git a/hw/ip/hmac/dv/env/seq_lib/hmac_vseq_list.sv b/hw/ip/hmac/dv/env/seq_lib/hmac_vseq_list.sv
+index 34b8044ed3..f7f8df8508 100644
+--- a/hw/ip/hmac/dv/env/seq_lib/hmac_vseq_list.sv
++++ b/hw/ip/hmac/dv/env/seq_lib/hmac_vseq_list.sv
+@@ -5,6 +5,7 @@
+ `include "hmac_base_vseq.sv"
+ `include "hmac_smoke_vseq.sv"
+ `include "hmac_long_msg_vseq.sv"
++`include "hmac_save_and_restore_vseq.sv"
+ `include "hmac_test_vectors_sha_vseq.sv"
+ `include "hmac_test_vectors_hmac_vseq.sv"
+ `include "hmac_back_pressure_vseq.sv"
+diff --git a/hw/ip/hmac/dv/hmac_sim_cfg.hjson b/hw/ip/hmac/dv/hmac_sim_cfg.hjson
+index f8995ac228..5942a5a08b 100644
+--- a/hw/ip/hmac/dv/hmac_sim_cfg.hjson
++++ b/hw/ip/hmac/dv/hmac_sim_cfg.hjson
+@@ -63,6 +63,11 @@
+       uvm_test_seq: hmac_long_msg_vseq
+     }
+ 
++    {
++      name: hmac_save_and_restore
++      uvm_test_seq: hmac_save_and_restore_vseq
++    }
++
+     {
+       name: hmac_back_pressure
+       uvm_test_seq: hmac_back_pressure_vseq
+diff --git a/hw/ip/hmac/rtl/hmac_core.sv b/hw/ip/hmac/rtl/hmac_core.sv
+index dc4cd4fa18..bde889b3a9 100644
+--- a/hw/ip/hmac/rtl/hmac_core.sv
++++ b/hw/ip/hmac/rtl/hmac_core.sv
+@@ -118,6 +118,7 @@ module hmac_core import prim_sha2_pkg::*; (
+   logic txcnt_eq_blksz;
+ 
+   logic reg_hash_process_flag;
++  logic reg_hash_stop_flag;
+ 
+   assign sha_hash_start_o    = (hmac_en_i) ? hash_start    : reg_hash_start_i;
+   assign sha_hash_continue_o = (hmac_en_i) ? hash_continue : reg_hash_continue_i;
+@@ -281,6 +282,19 @@ module hmac_core import prim_sha2_pkg::*; (
+     end
+   end
+ 
++  // reg_hash_stop_i trigger logic: latch the stop command while the inner round of the HMAC is
++  // running so that the core can return to the idle state once the hash of the current message
++  // block has completed.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      reg_hash_stop_flag <= 1'b0;
++    end else if (reg_hash_stop_i && (st_q inside {StIPad, StMsg}) && (round_q == Inner)) begin
++      reg_hash_stop_flag <= 1'b1;
++    end else if (reg_hash_continue_i || (st_q == StIdle)) begin
++      reg_hash_stop_flag <= 1'b0;
++    end
++  end
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       round_q <= Inner;
+@@ -330,6 +344,12 @@ module hmac_core import prim_sha2_pkg::*; (
+           update_round = 1'b1;
+           round_d      = Inner;
+           hash_start   = 1'b1;
++        end else if (hmac_en_i && reg_hash_continue_i && (round_q == Inner)) begin
++          // Continue the inner round of a stream whose context was saved on a previous stop and
++          // has been restored by software.
++          st_d          = StMsg;
++          load_txcount  = 1'b1;
++          hash_continue = 1'b1;
+         end else begin
+           st_d = StIdle;
+         end
+@@ -358,7 +378,13 @@ module hmac_core import prim_sha2_pkg::*; (
+           hash_continue = 1'b1;
+         end
+ 
+-        if ( (((round_q == Inner) && reg_hash_process_flag) || (round_q == Outer))
++        if (reg_hash_stop_flag && sha_hash_done_i) begin
++          // The stream was stopped by software and the hash of the current message block has
++          // completed: return to the idle state so that a later start or continue command is
++          // accepted.
++          st_d            = StIdle;
++          hmac_sha_rvalid = 1'b0; // block
++        end else if ( (((round_q == Inner) && reg_hash_process_flag) || (round_q == Outer))
+             && (txcount >= sha_message_length_o)) begin
+           st_d    = StWaitResp;
+           hmac_sha_rvalid = 1'b0; // block

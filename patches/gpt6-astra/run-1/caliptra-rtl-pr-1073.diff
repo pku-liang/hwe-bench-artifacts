@@ -1,0 +1,218 @@
+diff --git a/src/riscv_core/veer_el2/rtl/lib/axi4_to_ahb.sv b/src/riscv_core/veer_el2/rtl/lib/axi4_to_ahb.sv
+index 730122ac..a6023817 100644
+--- a/src/riscv_core/veer_el2/rtl/lib/axi4_to_ahb.sv
++++ b/src/riscv_core/veer_el2/rtl/lib/axi4_to_ahb.sv
+@@ -327,7 +327,8 @@ import el2_pkg::*;
+                   cmd_done        = buf_state_en & ~master_valid;                     // last one of the stream should not send a htrans
+                   bypass_en       = master_ready & master_valid & (buf_nxtstate == STREAM_RD) & buf_state_en;
+                   buf_cmd_byte_ptr[2:0] = bypass_en ? master_addr[2:0] : buf_addr[2:0];
+-                  ahb_htrans[1:0] = {2{~((buf_nxtstate != STREAM_RD) & buf_state_en)}};
++                  // Streaming reads remain NONSEQ, including while HREADY is low.
++                  ahb_htrans[1:0] = {2{~((buf_nxtstate != STREAM_RD) & buf_state_en)}} & 2'b10;
+                   slvbuf_wr_en    = buf_wr_en;                                         // shifting the contents from the buf to slv_buf for streaming cases
+          end // case: STREAM_RD
+          STREAM_ERR_RD: begin
+diff --git a/src/riscv_core/veer_el2/tb/axi4_to_ahb_tb.sv b/src/riscv_core/veer_el2/tb/axi4_to_ahb_tb.sv
+new file mode 100644
+index 00000000..4419b958
+--- /dev/null
++++ b/src/riscv_core/veer_el2/tb/axi4_to_ahb_tb.sv
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: Apache-2.0
++// Run with ./run_axi4_to_ahb_test.sh from this directory.
++module axi4_to_ahb_tb;
++   timeunit 1ns;
++   timeprecision 1ps;
++
++   logic clk = 0;
++   logic rst_l = 0;
++   logic axi_arvalid, axi_arready;
++   logic [2:0] axi_arid, axi_arsize;
++   logic [31:0] axi_araddr;
++   logic axi_rvalid, axi_rlast;
++   logic [2:0] axi_rid;
++   logic [63:0] axi_rdata;
++   logic [1:0] axi_rresp;
++   logic [31:0] ahb_haddr;
++   logic [2:0] ahb_hsize;
++   logic [1:0] ahb_htrans;
++   logic ahb_hwrite, ahb_hready;
++   logic [63:0] ahb_hrdata;
++
++   logic [31:0] expected_addr [3];
++   logic [2:0] expected_size [3];
++   int request_count, axi_count, ahb_count, response_count;
++   int cycle_count, first_axi_cycle, case_count = 0;
++   logic stalled;
++   logic [31:0] stalled_addr;
++   logic [2:0] stalled_size;
++
++   axi4_to_ahb #(.TAG(3)) dut (
++      .clk(clk), .free_clk(clk), .rst_l(rst_l),
++      .scan_mode(1'b0), .bus_clk_en(1'b1), .clk_override(1'b0),
++      .dec_tlu_force_halt(1'b0),
++      .axi_awvalid(1'b0), .axi_awready(), .axi_awid(3'b0),
++      .axi_awaddr(32'b0), .axi_awsize(3'b0), .axi_awprot(3'b0),
++      .axi_wvalid(1'b0), .axi_wready(), .axi_wdata(64'b0),
++      .axi_wstrb(8'b0), .axi_wlast(1'b1),
++      .axi_bvalid(), .axi_bready(1'b1), .axi_bresp(), .axi_bid(),
++      .axi_arvalid(axi_arvalid), .axi_arready(axi_arready),
++      .axi_arid(axi_arid), .axi_araddr(axi_araddr),
++      .axi_arsize(axi_arsize), .axi_arprot(3'b0),
++      .axi_rvalid(axi_rvalid), .axi_rready(1'b1), .axi_rid(axi_rid),
++      .axi_rdata(axi_rdata), .axi_rresp(axi_rresp), .axi_rlast(axi_rlast),
++      .ahb_haddr(ahb_haddr), .ahb_hburst(), .ahb_hmastlock(), .ahb_hprot(),
++      .ahb_hsize(ahb_hsize), .ahb_htrans(ahb_htrans), .ahb_hwrite(ahb_hwrite),
++      .ahb_hwdata(), .ahb_hrdata(ahb_hrdata), .ahb_hready(ahb_hready),
++      .ahb_hresp(1'b0)
++   );
++
++   function automatic logic [63:0] read_data(input logic [31:0] addr);
++      return {addr ^ 32'ha5a5a5a5, addr};
++   endfunction
++
++   // Check bus behavior without depending on the bridge's internal state.
++   // The slave returns address-dependent data one AHB phase after acceptance.
++   always @(posedge clk) begin
++      if (!rst_l) begin
++         axi_count = 0;
++         ahb_count = 0;
++         response_count = 0;
++         cycle_count = 0;
++         first_axi_cycle = 0;
++         stalled = 0;
++         ahb_hrdata <= 0;
++      end else begin
++         cycle_count++;
++         if (stalled && ({ahb_htrans, ahb_haddr, ahb_hsize, ahb_hwrite} !==
++                         {2'b10, stalled_addr, stalled_size, 1'b0}))
++            $fatal(1, "Stalled read changed: HTRANS=%b HADDR=%h, expected NONSEQ at %h",
++                   ahb_htrans, ahb_haddr, stalled_addr);
++
++         if (ahb_htrans != 2'b00) begin
++            if (ahb_htrans !== 2'b10 || ahb_hwrite !== 1'b0)
++               $fatal(1, "Expected NONSEQ read, got HTRANS=%b HWRITE=%b",
++                      ahb_htrans, ahb_hwrite);
++            if (ahb_count >= request_count)
++               $fatal(1, "Unexpected extra AHB transfer");
++            if (ahb_haddr !== expected_addr[ahb_count] ||
++                ahb_hsize !== expected_size[ahb_count])
++               $fatal(1, "AHB request %0d: address=%h size=%0d, expected %h size=%0d",
++                      ahb_count, ahb_haddr, ahb_hsize,
++                      expected_addr[ahb_count], expected_size[ahb_count]);
++         end
++
++         stalled = ahb_htrans[1] && !ahb_hready;
++         stalled_addr = ahb_haddr;
++         stalled_size = ahb_hsize;
++
++         if (ahb_hready && ahb_htrans[1]) begin
++            ahb_hrdata <= read_data(ahb_haddr);
++            ahb_count++;
++         end
++
++         if (axi_arvalid && axi_arready) begin
++            if (axi_count == 0) first_axi_cycle = cycle_count;
++            if (axi_count == 1 && cycle_count != first_axi_cycle + 1)
++               $fatal(1, "The first two AXI requests were not back-to-back");
++            axi_count++;
++         end
++
++         if (axi_rvalid) begin
++            if (response_count >= request_count)
++               $fatal(1, "Unexpected extra AXI response");
++            if (axi_rid !== 3'(response_count + 1) ||
++                axi_rresp !== 2'b00 || axi_rlast !== 1'b1 ||
++                axi_rdata !== read_data(expected_addr[response_count]))
++               $fatal(1, "Incorrect AXI response %0d: id=%0d resp=%b last=%b data=%h",
++                      response_count, axi_rid, axi_rresp, axi_rlast, axi_rdata);
++            response_count++;
++         end
++      end
++   end
++
++   task automatic tick;
++      #5 clk = 1;
++      #5 clk = 0;
++      #1;
++   endtask
++
++   task automatic run_case(input int size, offset, wait_cycles, reads);
++      int waits;
++      rst_l = 0;
++      axi_arvalid = 0;
++      axi_araddr = 0;
++      axi_arid = 0;
++      axi_arsize = 0;
++      ahb_hready = 1;
++      request_count = reads;
++      expected_addr[0] = 32'h1004;
++      expected_size[0] = 3'd2;
++      expected_addr[1] = 32'h2040 + 32'(offset);
++      expected_size[1] = 3'(size);
++      expected_addr[2] = 32'h3007;
++      expected_size[2] = 3'd0;
++      repeat (2) tick();
++      rst_l = 1;
++      waits = 0;
++
++      for (int cycle = 0; cycle < 32 && response_count < request_count; cycle++) begin
++         axi_arvalid = axi_count < request_count;
++         // Change the AXI inputs after each handshake, even when AHB is stalled.
++         axi_araddr = axi_arvalid ? expected_addr[axi_count] : 32'hdeadbeef;
++         axi_arsize = axi_arvalid ? expected_size[axi_count] : 3'd3;
++         axi_arid = axi_arvalid ? 3'(axi_count + 1) : 3'd7;
++         // Stall the first data phase while the second address is presented.
++         ahb_hready = !(ahb_count == 1 && waits < wait_cycles);
++         if (!ahb_hready) waits++;
++         tick();
++      end
++
++      if (axi_count != reads || ahb_count != reads || response_count != reads ||
++          waits != wait_cycles)
++         $fatal(1, "Incomplete case: AXI=%0d AHB=%0d responses=%0d waits=%0d",
++                axi_count, ahb_count, response_count, waits);
++      axi_arvalid = 0;
++      ahb_hready = 1;
++      repeat (3) tick(); // Catch duplicated requests or responses.
++      case_count++;
++   endtask
++
++   initial begin
++      // Reproduce a second byte read with nonzero low bits held across a stall.
++      run_case(0, 5, 3, 2);
++      for (int size = 0; size <= 3; size++)
++         for (int offset = 0; offset < 8; offset += (1 << size))
++            for (int delay_case = 0; delay_case < 3; delay_case++)
++               for (int reads = 2; reads <= 3; reads++)
++                  run_case(size, offset, delay_case == 2 ? 4 : delay_case, reads);
++      $display("PASS: %0d back-to-back read cases", case_count);
++      $finish;
++   end
++endmodule
+diff --git a/src/riscv_core/veer_el2/tb/run_axi4_to_ahb_test.sh b/src/riscv_core/veer_el2/tb/run_axi4_to_ahb_test.sh
+new file mode 100644
+index 00000000..0035748e
+--- /dev/null
++++ b/src/riscv_core/veer_el2/tb/run_axi4_to_ahb_test.sh
+@@ -0,0 +1,20 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++set -euo pipefail
++
++tb_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++rtl_dir="$tb_dir/../rtl"
++build_dir=$(mktemp -d)
++trap 'rm -rf -- "$build_dir"' EXIT
++ulimit -c 0
++
++if ! verilator --binary --timing --assert --top-module axi4_to_ahb_tb \
++    --timescale 1ns/1ps -Wno-fatal -DRV_ASSERT_ON \
++    -I"$rtl_dir" -I"$rtl_dir/include" --Mdir "$build_dir" \
++    "$rtl_dir/include/el2_def.sv" "$rtl_dir/common_defines.sv" \
++    "$rtl_dir/lib/beh_lib.sv" "$rtl_dir/lib/axi4_to_ahb.sv" \
++    "$tb_dir/axi4_to_ahb_tb.sv" >"$build_dir/build.log" 2>&1; then
++    cat "$build_dir/build.log"
++    exit 1
++fi
++"$build_dir/Vaxi4_to_ahb_tb"

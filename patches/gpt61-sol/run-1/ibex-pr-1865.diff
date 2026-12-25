@@ -1,0 +1,451 @@
+diff --git a/dv/verilator/lockstep_clock_gating/README.md b/dv/verilator/lockstep_clock_gating/README.md
+new file mode 100644
+index 00000000..39ca8220
+--- /dev/null
++++ b/dv/verilator/lockstep_clock_gating/README.md
+@@ -0,0 +1,24 @@
++# Lockstep clock-gating regression
++
++Run from the repository root with the locally installed FuseSoC, Verilator,
++Python 3, and C++ compiler:
++
++```sh
++python3 dv/verilator/lockstep_clock_gating/run.py
++python3 dv/verilator/lockstep_clock_gating/run.py --writeback-stage
++```
++
++The test runs the real main and shadow cores with a one-cycle instruction memory
++and valid instruction integrity bits. It checks that a one-cycle low on the main
++busy output preserves every shared clock edge and raises a major internal alert.
++It also flips the busy register's captured value for one cycle and checks that
++the clock stays enabled. Both faults are exercised during steady execution and
++immediately after wakeup, while the shadow core is still asleep. Additional
++cases cover startup, a busy fault followed by WFI, and normal WFI sleep/wakeup.
++
++To support Verilator 4.x, which lacks `force`/`release`, the runner adds fault
++injection and observation ports to a copy of `ibex_top.sv` under `build/`. The
++main busy output is masked before it reaches both the busy register and the
++lockstep comparison. The register upset flips its sampled value for one edge.
++All other RTL, including the clock gate and lockstep comparison, is unmodified.
++Setup and compiler logs are written alongside the generated simulation.
+diff --git a/dv/verilator/lockstep_clock_gating/run.py b/dv/verilator/lockstep_clock_gating/run.py
+new file mode 100644
+index 00000000..2b2c0ddd
+--- /dev/null
++++ b/dv/verilator/lockstep_clock_gating/run.py
+@@ -0,0 +1,109 @@
++#!/usr/bin/env python3
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Run clock-gating fault injection against the real main and shadow cores."""
++
++import argparse
++import os
++from pathlib import Path
++import subprocess
++
++
++def replace_once(source, old, new):
++    if source.count(old) != 1:
++        raise RuntimeError("Could not locate fault injection point: " + old)
++    return source.replace(old, new)
++
++
++def instrument_top(source):
++    # Verilator 4.x does not implement force/release. Add injection ports and
++    # observation points to a build-directory copy instead of the source RTL.
++    source = replace_once(
++        source, "input logic                          scan_rst_ni\n",
++        """input logic                          scan_rst_ni,
++  input logic test_inject_busy_i,
++  input logic test_inject_busy_q_i,
++  output logic test_clk_o,
++  output logic test_cmp_o,
++  output logic test_main_busy_o,
++  output logic test_busy_q_o,
++  output logic test_shadow_busy_o
++""")
++    source = replace_once(source,
++                          "    .core_busy_o           (core_busy_d)",
++                          "    .core_busy_o           (test_main_busy_o)")
++    # Flipping the captured value on one edge leaves core_busy_q upset for a
++    # complete cycle, with the combinational main-core busy output intact.
++    source = replace_once(
++        source, "      core_busy_q <= core_busy_d;",
++        "      core_busy_q <= core_busy_d ^ test_inject_busy_q_i;")
++    return replace_once(
++        source, "endmodule",
++        """  assign core_busy_d = test_main_busy_o & ~test_inject_busy_i;
++  assign test_clk_o = clk;
++  assign test_busy_q_o = core_busy_q;
++  assign test_cmp_o = gen_lockstep.u_ibex_lockstep.enable_cmp_q;
++  assign test_shadow_busy_o = gen_lockstep.u_ibex_lockstep.shadow_outputs_d.core_busy;
++endmodule""")
++
++
++def logged_run(command, cwd, logfile, env=None):
++    with logfile.open("w") as log:
++        result = subprocess.run(command, cwd=cwd, env=env, stdout=log,
++                                stderr=subprocess.STDOUT)
++    if result.returncode:
++        raise RuntimeError("Command failed; see " + str(logfile))
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--writeback-stage", action="store_true",
++                        help="Enable the third pipeline stage")
++    args = parser.parse_args()
++    test_dir = Path(__file__).resolve().parent
++    root = test_dir.parents[2]
++    work = root / "build" / "lockstep_clock_gating" / (
++        "wb1" if args.writeback_stage else "wb0")
++    work.mkdir(parents=True, exist_ok=True)
++
++    # Resolve only the repository's local, vendored dependencies.
++    env = dict(os.environ)
++    env.pop("FUSESOC_CORES", None)
++    logged_run([
++        "fusesoc", "--config=" + os.devnull, "--cores-root=" + str(root),
++        "run", "--build-root=" + str(work / "deps"), "--target=lint",
++        "--tool=verilator", "--setup", "lowrisc:ibex:ibex_top_tracing"
++    ], root, work / "setup.log", env)
++
++    (work / "ibex_top.sv").write_text(
++        instrument_top((root / "rtl/ibex_top.sv").read_text()))
++    vc = (work / "deps/lint-verilator" /
++          "lowrisc_ibex_ibex_top_tracing_0.1.vc")
++    sources = []
++    for line in vc.read_text().splitlines():
++        if line.startswith("+incdir+"):
++            sources.append("+incdir+" + str((vc.parent / line[8:]).resolve()))
++        elif line.endswith((".sv", ".vlt")):
++            path = (vc.parent / line).resolve()
++            if path.name == "ibex_top.sv":
++                path = work / "ibex_top.sv"
++            sources.append(str(path))
++
++    logged_run([
++        "verilator", "--cc", "--exe", "--build", "-j", "2",
++        "--top-module", "ibex_top", "--Mdir", str(work / "obj"),
++        "-DSYNTHESIS", "-GSecureIbex=1'b1",
++        "-GWritebackStage=1'b" + str(int(args.writeback_stage)),
++        "--unroll-count", "72", "-CFLAGS", "-std=c++14 -Wall -Wextra",
++        *sources, str(test_dir / "sim.cc")
++    ], root, work / "build.log")
++
++    for scenario in ("busy", "q", "wake_busy", "wake_q", "startup_busy",
++                     "sleep_busy", "sleep"):
++        subprocess.run([str(work / "obj/Vibex_top"), scenario], check=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/dv/verilator/lockstep_clock_gating/sim.cc b/dv/verilator/lockstep_clock_gating/sim.cc
+new file mode 100644
+index 00000000..a41c151b
+--- /dev/null
++++ b/dv/verilator/lockstep_clock_gating/sim.cc
+@@ -0,0 +1,210 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdlib>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++
++#include "Vibex_top.h"
++#include "verilated.h"
++
++static void require(bool condition, const std::string &message) {
++  if (!condition)
++    throw std::runtime_error(message);
++}
++
++class Simulation {
++ public:
++  Vibex_top dut;
++  bool pending = false;
++  bool sleep_program = false;
++  bool alert_seen = false;
++  unsigned cycles = 0;
++
++  Simulation() {
++    dut.clk_i = 0;
++    dut.rst_ni = 0;
++    dut.test_en_i = 0;
++    dut.scan_rst_ni = 1;
++    dut.ram_cfg_i = 0;
++    dut.hart_id_i = 0;
++    dut.boot_addr_i = 0x80000000;
++    dut.instr_gnt_i = 1;
++    dut.instr_rvalid_i = 0;
++    dut.instr_rdata_i = 0x13;
++    dut.instr_rdata_intg_i = integrity(0x13);
++    dut.instr_err_i = 0;
++    dut.data_gnt_i = 0;
++    dut.data_rvalid_i = 0;
++    dut.data_rdata_i = 0;
++    dut.data_rdata_intg_i = integrity(0);
++    dut.data_err_i = 0;
++    dut.irq_software_i = 0;
++    dut.irq_timer_i = 0;
++    dut.irq_external_i = 0;
++    dut.irq_fast_i = 0;
++    dut.irq_nm_i = 0;
++    dut.scramble_key_valid_i = 0;
++    for (int i = 0; i < 4; ++i)
++      dut.scramble_key_i[i] = 0;
++    dut.scramble_nonce_i = 0;
++    dut.debug_req_i = 0;
++    dut.fetch_enable_i = 5;
++    dut.test_inject_busy_i = 0;
++    dut.test_inject_busy_q_i = 0;
++    dut.eval();
++    for (int i = 0; i < 4; ++i)
++      tick();
++    dut.rst_ni = 1;
++    dut.eval();
++    alert_seen = false;
++  }
++
++  static unsigned integrity(unsigned word) {
++    static const unsigned masks[] = {0x2606bd25, 0xdeba8050, 0x413d89aa,
++                                     0x31234ed1, 0xc2c1323b, 0x2dcc624c,
++                                     0x98505586};
++    unsigned check = 0x2a;
++    for (int bit = 0; bit < 7; ++bit)
++      check ^= __builtin_parity(word & masks[bit]) << bit;
++    return check;
++  }
++
++  bool tick(bool must_run = false) {
++    dut.clk_i = 0;
++    dut.instr_rvalid_i = pending;
++    dut.instr_rdata_i = sleep_program && pending ? 0x10500073 : 0x13;
++    if (pending)
++      sleep_program = false;
++    dut.instr_rdata_intg_i = integrity(dut.instr_rdata_i);
++    dut.eval();
++    bool request = dut.instr_req_o;
++    if (must_run)
++      require(!dut.core_sleep_o, "spurious sleep before clock edge");
++    dut.clk_i = 1;
++    dut.eval();
++    bool passed = dut.test_clk_o;
++    if (must_run)
++      require(passed, "shared core clock was gated");
++    pending = request;
++    alert_seen |= dut.rst_ni && dut.alert_major_internal_o;
++    require(!dut.rst_ni || (!dut.alert_major_bus_o && !dut.alert_minor_o),
++            "unexpected bus/minor alert");
++    dut.clk_i = 0;
++    dut.eval();
++    alert_seen |= dut.rst_ni && dut.alert_major_internal_o;
++    ++cycles;
++    return passed;
++  }
++
++  void run(unsigned count, bool must_run = true) {
++    for (unsigned i = 0; i < count; ++i)
++      tick(must_run);
++  }
++
++  void running() {
++    run(25, false);
++    require(dut.test_cmp_o, "comparison not active");
++    require(dut.test_main_busy_o && dut.test_shadow_busy_o, "cores not busy");
++    require(!alert_seen, "spurious alert before fault");
++  }
++
++  void sleep() {
++    sleep_program = true;
++    for (unsigned i = 0; i < 100 && !dut.core_sleep_o; ++i)
++      tick();
++    require(dut.core_sleep_o, "normal WFI failed to gate clock");
++    require(dut.test_cmp_o, "comparison not active during sleep");
++    require(!dut.test_main_busy_o && !dut.test_shadow_busy_o,
++            "slept with busy core");
++    for (int i = 0; i < 4; ++i)
++      require(!tick(), "sleep clock unexpectedly running");
++    require(!alert_seen, "spurious alert during normal sleep");
++  }
++
++  void wake(bool fault_q = false) {
++    sleep_program = false;
++    dut.debug_req_i = 1;
++    dut.test_inject_busy_q_i = fault_q;
++    tick(true);
++    require(dut.test_cmp_o && dut.test_main_busy_o, "main core did not wake");
++    require(!dut.test_shadow_busy_o,
++            "shadow core already woke; test missed delay window");
++    if (fault_q)
++      require(!dut.test_busy_q_o, "busy register fault was not injected");
++    dut.debug_req_i = 0;
++    dut.test_inject_busy_q_i = 0;
++    dut.eval();
++    require(!dut.core_sleep_o, "spurious sleep while shadow wakeup is delayed");
++  }
++};
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  const std::string scenario = argc > 1 ? argv[1] : "busy";
++  try {
++    Simulation sim;
++    if (scenario == "startup_busy") {
++      require(!sim.dut.test_cmp_o, "startup test missed initialization");
++      sim.dut.test_inject_busy_i = 1;
++      sim.tick(true);
++      require(!sim.dut.core_sleep_o, "busy fault gated clock during startup");
++      sim.dut.test_inject_busy_i = 0;
++      sim.run(8);
++      require(sim.alert_seen, "startup busy fault did not raise major alert");
++    } else if (scenario == "sleep_busy") {
++      sim.running();
++      sim.sleep_program = true;
++      sim.dut.test_inject_busy_i = 1;
++      sim.tick(true);
++      require(!sim.dut.core_sleep_o, "busy fault gated clock before WFI");
++      sim.dut.test_inject_busy_i = 0;
++      for (int i = 0; i < 100 && !sim.dut.core_sleep_o; ++i)
++        sim.tick(true);
++      require(sim.alert_seen,
++              "busy fault before WFI did not raise major alert");
++      require(sim.dut.core_sleep_o, "normal WFI failed after busy fault");
++    } else if (scenario == "sleep") {
++      sim.running();
++      sim.sleep();
++      sim.wake();
++      sim.run(30);
++      require(!sim.alert_seen, "spurious alert on normal wakeup");
++    } else if (scenario == "busy" || scenario == "wake_busy") {
++      sim.running();
++      if (scenario == "wake_busy") {
++        sim.sleep();
++        sim.wake();
++      }
++      sim.dut.test_inject_busy_i = 1;
++      sim.tick(true);
++      require(!sim.dut.test_busy_q_o, "busy output fault was not sampled");
++      require(!sim.dut.core_sleep_o, "busy output fault caused spurious sleep");
++      sim.dut.test_inject_busy_i = 0;
++      sim.run(8);
++      require(sim.alert_seen, "busy output fault did not raise major alert");
++    } else if (scenario == "q" || scenario == "wake_q") {
++      sim.running();
++      if (scenario == "wake_q") {
++        sim.sleep();
++        sim.wake(true);
++      } else {
++        sim.dut.test_inject_busy_q_i = 1;
++        sim.tick(true);
++        require(!sim.dut.test_busy_q_o, "busy register fault was not injected");
++        require(!sim.dut.core_sleep_o,
++                "busy register fault caused spurious sleep");
++        sim.dut.test_inject_busy_q_i = 0;
++      }
++      sim.run(8);
++    } else {
++      throw std::runtime_error("unknown scenario");
++    }
++    std::cout << "PASS: " << scenario << " (" << sim.cycles << " cycles)\n";
++  } catch (const std::exception &error) {
++    std::cerr << "FAIL: " << scenario << ": " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/rtl/ibex_lockstep.sv b/rtl/ibex_lockstep.sv
+index e6ab5fd0..8e0937c0 100644
+--- a/rtl/ibex_lockstep.sv
++++ b/rtl/ibex_lockstep.sv
+@@ -101,6 +101,7 @@ module ibex_lockstep import ibex_pkg::*; #(
+   output logic                         alert_major_internal_o,
+   output logic                         alert_major_bus_o,
+   input  logic                         core_busy_i,
++  output logic                         core_busy_o,
+   input  logic                         test_en_i,
+   input  logic                         scan_rst_ni
+ );
+@@ -444,6 +445,21 @@ module ibex_lockstep import ibex_pkg::*; #(
+     shadow_outputs_q <= shadow_outputs_d;
+   end
+ 
++  // Keep the shared clock running until the shadow core and the main output delay pipeline are
++  // idle. The busy history prevents a transient low on core_busy_i from stopping the comparison.
++  // Its newest entry also independently backs up the busy register in ibex_top. The input and
++  // output buffers in ibex_top prevent synthesis from merging these redundant busy paths.
++  logic [OutputsOffset-1:0] core_busy_delayed;
++
++  for (genvar i = 0; i < OutputsOffset; i++) begin : gen_core_busy
++    assign core_busy_delayed[i] = core_outputs_q[i].core_busy;
++  end
++
++  // Keep the clock running during startup while the unreset output pipeline fills. During reset,
++  // leave clock control to ibex_top's reset busy register and the external wakeup sources.
++  assign core_busy_o = rst_ni & (~enable_cmp_q | (|core_busy_delayed) |
++                                shadow_outputs_q.core_busy);
++
+   /////////////////////////
+   // Compare the outputs //
+   /////////////////////////
+diff --git a/rtl/ibex_top.sv b/rtl/ibex_top.sv
+index ac48f50c..122f7fb7 100644
+--- a/rtl/ibex_top.sv
++++ b/rtl/ibex_top.sv
+@@ -155,6 +155,7 @@ module ibex_top import ibex_pkg::*; #(
+   // Clock signals
+   logic                        clk;
+   logic                        core_busy_d, core_busy_q;
++  logic                        lockstep_core_busy;
+   logic                        clock_en;
+   logic                        irq_pending;
+   // Core <-> Register file signals
+@@ -208,7 +209,9 @@ module ibex_top import ibex_pkg::*; #(
+     end
+   end
+ 
+-  assign clock_en     = core_busy_q | debug_req_i | irq_pending | irq_nm_i;
++  // The lockstep busy indication must bypass core_busy_q so an upset of that register cannot
++  // stop the shared clock before the shadow core has completed its comparisons.
++  assign clock_en     = core_busy_q | lockstep_core_busy | debug_req_i | irq_pending | irq_nm_i;
+   assign core_sleep_o = ~clock_en;
+ 
+   prim_clock_gating core_clock_gate_i (
+@@ -894,6 +897,7 @@ module ibex_top import ibex_pkg::*; #(
+ 
+     logic lockstep_alert_minor_local, lockstep_alert_major_internal_local;
+     logic lockstep_alert_major_bus_local;
++    logic lockstep_core_busy_local;
+ 
+     ibex_lockstep #(
+       .PMPEnable        (PMPEnable),
+@@ -986,6 +990,7 @@ module ibex_top import ibex_pkg::*; #(
+       .alert_major_internal_o (lockstep_alert_major_internal_local),
+       .alert_major_bus_o      (lockstep_alert_major_bus_local),
+       .core_busy_i            (core_busy_local),
++      .core_busy_o            (lockstep_core_busy_local),
+       .test_en_i              (test_en_i),
+       .scan_rst_ni            (scan_rst_ni)
+     );
+@@ -1005,10 +1010,16 @@ module ibex_top import ibex_pkg::*; #(
+       .out_o(lockstep_alert_major_bus)
+     );
+ 
++    prim_buf u_prim_buf_core_busy (
++      .in_i (lockstep_core_busy_local),
++      .out_o(lockstep_core_busy)
++    );
++
+   end else begin : gen_no_lockstep
+     assign lockstep_alert_major_internal = 1'b0;
+     assign lockstep_alert_major_bus      = 1'b0;
+     assign lockstep_alert_minor          = 1'b0;
++    assign lockstep_core_busy            = 1'b0;
+     logic unused_scan;
+     assign unused_scan = scan_rst_ni;
+   end

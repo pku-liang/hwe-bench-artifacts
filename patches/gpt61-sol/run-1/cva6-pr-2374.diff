@@ -1,0 +1,308 @@
+diff --git a/core/csr_regfile.sv b/core/csr_regfile.sv
+index 8dbfe038..653fff46 100644
+--- a/core/csr_regfile.sv
++++ b/core/csr_regfile.sv
+@@ -301,8 +301,10 @@ module csr_regfile
+   // Assignments
+   // ----------------
+   assign csr_addr = riscv::csr_t'(csr_addr_i);
++  // For virtual privilege faults, decode the original CSR to check whether
++  // the access would be allowed in HS mode.
+   assign conv_csr_addr = (CVA6Cfg.RVH) ? riscv::convert_vs_access_csr(
+-      (riscv::csr_t'(csr_addr_i)), v_q
++      (riscv::csr_t'(csr_addr_i)), v_q && !virtual_privilege_violation
+   ) : csr_addr;
+   assign fs_o = mstatus_q.fs;
+   assign vfs_o = (CVA6Cfg.RVH) ? vsstatus_q.fs : riscv::Off;
+@@ -2211,6 +2213,9 @@ module csr_regfile
+       csr_we   = 1'b0;
+       csr_read = 1'b0;
+     end
++    // Keep reads enabled to detect unimplemented CSRs, but a virtual privilege
++    // fault must not update architectural state.
++    if (CVA6Cfg.RVH && virtual_privilege_violation) csr_we = 1'b0;
+   end
+ 
+   assign irq_ctrl_o.mie = mie_q;
+@@ -2247,7 +2252,10 @@ module csr_regfile
+       // precedence over interrupts
+       if (csr_op_i inside {CSR_WRITE, CSR_SET, CSR_CLEAR, CSR_READ}) begin
+         if (access_priv < csr_addr.csr_decode.priv_lvl) begin
+-          if (v_q && csr_addr.csr_decode.priv_lvl == riscv::PRIV_LVL_HS)
++          // VU accesses to supervisor CSRs are also virtual instruction faults
++          // when the same read/write access is permitted in HS mode.
++          if (v_q && csr_addr.csr_decode.priv_lvl inside {riscv::PRIV_LVL_S, riscv::PRIV_LVL_HS} &&
++              (csr_op_i == CSR_READ || csr_addr.csr_decode.rw != 2'b11))
+             virtual_privilege_violation = 1'b1;
+           else privilege_violation = 1'b1;
+         end
+@@ -2362,7 +2370,9 @@ module csr_regfile
+       csr_exception_o.valid = 1'b1;
+     end
+ 
+-    if (CVA6Cfg.RVH && (virtual_update_access_exception || virtual_read_access_exception || virtual_privilege_violation)) begin
++    // Decode errors and accesses that are illegal in HS mode take precedence.
++    if (CVA6Cfg.RVH && (virtual_update_access_exception || virtual_read_access_exception || virtual_privilege_violation) &&
++        !(update_access_exception || read_access_exception || privilege_violation)) begin
+       csr_exception_o.cause = riscv::VIRTUAL_INSTRUCTION;
+       csr_exception_o.valid = 1'b1;
+     end
+diff --git a/corev_apu/tb/tb_csr_regfile/Makefile b/corev_apu/tb/tb_csr_regfile/Makefile
+new file mode 100644
+index 00000000..b1544ce3
+--- /dev/null
++++ b/corev_apu/tb/tb_csr_regfile/Makefile
+@@ -0,0 +1,31 @@
++# Copyright 2026 OpenHW Group
++# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++
++# Run with `make sim` using an installed Verilator (5.x) and C++ compiler.
++VERILATOR ?= verilator
++root-dir := $(abspath ../../..)
++build-dir := $(CURDIR)/build
++sources := $(root-dir)/core/include/config_pkg.sv \
++           $(root-dir)/core/include/cv64a6_imafdch_sv39_config_pkg.sv \
++           $(root-dir)/core/include/riscv_pkg.sv \
++           $(root-dir)/core/include/ariane_pkg.sv \
++           $(root-dir)/core/include/build_config_pkg.sv \
++           $(root-dir)/core/csr_regfile.sv tb.sv
++flags := --binary --timing --assert --top-module tb \
++         -I$(root-dir)/core/include -Wno-fatal -Wno-PINMISSING -Wno-TIMESCALEMOD
++
++.PHONY: sim clean
++sim: $(build-dir)/rvh/Vtb $(build-dir)/no-rvh/Vtb
++	$(build-dir)/rvh/Vtb
++	$(build-dir)/no-rvh/Vtb
++
++$(build-dir)/rvh/Vtb: $(sources) $(root-dir)/core/include/rvfi_types.svh Makefile
++	mkdir -p $(build-dir)/rvh
++	+$(VERILATOR) $(flags) --Mdir $(build-dir)/rvh "-GRVH=1'b1" $(sources)
++
++$(build-dir)/no-rvh/Vtb: $(sources) $(root-dir)/core/include/rvfi_types.svh Makefile
++	mkdir -p $(build-dir)/no-rvh
++	+$(VERILATOR) $(flags) --Mdir $(build-dir)/no-rvh "-GRVH=1'b0" $(sources)
++
++clean:
++	rm -rf $(build-dir)
+diff --git a/corev_apu/tb/tb_csr_regfile/tb.sv b/corev_apu/tb/tb_csr_regfile/tb.sv
+new file mode 100644
+index 00000000..f444b7cf
+--- /dev/null
++++ b/corev_apu/tb/tb_csr_regfile/tb.sv
+@@ -0,0 +1,216 @@
++// Copyright 2026 OpenHW Group
++// SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++
++`include "rvfi_types.svh"
++
++module tb
++  import ariane_pkg::*;
++#(
++    parameter bit RVH = 1'b1
++);
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  function automatic config_pkg::cva6_cfg_t test_config();
++    config_pkg::cva6_user_cfg_t cfg = cva6_config_pkg::cva6_cfg;
++    cfg.RVH = RVH;
++    return build_config_pkg::build_config(cfg);
++  endfunction
++
++  localparam config_pkg::cva6_cfg_t Cfg = test_config();
++  typedef struct packed {
++    logic [Cfg.XLEN-1:0] cause;
++    logic [Cfg.XLEN-1:0] tval;
++    logic [Cfg.GPLEN-1:0] tval2;
++    logic [31:0] tinst;
++    logic gva;
++    logic valid;
++  } exception_t;
++  typedef struct packed {
++    logic [Cfg.XLEN-1:0] mie, mip, mideleg, hideleg;
++    logic sie, global_enable;
++  } irq_ctrl_t;
++  // Only these scoreboard fields are consumed by the CSR register file.
++  typedef struct packed {
++    fu_t fu;
++    logic [Cfg.VLEN-1:0] pc;
++    logic is_compressed;
++    struct packed { logic [Cfg.VLEN-1:0] predict_address; } bp;
++  } scoreboard_entry_t;
++  typedef `RVFI_PROBES_CSR_T(Cfg) rvfi_probes_csr_t;
++
++  localparam logic [11:0] SupervisorCsrs[11] = '{
++      riscv::CSR_SSTATUS, riscv::CSR_SIE, riscv::CSR_STVEC,
++      riscv::CSR_SCOUNTEREN, riscv::CSR_SENVCFG, riscv::CSR_SSCRATCH,
++      riscv::CSR_SEPC, riscv::CSR_SCAUSE, riscv::CSR_STVAL,
++      riscv::CSR_SIP, riscv::CSR_SATP
++  };
++  localparam fu_op CsrOps[4] = '{CSR_READ, CSR_WRITE, CSR_SET, CSR_CLEAR};
++
++  logic clk = 1'b0;
++  logic rst_n = 1'b0;
++  fu_op csr_op = ADD;
++  logic [11:0] csr_addr = '0;
++  logic [Cfg.XLEN-1:0] csr_wdata = '0;
++  logic [Cfg.XLEN-1:0] csr_rdata;
++  exception_t exception_in = '0;
++  exception_t exception_out;
++  riscv::priv_lvl_t priv_lvl;
++  logic v;
++  int checks = 0;
++
++  always #5ns clk = ~clk;
++
++  csr_regfile #(
++      .CVA6Cfg(Cfg),
++      .exception_t(exception_t),
++      .irq_ctrl_t(irq_ctrl_t),
++      .scoreboard_entry_t(scoreboard_entry_t),
++      .rvfi_probes_csr_t(rvfi_probes_csr_t)
++  ) dut (
++      .clk_i(clk),
++      .rst_ni(rst_n),
++      .time_irq_i(1'b0),
++      .commit_instr_i('0),
++      .commit_ack_i('0),
++      .boot_addr_i('0),
++      .hart_id_i('0),
++      .ex_i(exception_in),
++      .csr_op_i(csr_op),
++      .csr_addr_i(csr_addr),
++      .csr_wdata_i(csr_wdata),
++      .csr_rdata_o(csr_rdata),
++      .dirty_fp_state_i(1'b0),
++      .csr_write_fflags_i(1'b0),
++      .dirty_v_state_i(1'b0),
++      .pc_i('0),
++      .csr_exception_o(exception_out),
++      .priv_lvl_o(priv_lvl),
++      .v_o(v),
++      .acc_fflags_ex_i('0),
++      .acc_fflags_ex_valid_i(1'b0),
++      .csr_hs_ld_st_inst_i(1'b0),
++      .irq_i('0),
++      .ipi_i(1'b0),
++      .debug_req_i(1'b0),
++      .perf_data_i('0)
++  );
++
++  task automatic access_csr(input fu_op op, input logic [11:0] addr,
++                            input bit trap, input logic [Cfg.XLEN-1:0] cause = '0,
++                            input logic [Cfg.XLEN-1:0] wdata = '1,
++                            input logic [Cfg.XLEN-1:0] expected_data = '0,
++                            input logic [Cfg.XLEN-1:0] data_mask = '0);
++    @(negedge clk);
++    csr_op = op;
++    csr_addr = addr;
++    csr_wdata = wdata;
++    #1ns;
++    if (exception_out.valid !== trap || (trap && exception_out.cause !== cause))
++      $fatal(1, "priv=%0d V=%0b CSR=%03h op=%0d: expected trap=%0b cause=%0d, got %0b/%0d",
++             priv_lvl, v, addr, op, trap, cause, exception_out.valid, exception_out.cause);
++    if ((csr_rdata & data_mask) !== (expected_data & data_mask))
++      $fatal(1, "CSR=%03h: expected data=%h mask=%h, got %h",
++             addr, expected_data, data_mask, csr_rdata);
++    checks++;
++    // Hold faulting writes across a clock edge to check architectural state later.
++    @(negedge clk);
++    csr_op = ADD;
++  endtask
++
++  task automatic enter_mode(input riscv::priv_lvl_t priv, input bit virt,
++                            input bit vtvm = 1'b0);
++    riscv::mstatus_rv_t status;
++    @(negedge clk);
++    rst_n = 1'b0;
++    csr_op = ADD;
++    exception_in = '0;
++    repeat (2) @(negedge clk);
++    rst_n = 1'b1;
++    @(negedge clk);
++    status = '0;
++    status.mpp = priv;
++    status.mpv = virt;
++    status.sie = 1'b1;
++    access_csr(CSR_WRITE, riscv::CSR_MSTATUS, 1'b0, '0, status);
++    access_csr(CSR_WRITE, riscv::CSR_SSCRATCH, 1'b0, '0, 64'h456);
++    if (RVH) begin
++      access_csr(CSR_WRITE, riscv::CSR_VSSTATUS, 1'b0, '0, riscv::SSTATUS_SIE);
++      access_csr(CSR_WRITE, riscv::CSR_VSSCRATCH, 1'b0, '0, 64'h123);
++      access_csr(CSR_WRITE, riscv::CSR_HSTATUS, 1'b0, '0,
++                 vtvm ? riscv::HSTATUS_VTVM : '0);
++    end
++    access_csr(MRET, '0, 1'b0);
++    #1ns;
++    if (priv_lvl !== priv || v !== virt)
++      $fatal(1, "Failed to enter privilege=%0d V=%0b", priv, virt);
++  endtask
++
++  task automatic trap_to_machine();
++    @(negedge clk);
++    exception_in.cause = riscv::VIRTUAL_INSTRUCTION;
++    exception_in.valid = 1'b1;
++    @(negedge clk);
++    exception_in = '0;
++    #1ns;
++    if (priv_lvl !== riscv::PRIV_LVL_M || v !== 1'b0)
++      $fatal(1, "Failed to trap to machine mode");
++  endtask
++
++  initial begin
++    if (RVH) begin
++      enter_mode(riscv::PRIV_LVL_U, 1'b1);
++      // All four CSR operations on implemented supervisor CSRs are HS-qualified.
++      foreach (SupervisorCsrs[i])
++        foreach (CsrOps[j])
++          access_csr(CsrOps[j], SupervisorCsrs[i], 1'b1, riscv::VIRTUAL_INSTRUCTION);
++
++      foreach (CsrOps[j]) begin
++        access_csr(CsrOps[j], 12'h101, 1'b1, riscv::ILLEGAL_INSTR);
++        access_csr(CsrOps[j], 12'h6ff, 1'b1, riscv::ILLEGAL_INSTR);
++        access_csr(CsrOps[j], riscv::CSR_MSTATUS, 1'b1, riscv::ILLEGAL_INSTR);
++        access_csr(CsrOps[j], riscv::CSR_DCSR, 1'b1, riscv::ILLEGAL_INSTR);
++        access_csr(CsrOps[j], riscv::CSR_HSTATUS, 1'b1, riscv::VIRTUAL_INSTRUCTION);
++        access_csr(CsrOps[j], riscv::CSR_VSSTATUS, 1'b1, riscv::VIRTUAL_INSTRUCTION);
++        access_csr(CsrOps[j], riscv::CSR_HGEIP, 1'b1,
++                   CsrOps[j] == CSR_READ ? riscv::VIRTUAL_INSTRUCTION : riscv::ILLEGAL_INSTR);
++      end
++      access_csr(ADD, riscv::CSR_SSTATUS, 1'b0);
++
++      trap_to_machine();
++      access_csr(CSR_READ, riscv::CSR_SSCRATCH, 1'b0, '0, '0, 64'h456, '1);
++      access_csr(CSR_READ, riscv::CSR_VSSCRATCH, 1'b0, '0, '0, 64'h123, '1);
++      access_csr(CSR_READ, riscv::CSR_SSTATUS, 1'b0, '0, '0,
++                 riscv::SSTATUS_SIE, SMODE_STATUS_WRITE_MASK);
++      access_csr(CSR_READ, riscv::CSR_VSSTATUS, 1'b0, '0, '0,
++                 riscv::SSTATUS_SIE, SMODE_STATUS_WRITE_MASK);
++      access_csr(CSR_READ, riscv::CSR_SCOUNTEREN, 1'b0, '0, '0, '0, '1);
++      access_csr(CSR_READ, riscv::CSR_SENVCFG, 1'b0, '0, '0, '0, '1);
++
++      enter_mode(riscv::PRIV_LVL_S, 1'b1);
++      foreach (CsrOps[j]) begin
++        access_csr(CsrOps[j], riscv::CSR_SSTATUS, 1'b0, '0, '0);
++        access_csr(CsrOps[j], riscv::CSR_SSCRATCH, 1'b0, '0, '0);
++        access_csr(CsrOps[j], riscv::CSR_SATP, 1'b0, '0, '0);
++        access_csr(CsrOps[j], riscv::CSR_HSTATUS, 1'b1, riscv::VIRTUAL_INSTRUCTION);
++        access_csr(CsrOps[j], 12'h6ff, 1'b1, riscv::ILLEGAL_INSTR);
++      end
++      enter_mode(riscv::PRIV_LVL_S, 1'b1, 1'b1);
++      foreach (CsrOps[j])
++        access_csr(CsrOps[j], riscv::CSR_SATP, 1'b1, riscv::VIRTUAL_INSTRUCTION);
++    end
++
++    enter_mode(riscv::PRIV_LVL_U, 1'b0);
++    foreach (SupervisorCsrs[i])
++      foreach (CsrOps[j])
++        access_csr(CsrOps[j], SupervisorCsrs[i], 1'b1, riscv::ILLEGAL_INSTR);
++
++    enter_mode(riscv::PRIV_LVL_S, 1'b0);
++    foreach (SupervisorCsrs[i])
++      foreach (CsrOps[j])
++        access_csr(CsrOps[j], SupervisorCsrs[i], 1'b0, '0, '0);
++
++    $display("PASS: %0d CSR privilege checks (RVH=%0b)", checks, RVH);
++    $finish;
++  end
++endmodule

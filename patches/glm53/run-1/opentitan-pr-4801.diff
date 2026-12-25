@@ -1,0 +1,228 @@
+diff --git a/hw/ip/otp_ctrl/data/otp_ctrl.hjson b/hw/ip/otp_ctrl/data/otp_ctrl.hjson
+index 94f026c5..e65f91db 100644
+--- a/hw/ip/otp_ctrl/data/otp_ctrl.hjson
++++ b/hw/ip/otp_ctrl/data/otp_ctrl.hjson
+@@ -846,6 +846,11 @@
+           Initiates a readout sequence that reads the location specified
+           by !!DIRECT_ACCESS_ADDRESS. The command places the data read into
+           !!DIRECT_ACCESS_RDATA_0 and !!DIRECT_ACCESS_RDATA_1 (for 64bit partitions).
++
++          Note that the hardware digests are stored in clear text, and that they are
++          software-visible via the corresponding partition digest registers. Hence,
++          the digest of a partition can be read via this command, even after the
++          partition has been read-locked due to a programmed digest.
+           '''
+         }
+         { bits: "1",
+diff --git a/hw/ip/otp_ctrl/doc/_index.md b/hw/ip/otp_ctrl/doc/_index.md
+index 60e17476..1f3d7a06 100644
+--- a/hw/ip/otp_ctrl/doc/_index.md
++++ b/hw/ip/otp_ctrl/doc/_index.md
+@@ -597,6 +597,9 @@ The DAI then becomes operational once all partitions have initialized, and suppo
+ 
+ Read and write commands transfer either 32bit or 64bit of data from the OTP to the corresponding CSR and vice versa. The access size is determined automatically, depending on whether the partition is scrambled or not. Also, (de)scrambling is performed transparently, depending on whether the partition is scrambled or not.
+ 
++Note that the hardware digests are stored in clear text at the end of the corresponding partitions, and that the value read via the DAI is identical to the value exposed via the partition digest CSRs.
++Since the digest is software-visible via the digest CSRs, the digest location of a partition with a hardware digest remains readable via the DAI, even after the partition has been read-locked due to a programmed digest.
++
+ Digest calculation commands read out the complete contents of a particular partition, compute a digest and write that digest value to the predefined location at the end of the partition.
+ 
+ Note that any unrecoverable OTP error will move the DAI into a terminal error state, where all access through the DAI will be locked.
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_env_pkg.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_env_pkg.sv
+index 4e04cc14..fb92a426 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_env_pkg.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_env_pkg.sv
+@@ -92,6 +92,16 @@ package otp_ctrl_env_pkg;
+     Secret2Offset
+   };
+ 
++  // Digest addresses (in 32bit words) of the partitions that have a digest.
++  parameter int PART_DIGEST_ADDRS [NumPart-1] = {
++    CREATOR_SW_CFG_DIGEST_ADDR,
++    OWNER_SW_CFG_DIGEST_ADDR,
++    HW_CFG_DIGEST_ADDR,
++    SECRET0_DIGEST_ADDR,
++    SECRET1_DIGEST_ADDR,
++    SECRET2_DIGEST_ADDR
++  };
++
+   // types
+   typedef enum bit [1:0] {
+     OtpOperationDone,
+@@ -151,6 +161,15 @@ package otp_ctrl_env_pkg;
+     else return 0;
+   endfunction
+ 
++  // Check whether a DAI address points to the digest location of a secret partition.
++  // Note that secret partitions are accessed with a granularity of 64bit.
++  function automatic bit is_secret_digest_addr(bit [TL_DW-1:0] addr);
++    int part_index = get_part_index(addr);
++    if (!(part_index inside {[Secret0Idx:Secret2Idx]})) return 0;
++    // The digest occupies the last 64bit block of the partition.
++    return (addr >> 3) == (PART_DIGEST_ADDRS[part_index] >> 1);
++  endfunction
++
+   // Resolve an offset within the software window as an offset within the whole otp_ctrl block.
+   function automatic bit [TL_AW-1:0] get_sw_window_offset(bit [TL_AW-1:0] dai_addr);
+     return dai_addr + SW_WINDOW_BASE_ADDR;
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+index e341e27b..40019605 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+@@ -241,8 +241,11 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+             DaiRead: begin
+               // SW partitions write read_lock_csr can lock read access
+               // Secret partitions cal digest can also lock read access
++              // However, the digest is SW visible via the digest CSRs, hence it
++              // remains readable via the DAI, even when the partition is locked.
+               if ((part_idx inside {CreatorSwCfgIdx, OwnerSwCfgIdx} && sw_read_lock[part_idx]) ||
+-                  (is_secret(dai_addr) && digests[part_idx] != 0)) begin
++                  (is_secret(dai_addr) && digests[part_idx] != 0 &&
++                   !is_secret_digest_addr(dai_addr))) begin
+                 predict_status_err(.dai_err(1));
+                 dai_read_valid = 0;
+               end else begin
+@@ -260,6 +263,10 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+                 if (dai_addr inside {CreatorSwCfgDigestOffset, OwnerSwCfgDigestOffset}) begin
+                   digests[part_idx] = {`gmv(ral.direct_access_wdata_1),
+                                        `gmv(ral.direct_access_wdata_0)};
++                  // The digest is written to OTP in clear text, update the memory model
++                  // accordingly so that it can be read back via the DAI.
++                  otp_a[PART_DIGEST_ADDRS[part_idx]] = `gmv(ral.direct_access_wdata_0);
++                  otp_a[PART_DIGEST_ADDRS[part_idx] + 1] = `gmv(ral.direct_access_wdata_1);
+                 // write OTP memory
+                 end else begin
+                   bit[TL_AW-1:0] normalized_dai_addr = get_normalized_dai_addr();
+@@ -446,6 +453,11 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+                                                    enc_array);
+     // XOR the previous state into the digest result according to the Davies-Meyer scheme.
+     digests[part_idx] ^= enc_array[NUM_ROUND-1];
++
++    // The DAI writes the computed digest to the corresponding OTP location in clear text.
++    // Update the OTP memory model accordingly, so that the digest can be read back via the DAI.
++    otp_a[PART_DIGEST_ADDRS[part_idx]] = digests[part_idx][TL_DW-1:0];
++    otp_a[PART_DIGEST_ADDRS[part_idx] + 1] = digests[part_idx][SCRAMBLE_DATA_SIZE-1:TL_DW];
+   endfunction
+ 
+   // when secret data write into otp_array, it will be scrambled
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv
+index cecc018d..ab00860e 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_base_vseq.sv
+@@ -144,6 +144,39 @@ class otp_ctrl_base_vseq extends cip_base_vseq #(
+     csr_rd(.ptr(ral.secret2_digest_1),        .value(val));
+   endtask
+ 
++  // This task checks that the HW digests of the secret partitions can be read back
++  // via the DAI, and that the values match the corresponding digest CSRs.
++  // Note that the digest is stored in OTP in clear text, and that it remains
++  // readable via the DAI even after the partition has been read-locked due to
++  // a programmed digest (the digest is SW-visible via the CSRs in that case).
++  virtual task check_dai_digests();
++    bit [TL_DW-1:0] rdata0, rdata1;
++    bit [TL_DW-1:0] digest0, digest1;
++    for (int i = int'(Secret0Idx); i <= int'(Secret2Idx); i++) begin
++      bit [TL_DW-1:0] digest_addr = PART_BASE_ADDRS[i] + PartInfo[i].size - DIGEST_SIZE;
++      case (i)
++        Secret0Idx: begin
++          csr_rd(.ptr(ral.secret0_digest_0), .value(digest0));
++          csr_rd(.ptr(ral.secret0_digest_1), .value(digest1));
++        end
++        Secret1Idx: begin
++          csr_rd(.ptr(ral.secret1_digest_0), .value(digest0));
++          csr_rd(.ptr(ral.secret1_digest_1), .value(digest1));
++        end
++        Secret2Idx: begin
++          csr_rd(.ptr(ral.secret2_digest_0), .value(digest0));
++          csr_rd(.ptr(ral.secret2_digest_1), .value(digest1));
++        end
++        default: `uvm_fatal(`gfn, $sformatf("Invalid partition index %0d", i))
++      endcase
++      // Read the digest via the DAI. This must also work when the partition is
++      // read-locked, since the digest is SW-visible via the digest CSRs.
++      dai_rd(digest_addr, rdata0, rdata1);
++      `DV_CHECK_EQ({rdata1, rdata0}, {digest1, digest0},
++                   $sformatf("DAI digest readback mismatch in partition %0d", i))
++    end
++  endtask
++
+   virtual task req_sram_key(int index);
+     push_pull_host_seq#(.DeviceDataWidth(SRAM_DATA_SIZE)) sram_pull_seq;
+     `uvm_create_on(sram_pull_seq, p_sequencer.sram_pull_sequencer_h[index]);
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv
+index 44aa9c27..22be4d40 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_smoke_vseq.sv
+@@ -74,6 +74,12 @@ class otp_ctrl_smoke_vseq extends otp_ctrl_base_vseq;
+       end
+       do_otp_ctrl_init = 0;
+ 
++      // Check that the HW digests can be read via the DAI and match the CSR values.
++      // At this point the digests are either all zero (fresh initialization), or
++      // they have been programmed during a previous iteration and the partitions
++      // are locked.
++      check_dai_digests();
++
+       // get otbn keys
+       req_otbn_key();
+ 
+@@ -125,6 +131,10 @@ class otp_ctrl_smoke_vseq extends otp_ctrl_base_vseq;
+       // check digest
+       check_digests();
+ 
++      // Check that the HW digests remain readable via the DAI and match the CSR
++      // values, now that the partitions have been locked by their digests.
++      check_dai_digests();
++
+       if (do_lc_trans) begin
+         req_lc_transition();
+         req_lc_token();
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv
+index 3788be21..24db4ae2 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl_dai.sv
+@@ -275,10 +275,14 @@ module otp_ctrl_dai
+       ///////////////////////////////////////////////////////////////////
+       // Each time we request a block of data from OTP, we re-check
+       // whether read access has been locked for this partition. If
+-      // that is the case, we immediately bail out. Otherwise, we
+-      // request a block of data from OTP.
++      // that is the case, we immediately bail out. Note that the HW
++      // digest is SW-visible via the digest CSRs, and hence it remains
++      // readable via the DAI, even when the partition is read-locked.
++      // Otherwise, we request a block of data from OTP.
+       ReadSt: begin
+-        if (part_access_i[part_idx].read_lock == Unlocked) begin
++        if (part_access_i[part_idx].read_lock == Unlocked ||
++            (PartInfo[part_idx].hw_digest && base_sel_q == DaiOffset &&
++             otp_addr_o == digest_addr_lut[part_idx])) begin
+           otp_req_o = 1'b1;
+           otp_cmd_o = prim_otp_pkg::Read;
+           if (otp_gnt_i) begin
+@@ -297,7 +301,11 @@ module otp_ctrl_dai
+       // terminal error state.
+       ReadWaitSt: begin
+         // Continuously check read access and bail out if this is not consistent.
+-        if (part_access_i[part_idx].read_lock == Unlocked) begin
++        // Note that the HW digest remains readable via the DAI, even when the
++        // partition is read-locked, since it is SW-visible via the digest CSRs.
++        if (part_access_i[part_idx].read_lock == Unlocked ||
++            (PartInfo[part_idx].hw_digest && base_sel_q == DaiOffset &&
++             otp_addr_o == digest_addr_lut[part_idx])) begin
+           if (otp_rvalid_i) begin
+             // Check OTP return code.
+             if ((!(otp_err_e'(otp_err_i) inside {NoError, MacroEccCorrError}))) begin
+@@ -305,7 +313,12 @@ module otp_ctrl_dai
+               error_d = otp_err_e'(otp_err_i);
+             end else begin
+               data_en = 1'b1;
+-              if (PartInfo[part_idx].secret) begin
++              // Note that the digest is stored in clear text, also in secret
++              // partitions. Hence, reading the HW digest via the DAI must
++              // bypass the descrambling datapath, since otherwise the value
++              // read would not match the digest exposed via the digest CSRs.
++              if (PartInfo[part_idx].secret &&
++                  !(base_sel_q == DaiOffset && otp_addr_o == digest_addr_lut[part_idx])) begin
+                 state_d = DescrSt;
+               end else begin
+                 state_d = IdleSt;

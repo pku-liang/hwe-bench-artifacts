@@ -1,0 +1,354 @@
+diff --git a/hw/ip/aes/data/aes.hjson b/hw/ip/aes/data/aes.hjson
+index 01d5dddd..8613b212 100644
+--- a/hw/ip/aes/data/aes.hjson
++++ b/hw/ip/aes/data/aes.hjson
+@@ -151,6 +151,8 @@
+       AES unit is non-idle, writes to this register are ignored.
+       This register is shadowed, meaning two subsequent write operations are required to change its content.
+       If the two write operations try to set a different value, a ctrl_err alert is triggered.
++      Writing this register while idle clears IV readiness, even if the control value is unchanged.
++      In automatic CBC or CTR mode, all four IV registers must be written after the control update before encryption/decryption can start.
+     '''
+     swaccess: "rw",
+     hwaccess: "hrw",
+diff --git a/hw/ip/aes/doc/_index.md b/hw/ip/aes/doc/_index.md
+index 116b145e..a966d0e5 100644
+--- a/hw/ip/aes/doc/_index.md
++++ b/hw/ip/aes/doc/_index.md
+@@ -162,6 +162,7 @@ For a general introduction into these cipher modes, refer to [Recommendation for
+ 
+     _Note, for the AES unit to automatically start in CBC/CTR mode, also the IV must be ready.
+     The IV is ready if -- since the last IV update (either done by the processor or the AES unit itself) -- all IV registers have been written at least once or none of them.
++    Writing {{< regref "CTRL_SHADOWED" >}} while idle clears IV readiness, requiring all four IV registers to be written again before automatic operation in CBC/CTR mode.
+     The AES unit will not automatically start the next encryption/decryption with a partially updated IV._
+ 
+     By setting the MANUAL_OPERATION bit in {{< regref "CTRL_SHADOWED" >}} to `1`, the AES unit can be operated in manual mode.
+@@ -327,16 +328,18 @@ For AES-128 and AES-192, the actual initial key used for encryption is formed by
+ If running in CBC or CTR mode, software must also write the IV registers {{< regref "IV0" >}} - {{< regref "IV3" >}}.
+ These registers are little-endian, but the increment of the IV in CTR mode is big-endian (see [Recommendation for Block Cipher Modes of Operation](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38a.pdf)).
+ Each IV register must be written at least once.
++In automatic mode, these writes must follow the complete {{< regref "CTRL_SHADOWED" >}} update, even when rewriting the same control value.
+ The order in which these registers are written does not matter.
+ Note that the AES unit automatically updates the IV registers when running in CBC or CTR mode (after having consumed the current IV value).
+ To start the encryption/decryption of a new message, software must wait for the AES unit to become idle and then provide new values to the IV registers.
+ 
+ ## Block Operation
+ 
+-For block operation, software must initialize the AES unit as described in the previous section and then:
++For block operation, software must:
+ 
+ 1. Configure AES unit to operate in normal/automatic mode by setting the MANUAL_OPERATION bit in {{< regref "CTRL_SHADOWED" >}} to `0`.
+    This ensures that the AES unit i) automatically starts encryption/decryption when new input data is available and ii) does not overwrite previous output data that has not been read by the processor.
++   Then initialize the key and IV registers as described in the previous section.
+ 2. Write Input Data Block `0` to the Input Data registers {{< regref "DATA_IN0" >}} - {{< regref "DATA_IN3" >}}.
+    Each register must be written at least once.
+    The order in which these registers are written does not matter.
+diff --git a/hw/ip/aes/pre_dv/aes_ctrl_iv_tb/README.md b/hw/ip/aes/pre_dv/aes_ctrl_iv_tb/README.md
+new file mode 100644
+index 00000000..a234017c
+--- /dev/null
++++ b/hw/ip/aes/pre_dv/aes_ctrl_iv_tb/README.md
+@@ -0,0 +1,17 @@
++# AES control/IV regression
++
++This test drives the AES core's register interface, including both writes to
++`CTRL_SHADOWED`, and checks ciphertext against the AES-128 vectors in
++`model/aes_modes.h`.
++
++It covers ECB-to-CTR transitions with zero through three new IV words before
++input data, different IV word orders, repeated word writes, consecutive CTR
++blocks, unchanged control rewrites, CBC, and manual operation.
++
++From the repository root, run:
++
++```sh
++fusesoc --cores-root=. run --target=default lowrisc:dv:aes_ctrl_iv_tb
++```
++
++The default simulator is VCS.
+diff --git a/hw/ip/aes/pre_dv/aes_ctrl_iv_tb/aes_ctrl_iv_tb.core b/hw/ip/aes/pre_dv/aes_ctrl_iv_tb/aes_ctrl_iv_tb.core
+new file mode 100644
+index 00000000..66a792b7
+--- /dev/null
++++ b/hw/ip/aes/pre_dv/aes_ctrl_iv_tb/aes_ctrl_iv_tb.core
+@@ -0,0 +1,28 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:aes_ctrl_iv_tb:0.1"
++description: "AES IV readiness across shadowed control writes"
++filesets:
++  files_dv:
++    depend:
++      - lowrisc:ip:aes:0.6
++    files:
++      - aes_ctrl_iv_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  default:
++    default_tool: vcs
++    filesets:
++      - files_dv
++    toplevel: aes_ctrl_iv_tb
++    tools:
++      vcs:
++        vcs_options:
++          - "-full64"
++          - "-sverilog"
++          - "-timescale=1ns/1ps"
++        run_options:
++          - "-exitstatus"
+diff --git a/hw/ip/aes/pre_dv/aes_ctrl_iv_tb/aes_ctrl_iv_tb.sv b/hw/ip/aes/pre_dv/aes_ctrl_iv_tb/aes_ctrl_iv_tb.sv
+new file mode 100644
+index 00000000..ae915e7a
+--- /dev/null
++++ b/hw/ip/aes/pre_dv/aes_ctrl_iv_tb/aes_ctrl_iv_tb.sv
+@@ -0,0 +1,211 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module aes_ctrl_iv_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import aes_pkg::*;
++  import aes_reg_pkg::*;
++
++  // NIST SP 800-38A AES-128 vectors, also used in model/aes_modes.h.
++  localparam logic [127:0] Key = 128'h2b7e151628aed2a6abf7158809cf4f3c;
++  localparam logic [127:0] IvCtr = 128'hf0f1f2f3f4f5f6f7f8f9fafbfcfdfeff;
++  localparam logic [127:0] IvCbc = 128'h000102030405060708090a0b0c0d0e0f;
++  localparam logic [127:0] Plaintext0 = 128'h6bc1bee22e409f96e93d7e117393172a;
++  localparam logic [127:0] Plaintext1 = 128'hae2d8a571e03ac9c9eb76fac45af8e51;
++  localparam logic [127:0] CiphertextEcb = 128'h3ad77bb40d7a3660a89ecaf32466ef97;
++  localparam logic [127:0] CiphertextCtr0 = 128'h874d6191b620e3261bef6864990db6ce;
++  localparam logic [127:0] CiphertextCtr1 = 128'h9806f66b7970fdff8617187bb9fffdff;
++  localparam logic [127:0] CiphertextCbc = 128'h7649abac8119b246cee98e9b12e9197d;
++
++  logic clk = 1'b0;
++  logic rst_n = 1'b0;
++  logic ctrl_err, output_valid;
++  bit expect_wait;
++  aes_reg2hw_t reg2hw;
++  aes_hw2reg_t hw2reg;
++
++  always #5 clk = ~clk;
++
++  aes_core dut (
++    .clk_i             (clk),
++    .rst_ni            (rst_n),
++    .prng_data_req_o   (),
++    .prng_data_ack_i   (1'b1),
++    .prng_data_i       (64'h0),
++    .prng_reseed_req_o (),
++    .prng_reseed_ack_i (1'b1),
++    .ctrl_err_o        (ctrl_err),
++    .reg2hw           (reg2hw),
++    .hw2reg           (hw2reg)
++  );
++
++  // Mirror the output-valid CSR so a premature output cannot be missed between writes.
++  always_ff @(posedge clk or negedge rst_n) begin
++    if (!rst_n) output_valid <= 1'b0;
++    else if (hw2reg.status.output_valid.de) output_valid <= hw2reg.status.output_valid.d;
++  end
++
++  always @(posedge clk) begin
++    if (rst_n) begin
++      if (ctrl_err) $fatal(1, "Unexpected shadowed control error");
++      if (expect_wait && dut.cipher_in_valid) begin
++        $fatal(1, "AES started before all new IV words were written or a manual start was issued");
++      end
++    end
++  end
++
++  // Convert the byte order used by the reference vectors to little-endian CSR words.
++  function automatic logic [31:0] word_at(logic [127:0] value, int word_index);
++    for (int b = 0; b < 4; b++) begin
++      word_at[8*b +: 8] = value[127 - 32*word_index - 8*b -: 8];
++    end
++  endfunction
++
++  task automatic tick();
++    @(posedge clk);
++    #1;
++  endtask
++
++  task automatic reset_dut();
++    rst_n = 1'b0;
++    reg2hw = '0;
++    expect_wait = 1'b0;
++    repeat (3) tick();
++    rst_n = 1'b1;
++    tick();
++  endtask
++
++  task automatic write_ctrl(aes_mode_e mode, bit manual_operation = 1'b0);
++    if (hw2reg.status.idle.d !== 1'b1) $fatal(1, "Control write attempted while busy");
++    // Both writes of the shadowed update must invalidate the old IV context.
++    repeat (2) begin
++      reg2hw.ctrl_shadowed.operation = '{q: AES_ENC, qe: 1'b1, re: 1'b0};
++      reg2hw.ctrl_shadowed.mode = '{q: mode, qe: 1'b1, re: 1'b0};
++      reg2hw.ctrl_shadowed.key_len = '{q: AES_128, qe: 1'b1, re: 1'b0};
++      reg2hw.ctrl_shadowed.manual_operation = '{q: manual_operation, qe: 1'b1, re: 1'b0};
++      tick();
++      reg2hw.ctrl_shadowed = '0;
++      tick();
++    end
++  endtask
++
++  task automatic write_key();
++    for (int i = 0; i < 8; i++) begin
++      reg2hw.key[i].q = i < 4 ? word_at(Key, i) : 32'h0;
++      reg2hw.key[i].qe = 1'b1;
++      tick();
++      reg2hw.key[i].qe = 1'b0;
++    end
++  endtask
++
++  task automatic write_iv_word(int i, logic [127:0] value);
++    reg2hw.iv[i] = '{q: word_at(value, i), qe: 1'b1};
++    tick();
++    reg2hw.iv[i].qe = 1'b0;
++  endtask
++
++  task automatic write_data(logic [127:0] value);
++    for (int i = 0; i < 4; i++) begin
++      reg2hw.data_in[i] = '{q: word_at(value, i), qe: 1'b1};
++      tick();
++      reg2hw.data_in[i].qe = 1'b0;
++    end
++  endtask
++
++  task automatic check_waiting();
++    repeat (20) begin
++      tick();
++      if (hw2reg.status.idle.d !== 1'b1 || output_valid !== 1'b0) begin
++        $fatal(1, "AES did not remain idle while waiting for a complete IV or manual start");
++      end
++    end
++  endtask
++
++  task automatic check_output(logic [127:0] expected);
++    for (int cycles = 0; cycles < 100 && !output_valid; cycles++) tick();
++    if (output_valid !== 1'b1) $fatal(1, "Timed out waiting for ciphertext");
++    for (int i = 0; i < 4; i++) begin
++      if (hw2reg.data_out[i].d !== word_at(expected, i)) begin
++        $fatal(1, "Ciphertext word %0d: got %08h, expected %08h",
++               i, hw2reg.data_out[i].d, word_at(expected, i));
++      end
++      reg2hw.data_out[i].re = 1'b1;
++      tick();
++      reg2hw.data_out[i].re = 1'b0;
++    end
++    tick();
++  endtask
++
++  initial begin
++    // Try zero through three IV writes before the data, with each word written last in turn.
++    for (int partial = 0; partial < 4; partial++) begin
++      for (int offset = 0; offset < 4; offset++) begin
++        $display("ECB -> CTR: %0d IV words before data, word order offset %0d", partial, offset);
++        reset_dut();
++        write_ctrl(AES_ECB);
++        write_key();
++        // ECB leaves this fully written, unused IV in the status tracker.
++        for (int i = 0; i < 4; i++) write_iv_word(i, '0);
++        write_data(Plaintext0);
++        check_output(CiphertextEcb);
++
++        write_ctrl(AES_CTR);
++        expect_wait = 1'b1;
++        for (int i = 0; i < partial; i++) write_iv_word((i + offset) % 4, IvCtr);
++        write_data(Plaintext0);
++        check_waiting();
++        for (int i = partial; i < 4; i++) begin
++          write_iv_word((i + offset) % 4, IvCtr);
++          if (i < 3) begin
++            // Repeated writes to the same word must not count as additional IV words.
++            write_iv_word((i + offset) % 4, IvCtr);
++            check_waiting();
++          end
++        end
++        expect_wait = 1'b0;
++        check_output(CiphertextCtr0);
++
++        // A second block in the same message uses the automatically incremented counter.
++        write_data(Plaintext1);
++        check_output(CiphertextCtr1);
++      end
++    end
++
++    // Rewriting an unchanged configuration still starts a new message context.
++    write_ctrl(AES_CTR);
++    expect_wait = 1'b1;
++    write_data(Plaintext0);
++    check_waiting();
++    for (int i = 0; i < 4; i++) write_iv_word(i, IvCtr);
++    expect_wait = 1'b0;
++    check_output(CiphertextCtr0);
++
++    // CBC shares the IV tracker and must also wait for a complete fresh IV.
++    write_ctrl(AES_CBC);
++    expect_wait = 1'b1;
++    for (int i = 0; i < 3; i++) write_iv_word(i, IvCbc);
++    write_data(Plaintext0);
++    check_waiting();
++    write_iv_word(3, IvCbc);
++    expect_wait = 1'b0;
++    check_output(CiphertextCbc);
++
++    // Manual operation can use an IV written before the control update, but needs a trigger.
++    for (int i = 0; i < 4; i++) write_iv_word(i, IvCtr);
++    write_ctrl(AES_CTR, 1'b1);
++    expect_wait = 1'b1;
++    write_data(Plaintext0);
++    check_waiting();
++    expect_wait = 1'b0;
++    reg2hw.trigger.start.q = 1'b1;
++    tick();
++    reg2hw.trigger.start.q = 1'b0;
++    check_output(CiphertextCtr0);
++
++    $display("AES control/IV regression passed");
++    $finish;
++  end
++endmodule
+diff --git a/hw/ip/aes/rtl/aes_control.sv b/hw/ip/aes/rtl/aes_control.sv
+index af7f6ef3..5a8f4ffe 100644
+--- a/hw/ip/aes/rtl/aes_control.sv
++++ b/hw/ip/aes/rtl/aes_control.sv
+@@ -17,6 +17,7 @@ module aes_control (
+   input  aes_pkg::aes_mode_e      mode_i,
+   input  aes_pkg::ciph_op_e       cipher_op_i,
+   input  logic                    manual_operation_i,
++  input  logic                    ctrl_we_i,
+   input  logic                    ctrl_err_i,
+   input  logic                    start_i,
+   input  logic                    key_clear_i,
+@@ -241,6 +242,10 @@ module aes_control (
+         key_init_we_o = idle_o ? key_init_qe_i : 8'h00;
+         iv_we_o       = idle_o ? iv_qe         : 8'h00;
+ 
++        // A control-register write starts a new message. Require a fresh IV even if the previous
++        // message did not use it (ECB mode).
++        iv_clear = ctrl_we_i;
++
+         if (prng_reseed_i) begin
+           // Request a reseed of the PRNG, perform handshake.
+           prng_reseed_req_o = 1'b1;
+diff --git a/hw/ip/aes/rtl/aes_core.sv b/hw/ip/aes/rtl/aes_core.sv
+index ee2afd47..1b81d9c4 100644
+--- a/hw/ip/aes/rtl/aes_core.sv
++++ b/hw/ip/aes/rtl/aes_core.sv
+@@ -364,6 +364,7 @@ module aes_core #(
+     .mode_i                  ( aes_mode_q                       ),
+     .cipher_op_i             ( cipher_op                        ),
+     .manual_operation_i      ( manual_operation_q               ),
++    .ctrl_we_i               ( ctrl_we                          ),
+     .ctrl_err_i              ( ctrl_err_storage                 ),
+     .start_i                 ( reg2hw.trigger.start.q           ),
+     .key_clear_i             ( reg2hw.trigger.key_clear.q       ),

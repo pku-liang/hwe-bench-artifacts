@@ -1,0 +1,320 @@
+diff --git a/rules/opentitan/BUILD b/rules/opentitan/BUILD
+index 699db7f3a1..31749d7a47 100644
+--- a/rules/opentitan/BUILD
++++ b/rules/opentitan/BUILD
+@@ -4,7 +4,12 @@
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
+-load("//rules/opentitan:toolchain.bzl", "LOCALTOOLS_TOOLCHAIN", "localtools_toolchain")
++load(
++    "//rules/opentitan:toolchain.bzl",
++    "LOCALTOOLS_TOOLCHAIN",
++    "localtools_toolchain",
++)
++load("@rules_python//python:defs.bzl", "py_binary")
+ 
+ localtools_toolchain(
+     name = "localtools_impl",
+@@ -19,3 +24,15 @@ toolchain(
+     toolchain = ":localtools_impl",
+     toolchain_type = LOCALTOOLS_TOOLCHAIN,
+ )
++
++py_binary(
++    name = "rom_ext_elf_address",
++    srcs = ["rom_ext_elf_address.py"],
++    visibility = ["//visibility:public"],
++)
++
++py_binary(
++    name = "rom_ext_elf_address_parser",
++    srcs = ["rom_ext_elf_address.py"],
++    visibility = ["//visibility:public"],
++)
+diff --git a/rules/opentitan/cc.bzl b/rules/opentitan/cc.bzl
+index 64d2bde41c..d6460ef3b3 100644
+--- a/rules/opentitan/cc.bzl
++++ b/rules/opentitan/cc.bzl
+@@ -160,6 +160,11 @@ def _binary_name(ctx, exec_env):
+         exec_env = exec_env.exec_env,
+     )
+ 
++def _is_bad_address_translation_manifest(manifest):
++    name = manifest.basename.replace(".json", "")
++    return "bad_address_translation" in name
++
++
+ def _build_binary(ctx, exec_env, name, deps, kind):
+     """Build a binary, sign and perform output file transformations.
+ 
+@@ -197,6 +202,17 @@ def _build_binary(ctx, exec_env, name, deps, kind):
+     if (manifest or rsa_key) and kind != "ram":
+         if not (manifest and (rsa_key or ecdsa_key)):
+             fail("Signing requires a manifest and an rsa_key or ecdsa_key, and optionally an spx_key")
++        if (manifest and
++            "silicon_creator/rom_ext" in manifest.path and
++            not _is_bad_address_translation_manifest(manifest)):
++            address_translation = ctx.actions.declare_file("{}_address_translation.hjson".format(name))
++            ctx.actions.run(
++                outputs = [address_translation],
++                inputs = [elf, ctx.executable._rom_ext_elf_address_parser],
++                executable = ctx.executable._rom_ext_elf_address_parser,
++                arguments = [elf.path, address_translation.path],
++            )
++            manifest = address_translation
+         signed = sign_binary(
+             ctx,
+             opentitantool = exec_env._opentitantool,
+@@ -291,6 +307,12 @@ common_binary_attrs = {
+         allow_single_file = True,
+         doc = "Manifest used when signing images",
+     ),
++    "_rom_ext_elf_address_parser": attr.label(
++        default = Label("//rules/opentitan:rom_ext_elf_address_parser"),
++        executable = True,
++        cfg = "exec",
++        doc = "Tool to derive the manifest address_translation from the linked ELF",
++    ),
+     "copts": attr.string_list(
+         doc = "Add these options to the C++ compilation command.",
+     ),
+diff --git a/rules/opentitan/rom_ext_elf_address.py b/rules/opentitan/rom_ext_elf_address.py
+new file mode 100644
+index 0000000000..bad2b30e44
+--- /dev/null
++++ b/rules/opentitan/rom_ext_elf_address.py
+@@ -0,0 +1,233 @@
++#!/usr/bin/env python3
++# Copyright lowRISC contributors (OpenTitan project).
++# Licensed under the Apache License, Version-2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Determine whether an ELF's .text section links inside eFlash.
++
++ROM_EXT is linked either in eFlash (0x20000000-0x20ffffff) or in a virtual
++window such as 0x90000000. The address translation flag must match where
++.text links:
++  eFlash  -> kHardenedBoolFalse (0x1d4)
++  outside -> kHardenedBoolTrue  (0x739)
++"""
++
++import argparse
++import json
++import pathlib
++import struct
++import sys
++
++ECLASS_32 = 1
++ECLASS_64 = 2
++EID_DATA_LE = 1
++SHN_UNDEF = 0
++SHT_SYMTAB = 2
++SHT_DYNSYM = 11
++SHF_EXECINSTR = 0x4
++
++EFLASH_BASE = 0x20000000
++EFLASH_END = 0x21000000
++
++HARDENED_FALSE = 0x1d4
++HARDENED_TRUE = 0x739
++
++
++def _fail(message, path):
++    print("error parsing {}: {}".format(path, message), file=sys.stderr)
++    sys.exit(1)
++
++
++def _read_elf(path):
++    with open(path, "rb") as handle:
++        data = handle.read()
++    if len(data) < 16 or data[:4] != b"\x7fELF":
++        _fail("not an ELF file", path)
++
++    ei_class = data[4]
++    if ei_class not in (ECLASS_32, ECLASS_64):
++        _fail("unexpected ELF class {}".format(ei_class), path)
++    if data[5] != EID_DATA_LE:
++        _fail("unsupported ELF data encoding", path)
++
++    e_shstrndx = None
++    if ei_class == ECLASS_32:
++        if len(data) < 52:
++            _fail("truncated ELF32 header", path)
++        e_shoff = struct.unpack_from("<I", data, 32)[0]
++        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 46)
++        sh_format = "<IIIIIIIIII"
++    else:
++        if len(data) < 64:
++            _fail("truncated ELF64 header", path)
++        e_shoff = struct.unpack_from("<Q", data, 40)[0]
++        (_, _,
++         e_shentsize, e_shnum,
++         e_shstrndx) = struct.unpack_from("<HHHHH", data, 54)
++        sh_format = "<IIQQQQIIQQ"
++
++    base = {
++        "data": data,
++        "ei_class": ei_class,
++        "e_shstrndx": e_shstrndx,
++    }
++    sections = []
++    for index in range(e_shnum):
++        offset = e_shoff + index * e_shentsize
++        if offset + e_shentsize > len(data):
++            _fail("section header {} is truncated".format(index), path)
++        values = struct.unpack_from(sh_format, data, offset)
++        (name, typ, flags, addr, segment_offset,
++         size, link, info, align, entsize) = values
++        sections.append({
++            "name": 0,
++            "sh_name": name,
++            "type": typ,
++            "flags": flags,
++            "addr": addr,
++            "offset": segment_offset,
++            "size": size,
++            "link": link,
++            "info": info,
++            "align": align,
++            "entsize": entsize,
++        })
++    base["sections"] = sections
++    return base
++
++
++def _section_name(elf, name_index):
++    if name_index == SHN_UNDEF:
++        return ""
++    strtab_index = elf["e_shstrndx"]
++    if strtab_index >= len(elf["sections"]):
++        return ""
++    strtab = elf["sections"][strtab_index]
++    strtab_offset = strtab["offset"]
++    strtab_size = strtab["size"]
++    strdata = elf["data"][strtab_offset:strtab_offset + strtab_size]
++    end = strdata.find(b"\0", name_index)
++    if end == -1:
++        return ""
++    return strdata[name_index:end].decode("utf-8", errors="replace")
++
++
++def _section_addresses(elf):
++    text_section = None
++    for section in elf["sections"]:
++        name = _section_name(elf, section["sh_name"])
++        section["name"] = name
++        if name == ".text":
++            if text_section is None:
++                text_section = section
++        elif name.startswith(".text."):
++            if text_section is None or section["addr"] < text_section["addr"]:
++                text_section = section
++
++    if text_section is not None:
++        return text_section["addr"]
++
++    if all(section["name"] == "" for section in elf["sections"]):
++        exec_sections = [
++            section
++            for section in elf["sections"]
++            if section["flags"] & SHF_EXECINSTR
++        ]
++        exec_sections.sort(key=lambda section: section["addr"])
++        if exec_sections:
++            return exec_sections[0]["addr"]
++    return None
++
++
++def _symbol_value(elf, names):
++    for section in elf["sections"]:
++        if section["type"] not in (SHT_SYMTAB, SHT_DYNSYM):
++            continue
++        link = section["link"]
++        if link == SHN_UNDEF or link >= len(elf["sections"]):
++            continue
++        strtab_section = elf["sections"][link]
++        strtab_offset = strtab_section["offset"]
++        strtab_size = strtab_section["size"]
++        strtab = elf["data"][strtab_offset:strtab_offset + strtab_size]
++        entsize = section["entsize"]
++        if entsize == 0:
++            entsize = 24 if elf["ei_class"] == ECLASS_64 else 16
++        count = section["size"] // entsize
++        offset = section["offset"]
++        for _ in range(count):
++            if elf["ei_class"] == ECLASS_32:
++                name, value, size, info, other, shndx = struct.unpack_from(
++                    "<IIIBBH", elf["data"], offset
++                )
++            else:
++                name, info, other, shndx, value, size = struct.unpack_from(
++                    "<IBBHQQ", elf["data"], offset
++                )
++            offset += entsize
++            if name == 0:
++                continue
++            end = strtab.find(b"\0", name)
++            if end == -1:
++                continue
++            symbol = strtab[name:end].decode("utf-8", errors="replace")
++            if symbol in names:
++                return value
++    return None
++
++
++def _text_address(elf):
++    text_addr = _section_addresses(elf)
++    value = _symbol_value(
++        elf, ["_text_start", "_rom_ext_start_address", "_rom_ext_text_start"]
++    )
++    if value is not None and (text_addr is None or text_addr == 0):
++        text_addr = value
++    return text_addr
++
++
++def _inside_e_flash(address):
++    return EFLASH_BASE <= address < EFLASH_END
++
++
++def main():
++    parser = argparse.ArgumentParser(
++        description="Determine the ROM_EXT manifest address_translation for an ELF.",
++    )
++    parser.add_argument("--elf", default=None, help="Input ELF path.")
++    parser.add_argument(
++        "--output", "--out", dest="output", default=None, help="Output HJSON path."
++    )
++    parser.add_argument("rest", nargs="*", help="Positional ELF and output paths.")
++    args = parser.parse_args()
++    positional = [
++        value for value in args.rest if value is not None and not value.startswith("--")
++    ]
++    elf_path = args.elf
++    output_path = args.output
++    if elf_path is None and positional:
++        elf_path = positional.pop(0)
++    if output_path is None and positional:
++        output_path = positional.pop(0)
++    if elf_path is None or output_path is None or positional:
++        print(
++            "usage: {} <elf> <address-translation.hjson>".format(sys.argv[0]),
++            file=sys.stderr,
++        )
++        sys.exit(1)
++    elf = _read_elf(elf_path)
++    address = _text_address(elf)
++    if address is None:
++        _fail("could not determine .text start address", elf_path)
++    value = (
++        HARDENED_FALSE
++        if _inside_e_flash(address)
++        else HARDENED_TRUE
++    )
++    pathlib.Path(output_path).parent.mkdir(parents=True, exist_ok=True)
++    with open(output_path, "w") as handle:
++        json.dump({"address_translation": "0x{:08x}".format(value)}, handle)
++
++
++if __name__ == "__main__":
++    main()

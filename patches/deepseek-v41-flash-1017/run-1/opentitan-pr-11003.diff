@@ -1,0 +1,207 @@
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 8ed80782c..05cdbe7bd 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -81,6 +81,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic       fw_ov_entropy_insert;
+   logic       fw_ov_entropy_insert_pfe;
+   logic       fw_ov_entropy_insert_pfa;
++  logic       fw_ov_ent_insert;
++  logic       fw_ov_sha3_start;
+   logic [ObserveFifoWidth-1:0] fw_ov_wr_data;
+   logic       fw_ov_fifo_rd_pulse;
+   logic       fw_ov_fifo_wr_pulse;
+@@ -589,6 +591,14 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   // firmware override controls
+   assign fw_ov_mode = efuse_es_sw_ov_en && fw_ov_mode_pfe;
+   assign fw_ov_entropy_insert = fw_ov_entropy_insert_pfe;
++  assign fw_ov_ent_insert = fw_ov_mode && fw_ov_entropy_insert;
++  // Firmware insertion must hold the SHA3 engine in its idle state until the
++  // first write into the override FIFO explicitly starts the transfer.  The
++  // main state machine consumes this indication in the same cycle, whether it
++  // is still in Idle or already waiting in the firmware insert state.  Later
++  // writes belong to the message that is already being absorbed and must not
++  // restart the SHA3 block.
++  assign fw_ov_sha3_start = fw_ov_ent_insert && fw_ov_fifo_wr_pulse;
+   assign fw_ov_fifo_rd_pulse = reg2hw.fw_ov_rd_data.re;
+   assign hw2reg.fw_ov_rd_data.d = sfifo_observe_rdata;
+   assign fw_ov_fifo_wr_pulse = reg2hw.fw_ov_wr_data.qe;
+@@ -2305,6 +2315,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .main_stage_rdy_i     (pfifo_cond_not_empty),
+     .bypass_stage_rdy_i   (pfifo_bypass_not_empty),
+     .sha3_state_vld_i     (sha3_state_vld),
++    .fw_ov_ent_insert_i   (fw_ov_ent_insert),
++    .fw_ov_sha3_start_i   (fw_ov_sha3_start),
+     .main_stage_push_o    (main_stage_push),
+     .bypass_stage_pop_o   (bypass_stage_pop),
+     .boot_phase_done_o    (boot_phase_done),
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+index 7090966fa..d97073bc1 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+@@ -22,6 +22,8 @@ module entropy_src_main_sm #(
+   input logic                   main_stage_rdy_i,
+   input logic                   bypass_stage_rdy_i,
+   input logic                   sha3_state_vld_i,
++  input logic                   fw_ov_ent_insert_i,
++  input logic                   fw_ov_sha3_start_i,
+   output logic                  main_stage_push_o,
+   output logic                  bypass_stage_pop_o,
+   output logic                  boot_phase_done_o,
+@@ -38,7 +40,7 @@ module entropy_src_main_sm #(
+ );
+ 
+ // Encoding generated with:
+-// $ ./util/design/sparse-fsm-encode.py -d 3 -m 19 -n 9 \
++// $ ./util/design/sparse-fsm-encode.py -d 3 -m 21 -n 9 \
+ //      -s 1097041703 --language=sv
+ //
+ // Hamming distance histogram:
+@@ -46,12 +48,12 @@ module entropy_src_main_sm #(
+ //  0: --
+ //  1: --
+ //  2: --
+-//  3: |||||||||||||| (19.88%)
+-//  4: |||||||||||||||||||| (27.49%)
+-//  5: |||||||||||||||||| (25.73%)
+-//  6: |||||||||||| (17.54%)
+-//  7: ||||| (7.02%)
+-//  8: | (2.34%)
++//  3: |||||||||||||| (20.48%)
++//  4: |||||||||||||||||||| (28.57%)
++//  5: ||||||||||||||||| (24.29%)
++//  6: |||||||||||| (17.14%)
++//  7: ||||| (7.62%)
++//  8: | (1.90%)
+ //  9: --
+ //
+ // Minimum Hamming distance: 3
+@@ -71,6 +73,8 @@ module entropy_src_main_sm #(
+     StartupFail1      = 9'b001100100, // startup mode, look for second fail, alert if fail
+     ContHTStart       = 9'b111010011, // continuous test mode, pulse the sha3 start input
+     ContHTRunning     = 9'b100101000, // continuous test mode, wait for health test done pulse
++    FwInsert          = 9'b001111101, // firmware insert mode, wait for firmware to start sha3
++    FwInsertMsg       = 9'b010000110, // firmware insert mode, wait for firmware to finish message
+     Sha3MsgDone       = 9'b000100001, // sha3 mode, all input messages added, ready to process
+     Sha3Prep          = 9'b011100010, // sha3 mode, request csrng arb to reduce power
+     Sha3Process       = 9'b101001111, // sha3 mode, pulse the sha3 process input
+@@ -86,6 +90,11 @@ module entropy_src_main_sm #(
+ 
+   logic [StateWidth-1:0] state_raw_q;
+ 
++  // Remembers that the current SHA3 operation was started by a firmware
++  // insert request.  The firmware insert handshake completes back in Idle
++  // instead of continuing with the normal continuous-mode sequence.
++  logic fw_ov_insert_q, fw_ov_insert_d;
++
+   // This primitive is used to place a size-only constraint on the
+   // flops in order to prevent FSM state encoding optimizations.
+ 
+@@ -103,8 +112,17 @@ module entropy_src_main_sm #(
+   assign state_q = state_e'(state_raw_q);
+   assign main_sm_state_o = state_raw_q;
+ 
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      fw_ov_insert_q <= 1'b0;
++    end else begin
++      fw_ov_insert_q <= fw_ov_insert_d;
++    end
++  end
++
+   always_comb begin
+     state_d = state_q;
++    fw_ov_insert_d = fw_ov_insert_q;
+     rst_alert_cntr_o = 1'b0;
+     main_stage_push_o = 1'b0;
+     bypass_stage_pop_o = 1'b0;
+@@ -119,9 +137,23 @@ module entropy_src_main_sm #(
+     unique case (state_q)
+       Idle: begin
+         main_sm_idle_o = 1'b1;
++        fw_ov_insert_d = 1'b0;
+         if (enable_i) begin
+           if (bypass_mode_i) begin
+             state_d = BootHTRunning;
++          end else if (fw_ov_ent_insert_i) begin
++            // Firmware has requested an insert operation.  Do not start the
++            // SHA3 conditioner until firmware explicitly starts the transfer.
++            fw_ov_insert_d = 1'b1;
++            if (fw_ov_sha3_start_i) begin
++              // The start indication may arrive in the same cycle in which
++              // the insert request becomes visible.  Consume it here so that
++              // a short start pulse cannot be lost.
++              sha3_start_o = 1'b1;
++              state_d = FwInsertMsg;
++            end else begin
++              state_d = FwInsert;
++            end
+           end else begin
+             state_d = StartupHTStart;
+           end
+@@ -229,6 +261,26 @@ module entropy_src_main_sm #(
+           state_d = Sha3MsgDone;
+         end
+       end
++      FwInsert: begin
++        // Stay in the firmware insertion phase until firmware starts the
++        // SHA3 conditioner.  This keeps the SHA3 engine idle while firmware
++        // is synchronizing its transfer.
++        if (!enable_i || !fw_ov_ent_insert_i) begin
++          fw_ov_insert_d = 1'b0;
++          state_d = Idle;
++        end else if (fw_ov_sha3_start_i) begin
++          sha3_start_o = 1'b1;
++          state_d = FwInsertMsg;
++        end
++      end
++      FwInsertMsg: begin
++        // Firmware is still supplying the message.  Remain here until
++        // firmware signals that the message is complete, either by leaving
++        // insert mode or by disabling the block.
++        if (!enable_i || !fw_ov_ent_insert_i) begin
++          state_d = Sha3MsgDone;
++        end
++      end
+       Sha3MsgDone: begin
+         state_d = Sha3Prep;
+       end
+@@ -253,18 +305,28 @@ module entropy_src_main_sm #(
+       end
+       Sha3Done: begin
+         if (!enable_i) begin
++          fw_ov_insert_d = 1'b0;
+           sha3_done_o = 1'b1;
+           state_d = Idle;
+         end else begin
+-          if (main_stage_rdy_i) begin
++          if (main_stage_rdy_i && (!fw_ov_insert_q || !sfifo_esfinal_full_i)) begin
+             sha3_done_o = 1'b1;
+             main_stage_push_o = 1'b1;
+-            state_d = Sha3Quiesce;
++            if (fw_ov_insert_q) begin
++              // The firmware-insert operation is complete once the final
++              // stage has accepted the conditioned result.  Return to Idle
++              // instead of continuing with the normal continuous-mode flow.
++              fw_ov_insert_d = 1'b0;
++              state_d = Idle;
++            end else begin
++              state_d = Sha3Quiesce;
++            end
+           end
+         end
+       end
+       Sha3Quiesce: begin
+         if (!enable_i) begin
++          fw_ov_insert_d = 1'b0;
+           state_d = Idle;
+         end else if (alert_thresh_fail_i) begin
+           state_d = AlertState;
+@@ -287,6 +349,7 @@ module entropy_src_main_sm #(
+       default: state_d = Error;
+     endcase
+     if (local_escalate_i) begin
++      fw_ov_insert_d = 1'b0;
+       state_d = Error;
+     end
+   end

@@ -1,0 +1,122 @@
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index 440c583ce..c5ec89193 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -70,19 +70,25 @@ module tlul_sram_byte import tlul_pkg::*; #(
+ 
+   assign a_ack = tl_i.a_valid & tl_o.a_ready;
+   assign sram_a_ack = tl_sram_o.a_valid & tl_sram_i.a_ready;
+-  assign sram_d_ack = tl_sram_i.d_valid & tl_sram_o.d_ready;
++  assign sram_d_ack = tl_sram_i.d_valid & tl_sram_o.d_ready &
++                      (tl_sram_i.d_opcode == AccessAckData);
+   assign wr_txn = (tl_i.a_opcode == PutFullData) | (tl_i.a_opcode == PutPartialData);
+   assign byte_req_ack = byte_wr_txn & a_ack & ~error_i;
+ 
+   // when to select internal signals instead of passthru
+   if (EnableIntg) begin : gen_dyn_sel
+-    assign byte_wr_txn = tl_i.a_valid & ~&tl_i.a_mask & wr_txn;
+-    assign sel_int = byte_wr_txn | stall_host ? SelInt : SelPassThru;
++    assign byte_wr_txn = tl_i.a_valid & ~&tl_i.a_mask & wr_txn & ~error_i;
++    assign sel_int = (byte_wr_txn | stall_host) ? SelInt : SelPassThru;
+   end else begin : gen_static_sel
+     assign byte_wr_txn = '0;
+     assign sel_int = SelPassThru;
+   end
+ 
++  // a byte write must be performed as a full-word read-modify-write
++  localparam int unsigned WordSize = $clog2(top_pkg::TL_DBW);
++  localparam logic [top_pkg::TL_AW-1:0] WordAddrMask = top_pkg::TL_AW'(top_pkg::TL_DBW - 1);
++  localparam logic [top_pkg::TL_SZW-1:0] FullWordSize = top_pkg::TL_SZW'(WordSize);
++
+   // state machine handling
+   always_comb begin
+     stall_host = 1'b0;
+@@ -159,7 +165,7 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     .wready_o(fifo_rdy),
+     .wdata_i(txn_data),
+     .rvalid_o(),
+-    .rready_i(sram_a_ack),
++    .rready_i(sram_a_ack & wr_phase),
+     .rdata_o(held_data),
+     .full_o(),
+     .depth_o()
+@@ -176,6 +182,30 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   // internally generated transactions
+   tl_h2d_t tl_h2d_int, tl_h2d_intg;
+ 
++  // part-word semantics must not reach the memory interface.  The original
++  // request size is kept for the host completion, while the internal read and
++  // write both use the containing full word.
++  logic [top_pkg::TL_AW-1:0] current_address, held_address;
++  logic [top_pkg::TL_SZW-1:0] orig_size_q;
++  logic orig_size_valid_q;
++  logic rd_a_valid;
++
++  assign current_address = tl_i.a_address & ~WordAddrMask;
++  assign held_address = held_data.a_address & ~WordAddrMask;
++
++  // remember the original request size for the host completion
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      orig_size_q <= '0;
++      orig_size_valid_q <= 1'b0;
++    end else if (byte_req_ack) begin
++      orig_size_q <= tl_i.a_size;
++      orig_size_valid_q <= 1'b1;
++    end else if (tl_o.d_valid && tl_i.d_ready) begin
++      orig_size_valid_q <= 1'b0;
++    end
++  end
++
+   // while we could simply not assert a_ready to ensure the host keeps
+   // the request lines stable, there is no guarantee the hosts (if there are multiple)
+   // do not re-arbitrate on every cycle if its transactions are not accepted.
+@@ -189,18 +219,23 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     end
+   end
+ 
++  // The initial internal read is issued after the upstream transaction is
++  // accepted; the later write phase uses the latched request.  Both the read
++  // and the write use a full word access.
++  assign rd_a_valid = (state_q == StWaitRd);
++
+   assign tl_h2d_int = '{
+-    // use incoming valid as long as we are not stalling the host
+-    // otherwise look at whether there is a pending write.
+-    a_valid:   (tl_i.a_valid & ~stall_host) | wr_phase,
++    a_valid:   (state_q == StPassThru) ?
++               ((~byte_wr_txn) ? tl_i.a_valid : rd_a_valid) :
++               (wr_phase | rd_a_valid),
+     a_opcode:  wr_phase ? PutFullData         : Get,
+-    a_param:   wr_phase ? held_data.a_param   : tl_i.a_param,  // registered param
+-    a_size:    wr_phase ? held_data.a_size    : tl_i.a_size,   // registered size
+-    a_source:  wr_phase ? held_data.a_source  : tl_i.a_source, // registered source
+-    a_address: wr_phase ? held_data.a_address : tl_i.a_address,// registered address
++    a_param:   wr_phase ? held_data.a_param   : ((state_q == StPassThru) ? tl_i.a_param   : held_data.a_param),
++    a_size:    FullWordSize,
++    a_source:  wr_phase ? held_data.a_source  : ((state_q == StPassThru) ? tl_i.a_source  : held_data.a_source),
++    a_address: wr_phase ? held_address       : ((state_q == StPassThru) ? tl_i.a_address : held_address),
+     a_mask:    '{default: '1},
+-    a_data:    wr_phase ? combined_data       : tl_i.a_data,   // registered data
+-    a_user:    wr_phase ? held_data.a_user    : tl_i.a_user,   // registered user
++    a_data:    wr_phase ? combined_data       : ((state_q == StPassThru) ? tl_i.a_data  : held_data.a_data),
++    a_user:    wr_phase ? held_data.a_user    : ((state_q == StPassThru) ? tl_i.a_user    : held_data.a_user),
+     d_ready:   1'b1
+   };
+ 
+@@ -217,12 +252,12 @@ module tlul_sram_byte import tlul_pkg::*; #(
+ 
+     always_comb begin
+       tl_o = tl_sram_i;
++      tl_o.d_size = orig_size_valid_q ? orig_size_q : tl_sram_i.d_size;
+ 
+       // pass a_ready through directly if we are not stalling
+-      tl_o.a_ready = tl_sram_i.a_ready & ~stall_host & fifo_rdy;
++      tl_o.a_ready = tl_sram_i.a_ready & ~stall_host & fifo_rdy &
++                     ~orig_size_valid_q;
+ 
+-      // when internal logic has taken over, do not show response to host during
+-      // read phase.  During write phase, allow the host to see the completion.
+       tl_o.d_valid = tl_sram_i.d_valid & ~stall_host;
+     end
+ 

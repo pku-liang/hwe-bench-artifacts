@@ -1,0 +1,145 @@
+diff --git a/src/keyvault/rtl/kv_read_client.sv b/src/keyvault/rtl/kv_read_client.sv
+index 2828a22b..af62c6bb 100644
+--- a/src/keyvault/rtl/kv_read_client.sv
++++ b/src/keyvault/rtl/kv_read_client.sv
+@@ -109,10 +109,13 @@ always_ff @(posedge clk or negedge rst_b) begin
+     else if (zeroize) begin
+         error_code <= KV_SUCCESS;
+     end
+-    else begin
+-        error_code <= validated_read_en & ~read_allow ? KV_READ_FAIL :
+-                      validated_read_en & kv_resp.error ? KV_READ_FAIL : 
+-                      validated_read_en & ~kv_resp.error ? KV_SUCCESS : error_code;
++    else if (validated_read_en && kv_ready) begin
++        // A new read starts here, including reads rejected by the rule check.
++        error_code <= read_allow ? KV_SUCCESS : KV_READ_FAIL;
++    end
++    else if (write_en && !write_pad && kv_resp.error) begin
++        // Keep any failure from a data beat through the end of the read.
++        error_code <= KV_READ_FAIL;
+     end
+ end
+ 
+diff --git a/src/keyvault/tb/kv_read_client_tb.sv b/src/keyvault/tb/kv_read_client_tb.sv
+new file mode 100644
+index 00000000..687a353d
+--- /dev/null
++++ b/src/keyvault/tb/kv_read_client_tb.sv
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: Apache-2.0
++
++module kv_read_client_tb #(
++    parameter int PAD = 0
++);
++    import kv_defines_pkg::*;
++    localparam int DATA_WIDTH = (PAD != 0) ? 512 : 128;
++
++    logic clk = 1'b0;
++    always #5 clk = ~clk;
++
++    logic rst_b;
++    logic zeroize;
++    kv_read_ctrl_reg_t read_ctrl_reg;
++    kv_read_filter_metrics_t read_metrics;
++    kv_read_t kv_read;
++    kv_rd_resp_t kv_resp;
++    logic write_en;
++    logic [$clog2(DATA_WIDTH/32)-1:0] write_offset;
++    logic [31:0] write_data;
++    kv_error_code_e error_code;
++    logic kv_ready;
++    logic read_done;
++    logic [3:0] error_mask;
++    logic pad_error;
++
++    kv_read_client #(.DATA_WIDTH(DATA_WIDTH), .PAD(PAD)) dut (
++        .clk,
++        .rst_b,
++        .zeroize,
++        .read_ctrl_reg,
++        .read_metrics,
++        .kv_read,
++        .kv_resp,
++        .write_en,
++        .write_offset,
++        .write_data,
++        .error_code,
++        .kv_ready,
++        .read_done
++    );
++
++    always_comb kv_resp.read_data = 32'h1234_5678;
++    always_comb kv_resp.last = kv_read.read_offset == 4'd3;
++    // Offset 4 is the first padding beat when padding is enabled.
++    always_comb kv_resp.error = error_mask[kv_read.read_offset[1:0]] ||
++                                ((PAD != 0) && pad_error &&
++                                 write_offset == $bits(write_offset)'(4));
++
++    task automatic run_read(
++        input logic [3:0] beat_errors,
++        input logic deny,
++        input kv_error_code_e expected_error,
++        input logic error_during_pad
++    );
++        int beats;
++        logic saw_error;
++
++        @(negedge clk);
++        if (!kv_ready) $fatal(1, "read client was not ready");
++        error_mask = beat_errors;
++        pad_error = error_during_pad;
++        read_metrics.ocp_lock_in_progress = deny;
++        read_ctrl_reg.read_en = 1'b1;
++        @(negedge clk);
++        read_ctrl_reg.read_en = 1'b0;
++
++        beats = 0;
++        saw_error = 1'b0;
++        while (!read_done) begin
++            @(negedge clk);
++            if (saw_error && error_code != KV_READ_FAIL)
++                $fatal(1, "read error did not remain latched after beat %0d", beats - 1);
++            if (write_en && !dut.write_pad) begin
++                if (beats == 0 && error_code != KV_SUCCESS)
++                    $fatal(1, "new read did not clear the previous status");
++                if (kv_resp.error) saw_error = 1'b1;
++                beats++;
++            end
++        end
++
++        if (beats != (deny ? 0 : 4))
++            $fatal(1, "expected %0d read beats, saw %0d", deny ? 0 : 4, beats);
++        if (error_code != expected_error)
++            $fatal(1, "read completed with status %0d, expected %0d", error_code, expected_error);
++        @(negedge clk);
++    endtask
++
++    initial begin
++        rst_b = 1'b0;
++        zeroize = 1'b0;
++        read_ctrl_reg = '0;
++        read_ctrl_reg.read_entry = KV_ENTRY_ADDR_W'(OCP_LOCK_KEY_RELEASE_KV_SLOT);
++        read_metrics = '0;
++        read_metrics.kv_read_dest = KV_NUM_READ'(1 << KV_DEST_IDX_HMAC_KEY);
++        read_metrics.kv_key_entry = KV_ENTRY_ADDR_W'(OCP_LOCK_KEY_RELEASE_KV_SLOT);
++        error_mask = '0;
++        pad_error = 1'b0;
++        repeat (2) @(negedge clk);
++        rst_b = 1'b1;
++
++        run_read(4'b0010, 1'b0, KV_READ_FAIL, 1'b0); // Middle beat fails; final beat succeeds.
++        run_read(4'b0000, 1'b0, KV_SUCCESS,   1'b1); // Clear failure and ignore padding error.
++        run_read(4'b1000, 1'b0, KV_READ_FAIL, 1'b0); // Final beat fails.
++        run_read(4'b0000, 1'b0, KV_SUCCESS,   1'b0);
++        run_read(4'b0000, 1'b1, KV_READ_FAIL, 1'b0); // Rule check rejects the read.
++        run_read(4'b0000, 1'b0, KV_SUCCESS,   1'b0);
++
++        $display("kv_read_client_tb PASS");
++        $finish;
++    end
++
++    initial begin
++        #4000;
++        $fatal(1, "read client test timed out");
++    end
++endmodule

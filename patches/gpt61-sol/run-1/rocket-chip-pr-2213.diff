@@ -1,0 +1,126 @@
+diff --git a/src/main/scala/amba/apb/Test.scala b/src/main/scala/amba/apb/Test.scala
+index 5c57191a..ab23b1db 100644
+--- a/src/main/scala/amba/apb/Test.scala
++++ b/src/main/scala/amba/apb/Test.scala
+@@ -44,3 +44,72 @@ class APBBridgeTest(aFlow: Boolean, txns: Int = 5000, timeout: Int = 500000)(imp
+   val dut = Module(LazyModule(new APBFuzzBridge(aFlow, txns)).module)
+   io.finished := dut.io.finished
+ }
++
++class APBFanoutAddressDecode()(implicit p: Parameters) extends LazyModule {
++  val master = APBMasterNode(Seq(APBMasterPortParameters(Seq(APBMasterParameters("APBFanoutAddressDecode")))))
++  val xbar = LazyModule(new APBFanout(AddressSet.misaligned(0x200, 0xF00 - 0x200)))
++  val dmi = APBSlaveNode(Seq(APBSlavePortParameters(
++    Seq(APBSlaveParameters(Seq(AddressSet(0, 0x1FF)))), beatBytes = 4)))
++  val regs = APBSlaveNode(Seq(APBSlavePortParameters(
++    Seq(APBSlaveParameters(Seq(AddressSet(0xF00, 0xFF)))), beatBytes = 4)))
++
++  xbar.node := master
++  dmi := xbar.node
++  regs := xbar.node
++
++  lazy val module = new LazyModuleImp(this) with UnitTestModule {
++    val (in, _) = master.out(0)
++    val (dmiOut, _) = dmi.in(0)
++    val (regsOut, _) = regs.in(0)
++
++    val s_idle :: s_setup :: s_access :: s_done :: Nil = Enum(Bits(), 4)
++    val state = Reg(init = s_idle)
++    val address = RegInit(UInt(0, width = 12))
++    val write = RegInit(Bool(false))
++
++    in.psel := state === s_setup || state === s_access
++    in.penable := state === s_access
++    in.pwrite := write
++    in.paddr := address
++    in.pprot := UInt(0)
++    in.pwdata := UInt(0)
++    in.pstrb := UInt(0xF)
++    in.pauser.foreach { _ := UInt(0) }
++
++    dmiOut.pready := Bool(true)
++    dmiOut.pslverr := Bool(false)
++    dmiOut.prdata := UInt(1)
++    regsOut.pready := Bool(true)
++    regsOut.pslverr := Bool(false)
++    regsOut.prdata := UInt(2)
++
++    val dmiAddress = address < UInt(0x200)
++    val regsAddress = address >= UInt(0xF00)
++    assert(dmiOut.psel === (in.psel && dmiAddress))
++    assert(regsOut.psel === (in.psel && regsAddress))
++    assert(dmiOut.penable === (in.penable && dmiAddress))
++    assert(regsOut.penable === (in.penable && regsAddress))
++    assert(in.pready)
++    assert(!in.pslverr)
++    assert(in.prdata === Mux(dmiAddress, UInt(1), Mux(regsAddress, UInt(2), UInt(0))))
++
++    io.finished := state === s_done
++    when (state === s_idle && io.start) { state := s_setup }
++    when (state === s_setup) { state := s_access }
++    when (state === s_access && in.pready) {
++      state := s_setup
++      write := !write
++      // Read and write every word, including both ends of the unmapped gap.
++      when (write) {
++        address := address + UInt(4)
++        when (address === UInt(0xFFC)) { state := s_done }
++      }
++    }
++  }
++}
++
++class APBFanoutTest(timeout: Int = 10000)(implicit p: Parameters) extends UnitTest(timeout) {
++  val dut = Module(LazyModule(new APBFanoutAddressDecode()).module)
++  dut.io.start := io.start
++  io.finished := dut.io.finished
++}
+diff --git a/src/main/scala/amba/apb/Xbar.scala b/src/main/scala/amba/apb/Xbar.scala
+index b4a5bf9b..4053b277 100644
+--- a/src/main/scala/amba/apb/Xbar.scala
++++ b/src/main/scala/amba/apb/Xbar.scala
+@@ -8,7 +8,7 @@ import freechips.rocketchip.diplomacy._
+ import freechips.rocketchip.regmapper._
+ import scala.math.{min,max}
+ 
+-class APBFanout()(implicit p: Parameters) extends LazyModule {
++class APBFanout(unmapped: Seq[AddressSet] = Nil)(implicit p: Parameters) extends LazyModule {
+   val node = APBNexusNode(
+     masterFn = { case Seq(m) => m },
+     slaveFn  = { seq => seq(0).copy(slaves = seq.flatMap(_.slaves)) })
+@@ -30,7 +30,8 @@ class APBFanout()(implicit p: Parameters) extends LazyModule {
+       }
+ 
+       val port_addrs = edgesOut.map(_.slave.slaves.map(_.address).flatten)
+-      val routingMask = AddressDecoder(port_addrs)
++      // Keep unmapped regions distinct from real ports when minimizing the decoder.
++      val routingMask = AddressDecoder(port_addrs :+ unmapped)
+       val route_addrs = port_addrs.map(_.map(_.widen(~routingMask)).distinct)
+ 
+       val sel = Vec(route_addrs.map(seq => seq.map(_.contains(in.paddr)).reduce(_ || _)))
+diff --git a/src/main/scala/devices/debug/Debug.scala b/src/main/scala/devices/debug/Debug.scala
+index c562cb4b..661841c3 100644
+--- a/src/main/scala/devices/debug/Debug.scala
++++ b/src/main/scala/devices/debug/Debug.scala
+@@ -605,7 +605,8 @@ class TLDebugModuleOuterAsync(device: Device)(implicit p: Parameters) extends La
+   val apbNodeOpt = p(ExportDebug).apb.option({
+     val apb2tl = LazyModule(new APBToTL())
+     val apb2tlBuffer = LazyModule(new TLBuffer(BufferParams.pipe))
+-    val apbXbar = LazyModule(new APBFanout())
++    // Preserve the unmapped gap between the DMI registers and the APB registers.
++    val apbXbar = LazyModule(new APBFanout(AddressSet.misaligned(0x200, 0xF00 - 0x200)))
+     val apbRegs = LazyModule(new APBDebugRegisters())
+ 
+     apbRegs.node := apbXbar.node
+diff --git a/src/main/scala/unittest/Configs.scala b/src/main/scala/unittest/Configs.scala
+index fef8352b..8399ed93 100644
+--- a/src/main/scala/unittest/Configs.scala
++++ b/src/main/scala/unittest/Configs.scala
+@@ -29,6 +29,7 @@ class WithAMBAUnitTests extends Config((site, here, up) => {
+       Module(new AHBNativeTest(false,        txns=6*txns, timeout=timeout)),
+       Module(new APBBridgeTest(true,         txns=6*txns, timeout=timeout)),
+       Module(new APBBridgeTest(false,        txns=6*txns, timeout=timeout)),
++      Module(new APBFanoutTest()),
+       Module(new AXI4LiteFuzzRAMTest(        txns=6*txns, timeout=timeout)),
+       Module(new AXI4LiteUserBitsFuzzRAMTest(txns=6*txns, timeout=timeout)),
+       Module(new AXI4FullFuzzRAMTest(        txns=3*txns, timeout=timeout)),

@@ -1,0 +1,187 @@
+diff --git a/doc/03_reference/security.rst b/doc/03_reference/security.rst
+index b32d42c9..c9ee7811 100644
+--- a/doc/03_reference/security.rst
++++ b/doc/03_reference/security.rst
+@@ -115,3 +115,8 @@ All outputs of the shadow core are compared against a delayed version of the out
+ Any mismatch between the two sets of outputs will trigger an internal major alert.
+ 
+ Note that the register file and icache RAMs are not duplicated since these units are covered by ECC protection.
++
++The main and the shadow core share the same gated clock.
++To prevent a fault from gating the clock of both cores before the lockstep can detect it, the busy signal of the core (``core_busy_o``) and the register in ``ibex_top`` controlling the clock gate use a multi-bit encoding (see ``IbexMuBiOn`` / ``IbexMuBiOff`` in :file:`rtl/ibex_pkg.sv`).
++The clock is only gated when this register holds exactly ``IbexMuBiOff``, so a glitch on the busy signal or a single-bit upset of the register keeps the clock enabled.
++As all bits of the busy signal are compared by the lockstep, a glitch on the busy signal of the main core is then detected like a mismatch on any other output and signals an internal major alert.
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 761c0776..cb981c6a 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -151,7 +151,7 @@ module ibex_core import ibex_pkg::*; #(
+   output logic                         alert_minor_o,
+   output logic                         alert_major_internal_o,
+   output logic                         alert_major_bus_o,
+-  output logic                         core_busy_o
++  output ibex_mubi_t                   core_busy_o
+ );
+ 
+   localparam int unsigned PMPNumChan      = 3;
+@@ -368,7 +368,35 @@ module ibex_core import ibex_pkg::*; #(
+ 
+   // Before going to sleep, wait for I- and D-side
+   // interfaces to finish ongoing operations.
+-  assign core_busy_o = ctrl_busy | if_busy | lsu_busy;
++  if (SecureIbex) begin : g_core_busy_secure
++    // For secure Ibex, the individual bits of core_busy_o are generated from different copies of
++    // the various busy signals. A glitch on a single copy can only affect a single bit and cannot
++    // result in IbexMuBiOff. ibex_top keeps the clock enabled for any value other than IbexMuBiOff
++    // and the lockstep compares all bits, so the shadow core keeps running and detects the glitch.
++    localparam int unsigned NumBusySignals = 3;
++    localparam int unsigned NumBusyBits = $bits(ibex_mubi_t) * NumBusySignals;
++    logic [NumBusyBits-1:0] busy_bits_buf;
++    prim_buf #(
++      .Width(NumBusyBits)
++    ) u_core_busy_buf (
++      .in_i ({$bits(ibex_mubi_t){ctrl_busy, if_busy, lsu_busy}}),
++      .out_o(busy_bits_buf)
++    );
++
++    // Set core_busy_o to IbexMuBiOn if even a single input is high. Bits are generated as either
++    // the busy signals or their inverse, so IbexMuBiOff must be the complement of IbexMuBiOn.
++    `ASSERT_INIT(IbexMuBiOffIsComplementOfOn, IbexMuBiOff == ~IbexMuBiOn)
++    for (genvar i = 0; i < $bits(ibex_mubi_t); i++) begin : g_core_busy_bits
++      if (IbexMuBiOn[i] == 1'b1) begin : g_pos
++        assign core_busy_o[i] =  |busy_bits_buf[i*NumBusySignals +: NumBusySignals];
++      end else begin : g_neg
++        assign core_busy_o[i] = ~|busy_bits_buf[i*NumBusySignals +: NumBusySignals];
++      end
++    end
++  end else begin : g_core_busy_non_secure
++    // For non secure Ibex, synthesis is allowed to optimize core_busy_o.
++    assign core_busy_o = (ctrl_busy || if_busy || lsu_busy) ? IbexMuBiOn : IbexMuBiOff;
++  end
+ 
+   //////////////
+   // IF stage //
+diff --git a/rtl/ibex_lockstep.sv b/rtl/ibex_lockstep.sv
+index e6ab5fd0..49a6f578 100644
+--- a/rtl/ibex_lockstep.sv
++++ b/rtl/ibex_lockstep.sv
+@@ -100,7 +100,7 @@ module ibex_lockstep import ibex_pkg::*; #(
+   output logic                         alert_minor_o,
+   output logic                         alert_major_internal_o,
+   output logic                         alert_major_bus_o,
+-  input  logic                         core_busy_i,
++  input  ibex_mubi_t                   core_busy_i,
+   input  logic                         test_en_i,
+   input  logic                         scan_rst_ni
+ );
+@@ -263,7 +263,7 @@ module ibex_lockstep import ibex_pkg::*; #(
+     logic                        irq_pending;
+     crash_dump_t                 crash_dump;
+     logic                        double_fault_seen;
+-    logic                        core_busy;
++    ibex_mubi_t                  core_busy;
+   } delayed_outputs_t;
+ 
+   delayed_outputs_t [OutputsOffset-1:0]  core_outputs_q;
+diff --git a/rtl/ibex_pkg.sv b/rtl/ibex_pkg.sv
+index 02e07383..a4700be6 100644
+--- a/rtl/ibex_pkg.sv
++++ b/rtl/ibex_pkg.sv
+@@ -653,14 +653,21 @@ package ibex_pkg;
+   parameter logic [SCRAMBLE_NONCE_W-1:0] RndCnstIbexNonceDefault =
+       64'hf79780bc735f3843;
+ 
+-  // Fetch enable. Mult-bit signal used for security hardening. For non-secure implementation all
+-  // bits other than the bottom bit are ignored.
+-  typedef logic [3:0] fetch_enable_t;
++  // Multi-bit signal used for security hardening (e.g. fetch_enable and core_busy). For non-secure
++  // implementation all bits other than the bottom bit are ignored.
++  typedef logic [3:0] ibex_mubi_t;
+ 
+   // Note that if adjusting these parameters it is assumed the bottom bit is set for On and unset
+-  // for Off. This allows the use of FetchEnableOn/FetchEnableOff to work for both secure and
+-  // non-secure Ibex. If this assumption is broken the RTL that uses the fetch_enable signal within
+-  // `ibex_core` may need adjusting.
+-  parameter fetch_enable_t FetchEnableOn  = 4'b0101;
+-  parameter fetch_enable_t FetchEnableOff = 4'b1010;
++  // for Off. This allows the use of IbexMuBiOn/IbexMuBiOff to work for both secure and non-secure
++  // Ibex. It is also assumed that Off is the bitwise complement of On. If these assumptions are
++  // broken the RTL that uses ibex_mubi_t types such as the fetch_enable and core_busy signals
++  // within `ibex_core` and `ibex_top` may need adjusting.
++  parameter ibex_mubi_t IbexMuBiOn  = 4'b0101;
++  parameter ibex_mubi_t IbexMuBiOff = 4'b1010;
++
++  // Fetch enable, uses the multi-bit encoding above.
++  typedef ibex_mubi_t fetch_enable_t;
++
++  parameter fetch_enable_t FetchEnableOn  = IbexMuBiOn;
++  parameter fetch_enable_t FetchEnableOff = IbexMuBiOff;
+ endpackage
+diff --git a/rtl/ibex_top.sv b/rtl/ibex_top.sv
+index ac48f50c..474e7b9f 100644
+--- a/rtl/ibex_top.sv
++++ b/rtl/ibex_top.sv
+@@ -154,7 +154,7 @@ module ibex_top import ibex_pkg::*; #(
+ 
+   // Clock signals
+   logic                        clk;
+-  logic                        core_busy_d, core_busy_q;
++  ibex_mubi_t                  core_busy_d, core_busy_q;
+   logic                        clock_en;
+   logic                        irq_pending;
+   // Core <-> Register file signals
+@@ -200,15 +200,39 @@ module ibex_top import ibex_pkg::*; #(
+   // Main clock gate //
+   /////////////////////
+ 
+-  always_ff @(posedge clk_i or negedge rst_ni) begin
+-    if (!rst_ni) begin
+-      core_busy_q <= 1'b0;
+-    end else begin
+-      core_busy_q <= core_busy_d;
++  if (SecureIbex) begin : g_clock_en_secure
++    // For secure Ibex, core_busy_q must be a specific multi-bit pattern to disable the clock. The
++    // main and the shadow core share the gated clock, so a fault that gated the clock while the
++    // core is busy would stop both cores before the lockstep could detect it. Any value other than
++    // IbexMuBiOff (e.g. due to a glitch on core_busy_o or an upset of core_busy_q) keeps the clock
++    // enabled. A glitch on core_busy_o is then detected by the lockstep.
++    prim_flop #(
++      .Width($bits(ibex_mubi_t)),
++      .ResetValue(IbexMuBiOff)
++    ) u_prim_core_busy_flop (
++      .clk_i (clk_i),
++      .rst_ni(rst_ni),
++      .d_i   (core_busy_d),
++      .q_o   (core_busy_q)
++    );
++
++    assign clock_en = (core_busy_q != IbexMuBiOff) | debug_req_i | irq_pending | irq_nm_i;
++  end else begin : g_clock_en_non_secure
++    // For non secure Ibex only the bottom bit of core_busy_q is considered.
++    always_ff @(posedge clk_i or negedge rst_ni) begin
++      if (!rst_ni) begin
++        core_busy_q <= IbexMuBiOff;
++      end else begin
++        core_busy_q <= core_busy_d;
++      end
+     end
++
++    assign clock_en = core_busy_q[0] | debug_req_i | irq_pending | irq_nm_i;
++
++    logic unused_core_busy;
++    assign unused_core_busy = ^core_busy_q[$bits(ibex_mubi_t)-1:1];
+   end
+ 
+-  assign clock_en     = core_busy_q | debug_req_i | irq_pending | irq_nm_i;
+   assign core_sleep_o = ~clock_en;
+ 
+   prim_clock_gating core_clock_gate_i (
+@@ -773,7 +797,7 @@ module ibex_top import ibex_pkg::*; #(
+     logic                         double_fault_seen_local;
+     fetch_enable_t                fetch_enable_local;
+ 
+-    logic                         core_busy_local;
++    ibex_mubi_t                   core_busy_local;
+ 
+     assign buf_in = {
+       hart_id_i,

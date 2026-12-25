@@ -1,0 +1,211 @@
+diff --git a/hw/ip/keymgr/data/keymgr_testplan.hjson b/hw/ip/keymgr/data/keymgr_testplan.hjson
+index 435d57371..c778d021c 100644
+--- a/hw/ip/keymgr/data/keymgr_testplan.hjson
++++ b/hw/ip/keymgr/data/keymgr_testplan.hjson
+@@ -122,9 +122,12 @@
+             - If keymgr is in a valid state after init, key output to KMAC is wiped immediately and
+               SW output will be invalid after OP is done.
+             - If keymgr in disabled state, check the behavior is consistent with normal behavior.
++            - Disable during accepted advance and generate requests, including the final beat and
++              response wait. Check request strobes remain nonzero and OP_STATUS stays busy until
++              the operation completes while secrets are wiped.
+             '''
+       milestone: V2
+-      tests: ["keymgr_lc_disable"]
++      tests: ["keymgr_lc_disable", "keymgr_lc_disable_inflight"]
+     }
+     {
+       name: invalid_cmd
+diff --git a/hw/ip/keymgr/dv/env/keymgr_env.core b/hw/ip/keymgr/dv/env/keymgr_env.core
+index 23029776d..c461867d1 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_env.core
++++ b/hw/ip/keymgr/dv/env/keymgr_env.core
+@@ -30,6 +30,7 @@ filesets:
+       - seq_lib/keymgr_cfg_regwen_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_direct_to_disabled_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_lc_disable_vseq.sv: {is_include_file: true}
++      - seq_lib/keymgr_lc_disable_inflight_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_sw_invalid_input_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_hwsw_invalid_input_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_kmac_rsp_err_vseq.sv: {is_include_file: true}
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_inflight_vseq.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_inflight_vseq.sv
+new file mode 100644
+index 000000000..f1b72a74d
+--- /dev/null
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_lc_disable_inflight_vseq.sv
+@@ -0,0 +1,109 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Revoke the life cycle enable at each part of an accepted KMAC operation.
++class keymgr_lc_disable_inflight_vseq extends keymgr_base_vseq;
++  `uvm_object_utils(keymgr_lc_disable_inflight_vseq)
++  `uvm_object_new
++
++  typedef enum {FirstBeat, MiddleBeat, BeforeLastBeat, ResponseWait} disable_point_e;
++
++  constraint do_op_before_init_c {
++    do_op_before_init == 0;
++  }
++
++  virtual task body();
++    keymgr_pkg::keymgr_ops_e operations[] = '{keymgr_pkg::OpAdvance, keymgr_pkg::OpGenId,
++                                            keymgr_pkg::OpGenSwOut, keymgr_pkg::OpGenHwOut};
++    disable_point_e point = point.first();
++
++    // Accept request data immediately so that wiping can replace the payload without
++    // changing a stalled beat. Delay the response to check status while it is outstanding.
++    cfg.m_keymgr_kmac_agent_cfg.zero_delays = 0;
++    cfg.m_keymgr_kmac_agent_cfg.rsp_delay_min = 100;
++    cfg.m_keymgr_kmac_agent_cfg.rsp_delay_max = 100;
++    cfg.m_keymgr_kmac_agent_cfg.m_data_push_agent_cfg.zero_delays = 1;
++
++    foreach (operations[i]) begin
++      repeat (point.num()) begin
++        if (i != 0 || point != point.first()) begin
++          current_state = keymgr_pkg::StReset;
++          dut_init();
++        end
++        keymgr_advance();
++        keymgr_advance();
++
++        `uvm_info(`gfn, $sformatf("Disable during %s at %s", operations[i].name(), point.name()),
++                  UVM_LOW)
++        fork
++          begin
++            if (operations[i] == keymgr_pkg::OpAdvance) keymgr_advance(.wait_done(0));
++            else keymgr_generate(.operation(operations[i]), .key_dest(keymgr_pkg::Kmac),
++                                 .wait_done(0));
++          end
++          disable_during_operation(point, operations[i]);
++        join
++
++        wait_op_done();
++        `DV_CHECK_EQ(current_state, keymgr_pkg::StInvalid)
++        point = point.next();
++      end
++    end
++  endtask : body
++
++  virtual task disable_during_operation(disable_point_e point, keymgr_pkg::keymgr_ops_e operation);
++    bit response_seen;
++    bit [TL_DW-1:0] status;
++    int data_width;
++    int rounds;
++
++    case (operation)
++      keymgr_pkg::OpAdvance: data_width = keymgr_pkg::AdvDataWidth;
++      keymgr_pkg::OpGenId: data_width = keymgr_pkg::IdDataWidth;
++      default: data_width = keymgr_pkg::GenDataWidth;
++    endcase
++    rounds = (data_width + keymgr_pkg::KmacDataIfWidth - 1) / keymgr_pkg::KmacDataIfWidth;
++
++    wait (cfg.keymgr_vif.kmac_data_req.valid);
++    case (point)
++      FirstBeat: ;
++      MiddleBeat: begin
++        repeat (2) begin
++          do cfg.clk_rst_vif.wait_clks(1);
++          while (!(cfg.keymgr_vif.kmac_data_req.valid && cfg.keymgr_vif.kmac_data_rsp.ready));
++        end
++      end
++      BeforeLastBeat: begin
++        // Account for the two synchronization cycles: withdraw the synchronized enable
++        // as the interface reaches its final beat.
++        repeat (rounds - 3) begin
++          do cfg.clk_rst_vif.wait_clks(1);
++          while (!(cfg.keymgr_vif.kmac_data_req.valid && cfg.keymgr_vif.kmac_data_rsp.ready));
++        end
++      end
++      ResponseWait: begin
++        do cfg.clk_rst_vif.wait_clks(1);
++        while (!(cfg.keymgr_vif.kmac_data_req.valid && cfg.keymgr_vif.kmac_data_req.last &&
++                 cfg.keymgr_vif.kmac_data_rsp.ready));
++      end
++    endcase
++
++    // The life cycle signal is asynchronous to the key manager clock.
++    #1ps;
++    cfg.keymgr_vif.keymgr_en = lc_ctrl_pkg::Off;
++
++    fork
++      begin
++        wait (cfg.keymgr_vif.kmac_data_rsp.done);
++        response_seen = 1;
++      end
++      begin
++        while (!response_seen) begin
++          csr_rd(.ptr(ral.op_status), .value(status));
++          if (!response_seen) `DV_CHECK_EQ(status, keymgr_pkg::OpWip)
++        end
++      end
++    join
++  endtask : disable_during_operation
++endclass : keymgr_lc_disable_inflight_vseq
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+index d836a2195..c93ac65ee 100644
+--- a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+@@ -11,6 +11,7 @@
+ `include "keymgr_cfg_regwen_vseq.sv"
+ `include "keymgr_direct_to_disabled_vseq.sv"
+ `include "keymgr_lc_disable_vseq.sv"
++`include "keymgr_lc_disable_inflight_vseq.sv"
+ `include "keymgr_sw_invalid_input_vseq.sv"
+ `include "keymgr_hwsw_invalid_input_vseq.sv"
+ `include "keymgr_kmac_rsp_err_vseq.sv"
+diff --git a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+index be04bff97..8280f9b9d 100644
+--- a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
++++ b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+@@ -98,6 +98,11 @@
+       uvm_test_seq: keymgr_lc_disable_vseq
+     }
+ 
++    {
++      name: keymgr_lc_disable_inflight
++      uvm_test_seq: keymgr_lc_disable_inflight_vseq
++    }
++
+     {
+       name: keymgr_sw_invalid_input
+       uvm_test_seq: keymgr_sw_invalid_input_vseq
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index adcc1660e..d317956b2 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -506,6 +506,10 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+         stage_sel_o = Disable;
+         invalid_op = op_start_i;
+ 
++        // Keep an accepted operation active until the operation handling FSM acknowledges it.
++        // Initialization can also reach this state without an outstanding KMAC operation.
++        op_req = op_start_i && (op_state_q != StIdle);
++
+         // If the enable is dropped during the middle of a transaction, we clear and wait for that
+         // transaction to gracefully complete (if it can).
+         // There are two scenarios:
+@@ -648,9 +652,10 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+ 
+       // Not an advanced operation
+       StWait: begin
+-
+-        id_en_o = id_req;
+-        gen_en_o = gen_req;
++        // CONTROL is locked for the accepted operation until op_done_o. Keep its KMAC
++        // selection asserted even if life cycle disable withdraws id_req or gen_req.
++        id_en_o = op_i == OpGenId;
++        gen_en_o = op_i inside {OpGenSwOut, OpGenHwOut};
+ 
+         if (kmac_done_i) begin
+           op_ack = 1'b1;
+@@ -806,4 +811,8 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+   // The count value should always be 0 when a transaction start
+   `ASSERT(CntZero_A, $rose(op_start_i) |-> cnt == '0)
+ 
++  // Life cycle disable must not report completion while an accepted KMAC operation is pending.
++  `ASSERT(KmacOpWip_A, op_start_i && (op_state_q inside {StAdv, StAdvAck, StWait}) &&
++                       !op_ack |-> status_o == OpWip)
++
+ endmodule

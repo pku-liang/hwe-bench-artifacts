@@ -1,0 +1,318 @@
+diff --git a/hw/ip/rom_ctrl/dv/rom_ctrl_stream_tb.sv b/hw/ip/rom_ctrl/dv/rom_ctrl_stream_tb.sv
+new file mode 100644
+index 000000000..4ac527164
+--- /dev/null
++++ b/hw/ip/rom_ctrl/dv/rom_ctrl_stream_tb.sv
+@@ -0,0 +1,200 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Check the ROM request timing and the data streams seen by KMAC and the digest CSRs.
++module rom_ctrl_stream_test #(
++  parameter int RomDepth = 16
++) (
++  output bit finished_o
++);
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  localparam int TopCount = 8;
++  localparam int HashWords = RomDepth - TopCount;
++  localparam int AW = prim_util_pkg::vbits(RomDepth);
++  localparam int TAW = prim_util_pkg::vbits(TopCount);
++
++  bit clk = 0;
++  bit rst_n = 0;
++  bit kmac_ready, kmac_done;
++  logic kmac_valid, kmac_last, rom_select, alert;
++  logic [AW-1:0] rom_addr;
++  logic [31:0] rom_data, exp_digest_word;
++  logic [TAW-1:0] exp_digest_idx;
++  logic exp_digest_valid, digest_valid;
++  logic [255:0] digest, digest_q, exp_digest_q;
++  logic [255:0] expected_digest;
++  rom_ctrl_pkg::pwrmgr_data_t pwrmgr_data;
++  rom_ctrl_pkg::keymgr_data_t keymgr_data;
++  int unsigned low_words, top_words;
++
++  always #5 clk = ~clk;
++
++  function automatic logic [31:0] rom_word(int unsigned addr);
++    return 32'h9876_5432 ^ (32'h1020_3041 * addr);
++  endfunction
++
++  // Like the physical ROM, the output changes only on the rising clock edge.
++  always_ff @(posedge clk) begin
++    rom_data <= rom_word(int'(rom_addr));
++  end
++
++  rom_ctrl_fsm #(
++    .RomDepth(RomDepth),
++    .TopCount(TopCount)
++  ) u_dut (
++    .clk_i(clk),
++    .rst_ni(rst_n),
++    .digest_i(digest_q),
++    .exp_digest_i(exp_digest_q),
++    .digest_o(digest),
++    .digest_vld_o(digest_valid),
++    .exp_digest_o(exp_digest_word),
++    .exp_digest_vld_o(exp_digest_valid),
++    .exp_digest_idx_o(exp_digest_idx),
++    .pwrmgr_data_o(pwrmgr_data),
++    .keymgr_data_o(keymgr_data),
++    .kmac_rom_rdy_i(kmac_ready),
++    .kmac_rom_vld_o(kmac_valid),
++    .kmac_rom_last_o(kmac_last),
++    .kmac_done_i(kmac_done),
++    .kmac_digest_i(expected_digest),
++    .rom_select_o(rom_select),
++    .rom_addr_o(rom_addr),
++    .rom_data_i(rom_data),
++    .alert_o(alert)
++  );
++
++  // Model the digest CSRs used by the FSM's comparison step.
++  always_ff @(posedge clk or negedge rst_n) begin
++    if (!rst_n) begin
++      digest_q <= '0;
++      exp_digest_q <= '0;
++    end else begin
++      if (digest_valid) digest_q <= digest;
++      if (exp_digest_valid) exp_digest_q[32 * exp_digest_idx +: 32] <= exp_digest_word;
++    end
++  end
++
++  always @(posedge clk) begin
++    if (!rst_n) begin
++      low_words = 0;
++      top_words = 0;
++    end else begin
++      if (alert !== 1'b0) $fatal(1, "Unexpected ROM checker alert");
++      if (kmac_valid) begin
++        if (low_words >= HashWords || rom_data !== rom_word(low_words)) begin
++          $fatal(1, "Depth %0d: KMAC word %0d is %h", RomDepth, low_words, rom_data);
++        end
++        if (kmac_last !== (low_words == HashWords - 1)) begin
++          $fatal(1, "Incorrect last flag for KMAC word %0d", low_words);
++        end
++        if (kmac_ready) low_words++;
++      end
++      if (exp_digest_valid) begin
++        if (low_words != HashWords || top_words >= TopCount ||
++            exp_digest_idx !== TAW'(top_words) ||
++            exp_digest_word !== rom_word(HashWords + top_words)) begin
++          $fatal(1, "Depth %0d: digest word %0d has index %0d and data %h",
++                 RomDepth, top_words, exp_digest_idx, exp_digest_word);
++        end
++        top_words++;
++      end
++    end
++  end
++
++  task automatic reset_checker(bit ready_at_reset);
++    @(negedge clk);
++    rst_n = 0;
++    kmac_ready = ready_at_reset;
++    kmac_done = 0;
++    repeat (2) @(negedge clk);
++    rst_n = 1;
++    #1;
++    if (rom_addr !== '0 || kmac_valid !== 1'b0) begin
++      $fatal(1, "The first fetch must be address zero, even when KMAC is ready");
++    end
++  endtask
++
++  task automatic run_stream(int mode);
++    bit digest_sent;
++    int unsigned next_fetch;
++
++    reset_checker(mode == 1);
++    digest_sent = 0;
++    for (int cycle = 0; cycle < 2000; cycle++) begin
++      @(negedge clk);
++      case (mode)
++        0: kmac_ready = cycle >= 3;              // Initial back-pressure, then full throughput.
++        1: kmac_ready = 1;                       // Ready before reset is released.
++        2: kmac_ready = (cycle % 2) == 1;        // Alternating stalls and acceptances.
++        3: kmac_ready = (cycle % 4) == 3;        // Stall every word, including the last.
++        default: kmac_ready = $urandom_range(0, 1);
++      endcase
++
++      // Exercise both orders of completing ROM reads and receiving the KMAC digest.
++      kmac_done = 0;
++      if (!digest_sent && low_words == HashWords &&
++          ((mode % 2) == 1 || top_words == TopCount)) begin
++        kmac_done = 1;
++        digest_sent = 1;
++      end
++      #1;
++
++      // Check the request before the next rising edge, including when ready just rose.
++      next_fetch = low_words + top_words;
++      if ((kmac_valid && kmac_ready) || exp_digest_valid) next_fetch++;
++      if (rom_addr !== AW'(next_fetch)) begin
++        $fatal(1, "Depth %0d, mode %0d: expected fetch %0d before acceptance, got %0d",
++               RomDepth, mode, AW'(next_fetch), rom_addr);
++      end
++      if (pwrmgr_data.done) break;
++      if (cycle == 1999) $fatal(1, "ROM check timed out");
++    end
++
++    if (low_words != HashWords || top_words != TopCount ||
++        exp_digest_q !== expected_digest || pwrmgr_data.good !== 1'b1 ||
++        keymgr_data.valid !== 1'b1 || keymgr_data.data !== expected_digest) begin
++      $fatal(1, "ROM check completed with missing or incorrect data");
++    end
++
++    repeat (8) begin
++      @(negedge clk);
++      kmac_ready = ~kmac_ready;
++      kmac_done = 0;
++      #1;
++      if (rom_addr !== AW'(RomDepth) || kmac_valid !== 1'b0 ||
++          exp_digest_valid !== 1'b0 || pwrmgr_data.done !== 1'b1 || rom_select !== 1'b0) begin
++        $fatal(1, "ROM checker did not remain stopped after completion");
++      end
++    end
++  endtask
++
++  initial begin
++    finished_o = 0;
++    for (int i = 0; i < TopCount; i++) begin
++      expected_digest[32 * i +: 32] = rom_word(HashWords + i);
++    end
++    for (int mode = 0; mode < 5; mode++) begin
++      run_stream(mode);
++    end
++    finished_o = 1;
++  end
++endmodule
++
++module rom_ctrl_stream_tb;
++  wire [2:0] finished;
++
++  rom_ctrl_stream_test #(.RomDepth(16)) u_default (.finished_o(finished[0]));
++  rom_ctrl_stream_test #(.RomDepth(32)) u_larger (.finished_o(finished[1]));
++  // The counter also supports non-power-of-two depths and as few as two hashed words.
++  rom_ctrl_stream_test #(.RomDepth(10)) u_min_hash (.finished_o(finished[2]));
++
++  initial begin
++    wait (&finished);
++    $display("PASS: ROM requests, KMAC stream, digest indices, and completion");
++    $finish;
++  end
++endmodule
+diff --git a/hw/ip/rom_ctrl/rom_ctrl_stream_test.core b/hw/ip/rom_ctrl/rom_ctrl_stream_test.core
+new file mode 100644
+index 000000000..0b91b6186
+--- /dev/null
++++ b/hw/ip/rom_ctrl/rom_ctrl_stream_test.core
+@@ -0,0 +1,31 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:rom_ctrl_stream_test:0.1"
++description: "ROM checker address and data stream regression"
++
++filesets:
++  files_rtl:
++    depend:
++      - lowrisc:prim:assert
++      - lowrisc:prim:util
++      - lowrisc:prim:flop
++      - lowrisc:ip:rom_ctrl_pkg
++    files:
++      - rtl/rom_ctrl_counter.sv
++      - rtl/rom_ctrl_compare.sv
++      - rtl/rom_ctrl_fsm.sv
++      - dv/rom_ctrl_stream_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    default_tool: vcs
++    filesets:
++      - files_rtl
++    toplevel: rom_ctrl_stream_tb
++    tools:
++      vcs:
++        vcs_options:
++          - -timescale=1ns/1ps
+diff --git a/hw/ip/rom_ctrl/rtl/rom_ctrl_counter.sv b/hw/ip/rom_ctrl/rtl/rom_ctrl_counter.sv
+index f280a0e83..884d2dc28 100644
+--- a/hw/ip/rom_ctrl/rtl/rom_ctrl_counter.sv
++++ b/hw/ip/rom_ctrl/rtl/rom_ctrl_counter.sv
+@@ -24,7 +24,8 @@
+ // once we've got to the top of memory. The counter uses the output buffer on the ROM instance to
+ // hold data and drives rom_addr_o and data_vld_o to make a rdy/vld interface with the ROM output.
+ // This interface should signal things correctly until done_o goes high. data_last_nontop_o is set
+-// on the last word before the top RomTopCount words.
++// on the last word before the top RomTopCount words. data_addr_o gives the address of the word
++// currently held in the ROM output buffer.
+ //
+ 
+ `include "prim_assert.sv"
+@@ -44,7 +45,8 @@ module rom_ctrl_counter
+ 
+   input                        data_rdy_i,
+   output                       data_vld_o,
+-  output                       data_last_nontop_o
++  output                       data_last_nontop_o,
++  output [vbits(RomDepth)-1:0] data_addr_o
+ );
+ 
+   // The number of ROM entries that should be hashed. We assume there are at least 2, so that we can
+@@ -98,8 +100,12 @@ module rom_ctrl_counter
+     last_nontop_d = addr_q == TNTAddr;
+   end
+ 
++  // Fetch the next word on the same edge that the current word is consumed. While stalled (or
++  // waiting for the first word after reset), keep fetching the current address.
++  assign rom_addr_o = go ? addr_d : addr_q;
++
+   assign done_o             = done_q;
+-  assign rom_addr_o         = addr_q;
++  assign data_addr_o        = addr_q;
+   assign data_vld_o         = vld_q;
+   assign data_last_nontop_o = last_nontop_q;
+ 
+diff --git a/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv b/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
+index e743d3b73..ce657aeea 100644
+--- a/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
++++ b/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
+@@ -62,6 +62,7 @@ module rom_ctrl_fsm
+   // The counter / address generator
+   logic          counter_done;
+   logic [AW-1:0] counter_addr;
++  logic [AW-1:0] counter_data_addr;
+   logic          counter_data_rdy, counter_data_vld;
+   logic          counter_lnt;
+   rom_ctrl_counter #(
+@@ -74,7 +75,8 @@ module rom_ctrl_fsm
+     .rom_addr_o         (counter_addr),
+     .data_rdy_i         (counter_data_rdy),
+     .data_vld_o         (counter_data_vld),
+-    .data_last_nontop_o (counter_lnt)
++    .data_last_nontop_o (counter_lnt),
++    .data_addr_o        (counter_data_addr)
+   );
+ 
+   // The compare block (responsible for comparing CSR data and forwarding it to the key manager)
+@@ -211,11 +213,12 @@ module rom_ctrl_fsm
+   logic [TAW-1:0] rel_addr;
+ 
+   assign reading_top = (state_q == ReadingHigh || state_q == KmacAhead) & ~counter_done;
+-  assign rel_addr_wide = counter_addr - TopStartAddr;
++  // Index the word returned by ROM, while counter_addr already requests the next word.
++  assign rel_addr_wide = counter_data_addr - TopStartAddr;
+   assign rel_addr = rel_addr_wide[TAW-1:0];
+ 
+   // The top bits of rel_addr_wide should always be zero if we're reading the top bits (because TAW
+-  // bits should be enough to encode the difference between counter_addr and TopStartAddr)
++  // bits should be enough to encode the difference between counter_data_addr and TopStartAddr)
+   `ASSERT(RelAddrWide_A, exp_digest_vld_o |-> ~|rel_addr_wide[AW-1:TAW])
+   logic unused_top_rel_addr_wide;
+   assign unused_top_rel_addr_wide = |rel_addr_wide[AW-1:TAW];

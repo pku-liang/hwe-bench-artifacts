@@ -1,0 +1,268 @@
+diff --git a/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl b/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
+index c24df7e83..c4009673d 100644
+--- a/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
++++ b/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
+@@ -240,6 +240,8 @@ module flash_ctrl
+   // software tlul to flash control aribration
+   logic sw_rvalid;
+   logic adapter_rvalid;
++  logic adapter_rerror;
++  logic rd_fifo_read_error;
+   logic sw_wvalid;
+   logic [BusWidth-1:0] sw_wdata;
+   logic sw_wen;
+@@ -299,7 +301,7 @@ module flash_ctrl
+ 
+     // software interface to rd_fifo
+     .sw_rvalid_o(sw_rvalid),
+-    .sw_rready_i(adapter_rvalid),
++    .sw_rready_i(adapter_rvalid && !adapter_rerror),
+ 
+     // software interface to prog_fifo
+     .sw_wvalid_i(sw_wvalid & sw_wen),
+@@ -526,11 +528,17 @@ module flash_ctrl
+     .flash_mp_err_i (flash_mp_err)
+   );
+ 
++  // Wait for data during an active software read. Once no more data can arrive,
++  // grant an empty FIFO read so that the adapter can return a TL-UL error.
++  assign rd_fifo_read_error = !sw_rvalid && !(sw_sel && rd_op_valid);
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       adapter_rvalid <= 1'b0;
++      adapter_rerror <= 1'b0;
+     end else begin
+-      adapter_rvalid <= rd_fifo_ren && sw_rvalid;
++      adapter_rvalid <= rd_fifo_ren && (sw_rvalid || rd_fifo_read_error);
++      adapter_rerror <= rd_fifo_ren && rd_fifo_read_error;
+     end
+   end
+ 
+@@ -548,15 +556,15 @@ module flash_ctrl
+     .en_ifetch_i (prim_mubi_pkg::MuBi4False),
+     .req_o       (rd_fifo_ren),
+     .req_type_o  (),
+-    .gnt_i       (rd_fifo_rvalid),
++    .gnt_i       (sw_rvalid || rd_fifo_read_error),
+     .we_o        (),
+     .addr_o      (),
+     .wmask_o     (),
+     .wdata_o     (),
+     .intg_error_o(),
+-    .rdata_i     (rd_fifo_rdata),
++    .rdata_i     (adapter_rerror ? '0 : rd_fifo_rdata),
+     .rvalid_i    (adapter_rvalid),
+-    .rerror_i    (2'b0)
++    .rerror_i    ({adapter_rerror, 1'b0})
+   );
+ 
+   prim_fifo_sync #(
+diff --git a/hw/ip/flash_ctrl/dv/env/flash_ctrl_env.core b/hw/ip/flash_ctrl/dv/env/flash_ctrl_env.core
+index facf32665..320eb0750 100644
+--- a/hw/ip/flash_ctrl/dv/env/flash_ctrl_env.core
++++ b/hw/ip/flash_ctrl/dv/env/flash_ctrl_env.core
+@@ -31,6 +31,7 @@ filesets:
+       - seq_lib/flash_ctrl_rand_ops_base_vseq.sv: {is_include_file: true}
+       - seq_lib/flash_ctrl_smoke_vseq.sv: {is_include_file: true}
+       - seq_lib/flash_ctrl_rand_ops_vseq.sv: {is_include_file: true}
++      - seq_lib/flash_ctrl_rd_fifo_err_vseq.sv: {is_include_file: true}
+     file_type: systemVerilogSource
+ 
+ generate:
+diff --git a/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_rd_fifo_err_vseq.sv b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_rd_fifo_err_vseq.sv
+new file mode 100644
+index 000000000..83ccdb503
+--- /dev/null
++++ b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_rd_fifo_err_vseq.sv
+@@ -0,0 +1,37 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++class flash_ctrl_rd_fifo_err_vseq extends flash_ctrl_base_vseq;
++  `uvm_object_utils(flash_ctrl_rd_fifo_err_vseq)
++  `uvm_object_new
++
++  virtual task body();
++    flash_op_t flash_op;
++    bit [TL_DW-1:0] data;
++    uvm_reg_addr_t fifo_addr = ral.rd_fifo.get_address();
++
++    // The generic TL error predictor does not track the read operation or FIFO occupancy.
++    // Check each FIFO response directly below.
++    cfg.en_scb_tl_err_chk = 0;
++
++    // No operation has been started and the FIFO is empty.
++    tl_access(.addr(fifo_addr), .write(0), .data(data), .exp_err_rsp(1));
++
++    flash_ctrl_default_region_cfg(.read_en(1), .program_en(0), .erase_en(0));
++    flash_op = '0;
++    flash_op.op = FlashOpRead;
++    flash_op.partition = FlashPartData;
++    flash_op.num_words = 2;
++    flash_ctrl_start_op(flash_op);
++
++    // Operation completion must not invalidate data still waiting in the FIFO.
++    wait_flash_op_done();
++    repeat (2) begin
++      tl_access(.addr(fifo_addr), .write(0), .data(data), .exp_err_rsp(0));
++    end
++
++    // An extra read must complete with an error rather than wait for another word.
++    tl_access(.addr(fifo_addr), .write(0), .data(data), .exp_err_rsp(1));
++  endtask
++endclass
+diff --git a/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_vseq_list.sv b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_vseq_list.sv
+index d783c02a0..100a6e18f 100644
+--- a/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_vseq_list.sv
++++ b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_vseq_list.sv
+@@ -8,3 +8,4 @@
+ `include "flash_ctrl_rand_ops_base_vseq.sv"
+ `include "flash_ctrl_smoke_vseq.sv"
+ `include "flash_ctrl_rand_ops_vseq.sv"
++`include "flash_ctrl_rd_fifo_err_vseq.sv"
+diff --git a/hw/ip/flash_ctrl/dv/flash_ctrl_sim_cfg.hjson b/hw/ip/flash_ctrl/dv/flash_ctrl_sim_cfg.hjson
+index 59cd0bff7..25a3b18df 100644
+--- a/hw/ip/flash_ctrl/dv/flash_ctrl_sim_cfg.hjson
++++ b/hw/ip/flash_ctrl/dv/flash_ctrl_sim_cfg.hjson
+@@ -65,13 +65,18 @@
+       name: flash_ctrl_rand_ops
+       uvm_test_seq: flash_ctrl_rand_ops_vseq
+     }
++    {
++      name: flash_ctrl_rd_fifo_err
++      uvm_test_seq: flash_ctrl_rd_fifo_err_vseq
++      reseed: 1
++    }
+   ]
+ 
+   // List of regressions.
+   regressions: [
+     {
+       name: smoke
+-      tests: ["flash_ctrl_smoke"]
++      tests: ["flash_ctrl_smoke", "flash_ctrl_rd_fifo_err"]
+     }
+   ]
+ }
+diff --git a/hw/ip/flash_ctrl/rtl/flash_ctrl.sv b/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
+index 8b21daa80..7b3d94540 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
+@@ -241,6 +241,8 @@ module flash_ctrl
+   // software tlul to flash control aribration
+   logic sw_rvalid;
+   logic adapter_rvalid;
++  logic adapter_rerror;
++  logic rd_fifo_read_error;
+   logic sw_wvalid;
+   logic [BusWidth-1:0] sw_wdata;
+   logic sw_wen;
+@@ -300,7 +302,7 @@ module flash_ctrl
+ 
+     // software interface to rd_fifo
+     .sw_rvalid_o(sw_rvalid),
+-    .sw_rready_i(adapter_rvalid),
++    .sw_rready_i(adapter_rvalid && !adapter_rerror),
+ 
+     // software interface to prog_fifo
+     .sw_wvalid_i(sw_wvalid & sw_wen),
+@@ -527,11 +529,17 @@ module flash_ctrl
+     .flash_mp_err_i (flash_mp_err)
+   );
+ 
++  // Wait for data during an active software read. Once no more data can arrive,
++  // grant an empty FIFO read so that the adapter can return a TL-UL error.
++  assign rd_fifo_read_error = !sw_rvalid && !(sw_sel && rd_op_valid);
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       adapter_rvalid <= 1'b0;
++      adapter_rerror <= 1'b0;
+     end else begin
+-      adapter_rvalid <= rd_fifo_ren && sw_rvalid;
++      adapter_rvalid <= rd_fifo_ren && (sw_rvalid || rd_fifo_read_error);
++      adapter_rerror <= rd_fifo_ren && rd_fifo_read_error;
+     end
+   end
+ 
+@@ -549,15 +557,15 @@ module flash_ctrl
+     .en_ifetch_i (prim_mubi_pkg::MuBi4False),
+     .req_o       (rd_fifo_ren),
+     .req_type_o  (),
+-    .gnt_i       (rd_fifo_rvalid),
++    .gnt_i       (sw_rvalid || rd_fifo_read_error),
+     .we_o        (),
+     .addr_o      (),
+     .wmask_o     (),
+     .wdata_o     (),
+     .intg_error_o(),
+-    .rdata_i     (rd_fifo_rdata),
++    .rdata_i     (adapter_rerror ? '0 : rd_fifo_rdata),
+     .rvalid_i    (adapter_rvalid),
+-    .rerror_i    (2'b0)
++    .rerror_i    ({adapter_rerror, 1'b0})
+   );
+ 
+   prim_fifo_sync #(
+diff --git a/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv b/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
+index 0b16b430d..cd14a04d5 100644
+--- a/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
++++ b/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
+@@ -247,6 +247,8 @@ module flash_ctrl
+   // software tlul to flash control aribration
+   logic sw_rvalid;
+   logic adapter_rvalid;
++  logic adapter_rerror;
++  logic rd_fifo_read_error;
+   logic sw_wvalid;
+   logic [BusWidth-1:0] sw_wdata;
+   logic sw_wen;
+@@ -306,7 +308,7 @@ module flash_ctrl
+ 
+     // software interface to rd_fifo
+     .sw_rvalid_o(sw_rvalid),
+-    .sw_rready_i(adapter_rvalid),
++    .sw_rready_i(adapter_rvalid && !adapter_rerror),
+ 
+     // software interface to prog_fifo
+     .sw_wvalid_i(sw_wvalid & sw_wen),
+@@ -533,11 +535,17 @@ module flash_ctrl
+     .flash_mp_err_i (flash_mp_err)
+   );
+ 
++  // Wait for data during an active software read. Once no more data can arrive,
++  // grant an empty FIFO read so that the adapter can return a TL-UL error.
++  assign rd_fifo_read_error = !sw_rvalid && !(sw_sel && rd_op_valid);
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       adapter_rvalid <= 1'b0;
++      adapter_rerror <= 1'b0;
+     end else begin
+-      adapter_rvalid <= rd_fifo_ren && sw_rvalid;
++      adapter_rvalid <= rd_fifo_ren && (sw_rvalid || rd_fifo_read_error);
++      adapter_rerror <= rd_fifo_ren && rd_fifo_read_error;
+     end
+   end
+ 
+@@ -555,15 +563,15 @@ module flash_ctrl
+     .en_ifetch_i (prim_mubi_pkg::MuBi4False),
+     .req_o       (rd_fifo_ren),
+     .req_type_o  (),
+-    .gnt_i       (rd_fifo_rvalid),
++    .gnt_i       (sw_rvalid || rd_fifo_read_error),
+     .we_o        (),
+     .addr_o      (),
+     .wmask_o     (),
+     .wdata_o     (),
+     .intg_error_o(),
+-    .rdata_i     (rd_fifo_rdata),
++    .rdata_i     (adapter_rerror ? '0 : rd_fifo_rdata),
+     .rvalid_i    (adapter_rvalid),
+-    .rerror_i    (2'b0)
++    .rerror_i    ({adapter_rerror, 1'b0})
+   );
+ 
+   prim_fifo_sync #(

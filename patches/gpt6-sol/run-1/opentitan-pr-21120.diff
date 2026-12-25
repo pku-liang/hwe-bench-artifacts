@@ -1,0 +1,189 @@
+diff --git a/hw/ip/spi_device/doc/theory_of_operation.md b/hw/ip/spi_device/doc/theory_of_operation.md
+index 279b568aa9..4ab4d28dda 100644
+--- a/hw/ip/spi_device/doc/theory_of_operation.md
++++ b/hw/ip/spi_device/doc/theory_of_operation.md
+@@ -69,6 +69,7 @@ SW can configure whether a submodule should process the command while in the pas
+ 
+ If the received command is one of the three read status commands, STATUS control module takes over the SPI interface after the opcode.
+ The 3 bytes status register is not reset by CSb.
++Each command selects one status byte, which is repeated for every byte clocked out until CSb is deasserted.
+ Except BUSY bit and WEL bit, other bits are controlled by SW.
+ 
+ BUSY bit is set by HW when it receives any commands that are uploaded to the FIFOs and their `busy` fields are 1 in the command information entry.
+diff --git a/hw/ip/spi_device/dv/env/spi_device_scoreboard.sv b/hw/ip/spi_device/dv/env/spi_device_scoreboard.sv
+index 83fabafaba..4ab24d9b1a 100644
+--- a/hw/ip/spi_device/dv/env/spi_device_scoreboard.sv
++++ b/hw/ip/spi_device/dv/env/spi_device_scoreboard.sv
+@@ -576,20 +576,18 @@ class spi_device_scoreboard extends cip_base_scoreboard #(.CFG_T (spi_device_env
+   endfunction
+ 
+   virtual function void check_internal_processed_read_status(spi_item item);
+-    int start_addr;
++    int byte_idx;
+     bit [23:0] status = `gmv(ral.flash_status); // 3 bytes
+     case (item.opcode)
+-      READ_STATUS_1: start_addr = 0;
+-      READ_STATUS_2: start_addr = 1;
+-      READ_STATUS_3: start_addr = 2;
++      READ_STATUS_1: byte_idx = 0;
++      READ_STATUS_2: byte_idx = 1;
++      READ_STATUS_3: byte_idx = 2;
+       default: `uvm_error(`gfn, $sformatf("unexpected status opcode: 0x%0h", item.opcode))
+     endcase
+     foreach (item.payload_q[i]) begin
+-      // status has 3 bytes, if read OOB, it will wrap
+-      int offset = (start_addr + i) % 3;
+-      `DV_CHECK_CASE_EQ(item.payload_q[i], status[offset * 8 +: 8],
+-          $sformatf("status mismatch, offset %0d, act: 0x%0h, exp: 0x%0h",
+-              offset, item.payload_q[i], status[offset * 8 +: 8]))
++      `DV_CHECK_CASE_EQ(item.payload_q[i], status[byte_idx * 8 +: 8],
++          $sformatf("status byte %0d mismatch at beat %0d, act: 0x%0h, exp: 0x%0h",
++              byte_idx, i, item.payload_q[i], status[byte_idx * 8 +: 8]))
+     end
+ 
+     if (cfg.en_cov) begin
+diff --git a/hw/ip/spi_device/pre_dv/tb/spid_status_tb.sv b/hw/ip/spi_device/pre_dv/tb/spid_status_tb.sv
+index 619733461c..f683efb684 100644
+--- a/hw/ip/spi_device/pre_dv/tb/spid_status_tb.sv
++++ b/hw/ip/spi_device/pre_dv/tb/spid_status_tb.sv
+@@ -47,7 +47,7 @@ module spid_status_tb;
+   logic rst_spi_n;
+   assign rst_spi_n = sck_rst_n && ~sif.csb;
+ 
+-  sel_datapath_e dut_sel_dp;
++  sel_datapath_e dut_sel_dp, cmd_only_sel_dp;
+   // Command info for Read Status
+   // CmdReadStauts1, CmdReadStatus2, CmdReadStatus3
+   logic [CmdInfoIdxW-1:0] cmd_info_idx;
+@@ -112,6 +112,11 @@ module spid_status_tb;
+ 
+     $display("SPI Flash Read Status Tested!!");
+ 
++    // Each Read Status command must repeat its selected byte while CSb stays low.
++    check_continuous_status(8'h 05, 8'h EE);
++    check_continuous_status(8'h 35, 8'h BE);
++    check_continuous_status(8'h 15, 8'h AD);
++
+     $display("WREN/ WRDI tests");
+     spiflash_wren(tb_sif, 8'h 06); // WREN
+ 
+@@ -159,6 +164,24 @@ module spid_status_tb;
+     $display("TEST PASSED CHECKS");
+   endtask : host
+ 
++  task automatic check_continuous_status(spi_data_t opcode, spi_data_t expected);
++    spi_fifo_t send_data[$];
++    spi_queue_t rcv_data;
++
++    send_data.push_back('{data: opcode, dir: DirIn, mode: IoSingle});
++    repeat (8) send_data.push_back('{data: '0, dir: DirOut, mode: IoNone});
++
++    spi_transaction(tb_sif, send_data, rcv_data);
++
++    if (rcv_data.size() != 8) $fatal(1, "Read Status returned %0d bytes", rcv_data.size());
++    foreach (rcv_data[i]) begin
++      if (rcv_data[i] !== expected) begin
++        $fatal(1, "Read Status opcode %02h byte %0d: got %02h, expected %02h",
++               opcode, i, rcv_data[i], expected);
++      end
++    end
++  endtask : check_continuous_status
++
+   task sw();
+     // Initial config
+     busy_set = 1'b 0;
+@@ -250,9 +273,10 @@ module spid_status_tb;
+ 
+     .io_mode_o    (s2p_iomode),
+ 
+-    .sel_dp_o       (dut_sel_dp),
+-    .cmd_info_o     (cmd_info),
+-    .cmd_info_idx_o (cmd_info_idx),
++    .sel_dp_o          (dut_sel_dp),
++    .cmd_only_sel_dp_o (cmd_only_sel_dp),
++    .cmd_info_o        (cmd_info),
++    .cmd_info_idx_o    (cmd_info_idx),
+ 
+     // CFG: Intercept
+     .cfg_intercept_en_status_i (1'b 1),
+@@ -268,8 +292,8 @@ module spid_status_tb;
+     .cmd_config_idx_o ()
+   );
+ 
+-  assign sck_we_set = (dut_sel_dp == DpWrEn);
+-  assign sck_we_clr = (dut_sel_dp == DpWrDi);
++  assign sck_we_set = (cmd_only_sel_dp == DpWrEn);
++  assign sck_we_clr = (cmd_only_sel_dp == DpWrDi);
+ 
+   spi_s2p s2p (
+     .clk_i  (gated_sck),
+@@ -279,7 +303,6 @@ module spid_status_tb;
+ 
+     .data_valid_o (s2p_valid),
+     .data_o       (s2p_data),
+-    .bitcnt_o     (),
+ 
+     .order_i      (1'b 0),
+     .io_mode_i    (s2p_iomode)
+diff --git a/hw/ip/spi_device/rtl/spid_status.sv b/hw/ip/spi_device/rtl/spid_status.sv
+index 9ed71220d4..dec4350f27 100644
+--- a/hw/ip/spi_device/rtl/spid_status.sv
++++ b/hw/ip/spi_device/rtl/spid_status.sv
+@@ -12,8 +12,8 @@ module spid_status
+   import spi_device_pkg::*;
+ #(
+   // Read Status module recognizes the command by the cmd_info_idx from the
+-  // cmdparse logic as the Opcode of the command could vary. Use the index and
+-  // determines the return order of the status register.
++  // cmdparse logic as the Opcode of the command could vary. Use the index to
++  // determine which status register byte to return throughout the transaction.
+   parameter int unsigned StatusCmdIdx[3] = '{
+     spi_device_pkg::CmdInfoReadStatus1,
+     spi_device_pkg::CmdInfoReadStatus2,
+@@ -232,7 +232,7 @@ module spid_status
+ 
+   // cmd_idx to data selector
+   logic [1:0] byte_sel_d, byte_sel_q;
+-  logic byte_sel_update, byte_sel_inc;
++  logic byte_sel_update;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -254,13 +254,6 @@ module spid_status
+           byte_sel_d = i;
+         end
+       end
+-    end else if (byte_sel_inc) begin
+-      unique case (byte_sel_q)
+-        2'b 00:  byte_sel_d = 2'b 01;
+-        2'b 01:  byte_sel_d = 2'b 10;
+-        2'b 10:  byte_sel_d = 2'b 00;
+-        default: byte_sel_d = 2'b 00;
+-      endcase
+     end
+   end : byte_sel_input
+ 
+@@ -279,7 +272,6 @@ module spid_status
+     st_d = st_q;
+ 
+     byte_sel_update = 1'b 0;
+-    byte_sel_inc    = 1'b 0;
+ 
+     p2s_valid_inclk = 1'b 0;
+ 
+@@ -295,14 +287,7 @@ module spid_status
+ 
+       StActive: begin
+         p2s_valid_inclk = 1'b 1;
+-        // deadend state
+-        // Everytime a byte sent out, shift to next.
+-
+-        // Check if the byte_sel_inc to be delayed a cycle
+-        // p2s_sent is asserted at 7th beat not 8th beat.
+-        // But the spi_p2s module stores prev data into its 8bit register.
+-        // So increasing the selection signal does not affect current SPI byte.
+-        if (outclk_p2s_sent_i) byte_sel_inc = 1'b 1;
++        // Keep the byte selected by the command until CSb resets this state.
+       end
+ 
+       default: begin

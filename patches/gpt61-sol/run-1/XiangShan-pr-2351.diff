@@ -1,0 +1,204 @@
+diff --git a/src/main/scala/xiangshan/backend/Scheduler.scala b/src/main/scala/xiangshan/backend/Scheduler.scala
+index 7f6f1d01b..780781ffe 100644
+--- a/src/main/scala/xiangshan/backend/Scheduler.scala
++++ b/src/main/scala/xiangshan/backend/Scheduler.scala
+@@ -462,12 +462,12 @@ class SchedulerImp(outer: Scheduler) extends LazyModuleImp(outer) with HasXSPara
+     val innerIntUop = outer.innerIntFastSources(i).map(_._2).map(rs_all(_).module.io.fastWakeup.get).fold(Seq())(_ ++ _)
+     val innerFpUop = outer.innerFpFastSources(i).map(_._2).map(rs_all(_).module.io.fastWakeup.get).fold(Seq())(_ ++ _)
+     val innerUop = innerIntUop ++ innerFpUop
+-    val innerData = outer.innerFastPorts(i).map(io.writeback(_).bits.data)
++    val innerData = outer.innerFastPorts(i).map(io.writeback(_))
+     node.connectFastWakeup(innerUop, innerData)
+     require(innerUop.length == innerData.length)
+ 
+     val outerUop = outer.outFastPorts(i).map(io.fastUopIn(_))
+-    val outerData = outer.outFastPorts(i).map(io.writeback(_).bits.data)
++    val outerData = outer.outFastPorts(i).map(io.writeback(_))
+     node.connectFastWakeup(outerUop, outerData)
+     require(outerUop.length == outerData.length)
+   }
+diff --git a/src/main/scala/xiangshan/backend/issue/ReservationStation.scala b/src/main/scala/xiangshan/backend/issue/ReservationStation.scala
+index 7c387819d..c3578ba40 100644
+--- a/src/main/scala/xiangshan/backend/issue/ReservationStation.scala
++++ b/src/main/scala/xiangshan/backend/issue/ReservationStation.scala
+@@ -205,12 +205,13 @@ class ReservationStationWrapper(implicit p: Parameters) extends LazyModule with
+   lazy val module = new RSWrapperImp(this)
+ 
+   var fastWakeupIdx = 0
+-  def connectFastWakeup(uop: ValidIO[MicroOp], data: UInt): Unit = {
++  def connectFastWakeup(uop: ValidIO[MicroOp], data: ValidIO[ExuOutput]): Unit = {
+     module.io.fastUopsIn(fastWakeupIdx) := uop
+-    module.io.fastDatas(fastWakeupIdx) := data
++    module.io.fastDatas(fastWakeupIdx).valid := data.valid
++    module.io.fastDatas(fastWakeupIdx).bits := data.bits.data
+     fastWakeupIdx += 1
+   }
+-  def connectFastWakeup(uop: Seq[ValidIO[MicroOp]], data: Seq[UInt]): Unit = {
++  def connectFastWakeup(uop: Seq[ValidIO[MicroOp]], data: Seq[ValidIO[ExuOutput]]): Unit = {
+     for ((u, d) <- uop.zip(data)) {
+       connectFastWakeup(u, d)
+     }
+@@ -227,7 +228,7 @@ class ReservationStationIO(params: RSParams)(implicit p: Parameters) extends XSB
+   val deq = Vec(params.numDeq, DecoupledIO(new ExuInput))
+   // wakeup
+   val fastUopsIn = Vec(params.numFastWakeup, Flipped(ValidIO(new MicroOp)))
+-  val fastDatas = Vec(params.numFastWakeup, Input(UInt(params.dataBits.W)))
++  val fastDatas = Vec(params.numFastWakeup, Flipped(ValidIO(UInt(params.dataBits.W))))
+   val slowPorts = Vec(params.numWakeup, Flipped(ValidIO(new ExuOutput)))
+   // extra
+   val fastWakeup = if (params.fixedLatency >= 0) Some(Vec(params.numDeq, ValidIO(new MicroOp))) else None
+@@ -759,7 +760,9 @@ class ReservationStation(params: RSParams)(implicit p: Parameters) extends XSMod
+       val wakeupBypassMask = Wire(Vec(params.numFastWakeup, Vec(params.numSrc, Bool())))
+       for (j <- 0 until params.numFastWakeup) {
+         for (k <- 0 until params.numSrc) {
+-          wakeupBypassMask(j)(k) := Mux(isNormalIssue, normalFastWakeupMatch(k)(j), s1_fastWakeup(i)(k)(j))
++          // Fast wakeup predicts readiness; bypass data must come from a valid writeback.
++          wakeupBypassMask(j)(k) := Mux(isNormalIssue, normalFastWakeupMatch(k)(j), s1_fastWakeup(i)(k)(j)) &&
++            io.fastDatas(j).valid
+         }
+       }
+ 
+@@ -768,7 +771,7 @@ class ReservationStation(params: RSParams)(implicit p: Parameters) extends XSMod
+       bypassNetwork.io.source := s1_out(i).bits.src.take(params.numSrc)
+       bypassNetwork.io.bypass.zip(wakeupBypassMask.zip(io.fastDatas)).foreach { case (by, (m, d)) =>
+         by.valid := m
+-        by.data := d
++        by.data := d.bits
+       }
+       bypassNetwork.io.target <> s2_deq(i).bits.src.take(params.numSrc)
+ 
+diff --git a/src/test/scala/xiangshan/ReservationStationFastWakeupTest.scala b/src/test/scala/xiangshan/ReservationStationFastWakeupTest.scala
+new file mode 100644
+index 000000000..7c8732bde
+--- /dev/null
++++ b/src/test/scala/xiangshan/ReservationStationFastWakeupTest.scala
+@@ -0,0 +1,129 @@
++package xiangshan
++
++import chisel3._
++import chisel3.util.log2Ceil
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import xiangshan.backend.issue.{ReservationStation, RSParams}
++
++class ReservationStationFastWakeupTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "ReservationStation fast-wakeup data bypass"
++
++  private val defaultConfig = new DefaultConfig
++  private implicit val config = defaultConfig.alterPartial {
++    case XSCoreParamsKey => defaultConfig(XSTileKey).head.copy(IssQueSize = 4)
++    // Small-module tests have no SimTop to provide the logging black-box signals.
++    case DebugOptionsKey => DebugOptions(FPGAPlatform = true, EnablePerfDebug = false)
++  }
++
++  private def clear(data: Data): Unit = data match {
++    case value: Bool => value.poke(false.B)
++    case value: UInt => value.poke(0.U)
++    case value: SInt => value.poke(0.S)
++    case values: Vec[_] => values.foreach(clear)
++    case record: Record => record.elements.values.foreach(clear)
++    case _ => throw new IllegalArgumentException(s"Unsupported input type: $data")
++  }
++
++  // ALU and FP stations use the two different placements of the bypass mux/register.
++  for {
++    exuCfg <- Seq(AluExeUnitCfg, FmiscExeUnitCfg)
++    queued <- Seq(true, false)
++    dataValid <- Seq(false, true)
++  } {
++    val path = if (queued) "queued" else "dispatch"
++    val action = if (dataValid) "forward valid writeback data" else "preserve an existing ready operand"
++    it should s"$action on the $path path of ${exuCfg.name}" in {
++      val params = RSParams(
++        numEntries = 4,
++        numEnq = 1,
++        numDeq = 1,
++        numSrc = 2,
++        dataBits = 64,
++        dataIdBits = log2Ceil(config(XSCoreParamsKey).NRPhyRegs),
++        numFastWakeup = 2,
++        numWakeup = 1,
++        isAlu = exuCfg == AluExeUnitCfg,
++        exuCfg = Some(exuCfg)
++      )
++
++      test(new ReservationStation(params)) { dut =>
++        val original = BigInt("123456789abcdef0", 16)
++        val forwarded = BigInt("fedcba9876543210", 16)
++        val otherSource = BigInt("0123456789abcdef", 16)
++        val matchingPort = 1
++
++        clear(dut.io.redirect)
++        clear(dut.io.fromDispatch(0).bits)
++        clear(dut.io.slowPorts(0))
++        dut.io.fastUopsIn.foreach(clear)
++        dut.io.fastDatas.foreach(clear)
++        dut.io.fromDispatch(0).valid.poke(false.B)
++        dut.io.deq(0).ready.poke(false.B)
++        dut.io.srcRegValue(0)(0).poke(original.U)
++        dut.io.srcRegValue(0)(1).poke(otherSource.U)
++        dut.clock.step(5)
++
++        val uop = dut.io.fromDispatch(0).bits
++        uop.ctrl.fuType.poke(exuCfg.fuConfigs.head.fuType)
++        for (src <- 0 until 2) {
++          uop.ctrl.srcType(src).poke(if (exuCfg.readIntRf) SrcType.reg else SrcType.fp)
++          uop.psrc(src).poke((5 + src).U)
++          uop.srcState(src).poke(if (src == 0 || !queued) SrcState.rdy else SrcState.busy)
++        }
++
++        val fastUop = dut.io.fastUopsIn(matchingPort).bits
++        fastUop.pdest.poke(5.U)
++        fastUop.ctrl.rfWen.poke(exuCfg.readIntRf.B)
++        fastUop.ctrl.fpWen.poke(exuCfg.readFpRf.B)
++
++        dut.io.fromDispatch(0).ready.expect(true.B)
++        dut.io.fromDispatch(0).valid.poke(true.B)
++        dut.io.fastUopsIn(matchingPort).valid.poke((!queued).B)
++        dut.clock.step()
++        dut.io.fromDispatch(0).valid.poke(false.B)
++
++        if (queued) {
++          // Store src0 and wait for src1, so issue must read an existing RS entry.
++          dut.clock.step(2)
++          dut.io.deq(0).valid.expect(false.B)
++          dut.io.fastUopsIn(matchingPort).valid.poke(true.B)
++          val slowPort = dut.io.slowPorts(0)
++          slowPort.valid.poke(true.B)
++          slowPort.bits.uop.pdest.poke(6.U)
++          slowPort.bits.uop.ctrl.rfWen.poke(exuCfg.readIntRf.B)
++          slowPort.bits.uop.ctrl.fpWen.poke(exuCfg.readFpRf.B)
++          slowPort.bits.data.poke(otherSource.U)
++          dut.clock.step()
++          slowPort.valid.poke(false.B)
++        }
++
++        // The writeback value/valid arrive one cycle after the matching fast uop.
++        dut.io.fastUopsIn(matchingPort).valid.poke(false.B)
++        dut.io.fastDatas(matchingPort).valid.poke(dataValid.B)
++        dut.io.fastDatas(matchingPort).bits.poke(forwarded.U)
++        // A different valid port must not make the matching port's data usable.
++        dut.io.fastDatas(0).valid.poke(true.B)
++        dut.io.fastDatas(0).bits.poke(0.U)
++        dut.clock.step()
++
++        val expected = if (dataValid) forwarded else original
++        dut.io.deq(0).valid.expect(true.B)
++        dut.io.deq(0).bits.src(0).expect(expected.U)
++        dut.io.deq(0).bits.src(1).expect(otherSource.U)
++
++        // Holding the issued instruction must also retain the selected operands.
++        dut.io.fastDatas(matchingPort).valid.poke((!dataValid).B)
++        dut.io.fastDatas(matchingPort).bits.poke(0.U)
++        dut.clock.step(2)
++        dut.io.deq(0).valid.expect(true.B)
++        dut.io.deq(0).bits.src(0).expect(expected.U)
++        dut.io.deq(0).bits.src(1).expect(otherSource.U)
++        dut.io.deq(0).ready.poke(true.B)
++        dut.clock.step()
++        dut.io.deq(0).valid.expect(false.B)
++      }
++    }
++  }
++}

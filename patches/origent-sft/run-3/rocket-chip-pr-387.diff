@@ -1,0 +1,222 @@
+diff --git a/src/main/scala/uncore/tilelink2/Bundles.scala b/src/main/scala/uncore/tilelink2/Bundles.scala
+index 32deff95..2d59e119 100644
+--- a/src/main/scala/uncore/tilelink2/Bundles.scala
++++ b/src/main/scala/uncore/tilelink2/Bundles.scala
+@@ -231,11 +231,12 @@ final class AsyncBundle[T <: Data](val depth: Int, gen: T) extends Bundle
+ 
+ object FromAsyncBundle
+ {
+-  def apply[T <: Data](x: AsyncBundle[T], sync: Int = 3): IrrevocableIO[T] = {
++  def apply[T <: Data](x: AsyncBundle[T], sync: Int = 3, source_reset: Bool = Bool(false)): IrrevocableIO[T] = {
+     val sink = Module(new AsyncQueueSink(x.mem(0), x.depth, sync))
+     x.ridx := sink.io.ridx
+     sink.io.widx := x.widx
+     sink.io.mem  := x.mem
++    sink.io.source_reset := source_reset
+     val out = Wire(Irrevocable(x.mem(0)))
+     out.valid := sink.io.deq.valid
+     out.bits := sink.io.deq.bits
+@@ -246,11 +247,12 @@ object FromAsyncBundle
+ 
+ object ToAsyncBundle
+ {
+-  def apply[T <: Data](x: ReadyValidIO[T], depth: Int = 8, sync: Int = 3): AsyncBundle[T] = {
++  def apply[T <: Data](x: ReadyValidIO[T], depth: Int = 8, sync: Int = 3, sink_reset: Bool = Bool(false)): AsyncBundle[T] = {
+     val source = Module(new AsyncQueueSource(x.bits, depth, sync))
+     source.io.enq.valid := x.valid
+     source.io.enq.bits := x.bits
+     x.ready := source.io.enq.ready
++    source.io.sink_reset := sink_reset
+     val out = Wire(new AsyncBundle(depth, x.bits))
+     source.io.ridx := out.ridx
+     out.mem := source.io.mem
+diff --git a/src/main/scala/uncore/tilelink2/Crossing.scala b/src/main/scala/uncore/tilelink2/Crossing.scala
+index 394fbcb1..606bcad8 100644
+--- a/src/main/scala/uncore/tilelink2/Crossing.scala
++++ b/src/main/scala/uncore/tilelink2/Crossing.scala
+@@ -15,19 +15,20 @@ class TLAsyncCrossingSource(sync: Int = 3) extends LazyModule
+     val io = new Bundle {
+       val in  = node.bundleIn
+       val out = node.bundleOut
++      val sink_reset = Bool(INPUT)
+     }
+ 
+     ((io.in zip io.out) zip (node.edgesIn zip node.edgesOut)) foreach { case ((in, out), (edgeIn, edgeOut)) =>
+       val bce = edgeIn.manager.anySupportAcquire && edgeIn.client.anySupportProbe
+       val depth = edgeOut.manager.depth
+ 
+-      out.a <> ToAsyncBundle(in.a, depth, sync)
++      out.a <> ToAsyncBundle(in.a, depth, sync, io.sink_reset)
+       in.d <> FromAsyncBundle(out.d, sync)
+ 
+       if (bce) {
+         in.b <> FromAsyncBundle(out.b, sync)
+-        out.c <> ToAsyncBundle(in.c, depth, sync)
+-        out.e <> ToAsyncBundle(in.e, depth, sync)
++        out.c <> ToAsyncBundle(in.c, depth, sync, io.sink_reset)
++        out.e <> ToAsyncBundle(in.e, depth, sync, io.sink_reset)
+       } else {
+         in.b.valid := Bool(false)
+         in.c.ready := Bool(true)
+@@ -48,18 +49,19 @@ class TLAsyncCrossingSink(depth: Int = 8, sync: Int = 3) extends LazyModule
+     val io = new Bundle {
+       val in  = node.bundleIn
+       val out = node.bundleOut
++      val source_reset = Bool(INPUT)
+     }
+ 
+     ((io.in zip io.out) zip (node.edgesIn zip node.edgesOut)) foreach { case ((in, out), (edgeIn, edgeOut)) =>
+       val bce = edgeOut.manager.anySupportAcquire && edgeOut.client.anySupportProbe
+ 
+-      out.a <> FromAsyncBundle(in.a, sync)
++      out.a <> FromAsyncBundle(in.a, sync, io.source_reset)
+       in.d <> ToAsyncBundle(out.d, depth, sync)
+ 
+       if (bce) {
+         in.b <> ToAsyncBundle(out.b, depth, sync)
+-        out.c <> FromAsyncBundle(in.c, sync)
+-        out.e <> FromAsyncBundle(in.e, sync)
++        out.c <> FromAsyncBundle(in.c, sync, io.source_reset)
++        out.e <> FromAsyncBundle(in.e, sync, io.source_reset)
+       } else {
+         in.b.widx := UInt(0)
+         in.c.ridx := UInt(0)
+@@ -116,6 +118,7 @@ class TLAsyncCrossing(depth: Int = 8, sync: Int = 3) extends LazyModule
+ 
+     source.module.clock := io.in_clock
+     source.module.reset := io.in_reset
++    source.module.io.sink_reset := io.out_reset
+     in.foreach { lm =>
+       lm.module.clock := io.in_clock
+       lm.module.reset := io.in_reset
+@@ -123,6 +126,7 @@ class TLAsyncCrossing(depth: Int = 8, sync: Int = 3) extends LazyModule
+ 
+     sink.module.clock := io.out_clock
+     sink.module.reset := io.out_reset
++    sink.module.io.source_reset := io.in_reset
+     out.foreach { lm =>
+       lm.module.clock := io.out_clock
+       lm.module.reset := io.out_reset
+diff --git a/src/main/scala/util/AsyncQueue.scala b/src/main/scala/util/AsyncQueue.scala
+index 9eef5a14..039b9449 100644
+--- a/src/main/scala/util/AsyncQueue.scala
++++ b/src/main/scala/util/AsyncQueue.scala
+@@ -10,6 +10,13 @@ object GrayCounter {
+     incremented := binary + increment.asUInt()
+     incremented ^ (incremented >> UInt(1))
+   }
++
++  def apply(clk: Clock, bits: Int, increment: Bool, reset: Bool, name: String): UInt = {
++    val incremented = Wire(UInt(width=bits))
++    val binary = AsyncResetReg(incremented, clk, reset, name)
++    incremented := binary + increment.asUInt()
++    incremented ^ (incremented >> UInt(1))
++  }
+ }
+ 
+ object AsyncGrayCounter {
+@@ -25,6 +32,19 @@ object AsyncGrayCounter {
+       }
+     syncv.head.io.q
+   }
++
++  def apply(in: UInt, sync: Int, reset: Bool, name: String): UInt = {
++    val syncv = List.tabulate(sync)(i =>
++      Module (new AsyncResetRegVec(w = in.getWidth, 0, Some(reset))).suggestName(s"${name}_sync_${i}")
++    )
++    syncv.last.io.d := in
++    syncv.last.io.en := Bool(true)
++      (syncv.init zip syncv.tail).foreach { case (sink, source) =>
++        sink.io.d := source.io.q
++        sink.io.en := Bool(true)
++      }
++    syncv.head.io.q
++  }
+ }
+ 
+ class AsyncQueueSource[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+@@ -36,6 +56,7 @@ class AsyncQueueSource[T <: Data](gen: T, depth: Int, sync: Int) extends Module
+     val ridx = UInt(INPUT,  width = bits+1)
+     val widx = UInt(OUTPUT, width = bits+1)
+     val mem  = Vec(depth, gen).asOutput
++    val sink_reset = Bool(INPUT)
+   }
+ 
+   val mem = Reg(Vec(depth, gen)) //This does NOT need to be asynchronously reset.
+@@ -46,7 +67,7 @@ class AsyncQueueSource[T <: Data](gen: T, depth: Int, sync: Int) extends Module
+   val index = if (depth == 1) UInt(0) else io.widx(bits-1, 0) ^ (io.widx(bits, bits) << (bits-1))
+   when (io.enq.fire()) { mem(index) := io.enq.bits }
+   val ready_reg = AsyncResetReg(ready, "ready")
+-  io.enq.ready := ready_reg
++  io.enq.ready := ready_reg && sink_reset
+ 
+   val widx_reg = AsyncResetReg(widx, "widx_gray")
+   io.widx := widx_reg
+@@ -63,10 +84,12 @@ class AsyncQueueSink[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+     val ridx = UInt(OUTPUT, width = bits+1)
+     val widx = UInt(INPUT,  width = bits+1)
+     val mem  = Vec(depth, gen).asInput
++    val source_reset = Bool(INPUT)
+   }
+ 
+-  val ridx = GrayCounter(bits+1, io.deq.fire(), "ridx_bin")
+-  val widx = AsyncGrayCounter(io.widx, sync, "widx_gray")
++  val reset_all = reset || io.source_reset
++  val ridx = GrayCounter(clock, bits+1, io.deq.fire(), reset_all, "ridx_bin")
++  val widx = AsyncGrayCounter(io.widx, sync, reset_all, "widx_gray")
+   val valid = ridx =/= widx
+ 
+   // The mux is safe because timing analysis ensures ridx has reached the register
+@@ -79,9 +102,9 @@ class AsyncQueueSink[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+   val data = RegEnable(io.mem(index), valid)
+   io.deq.bits := data
+     
+-  io.deq.valid := AsyncResetReg(valid, "valid_reg")
++  io.deq.valid := AsyncResetReg(valid, clock, reset_all, "valid_reg")
+ 
+-  io.ridx := AsyncResetReg(ridx, "ridx_gray")
++  io.ridx := AsyncResetReg(ridx, clock, reset_all, "ridx_gray")
+ }
+ 
+ class AsyncQueue[T <: Data](gen: T, depth: Int = 8, sync: Int = 3) extends Crossing[T] {
+@@ -94,6 +117,8 @@ class AsyncQueue[T <: Data](gen: T, depth: Int = 8, sync: Int = 3) extends Cross
+ 
+   source.clock := io.enq_clock
+   source.reset := io.enq_reset
++  source.io.sink_reset := io.deq_reset
++  sink.io.source_reset := io.enq_reset
+   sink.clock := io.deq_clock
+   sink.reset := io.deq_reset
+ 
+diff --git a/src/main/scala/util/BlackBoxRegs.scala b/src/main/scala/util/BlackBoxRegs.scala
+index a03c3bfa..53579829 100644
+--- a/src/main/scala/util/BlackBoxRegs.scala
++++ b/src/main/scala/util/BlackBoxRegs.scala
+@@ -47,7 +47,7 @@ class SimpleRegIO(val w: Int) extends Bundle{
+   val en = Bool(INPUT)
+ }
+ 
+-class AsyncResetRegVec(val w: Int, val init: BigInt) extends Module {
++class AsyncResetRegVec(val w: Int, val init: BigInt, val resetSignal: Option[Bool] = None) extends Module {
+   val io = new SimpleRegIO(w)
+ 
+   val async_regs = List.fill(w)(Module(new AsyncResetReg))
+@@ -55,7 +55,7 @@ class AsyncResetRegVec(val w: Int, val init: BigInt) extends Module {
+   val q = for ((reg, idx) <- async_regs.zipWithIndex) yield {
+     def maybeInvert(x: Bool) = if (((init >> idx) & 1) == 1) !x else x
+     reg.io.clk := clock
+-    reg.io.rst := reset
++    reg.io.rst := resetSignal.getOrElse(reset)
+     reg.io.d   := maybeInvert(io.d(idx))
+     reg.io.en  := io.en
+     reg.suggestName(s"reg_$idx")
+@@ -81,6 +81,9 @@ object AsyncResetReg {
+   def apply(d: Bool, clk: Clock, rst: Bool): Bool = apply(d, clk, rst, false, None)
+   def apply(d: Bool, clk: Clock, rst: Bool, name: String): Bool = apply(d, clk, rst, false, Some(name))
+ 
++  def apply(d: UInt, clk: Clock, rst: Bool): UInt = apply(d, clk, rst, false, None)
++  def apply(d: UInt, clk: Clock, rst: Bool, name: String): UInt = apply(d, clk, rst, false, Some(name))
++
+   // Create Vectors of Registers
+   def apply(updateData: UInt, resetData: BigInt, enable: Bool, name: Option[String] = None): UInt = {
+     val w = updateData.getWidth max resetData.bitLength

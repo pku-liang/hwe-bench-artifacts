@@ -1,0 +1,113 @@
+diff --git a/hw/ip/hmac/dv/env/hmac_scoreboard.sv b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+index de35a2a868..4bb419f2e3 100644
+--- a/hw/ip/hmac/dv/env/hmac_scoreboard.sv
++++ b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+@@ -8,7 +8,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+   `uvm_component_utils(hmac_scoreboard)
+   `uvm_component_new
+ 
+-  bit             sha_en, fifo_empty;
++  bit             sha_en, fifo_empty, hmac_idle;
+   bit [7:0]       msg_q[$];
+   bit             hmac_start, hmac_process;
+   int             hmac_wr_cnt, hmac_rd_cnt;
+@@ -18,6 +18,10 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+   bit [5:0]       key_length;
+   bit             invalid_cfg;
+   event           sample_cfg;
++  localparam bit [TL_DW-1:0] HmacStatusMask =
++      (1'b1 << HmacStaMsgFifoEmpty) |
++      (1'b1 << HmacStaMsgFifoFull) |
++      ({(HmacStaMsgFifoDepthMsb - HmacStaMsgFifoDepthLsb + 1){1'b1}} << HmacStaMsgFifoDepthLsb);
+ 
+   function void build_phase(uvm_phase phase);
+     super.build_phase(phase);
+@@ -35,11 +39,11 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+ 
+   virtual task process_tl_access(tl_seq_item item, tl_channels_e channel, string ral_name);
+     uvm_reg csr;
+-    // TODO: enable back do_read_check once synchronization works for all digest sizes
+-    bit     do_read_check           = 1'b0;
++    bit     do_read_check           = 1'b1;
+     bit     do_cycle_accurate_check = 1'b1;
+     bit     write                   = item.is_write();
+     string  csr_name;
++    bit [5:0] hmac_status_depth;
+ 
+     bit [TL_AW-1:0] addr_mask       = ral.get_addr_mask();
+     uvm_reg_addr_t  csr_addr        = cfg.ral_models[ral_name].get_word_aligned_addr(item.a_addr);
+@@ -87,6 +91,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+             if (sha_en && !(hmac_start && item.a_data[HashStart])) begin
+               if (item.a_data[HashProcess] && hmac_start) begin
+                 {hmac_process, hmac_start} = item.a_data[1:0];
++                hmac_idle = !invalid_cfg;
+                 if (!invalid_cfg) begin
+                   check_idle_o(1'b0);
+                   // only predict a new digest if configuration is valid and HMAC was indeed started
+@@ -110,8 +115,10 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                 `uvm_info(`gfn, $sformatf("invalid config at starting: %1b", invalid_cfg), UVM_LOW)
+ 
+                 if (invalid_cfg) begin
++                  hmac_idle = 1'b1;
+                   update_err_intr_code(SwInvalidConfig);
+                 end else begin
++                  hmac_idle = 1'b0;
+                   check_idle_o(1'b0);
+                   msg_q.delete(); // make sure next transaction won't include this msg_q
+                   update_wr_msg_length(0);
+@@ -230,7 +237,8 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+         bit             hmac_fifo_empty  = hmac_fifo_depth == 0;
+         bit [TL_DW-1:0] hmac_status_data = (hmac_fifo_empty << HmacStaMsgFifoEmpty) |
+                                            (hmac_fifo_full  << HmacStaMsgFifoFull)  |
+-                                           (hmac_fifo_depth << HmacStaMsgFifoDepthLsb);
++                                           (hmac_fifo_depth << HmacStaMsgFifoDepthLsb) |
++                                           (hmac_idle << HmacIdle);
+         void'(ral.status.predict(.value(hmac_status_data), .kind(UVM_PREDICT_READ)));
+       end else if (csr_name == "intr_state") begin
+         if (fifo_empty && ral.intr_state.fifo_empty.get_mirrored_value() != 1) begin
+@@ -330,6 +338,15 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+         "status": begin
+           if (!do_cycle_accurate_check) do_read_check = 0;
+           if (cfg.en_cov) cov.status_cg.sample(item.d_data, ral.cfg.get_mirrored_value());
++          hmac_status_depth = item.d_data[HmacStaMsgFifoDepthMsb:HmacStaMsgFifoDepthLsb];
++          if (item.d_data[HmacStaMsgFifoEmpty]) begin
++            `DV_CHECK_EQ(hmac_status_depth, '0, item.d_data)
++            `DV_CHECK_EQ(item.d_data[HmacStaMsgFifoFull], 1'b0, item.d_data)
++          end else if (item.d_data[HmacStaMsgFifoFull]) begin
++            `DV_CHECK_EQ(hmac_status_depth, HMAC_MSG_FIFO_DEPTH_WR, item.d_data)
++          end else begin
++            `DV_CHECK_LT(hmac_status_depth, HMAC_MSG_FIFO_DEPTH_WR, item.d_data)
++          end
+         end
+         "msg_length_lower": begin
+           if (cfg.en_cov) begin
+@@ -360,7 +377,12 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+       if (do_read_check) begin
+         `uvm_info(`gfn, $sformatf("%s reg is checked with expected value %0h",
+                                   csr_name, csr.get_mirrored_value()), UVM_LOW)
+-        `DV_CHECK_EQ(csr.get_mirrored_value(), item.d_data, csr_name)
++        if (csr_name == "status") begin
++          `DV_CHECK_EQ(csr.get_mirrored_value() | HmacStatusMask,
++                       item.d_data | HmacStatusMask, csr_name)
++        end else begin
++          `DV_CHECK_EQ(csr.get_mirrored_value(), item.d_data, csr_name)
++        end
+       end
+       void'(csr.predict(.value(item.d_data), .kind(UVM_PREDICT_READ)));
+     end
+@@ -374,6 +396,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     flush();
+     key         = '{default:0};
+     exp_digest  = '{default:0};
++    hmac_idle   = 1'b1;
+     fifo_empty  = ral.status.fifo_empty.get_reset();
+     hmac_start  = ral.cmd.hash_start.get_reset();
+     sha_en      = ral.cfg.sha_en.get_reset();
+@@ -388,6 +411,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     hmac_wr_cnt  = 0;
+     hmac_rd_cnt  = 0;
+     hmac_process = 0;
++    hmac_idle    = 1'b1;
+   endfunction
+ 
+   // hmac_wr_cnt was incremented every time when msg_q has 4 bytes streamed in

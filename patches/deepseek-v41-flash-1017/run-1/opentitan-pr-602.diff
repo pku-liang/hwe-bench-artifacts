@@ -1,0 +1,179 @@
+diff --git a/hw/ip/rv_plic/doc/rv_plic.md b/hw/ip/rv_plic/doc/rv_plic.md
+index cb6643e..5db6795 100644
+--- a/hw/ip/rv_plic/doc/rv_plic.md
++++ b/hw/ip/rv_plic/doc/rv_plic.md
+@@ -46,14 +46,16 @@ targets "claim" the interrupt and to "complete" the interrupt event.
+ 
+ Interrupt sources also have configurable priority values. The maximum value of
+ the priority is configurable through the Verilog parameter `MAX_PRIO`. RV_PLIC
+-chooses the highest priority interrupt among the pending interrupts if its value
+-exceeds the threshold for the target.
++chooses the highest priority interrupt among the pending interrupts, and asserts
++the target's interrupt request only if that priority exceeds the target's
++threshold.
+ 
+ Each target can configure the threshold value. Only interrupts that have
+-priorities greater than the threshold are forwarded to the target. So, if a
+-target wants to not receive any interrupts, it can configure threshold to the
+-max value if turning off all interrupt sources requires multiple register
+-writes.
++priorities greater than the threshold raise the target's interrupt request. So,
++if a target wants to not receive any interrupts, it can configure threshold to
++the max value if turning off all interrupt sources requires multiple register
++writes. The threshold does not affect the value returned when reading the
++Claim/Completion (`CC`) register.
+ 
+ `MAX_PRIO` parameter is most area contributing option in RV_PLIC. If `MAX_PRIO`
+ is big, then finding the highest priority in Process module consumes a lot of
+@@ -82,9 +84,10 @@ global interrupt turn-on and off feature.
+ 
+ "Claiming" an interrupt is done by a target reading the associated
+ Claim/Completion (`CC`) register for the target. The return value of the !!CC
+-read represents the pending interrupt that has the highest priority. If two or
+-more pending interrupts have the same priority, RV_PLIC chooses the one with
+-lowest ID.
++read represents the enabled pending interrupt that has the highest priority,
++independent of the target's threshold. If two or more pending interrupts have
++the same priority, RV_PLIC chooses the one with lowest ID. A read returns 0 only
++if no enabled interrupt is pending for the target.
+ 
+ ### Interrupt Completion
+ 
+diff --git a/hw/ip/rv_plic/dv/seq/plic_dir_sequence.sv b/hw/ip/rv_plic/dv/seq/plic_dir_sequence.sv
+index 5a4b80c..28fbb86 100644
+--- a/hw/ip/rv_plic/dv/seq/plic_dir_sequence.sv
++++ b/hw/ip/rv_plic/dv/seq/plic_dir_sequence.sv
+@@ -42,7 +42,7 @@ class plic_dir_sequence #(int src=32) extends plic_sequence#(src);
+         irq_id = rdata;
+         `uvm_info(get_name(), $sformatf("IRQ Claimed: %d", irq_id ), UVM_INFO)
+         if (irq_id == 'h0) begin
+-          // No interrupt greater than threshold
++          // No pending enabled interrupt
+         end
+       end
+     end while (irq_id != 'h0);
+@@ -60,7 +60,7 @@ class plic_dir_sequence #(int src=32) extends plic_sequence#(src);
+       irq_id = rdata;
+       `uvm_info(get_name(), $sformatf("IRQ Claimed: %d", irq_id ), UVM_INFO)
+       if (irq_id == 'h0) begin
+-        // No interrupt greater than threshold
++        // No pending enabled interrupt
+       end
+       // Do something ...
+ 
+diff --git a/hw/ip/rv_plic/fpv/vip/rv_plic_assert.sv b/hw/ip/rv_plic/fpv/vip/rv_plic_assert.sv
+index 59c0153..521d959 100644
+--- a/hw/ip/rv_plic/fpv/vip/rv_plic_assert.sv
++++ b/hw/ip/rv_plic/fpv/vip/rv_plic_assert.sv
+@@ -98,10 +98,12 @@ module rv_plic_assert  #( //TODO: randomize the parameters
+           max_priority && rv_plic.ie[i_tgt][i_src]
+           |=> irq_o[i_tgt] && irq_id_o[i_tgt] == SRCW'(i_src + 1), clk_i, !rst_ni)
+ 
++  // The claim/complete register exposes the highest priority pending enabled
++  // interrupt regardless of the threshold. The threshold only controls irq_o.
++  `ASSERT(ClaimIdIndependentOfThreshold_A, rv_plic.ip[i_src] &&
++          rv_plic.ie[i_tgt][i_src] && max_priority
++          |=> irq_id_o[i_tgt] == SRCW'(i_src + 1), clk_i, !rst_ni)
++
+   `ASSERT(TriggerIrqBackwardCheck_A, $rose(irq_o[i_tgt]) |->
+           $past(irq) && (irq_id_o[i_tgt] - 1) == $past(i_high_prio), clk_i, !rst_ni)
+-
+-  // when irq ID changed, but not to ID=0, irq_o should be high
+-  `ASSERT(IdChangeWithIrq_A, !$stable(irq_id_o[i_tgt]) && irq_id_o[i_tgt] != 0 |->
+-          irq_o[i_tgt], clk_i, !rst_ni)
+ endmodule
+diff --git a/hw/ip/rv_plic/rtl/rv_plic_target.sv b/hw/ip/rv_plic/rtl/rv_plic_target.sv
+index 9902a6b..04c3160 100644
+--- a/hw/ip/rv_plic/rtl/rv_plic_target.sv
++++ b/hw/ip/rv_plic/rtl/rv_plic_target.sv
+@@ -4,7 +4,9 @@
+ //
+ // RISC-V Platform-Level Interrupt Generator for Target
+ //
+-// This module basically doing IE & IP based on priority and threshold.
++// This module basically does IE & IP based on priority.
++// The threshold only affects the interrupt request output; the claim/complete
++// register always exposes the highest priority pending enabled interrupt.
+ // Keep in mind that increasing MAX_PRIO affects logic size a lot.
+ 
+ module rv_plic_target #(
+@@ -43,16 +45,17 @@ module rv_plic_target #(
+     logic irq_next;
+     logic [SRCW-1:0] irq_id_next;
+     always_comb begin
+-      max_prio = threshold + 1'b1; // Priority strictly greater than threshold
++      max_prio = '0;
+       irq_id_next = '0; // default: No Interrupt
+-      irq_next = 1'b0;
+       for (int i = N_SOURCE-1 ; i >= 0 ; i--) begin
+-        if ((ip[i] & ie[i]) == 1'b1 && prio[i] >= max_prio) begin
++        if ((ip[i] & ie[i]) == 1'b1 && MAX_PRIOW'(prio[i]) >= max_prio) begin
+           max_prio = MAX_PRIOW'(prio[i]);
+           irq_id_next = SRCW'(i+1);
+-          irq_next = 1'b1;
+         end
+       end // for i
++      // The threshold only controls the interrupt notification, not the ID
++      // returned by a claim/complete register read.
++      irq_next = (irq_id_next != '0) && (max_prio > MAX_PRIOW'(threshold));
+     end
+ 
+     always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -77,14 +80,16 @@ module rv_plic_target #(
+     logic [N_SOURCE-1:0][N_SOURCE-1:0] mat;
+     logic [N_SOURCE-1:0] merged_row;
+ 
++    logic irq_next;
++    logic [SRCW-1:0] irq_id_next;
++
+     assign is = ip & ie;
+     always_comb begin
+-      merged_row[N_SOURCE-1] = is[N_SOURCE-1] & (prio[N_SOURCE-1] > threshold);
++      merged_row[N_SOURCE-1] = is[N_SOURCE-1];
+       for (int i = 0 ; i < N_SOURCE-1 ; i++) begin
+         merged_row[i] = 1'b1;
+         for (int j = i+1 ; j < N_SOURCE ; j++) begin
+-          mat[i][j] = (prio[i] <= threshold) ? 1'b0 :         // No compare if less than TH
+-                      (is[i] & is[j]) ? prio[i] >= prio[j] :
++          mat[i][j] = (is[i] & is[j]) ? prio[i] >= prio[j] :
+                       (is[i]) ? 1'b 1 : 1'b 0 ;
+           merged_row[i] = merged_row[i] & mat[i][j]; // all should be 1
+         end // for j
+@@ -94,23 +99,25 @@ module rv_plic_target #(
+     // Leading One detector
+     logic [N_SOURCE-1:0] lod;
+     assign lod = merged_row & (~merged_row + 1'b1);
++    always_comb begin
++      irq_id_next = '0; // No interrupt
++      irq_next = 1'b0;
++      for (int i = N_SOURCE-1 ; i >= 0 ; i--) begin
++        if (lod[i] == 1'b1) begin
++          irq_id_next = SRCW'(i + 1);
++          // The threshold only controls the interrupt notification, not the ID
++          // returned by a claim/complete register read.
++          irq_next = (prio[i] > threshold);
++        end
++      end // for
++    end
+     always_ff @(posedge clk_i or negedge rst_ni) begin
+       if (!rst_ni) begin
+         irq <= 1'b0;
+         irq_id <= '0; // No interrupt
+-      end else if (|lod) begin
+-        // as $onehot0(lod), at most one bit set.
+-        // so, safely run for loop
+-        for (int i = N_SOURCE-1 ; i >= 0 ; i--) begin
+-          if (lod[i] == 1'b1) begin
+-            irq <= 1'b 1;
+-            irq_id <= SRCW'(i + 1);
+-          end
+-        end // for
+       end else begin
+-        // No pending interrupt
+-        irq <= 1'b0;
+-        irq_id <= '0;
++        irq <= irq_next;
++        irq_id <= irq_id_next;
+       end
+     end // always_ff
+   end // ALGORITHM

@@ -1,0 +1,489 @@
+diff --git a/hw/ip/hmac/data/hmac_testplan.hjson b/hw/ip/hmac/data/hmac_testplan.hjson
+index b44469d4ea..db5cf168b2 100644
+--- a/hw/ip/hmac/data/hmac_testplan.hjson
++++ b/hw/ip/hmac/data/hmac_testplan.hjson
+@@ -27,6 +27,14 @@
+       stage: V1
+       tests: ["hmac_smoke"]
+     }
++    {
++      name: status
++      desc: '''Poll STATUS while loading and compressing complete message blocks in all digest
++            modes, with and without HMAC enabled. Check FIFO depth, empty/full and idle state
++            through completion, including backpressure between consecutive blocks.'''
++      stage: V2
++      tests: ["hmac_status"]
++    }
+     {
+       name: long_msg
+       desc: '''Long_msg test is based on the smoke test. The message length is between 0 and
+diff --git a/hw/ip/hmac/dv/env/hmac_env.core b/hw/ip/hmac/dv/env/hmac_env.core
+index 3b145cc37c..39d4e5b39f 100644
+--- a/hw/ip/hmac/dv/env/hmac_env.core
++++ b/hw/ip/hmac/dv/env/hmac_env.core
+@@ -25,6 +25,7 @@ filesets:
+       - seq_lib/hmac_base_vseq.sv: {is_include_file: true}
+       - seq_lib/hmac_common_vseq.sv: {is_include_file: true}
+       - seq_lib/hmac_smoke_vseq.sv: {is_include_file: true}
++      - seq_lib/hmac_status_vseq.sv: {is_include_file: true}
+       - seq_lib/hmac_back_pressure_vseq.sv: {is_include_file: true}
+       - seq_lib/hmac_datapath_stress_vseq.sv: {is_include_file: true}
+       - seq_lib/hmac_test_vectors_hmac_vseq.sv: {is_include_file: true}
+diff --git a/hw/ip/hmac/dv/env/hmac_env_pkg.sv b/hw/ip/hmac/dv/env/hmac_env_pkg.sv
+index 06a48091a5..d47cfb0386 100644
+--- a/hw/ip/hmac/dv/env/hmac_env_pkg.sv
++++ b/hw/ip/hmac/dv/env/hmac_env_pkg.sv
+@@ -22,7 +22,6 @@ package hmac_env_pkg;
+ 
+   // local parameters and types
+   parameter uint32 HMAC_MSG_FIFO_DEPTH_WR     = 32;
+-  parameter uint32 HMAC_MSG_FIFO_DEPTH_RD     = 16;
+   parameter uint32 HMAC_MSG_FIFO_DEPTH_256    = 16;
+   parameter uint32 HMAC_MSG_FIFO_DEPTH_512    = 32;
+   parameter uint32 HMAC_MSG_FIFO_DEPTH_BYTES  = HMAC_MSG_FIFO_DEPTH_WR * 4;
+@@ -31,12 +30,8 @@ package hmac_env_pkg;
+   parameter uint32 HMAC_MSG_FIFO_LAST_ADDR    = HMAC_MSG_FIFO_BASE + HMAC_MSG_FIFO_SIZE - 1;
+   parameter uint32 HMAC_BLK_SIZE_SHA2_256     = 512/8;  // Nb bytes
+   parameter uint32 HMAC_BLK_SIZE_SHA2_384_512 = 1024/8; // Nb bytes
+-  // 48 cycles of hashing, 16 cycles to rd next 16 words, 1 cycle to update digest
+-  parameter uint32 HMAC_MSG_PROCESS_CYCLES   = 65;
+   // 80 cycles for hmac key padding
+   parameter uint32 HMAC_KEY_PROCESS_CYCLES   = 80;
+-  // 1 cycles to write a msg word to hmac_msg_fifo
+-  parameter uint32 HMAC_WR_WORD_CYCLE        = 1;
+ 
+   parameter uint NUM_DIGESTS = 16;
+   parameter uint NUM_KEYS    = 32;
+@@ -54,7 +49,6 @@ package hmac_env_pkg;
+ 
+   // HMAC status register indices
+   typedef enum int {
+-    // TODO verify HmacIdle
+     HmacIdle                = 0,
+     HmacStaMsgFifoEmpty     = 1,
+     HmacStaMsgFifoFull      = 2,
+diff --git a/hw/ip/hmac/dv/env/hmac_if.sv b/hw/ip/hmac/dv/env/hmac_if.sv
+index e82e0871bb..9d0297190a 100644
+--- a/hw/ip/hmac/dv/env/hmac_if.sv
++++ b/hw/ip/hmac/dv/env/hmac_if.sv
+@@ -2,9 +2,17 @@
+ // Licensed under the Apache License, Version 2.0, see LICENSE for details.
+ // SPDX-License-Identifier: Apache-2.0
+ 
+-// A lightweight interface to sample idle signal.
++// Observe engine progress and accepted message FIFO transfers.
+ interface hmac_if(input clk_i, input rst_ni);
+   prim_mubi_pkg::mubi4_t idle;
++  // The STATUS CSR uses the engine's idle state before idle_o is registered.
++  logic status_idle;
++  logic msg_fifo_write, msg_fifo_read;
++
++  clocking cb @(posedge clk_i);
++    default input #1step;
++    input status_idle, msg_fifo_write, msg_fifo_read;
++  endclocking
+ 
+   function automatic bit is_idle();
+     return (idle == prim_mubi_pkg::MuBi4True);
+diff --git a/hw/ip/hmac/dv/env/hmac_scoreboard.sv b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+index de35a2a868..e261ab4669 100644
+--- a/hw/ip/hmac/dv/env/hmac_scoreboard.sv
++++ b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+@@ -27,16 +27,14 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     super.run_phase(phase);
+     fork
+       hmac_process_fifo_status();
+-      hmac_process_fifo_wr();
+-      hmac_process_fifo_rd();
++      hmac_process_fifo();
+       monitor_cov();
+     join_none
+   endtask
+ 
+   virtual task process_tl_access(tl_seq_item item, tl_channels_e channel, string ral_name);
+     uvm_reg csr;
+-    // TODO: enable back do_read_check once synchronization works for all digest sizes
+-    bit     do_read_check           = 1'b0;
++    bit     do_read_check           = 1'b1;
+     bit     do_cycle_accurate_check = 1'b1;
+     bit     write                   = item.is_write();
+     string  csr_name;
+@@ -59,9 +57,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     if (write && channel == AddrChannel) begin
+       // push the msg into msg_fifo
+       if ((item.a_addr & addr_mask) inside {[HMAC_MSG_FIFO_BASE : HMAC_MSG_FIFO_LAST_ADDR]}) begin
+-        if (!sha_en) begin
+-          update_err_intr_code(SwHashStartWhenShaDisabled);
+-        end else if (!hmac_start) begin
++        if (!sha_en || !hmac_start || invalid_cfg) begin
+           update_err_intr_code(SwPushMsgWhenDisallowed);
+         end else if (hmac_start && !cfg.under_reset) begin
+           bit [7:0] bytes[4];
+@@ -97,15 +93,13 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                 end else begin
+                   check_idle_o(1'b1);
+                 end
++                // The finalized message has been passed to the digest model. FIFO occupancy
++                // is tracked separately from accepted hardware transfers.
++                msg_q.delete();
+               end else if (item.a_data[HashStart]) begin
+                 {hmac_process, hmac_start} = item.a_data[1:0];
+                 // check that HMAC is configured correctly before starting
+-                invalid_cfg = (ral.cfg.digest_size.get_mirrored_value() == SHA2_None) |
+-                              ((ral.cfg.key_length.get_mirrored_value() == Key_None)  &
+-                                ral.cfg.hmac_en.get_mirrored_value())                  |
+-                              ((ral.cfg.digest_size.get_mirrored_value() == SHA2_256) &
+-                               (ral.cfg.key_length.get_mirrored_value() == Key_1024) &
+-                                ral.cfg.hmac_en.get_mirrored_value());
++                invalid_cfg = is_invalid_config();
+ 
+                 `uvm_info(`gfn, $sformatf("invalid config at starting: %1b", invalid_cfg), UVM_LOW)
+ 
+@@ -123,7 +117,9 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+               end
+             end else if (item.a_data[HashStart]) begin
+               if (!sha_en) begin
+-                update_err_intr_code(SwHashStartWhenShaDisabled);
++                // Invalid configuration has priority over starting with SHA disabled.
++                update_err_intr_code(is_invalid_config() ? SwInvalidConfig :
++                                                          SwHashStartWhenShaDisabled);
+               end else begin
+                 update_err_intr_code(SwHashStartWhenActive);
+               end
+@@ -227,8 +223,12 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+       if (csr_name == "status") begin
+         bit [5:0]       hmac_fifo_depth  = hmac_wr_cnt - hmac_rd_cnt;
+         bit             hmac_fifo_full   = hmac_fifo_depth == HMAC_MSG_FIFO_DEPTH_WR;
+-        bit             hmac_fifo_empty  = hmac_fifo_depth == 0;
+-        bit [TL_DW-1:0] hmac_status_data = (hmac_fifo_empty << HmacStaMsgFifoEmpty) |
++        // MSG_FIFO is a passthrough FIFO: a pending write makes its read port valid even
++        // when no entries are stored yet.
++        bit             hmac_fifo_empty  = hmac_fifo_depth == 0 &&
++                                          !cfg.hmac_vif.cb.msg_fifo_write;
++        bit [TL_DW-1:0] hmac_status_data = (cfg.hmac_vif.cb.status_idle << HmacIdle) |
++                                           (hmac_fifo_empty << HmacStaMsgFifoEmpty) |
+                                            (hmac_fifo_full  << HmacStaMsgFifoFull)  |
+                                            (hmac_fifo_depth << HmacStaMsgFifoDepthLsb);
+         void'(ral.status.predict(.value(hmac_status_data), .kind(UVM_PREDICT_READ)));
+@@ -390,44 +390,20 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     hmac_process = 0;
+   endfunction
+ 
+-  // hmac_wr_cnt was incremented every time when msg_q has 4 bytes streamed in
+-  // or when hash_process is triggered, and there are some remaining bytes
+-  // this task will also clear the msg_q queue once hmac_process is set
+-  virtual task hmac_process_fifo_wr();
+-    fork
+-      begin : insolation_fork_process_fifo_wr
+-        forever begin
+-          wait(!cfg.under_reset);
+-          fork
+-            begin : increase_wr_cnt
+-              bit has_unprocessed_msg = 1;
+-              wait(msg_q.size() >= (hmac_wr_cnt + 1) * 4 || (hmac_process && msg_q.size() > 0));
+-              // if hmac process is issued and there are still unprocessed word (can hold up to at
+-              // most one word), then the hmac_wr_cnt will increment
+-              // if all the written msgs have been process, will skip the counter incrementation
+-              if (hmac_process) begin
+-                if (msg_q.size() <= hmac_wr_cnt * 4) has_unprocessed_msg = 0;
+-                msg_q.delete();
+-              end
+-              if (sha_en && has_unprocessed_msg) begin
+-                // if fifo full, tlul will not write next data until fifo has space again
+-                if ((hmac_wr_cnt - hmac_rd_cnt) == HMAC_MSG_FIFO_DEPTH_WR) begin
+-                  wait((hmac_wr_cnt - hmac_rd_cnt) < HMAC_MSG_FIFO_DEPTH_WR);
+-                end
+-                @(negedge cfg.clk_rst_vif.clk);
+-                hmac_wr_cnt++;
+-                `uvm_info(`gfn, $sformatf("increase wr cnt %0d", hmac_wr_cnt), UVM_HIGH)
+-                cfg.clk_rst_vif.wait_clks(HMAC_WR_WORD_CYCLE);
+-              end
+-            end
+-            begin : reset_increase_wr_cnt
+-              wait(cfg.under_reset);
+-            end
+-          join_any
+-          disable fork;
+-        end // end forever
+-      end
+-    join
++  // Count accepted FIFO transfers, including the intermediate digest written by HMAC.
++  // SHA-384/512 packs two 32-bit entries into each engine word, and may stall while loading
++  // or compressing. Tracking the handshakes avoids assuming SHA-256 block timing for these modes.
++  virtual task hmac_process_fifo();
++    forever begin
++      @(negedge cfg.clk_rst_vif.clk);
++      if (cfg.under_reset) continue;
++      // The clocking block samples transfers before the rising edge. Update the model after
++      // that edge so a STATUS read on it is checked against the FIFO's previous occupancy.
++      if (cfg.hmac_vif.cb.msg_fifo_write) hmac_wr_cnt++;
++      if (cfg.hmac_vif.cb.msg_fifo_read) hmac_rd_cnt++;
++      `DV_CHECK_GE(hmac_wr_cnt, hmac_rd_cnt)
++      `DV_CHECK_LE(hmac_wr_cnt - hmac_rd_cnt, HMAC_MSG_FIFO_DEPTH_WR)
++    end
+   endtask
+ 
+   virtual task hmac_process_fifo_status();
+@@ -447,81 +423,6 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     end
+   endtask
+ 
+-  // internal msg_fifo model to check fifo status and interrupt.
+-  // monitor rd_cnt and wr_cnt on the negedge of the clk
+-  // rd_cnt followed by wr_cnt with a clk cycle delay, except:
+-  // 1). hmac process key: DUT will process the key first
+-  // 2). read cnt reaches FIFO_MAX: DUT will process msg in the FIFO
+-  virtual task hmac_process_fifo_rd();
+-    bit key_processed;
+-    fork
+-      begin : process_hmac_key_pad
+-        forever begin
+-          wait(!cfg.under_reset);
+-          // delay 1ps to make sure all variables are being reset, before moving to the next
+-          // forever loop
+-          #1ps;
+-          fork
+-            begin : key_padding
+-              wait(hmac_start && sha_en);
+-              if (ral.cfg.hmac_en.get_mirrored_value() && hmac_rd_cnt == 0 && !invalid_cfg) begin
+-                // 80 cycles for hmac key padding, 1 cycle for hash_start reg to reset
+-                cfg.clk_rst_vif.wait_clks(HMAC_KEY_PROCESS_CYCLES + 1);
+-                @(negedge cfg.clk_rst_vif.clk);
+-                key_processed = 1;
+-              end
+-              while (1) begin
+-                // TODO: check if we need the error checking here - might not be necessary
+-                // break if hmac is done or if invalid config error is triggered
+-                if (ral.intr_state.hmac_done.get_mirrored_value() == 1 ||
+-                   (ral.intr_state.hmac_err.get_mirrored_value()  == 1 &&
+-                    ral.err_code.get_mirrored_value() == SwInvalidConfig)) break;
+-                cfg.clk_rst_vif.wait_clks(1);
+-              end
+-            end
+-            begin : reset_key_padding
+-              wait(cfg.under_reset);
+-            end
+-          join_any
+-          disable fork;
+-          key_processed = 0;
+-        end // end forever
+-      end
+-
+-      begin : process_internal_fifo_rd
+-        forever begin
+-          wait(!cfg.under_reset);
+-          // delay 1ps to make sure all variables are being reset, before moving to the next
+-          // forever loop
+-          #1ps;
+-          fork
+-            begin : hmac_fifo_rd
+-              wait((hmac_wr_cnt > hmac_rd_cnt) && (sha_en));
+-              if (ral.cfg.hmac_en.get_mirrored_value() && hmac_rd_cnt == 0) begin
+-                `uvm_info(`gfn, $sformatf("waiting on key processing to complete"), UVM_HIGH)
+-                wait(key_processed);
+-                `uvm_info(`gfn, $sformatf("key processing has completed"), UVM_HIGH)
+-              end
+-              #1ps; // delay 1 ps to make sure did not sample right at negedge clk
+-              cfg.clk_rst_vif.wait_n_clks(1);
+-              hmac_rd_cnt++;
+-              `uvm_info(`gfn, $sformatf("increase rd cnt %0d", hmac_rd_cnt), UVM_HIGH)
+-              if (hmac_rd_cnt % HMAC_MSG_FIFO_DEPTH_RD == 0) begin
+-                `uvm_info(`gfn, $sformatf("start waiting on message processing now"), UVM_HIGH)
+-                cfg.clk_rst_vif.wait_n_clks(HMAC_MSG_PROCESS_CYCLES);
+-                `uvm_info(`gfn, $sformatf("message processing has completed"), UVM_HIGH)
+-              end
+-            end
+-            begin : reset_hmac_fifo_rd
+-              wait(cfg.under_reset);
+-            end
+-          join_any
+-          disable fork;
+-        end // end forever
+-      end
+-    join_none
+-  endtask
+-
+   function void check_phase(uvm_phase phase);
+     super.check_phase(phase);
+     `DV_CHECK_EQ(cfg.intr_vif.pins[HmacMsgFifoEmpty], 1'b0)
+@@ -623,6 +524,14 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     end
+   endtask
+ 
++  virtual function bit is_invalid_config();
++    return (ral.cfg.digest_size.get_mirrored_value() == SHA2_None) ||
++           (ral.cfg.hmac_en.get_mirrored_value() &&
++            (ral.cfg.key_length.get_mirrored_value() == Key_None ||
++             (ral.cfg.digest_size.get_mirrored_value() == SHA2_256 &&
++              ral.cfg.key_length.get_mirrored_value() == Key_1024)));
++  endfunction
++
+   virtual function void check_idle_o(bit val);
+     if (cfg.under_reset == 0) `DV_CHECK_EQ(cfg.hmac_vif.is_idle(), val)
+   endfunction
+diff --git a/hw/ip/hmac/dv/env/seq_lib/hmac_status_vseq.sv b/hw/ip/hmac/dv/env/seq_lib/hmac_status_vseq.sv
+new file mode 100644
+index 0000000000..315316545d
+--- /dev/null
++++ b/hw/ip/hmac/dv/env/seq_lib/hmac_status_vseq.sv
+@@ -0,0 +1,73 @@
++// Copyright lowRISC contributors (OpenTitan project).
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++class hmac_status_vseq extends hmac_base_vseq;
++  `uvm_object_utils(hmac_status_vseq)
++  `uvm_object_new
++
++  virtual task pre_start();
++    do_hmac_init = 1'b0;
++    super.pre_start();
++  endtask
++
++  task body();
++    digest_mode_e modes[] = '{SHA2_512, SHA2_384, SHA2_256};
++    for (int hmac_enabled = 0; hmac_enabled <= 1; hmac_enabled++) begin
++      foreach (modes[mode_idx]) begin
++        // A second block exercises FIFO backpressure while the first block is compressed.
++        for (int num_blocks = 1; num_blocks <= 2; num_blocks++) begin
++          bit done, process_started;
++          int words_per_block = modes[mode_idx] == SHA2_256 ? HMAC_MSG_FIFO_DEPTH_256 :
++                                                          HMAC_MSG_FIFO_DEPTH_512;
++          bit [TL_DW-1:0] status;
++
++          hmac_init(.hmac_en(hmac_enabled), .digest_size(modes[mode_idx]));
++          if (hmac_enabled) wr_key(key);
++          csr_rd(.ptr(ral.status), .value(status));
++          `DV_CHECK_EQ(status, (1 << HmacIdle) | (1 << HmacStaMsgFifoEmpty))
++          trigger_hash();
++          fork
++            begin
++              for (int word_idx = 0; word_idx < words_per_block * num_blocks; word_idx++) begin
++                tl_access(.addr(cfg.ral.get_addr_from_offset(HMAC_MSG_FIFO_BASE)), .write(1'b1),
++                          .data(word_idx), .mask('1), .blocking(1'b1));
++                if (!hmac_enabled && word_idx == words_per_block) begin
++                  // Compression of the first block has just started. The first word of the
++                  // next block must remain queued until the engine can load that block.
++                  csr_rd(.ptr(ral.status), .value(status));
++                  `DV_CHECK_EQ(status[HmacStaMsgFifoDepthMsb:HmacStaMsgFifoDepthLsb], 1)
++                end
++              end
++              // Even when a full block has drained and compressed, the engine remains busy
++              // waiting for software to finish the message with HASH_PROCESS.
++              cfg.clk_rst_vif.wait_clks(NumRound512 + 8);
++              process_started = 1'b1;
++              trigger_process();
++              csr_spinwait(.ptr(ral.intr_state.hmac_done), .exp_data(1'b1));
++              done = 1'b1;
++            end
++            begin
++              // The scoreboard checks each read against its cycle-accurate FIFO prediction.
++              while (!done) begin
++                csr_rd(.ptr(ral.status), .value(status));
++                if (!process_started) `DV_CHECK_EQ(status[HmacIdle], 1'b0)
++                // A passthrough write may make the FIFO nonempty before its depth increases.
++                if (status[HmacStaMsgFifoEmpty]) begin
++                  `DV_CHECK_EQ(status[HmacStaMsgFifoDepthMsb:HmacStaMsgFifoDepthLsb], 0)
++                end
++                `DV_CHECK_EQ(
++                    status[HmacStaMsgFifoFull],
++                    status[HmacStaMsgFifoDepthMsb:HmacStaMsgFifoDepthLsb] == HMAC_MSG_FIFO_DEPTH_WR)
++              end
++            end
++          join
++          csr_rd(.ptr(ral.status), .value(status));
++          `DV_CHECK_EQ(status, (1 << HmacIdle) | (1 << HmacStaMsgFifoEmpty))
++          read_status_intr_clr();
++          rd_digest();
++        end
++      end
++    end
++  endtask
++endclass : hmac_status_vseq
+diff --git a/hw/ip/hmac/dv/env/seq_lib/hmac_vseq_list.sv b/hw/ip/hmac/dv/env/seq_lib/hmac_vseq_list.sv
+index 34b8044ed3..9755b80205 100644
+--- a/hw/ip/hmac/dv/env/seq_lib/hmac_vseq_list.sv
++++ b/hw/ip/hmac/dv/env/seq_lib/hmac_vseq_list.sv
+@@ -4,6 +4,7 @@
+ 
+ `include "hmac_base_vseq.sv"
+ `include "hmac_smoke_vseq.sv"
++`include "hmac_status_vseq.sv"
+ `include "hmac_long_msg_vseq.sv"
+ `include "hmac_test_vectors_sha_vseq.sv"
+ `include "hmac_test_vectors_hmac_vseq.sv"
+diff --git a/hw/ip/hmac/dv/hmac_sim_cfg.hjson b/hw/ip/hmac/dv/hmac_sim_cfg.hjson
+index f8995ac228..146609d5d1 100644
+--- a/hw/ip/hmac/dv/hmac_sim_cfg.hjson
++++ b/hw/ip/hmac/dv/hmac_sim_cfg.hjson
+@@ -58,6 +58,12 @@
+       uvm_test_seq: hmac_smoke_vseq
+     }
+ 
++    {
++      name: hmac_status
++      uvm_test_seq: hmac_status_vseq
++      run_opts: ["+zero_delays=1"]
++    }
++
+     {
+       name: hmac_long_msg
+       uvm_test_seq: hmac_long_msg_vseq
+@@ -122,7 +128,7 @@
+   regressions: [
+     {
+       name: smoke
+-      tests: ["hmac_smoke", "hmac_test_sha_vectors"]
++      tests: ["hmac_smoke", "hmac_status", "hmac_test_sha_vectors"]
+     }
+   ]
+ }
+diff --git a/hw/ip/hmac/dv/tb/tb.sv b/hw/ip/hmac/dv/tb/tb.sv
+index 840ee4eb7a..cac6bf8f80 100644
+--- a/hw/ip/hmac/dv/tb/tb.sv
++++ b/hw/ip/hmac/dv/tb/tb.sv
+@@ -50,6 +50,9 @@ module tb;
+   assign interrupts[HmacDone]         = intr_hmac_done;
+   assign interrupts[HmacMsgFifoEmpty] = intr_fifo_empty;
+   assign interrupts[HmacErr]          = intr_hmac_err;
++  assign hmac_if.status_idle          = dut.idle;
++  assign hmac_if.msg_fifo_write       = dut.fifo_wvalid && dut.fifo_wready && dut.sha_en;
++  assign hmac_if.msg_fifo_read        = dut.fifo_rvalid && dut.fifo_rready;
+ 
+   initial begin
+     // drive clk and rst_n from clk_if
+diff --git a/hw/ip/prim/rtl/prim_sha2_32.sv b/hw/ip/prim/rtl/prim_sha2_32.sv
+index adac15b607..708a1976c7 100644
+--- a/hw/ip/prim/rtl/prim_sha2_32.sv
++++ b/hw/ip/prim/rtl/prim_sha2_32.sv
+@@ -75,11 +75,14 @@ module prim_sha2_32 import prim_sha2_pkg::*;
+       if (sha_en_i && fifo_rvalid_i) begin // valid incoming word part and SHA engine is enabled
+         if (word_part_count_q == 2'b00) begin
+           if (digest_mode_flag_q != SHA2_256) begin
+-            // accumulate most significant 32 bits of word and mask bits
+-            word_buffer_d.data[63:32] = fifo_rdata_i.data;
+-            word_buffer_d.mask[7:4]   = fifo_rdata_i.mask;
+-            word_part_inc             = 1'b1;
+-            fifo_rready_o             = 1'b1;
++            // Keep the next block in the message FIFO while the engine is compressing.
++            // Otherwise the FIFO appears to drain even though the engine cannot load a word.
++            if (!hash_running_o) begin
++              word_buffer_d.data[63:32] = fifo_rdata_i.data;
++              word_buffer_d.mask[7:4]   = fifo_rdata_i.mask;
++              word_part_inc            = 1'b1;
++              fifo_rready_o            = 1'b1;
++            end
+           end else begin   // SHA2_256 so pad and push out the word
+             word_valid = 1'b1;
+             // store the word with most significant padding
+@@ -160,7 +163,9 @@ module prim_sha2_32 import prim_sha2_pkg::*;
+             word_part_reset = 1'b1; // which will also reset word_valid in the next cycle
+           end
+         end else if (word_part_count_q == 2'b10) begin // word feeding stalled
+-          word_valid = 1'b0;
++          // A buffered word remains valid even when there is no subsequent FIFO entry.
++          word_valid = 1'b1;
++          if (sha_ready) word_part_reset = 1'b1;
+         end
+       end
+ 

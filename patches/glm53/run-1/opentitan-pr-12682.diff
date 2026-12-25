@@ -1,0 +1,164 @@
+diff --git a/hw/ip/spi_host/dv/env/seq_lib/spi_host_common_vseq.sv b/hw/ip/spi_host/dv/env/seq_lib/spi_host_common_vseq.sv
+index 12e019a63..653d9a516 100644
+--- a/hw/ip/spi_host/dv/env/seq_lib/spi_host_common_vseq.sv
++++ b/hw/ip/spi_host/dv/env/seq_lib/spi_host_common_vseq.sv
+@@ -10,7 +10,21 @@ class spi_host_common_vseq extends spi_host_base_vseq;
+ 
+   // for this vseq, $value$plusargs "+en_scb=0" is defined in spi_host_sim_cfg.hjson
+   // disable spi_host_monitor and spi_host_scoreboard since they can not handle this test
+-  
++
++  virtual task pre_start();
++    csr_excl_item csr_excl = ral.get_excl_item();
++    super.pre_start();
++    // Random CSR and memory traffic run concurrently in these tests. Partial writes to
++    // the TXDATA window can raise ERROR_STATUS.ACCESSINVAL (if no bytes or an unsupported
++    // combination of byte lanes is enabled), and writes to a full TX FIFO raise
++    // ERROR_STATUS.OVERFLOW. These bits are hardware-updated status, so they cannot be
++    // checked against the value predicted from the software accesses alone.
++    if (common_seq_type inside {"csr_mem_rw", "csr_mem_rw_with_rand_reset"}) begin
++      csr_excl.add_excl(ral.error_status.accessinval.get_full_name(), CsrExclCheck);
++      csr_excl.add_excl(ral.error_status.overflow.get_full_name(), CsrExclCheck);
++    end
++  endtask
++
+   virtual task body();
+     `uvm_info(`gfn, "\n--> start of spi_host_common_vseq", UVM_DEBUG)
+     run_common_vseq_wrapper(num_trans);
+diff --git a/hw/ip/spi_host/rtl/spi_host_window.sv b/hw/ip/spi_host/rtl/spi_host_window.sv
+index 6cf0d612c..3c271585d 100644
+--- a/hw/ip/spi_host/rtl/spi_host_window.sv
++++ b/hw/ip/spi_host/rtl/spi_host_window.sv
+@@ -47,25 +47,117 @@ module spi_host_window (
+   );
+ 
+   // Only support writes to the data TX fifo window
+-  logic  tx_access_error;
++  //
++  // Unlike a conventional register, the TXDATA window is a memory-like FIFO
++  // that supports byte writes. Any legal TL-UL write is therefore accepted,
++  // even if the address low bits are non-zero and only some of the byte lanes
++  // are enabled. The enabled byte lanes are forwarded to the TX FIFO along
++  // with the write data, and the address offset within the window is ignored
++  // (all writes push to the head of the same FIFO).
++  //
++  // Writes with no byte lanes enabled are legal TL-UL transactions. They are
++  // accepted on the bus (no error response), but do not push any data into
++  // the FIFO. The parent module raises ERROR_STATUS.ACCESSINVAL for them (and
++  // for any other unsupported byte-lane pattern).
++  //
++  // Since this window is write-only, reads always return an error. The
++  // response path below mirrors tlul_adapter_reg, except that there is no
++  // word-alignment check for writes, and no back-pressure (the TX FIFO cannot
++  // stall a write; if it is full the parent module raises
++  // ERROR_STATUS.OVERFLOW instead).
++  localparam int IW  = $bits(tx_win_i.a_source);
++  localparam int SZW = $bits(tx_win_i.a_size);
++
++  logic outstanding;
++  logic a_ack, d_ack;
++  logic wr_req, rd_req;
++  logic tx_we;
++  logic err_internal;
++  logic malformed_meta_err;
++  logic tl_err;
++  logic tx_access_error;
++
++  logic [IW-1:0]  reqid;
++  logic [SZW-1:0] reqsz;
++  tlul_pkg::tl_d_op_e rspop;
++
++  logic error;
++
++  assign a_ack   = tx_win_i.a_valid & tx_win_o.a_ready;
++  assign d_ack   = tx_win_o.d_valid & tx_win_i.d_ready;
++  assign wr_req  = a_ack & ((tx_win_i.a_opcode == tlul_pkg::PutFullData) |
++                            (tx_win_i.a_opcode == tlul_pkg::PutPartialData));
++  assign rd_req  = a_ack & (tx_win_i.a_opcode == tlul_pkg::Get);
++
++  // Forward all accepted writes to the TX FIFO, together with the enabled
++  // byte lanes. The write data is not qualified with the byte enables here;
++  // the FIFO packing logic in spi_host_data_fifos takes care of that.
++  assign tx_we      = wr_req & ~err_internal;
++  assign tx_re      = rd_req & ~err_internal;
++  assign tx_valid_o = tx_we;
++  assign tx_data_o  = tx_win_i.a_data;
++  assign tx_be_o    = tx_win_i.a_mask;
++
++  // Reading from the write-only TX fifo window is an access error
+   assign tx_access_error = tx_re;
+ 
+-  tlul_adapter_reg #(
+-    .RegAw (AW),
+-    .RegDw (DW)
+-  ) u_adapter_tx (
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni)    outstanding <= 1'b0;
++    else if (a_ack) outstanding <= 1'b1;
++    else if (d_ack) outstanding <= 1'b0;
++  end
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      reqid <= '0;
++      reqsz <= '0;
++      rspop <= tlul_pkg::AccessAck;
++    end else if (a_ack) begin
++      reqid <= tx_win_i.a_source;
++      reqsz <= tx_win_i.a_size;
++      // Return AccessAckData regardless of error
++      rspop <= (rd_req) ? tlul_pkg::AccessAckData : tlul_pkg::AccessAck;
++    end
++  end
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni)    error <= 1'b0;
++    else if (a_ack) error <= tx_access_error | err_internal;
++  end
++
++  assign tx_win_o = '{
++    // Writes are never back-pressured, so the window is never busy
++    a_ready:  ~outstanding,
++    d_valid:  outstanding,
++    d_opcode: rspop,
++    d_param:  '0,
++    d_size:   reqsz,
++    d_source: reqid,
++    d_sink:   '0,
++    d_data:   {DW{1'b1}},
++    d_user:   '{default: '0},
++    d_error:  error
++  };
++
++  ////////////////////
++  // Error Handling //
++  ////////////////////
++  assign err_internal = malformed_meta_err | tl_err;
++
++  // Don't allow unsupported values.
++  assign malformed_meta_err = tlul_pkg::tl_a_user_chk(tx_win_i.a_user);
++
++  // tl_err : separate checker
++  tlul_err u_err (
+     .clk_i,
+     .rst_ni,
+-    .tl_i    (tx_win_i),
+-    .tl_o    (tx_win_o),
+-    .we_o    (tx_valid_o),
+-    .re_o    (tx_re),
+-    .addr_o  (),
+-    .wdata_o (tx_data_o),
+-    .be_o    (tx_be_o),
+-    .rdata_i ({DW{1'b0}}),
+-    .error_i (tx_access_error),
+-    .busy_i  ('0)
++    .tl_i (tx_win_i),
++    .err_o (tl_err)
+   );
+ 
++  // The address offset within the window is irrelevant for the FIFO, and
++  // a_param is unused.
++  logic unused_tx_win_signals;
++  assign unused_tx_win_signals = ^{tx_win_i.a_address, tx_win_i.a_param};
++
+ endmodule : spi_host_window

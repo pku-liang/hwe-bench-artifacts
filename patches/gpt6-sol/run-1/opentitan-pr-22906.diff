@@ -1,0 +1,198 @@
+diff --git a/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv b/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
+index d8803b8036..c4240c92c2 100644
+--- a/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
++++ b/hw/ip/csrng/dv/env/seq_lib/csrng_alert_vseq.sv
+@@ -208,7 +208,6 @@ class csrng_alert_vseq extends csrng_base_vseq;
+     `uvm_info(`gfn, $sformatf("Testing cs_main_sm_alert for app %d", cfg.which_app_err_alert), UVM_MEDIUM)
+ 
+     // Here we send an illegal command to CSRNG to check that cs_main_sm_alert is triggered.
+-    // Sending an illegal command does not get a response from CSRNG.
+     cs_item.acmd  = illegal_command;
+     cs_item.clen  = clen;
+     cs_item.flags = get_rand_mubi4_val(.t_weight(4), .f_weight(4), .other_weight(0));
+@@ -226,7 +225,7 @@ class csrng_alert_vseq extends csrng_base_vseq;
+     cov_vif.cg_recov_alert_sample(.recov_alert(exp_recov_alert_sts));
+ 
+     `uvm_info(`gfn, $sformatf("Checking RECOV_ALERT_STS reset"), UVM_MEDIUM)
+-    // Toggle enable to put main FSM back into legal state.
++    // Reset any pending command state before the directed SW recovery case.
+     ral.ctrl.enable.set(prim_mubi_pkg::MuBi4False);
+     csr_update(.csr(ral.ctrl));
+     cfg.clk_rst_vif.wait_clks(100);
+@@ -239,6 +238,39 @@ class csrng_alert_vseq extends csrng_base_vseq;
+     // Check recov_alert_sts register has cleared.
+     csr_rd_check(.ptr(ral.recov_alert_sts), .compare_value(0));
+ 
++    // Exercise recovery on the SW interface with a multiword unsupported command. The command
++    // must report an error after its data words have been drained, and legal commands must then
++    // complete without disabling CSRNG.
++    cs_item.acmd = csrng_pkg::GENU;
++    cs_item.clen = 4'h2;
++    cs_item.flags = MuBi4True;
++    cs_item.glen = 12'h1;
++    cs_item.cmd_data_q.delete();
++    cs_item.cmd_data_q.push_back(32'h1234_5678);
++    cs_item.cmd_data_q.push_back(32'h9abc_def0);
++    send_cmd_req(SW_APP, cs_item, .await_response(1'b0));
++
++    exp_recov_alert_sts = 32'b0;
++    exp_recov_alert_sts[ral.recov_alert_sts.cs_main_sm_alert.get_lsb_pos()] = 1;
++    csr_spinwait(.ptr(ral.recov_alert_sts), .exp_data(exp_recov_alert_sts));
++    cfg.m_alert_agent_cfgs["recov_alert"].vif.wait_ack_complete();
++    csr_spinwait(.ptr(ral.sw_cmd_sts.cmd_ack), .exp_data(1'b1));
++    csr_rd_check(.ptr(ral.sw_cmd_sts.cmd_sts), .compare_value(CMD_STS_INVALID_ACMD));
++
++    csr_wr(.ptr(ral.recov_alert_sts), .value(32'b0));
++    csr_rd_check(.ptr(ral.recov_alert_sts), .compare_value(0));
++
++    csr_wr(.ptr(ral.intr_state), .value(32'd15));
++    cs_item.acmd = csrng_pkg::INS;
++    cs_item.clen = 4'h0;
++    cs_item.flags = MuBi4True;
++    cs_item.glen = 12'h0;
++    send_cmd_req(SW_APP, cs_item);
++
++    csr_wr(.ptr(ral.intr_state), .value(32'd15));
++    cs_item.acmd = csrng_pkg::UNI;
++    send_cmd_req(SW_APP, cs_item);
++
+     // Turn assertions back on.
+     cfg.csrng_assert_vif.assert_on_alert();
+   endtask : body
+diff --git a/hw/ip/csrng/rtl/csrng_cmd_stage.sv b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+index 2dcfaba1ab..9283667a8a 100644
+--- a/hw/ip/csrng/rtl/csrng_cmd_stage.sv
++++ b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+@@ -85,6 +85,9 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   logic                        cmd_gen_cnt_last;
+   logic                        cmd_final_ack;
+   logic                        cmd_err_ack;
++  logic                        cmd_invalid_ack;
++  logic                        cmd_invalid_sop;
++  logic                        cmd_invalid_mop;
+   logic [GenBitsCntrWidth-1:0] cmd_gen_cnt;
+   csrng_cmd_sts_e              err_sts;
+   logic                        reseed_cnt_exceeded;
+@@ -165,6 +168,8 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+   // State machine controls.
+   assign cmd_fifo_zero = (sfifo_cmd_depth == '0);
+   assign cmd_len = sfifo_cmd_rdata[7:4];
++  assign cmd_invalid_sop = !(sfifo_cmd_rdata[2:0] inside {INS, RES, GEN, UPD, UNI});
++  assign cmd_invalid_mop = !(cmd_gen_cmd_q[2:0] inside {INS, RES, GEN, UPD, UNI});
+ 
+   // Capture the length of csrng command.
+   assign cmd_len_d =
+@@ -173,7 +178,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+          cmd_len_dec ? (cmd_len_q-1) :
+          cmd_len_q;
+ 
+-  // For gen commands, capture information from the orignal command for use later.
++  // Keep the header for subsequent generate requests and for draining invalid commands.
+   assign cmd_gen_flag_d =
+          (!cs_enable_i) ? '0 :
+          cmd_gen_1st_req ? (sfifo_cmd_rdata[2:0] == GEN) :
+@@ -262,6 +267,7 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+     cmd_arb_eop_o = 1'b0;
+     cmd_stage_sm_err_o = 1'b0;
+     cmd_err_ack = 1'b0;
++    cmd_invalid_ack = 1'b0;
+     reseed_cnt_exceeded = 1'b0;
+ 
+     if (state_q == Error) begin
+@@ -304,7 +310,18 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+           if (sfifo_cmd_rdata[12+:GenBitsCntrWidth] == GenBitsCntrWidth'(1)) begin
+             cmd_gen_cnt_last = 1'b1;
+           end
+-          if (cmd_len == '0) begin
++          if (cmd_invalid_sop) begin
++            // Let the main state machine report the unsupported opcode, but terminate the packet
++            // at the header. Its data words must not enter the shared additional-data packer.
++            cmd_arb_eop_o = 1'b1;
++            if (cmd_len == '0) begin
++              cmd_err_ack = 1'b1;
++              cmd_invalid_ack = 1'b1;
++              state_d = Idle;
++            end else begin
++              state_d = SendMOP;
++            end
++          end else if (cmd_len == '0) begin
+             cmd_arb_eop_o = 1'b1;
+             state_d = GenCmdChk;
+           end else begin
+@@ -315,12 +332,19 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+           if (!cmd_fifo_zero) begin
+             cmd_fifo_pop = 1'b1;
+             cmd_len_dec = 1'b1;
+-            if (cmd_len_q == 4'h1) begin
+-              cmd_arb_mop_o = 1'b1;
+-              cmd_arb_eop_o = 1'b1;
+-              state_d = GenCmdChk;
++            if (cmd_invalid_mop) begin
++              // Drain all words belonging to the rejected command before acknowledging it.
++              if (cmd_len_q == 4'h1) begin
++                cmd_err_ack = 1'b1;
++                cmd_invalid_ack = 1'b1;
++                state_d = Idle;
++              end
+             end else begin
+               cmd_arb_mop_o = 1'b1;
++              if (cmd_len_q == 4'h1) begin
++                cmd_arb_eop_o = 1'b1;
++                state_d = GenCmdChk;
++              end
+             end
+           end
+         end
+@@ -449,7 +473,8 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+ 
+   assign cmd_stage_ack_o = cmd_ack_q;
+ 
+-  assign err_sts = reseed_cnt_exceeded ? CMD_STS_RESEED_CNT_EXCEEDED : CMD_STS_SUCCESS;
++  assign err_sts = reseed_cnt_exceeded ? CMD_STS_RESEED_CNT_EXCEEDED :
++                   cmd_invalid_ack ? CMD_STS_INVALID_ACMD : CMD_STS_SUCCESS;
+ 
+   assign cmd_ack_sts_d =
+          (!cs_enable_i) ? CMD_STS_SUCCESS :
+diff --git a/hw/ip/csrng/rtl/csrng_core.sv b/hw/ip/csrng/rtl/csrng_core.sv
+index 21f5c0812b..4ffe65f45c 100644
+--- a/hw/ip/csrng/rtl/csrng_core.sv
++++ b/hw/ip/csrng/rtl/csrng_core.sv
+@@ -899,11 +899,12 @@ module csrng_core import csrng_pkg::*; #(
+          cmd_stage_rdy[NApps-1] ? 1'b1 :
+          sw_rdy_sts_q;
+   // cmd sts ack
++  // For unsupported opcodes, cmd_stage acknowledges only after draining the command words.
++  // The main state machine still raises the recoverable alert when it sees the header.
+   assign hw2reg.sw_cmd_sts.cmd_ack.de = 1'b1;
+   assign hw2reg.sw_cmd_sts.cmd_ack.d = sw_sts_ack_d;
+   assign sw_sts_ack = cmd_stage_ack[NApps-1] ||
+-                      (cs_main_sm_invalid_cmd_seq && (shid_q == StateId'(NApps-1))) ||
+-                      (cs_main_sm_alert && (shid_q == StateId'(NApps-1)));
++                      (cs_main_sm_invalid_cmd_seq && (shid_q == StateId'(NApps-1)));
+   assign sw_sts_ack_d =
+          !cs_enable_fo[28] ? 1'b0 :
+          cmd_stage_vld[NApps-1] ? 1'b0 :
+@@ -912,8 +913,7 @@ module csrng_core import csrng_pkg::*; #(
+   // cmd ack sts
+   assign hw2reg.sw_cmd_sts.cmd_sts.de = sw_sts_ack;
+   assign hw2reg.sw_cmd_sts.cmd_sts.d =
+-      ((shid_q == StateId'(NApps-1)) && cs_main_sm_invalid_cmd_seq) ? CMD_STS_INVALID_ACMD :
+-      ((shid_q == StateId'(NApps-1)) && cs_main_sm_alert)           ? CMD_STS_INVALID_CMD_SEQ :
++      ((shid_q == StateId'(NApps-1)) && cs_main_sm_invalid_cmd_seq) ? CMD_STS_INVALID_CMD_SEQ :
+       cmd_stage_ack_sts[NApps-1];
+   // genbits
+   assign hw2reg.genbits_vld.genbits_vld.d = genbits_stage_vldo_sw;
+@@ -1004,11 +1004,10 @@ module csrng_core import csrng_pkg::*; #(
+     assign cmd_stage_shid[hai] = hai;
+     assign cmd_stage_bus[hai] = csrng_cmd_i[hai].csrng_req_bus;
+     assign csrng_cmd_o[hai].csrng_req_ready = cmd_stage_rdy[hai];
+-    // cmd ack
++    // cmd ack (unsupported opcodes are acknowledged by cmd_stage after draining their words)
+     assign csrng_cmd_o[hai].csrng_rsp_ack = cmd_stage_ack[hai] ||
+-        ((cs_main_sm_alert || cs_main_sm_invalid_cmd_seq) && (shid_q == StateId'(hai)));
++        (cs_main_sm_invalid_cmd_seq && (shid_q == StateId'(hai)));
+     assign csrng_cmd_o[hai].csrng_rsp_sts =
+-        (cs_main_sm_alert && (shid_q == StateId'(hai))) ? CMD_STS_INVALID_ACMD :
+         (cs_main_sm_invalid_cmd_seq && (shid_q == StateId'(hai))) ? CMD_STS_INVALID_CMD_SEQ :
+         cmd_stage_ack_sts[hai];
+     // genbits

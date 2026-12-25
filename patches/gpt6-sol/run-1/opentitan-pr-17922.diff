@@ -1,0 +1,497 @@
+diff --git a/hw/ip/lc_ctrl/data/lc_ctrl.hjson b/hw/ip/lc_ctrl/data/lc_ctrl.hjson
+index 87f5d9058..3faa042fa 100644
+--- a/hw/ip/lc_ctrl/data/lc_ctrl.hjson
++++ b/hw/ip/lc_ctrl/data/lc_ctrl.hjson
+@@ -616,6 +616,7 @@
+       hwaccess: "hrw",
+       hwqe:     "true",
+       hwext:    "true",
++      regwen:   "CLAIM_TRANSITION_IF_REGWEN",
+       tags: [ // this register is only writable if the mutex has not been claimed already.
+               "excl:CsrNonInitTests:CsrExclCheck"],
+       fields: [
+@@ -629,6 +630,8 @@
+           If the register reads back kMultiBitBool8True, the mutex claim has been successful, and !!TRANSITION_REGWEN
+           will be set automatically to 1 by HW.
+           Write 0 to this register in order to release the HW mutex.
++          Software can permanently disable further claims until reset by first releasing the mutex and then
++          writing 0 to !!CLAIM_TRANSITION_IF_REGWEN. This does not disable the JTAG claim path.
+           '''
+         }
+       ]
+@@ -1133,5 +1136,23 @@
+         ]
+       }
+     }
++    // Keep this register at the end to preserve all existing CSR offsets.
++    { name: "CLAIM_TRANSITION_IF_REGWEN",
++      desc: "Write enable for software claims of the transition interface.",
++      swaccess: "rw0c",
++      hwaccess: "none",
++      tags: ["excl:CsrAllTests:CsrExclWrite"],
++      fields: [
++        { bits: "0",
++          desc: '''
++          This bit defaults to 1. After software releases !!CLAIM_TRANSITION_IF, it can write 0 here to
++          prevent any further claims through the system bus until reset. Writes of 1 cannot re-enable claims.
++          The JTAG register bank has an independent copy of this bit and remains available when software
++          locks its own claim path.
++          ''',
++          resval: 1,
++        }
++      ]
++    }
+   ]
+ }
+diff --git a/hw/ip/lc_ctrl/data/lc_ctrl_testplan.hjson b/hw/ip/lc_ctrl/data/lc_ctrl_testplan.hjson
+index 1b3e9eeed..cbdf31893 100644
+--- a/hw/ip/lc_ctrl/data/lc_ctrl_testplan.hjson
++++ b/hw/ip/lc_ctrl/data/lc_ctrl_testplan.hjson
+@@ -57,6 +57,21 @@
+       stage: V2
+       tests: ["lc_ctrl_regwen_during_op"]
+     }
++    {
++      name: sw_claim_lockout
++      desc: '''
++            Check that software can release the transition mutex and clear
++            `CLAIM_TRANSITION_IF_REGWEN` to disable future system-bus claims.
++
++            **Checks**:
++            - Before lockout, software can claim the mutex and `TRANSITION_REGWEN` becomes 1.
++            - After release and lockout, software claims are ignored, the claim reads 0,
++              and `TRANSITION_REGWEN` remains 0.
++            - The lock cannot be undone by writing 1; JTAG can still claim and release.
++            '''
++      stage: V2
++      tests: ["lc_ctrl_sw_claim_lockout"]
++    }
+     {
+       name: lc_prog_failure
+       desc: '''
+diff --git a/hw/ip/lc_ctrl/doc/programmers_guide.md b/hw/ip/lc_ctrl/doc/programmers_guide.md
+index 80c1d37f1..f6ad880e7 100644
+--- a/hw/ip/lc_ctrl/doc/programmers_guide.md
++++ b/hw/ip/lc_ctrl/doc/programmers_guide.md
+@@ -7,7 +7,7 @@ Hence the following programming sequence applies to both SW running on the devic
+ 
+ 2. Read the [`LC_STATE`](../data/lc_ctrl.hjson#lc_state) and [`LC_TRANSITION_CNT`](../data/lc_ctrl.hjson#lc_transition_cnt) registers to determine which life cycle state the device currently is in, and how many transition attempts are still available.
+ 
+-3. Claim exclusive access to the transition interface by writing kMuBi8True to the [`CLAIM_TRANSITION_IF`](../data/lc_ctrl.hjson#claim_transition_if) register, and reading it back. If the value read back equals to kMuBi8True, the hardware mutex has successfully been claimed and SW can proceed to step 4. If the value read back equals to 0, the mutex has already been claimed by the other interface (either CSR or TAP), and SW should try claiming the mutex again.
++3. Claim exclusive access to the transition interface by writing kMuBi8True to the [`CLAIM_TRANSITION_IF`](../data/lc_ctrl.hjson#claim_transition_if) register, and reading it back. If the value read back equals to kMuBi8True, the hardware mutex has successfully been claimed and SW can proceed to step 4. Otherwise, the other interface may hold the mutex. System-bus software should check [`CLAIM_TRANSITION_IF_REGWEN`](../data/lc_ctrl.hjson#claim_transition_if_regwen) before retrying: a value of 0 means software claims have been disabled until reset.
+ Note that all transition interface registers are protected by the hardware-governed [`TRANSITION_REGWEN`](../data/lc_ctrl.hjson#transition_regwen) register, which will only be set to 1 if the mutex has been claimed successfully.
+ 
+ 4. If required, enable the external clock and other vendor-specific OTP settings in the [`OTP_VENDOR_TEST_CTRL`](../data/lc_ctrl.hjson#otp_vendor_test_ctrl) register.
+@@ -28,6 +28,8 @@ Hence, step 8. cannot be carried out in case device SW is used to implement the
+ 
+ This behavior is however not of concern, since access to the transition interface via the CSRs is considered a convenience feature for bringup in the lab.
+ It is expected that the JTAG TAP interface is used to access the life cycle transition interface in production settings.
++After releasing a software claim, privileged software can write 0 to `CLAIM_TRANSITION_IF_REGWEN` to
++disable further system-bus claims until reset. This leaves the JTAG claim path available.
+ 
+ ## Device Interface Functions (DIFs)
+ 
+diff --git a/hw/ip/lc_ctrl/doc/theory_of_operation.md b/hw/ip/lc_ctrl/doc/theory_of_operation.md
+index fab958165..90706fefd 100644
+--- a/hw/ip/lc_ctrl/doc/theory_of_operation.md
++++ b/hw/ip/lc_ctrl/doc/theory_of_operation.md
+@@ -566,6 +566,12 @@ Note that all transition registers (with the exception of the [`STATUS`](../data
+ When an agent is done with the mutex, it releases the mutex by explicitly writing a 0 to the claim register.
+ This resets the mux to select no one and also holds the request interface in reset.
+ 
++Software can prevent further system-bus claims by releasing the mutex and then writing 0 to
++[`CLAIM_TRANSITION_IF_REGWEN`](../data/lc_ctrl.hjson#claim_transition_if_regwen).
++The write enable cannot be set back to 1 without a reset. While it is 0, system-bus writes to
++`CLAIM_TRANSITION_IF` are ignored and `TRANSITION_REGWEN` remains 0 for the system-bus register bank.
++The JTAG register bank has its own write enable, so this software lockout leaves JTAG transitions available.
++
+ #### Vendor-specific Test Control Register
+ 
+ Certain OTP macros require special configuration bits to be set during the test phases.
+diff --git a/hw/ip/lc_ctrl/dv/env/seq_lib/lc_ctrl_sw_claim_lockout_vseq.sv b/hw/ip/lc_ctrl/dv/env/seq_lib/lc_ctrl_sw_claim_lockout_vseq.sv
+new file mode 100644
+index 000000000..f1ac8baa2
+--- /dev/null
++++ b/hw/ip/lc_ctrl/dv/env/seq_lib/lc_ctrl_sw_claim_lockout_vseq.sv
+@@ -0,0 +1,69 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Check that locking the system-bus claim path does not lock the JTAG path.
++class lc_ctrl_sw_claim_lockout_vseq extends lc_ctrl_jtag_access_vseq;
++  `uvm_object_utils(lc_ctrl_sw_claim_lockout_vseq)
++  `uvm_object_new
++
++  virtual task drive_otp_i(bit rand_otp_i = 1);
++    // Use a state where the controller is ready to accept transition requests.
++    super.drive_otp_i(0);
++  endtask
++
++  virtual task body();
++    // A software claim works before the write enable is cleared.
++    csr_rd_check(.ptr(ral.claim_transition_if_regwen), .compare_value(1),
++                 .map(m_map[LcCtrlTLUL]));
++    csr_wr(.ptr(ral.claim_transition_if), .value(CLAIM_TRANS_VAL),
++           .map(m_map[LcCtrlTLUL]));
++    csr_rd_check(.ptr(ral.claim_transition_if), .compare_value(CLAIM_TRANS_VAL),
++                 .map(m_map[LcCtrlTLUL]));
++    csr_rd_check(.ptr(ral.transition_regwen), .compare_value(1),
++                 .map(m_map[LcCtrlTLUL]));
++
++    // Release before locking so the software claim is not left held.
++    csr_wr(.ptr(ral.claim_transition_if), .value(0), .map(m_map[LcCtrlTLUL]));
++    csr_rd_check(.ptr(ral.claim_transition_if), .compare_value(0),
++                 .map(m_map[LcCtrlTLUL]));
++    csr_rd_check(.ptr(ral.transition_regwen), .compare_value(0),
++                 .map(m_map[LcCtrlTLUL]));
++
++    csr_wr(.ptr(ral.claim_transition_if_regwen), .value(0),
++           .map(m_map[LcCtrlTLUL]));
++    csr_rd_check(.ptr(ral.claim_transition_if_regwen), .compare_value(0),
++                 .map(m_map[LcCtrlTLUL]));
++    csr_wr(.ptr(ral.claim_transition_if_regwen), .value(1),
++           .map(m_map[LcCtrlTLUL]));
++    csr_rd_check(.ptr(ral.claim_transition_if_regwen), .compare_value(0),
++                 .map(m_map[LcCtrlTLUL]));
++
++    // A later software write cannot reclaim the mutex or reopen the CSR path.
++    csr_wr(.ptr(ral.claim_transition_if), .value(CLAIM_TRANS_VAL),
++           .map(m_map[LcCtrlTLUL]));
++    csr_rd_check(.ptr(ral.claim_transition_if), .compare_value(0),
++                 .map(m_map[LcCtrlTLUL]));
++    csr_rd_check(.ptr(ral.transition_regwen), .compare_value(0),
++                 .map(m_map[LcCtrlTLUL]));
++
++    // The two register banks have independent claim write enables.
++    csr_rd_check(.ptr(ral.claim_transition_if_regwen), .compare_value(1),
++                 .map(m_map[LcCtrlJTAG]));
++    csr_wr(.ptr(ral.claim_transition_if), .value(CLAIM_TRANS_VAL),
++           .map(m_map[LcCtrlJTAG]));
++    csr_rd_check(.ptr(ral.claim_transition_if), .compare_value(CLAIM_TRANS_VAL),
++                 .map(m_map[LcCtrlJTAG]));
++    csr_rd_check(.ptr(ral.transition_regwen), .compare_value(1),
++                 .map(m_map[LcCtrlJTAG]));
++    csr_wr(.ptr(ral.claim_transition_if), .value(0), .map(m_map[LcCtrlJTAG]));
++
++    // JTAG releasing the mutex must not restore software access.
++    csr_wr(.ptr(ral.claim_transition_if), .value(CLAIM_TRANS_VAL),
++           .map(m_map[LcCtrlTLUL]));
++    csr_rd_check(.ptr(ral.claim_transition_if), .compare_value(0),
++                 .map(m_map[LcCtrlTLUL]));
++    csr_rd_check(.ptr(ral.transition_regwen), .compare_value(0),
++                 .map(m_map[LcCtrlTLUL]));
++  endtask
++endclass
+diff --git a/hw/ip/lc_ctrl/dv/env/seq_lib/lc_ctrl_vseq_list.sv b/hw/ip/lc_ctrl/dv/env/seq_lib/lc_ctrl_vseq_list.sv
+index 9ce6f96e0..ad0c9244f 100644
+--- a/hw/ip/lc_ctrl/dv/env/seq_lib/lc_ctrl_vseq_list.sv
++++ b/hw/ip/lc_ctrl/dv/env/seq_lib/lc_ctrl_vseq_list.sv
+@@ -12,6 +12,7 @@
+ `include "lc_ctrl_lc_errors_vseq.sv"
+ `include "lc_ctrl_security_escalation_vseq.sv"
+ `include "lc_ctrl_jtag_access_vseq.sv"
++`include "lc_ctrl_sw_claim_lockout_vseq.sv"
+ `include "lc_ctrl_jtag_priority_vseq.sv"
+ `include "lc_ctrl_regwen_during_op_vseq.sv"
+ `include "lc_ctrl_sec_mubi_vseq.sv"
+diff --git a/hw/ip/lc_ctrl/dv/lc_ctrl_sim_cfg.hjson b/hw/ip/lc_ctrl/dv/lc_ctrl_sim_cfg.hjson
+index a3858ab8b..fa183b149 100644
+--- a/hw/ip/lc_ctrl/dv/lc_ctrl_sim_cfg.hjson
++++ b/hw/ip/lc_ctrl/dv/lc_ctrl_sim_cfg.hjson
+@@ -148,6 +148,13 @@
+       reseed: 50
+     }
+ 
++    {
++      name: lc_ctrl_sw_claim_lockout
++      uvm_test_seq: lc_ctrl_sw_claim_lockout_vseq
++      run_opts: ["+en_scb=0", "+create_jtag_riscv_map=1"]
++      reseed: 10
++    }
++
+     {
+       name: lc_ctrl_jtag_priority
+       uvm_test_seq: lc_ctrl_jtag_priority_vseq
+diff --git a/hw/ip/lc_ctrl/rtl/lc_ctrl_reg_pkg.sv b/hw/ip/lc_ctrl/rtl/lc_ctrl_reg_pkg.sv
+index d8850eaf4..a64da7651 100644
+--- a/hw/ip/lc_ctrl/rtl/lc_ctrl_reg_pkg.sv
++++ b/hw/ip/lc_ctrl/rtl/lc_ctrl_reg_pkg.sv
+@@ -226,6 +226,7 @@ package lc_ctrl_reg_pkg;
+   parameter logic [BlockAw-1:0] LC_CTRL_MANUF_STATE_5_OFFSET = 8'h 78;
+   parameter logic [BlockAw-1:0] LC_CTRL_MANUF_STATE_6_OFFSET = 8'h 7c;
+   parameter logic [BlockAw-1:0] LC_CTRL_MANUF_STATE_7_OFFSET = 8'h 80;
++  parameter logic [BlockAw-1:0] LC_CTRL_CLAIM_TRANSITION_IF_REGWEN_OFFSET = 8'h 84;
+ 
+   // Reset values for hwext registers and their fields
+   parameter logic [2:0] LC_CTRL_ALERT_TEST_RESVAL = 3'h 0;
+@@ -301,11 +302,12 @@ package lc_ctrl_reg_pkg;
+     LC_CTRL_MANUF_STATE_4,
+     LC_CTRL_MANUF_STATE_5,
+     LC_CTRL_MANUF_STATE_6,
+-    LC_CTRL_MANUF_STATE_7
++    LC_CTRL_MANUF_STATE_7,
++    LC_CTRL_CLAIM_TRANSITION_IF_REGWEN
+   } lc_ctrl_id_e;
+ 
+   // Register width information to check illegal writes
+-  parameter logic [3:0] LC_CTRL_PERMIT [33] = '{
++  parameter logic [3:0] LC_CTRL_PERMIT [34] = '{
+     4'b 0001, // index[ 0] LC_CTRL_ALERT_TEST
+     4'b 0011, // index[ 1] LC_CTRL_STATUS
+     4'b 0001, // index[ 2] LC_CTRL_CLAIM_TRANSITION_IF
+@@ -338,7 +340,8 @@ package lc_ctrl_reg_pkg;
+     4'b 1111, // index[29] LC_CTRL_MANUF_STATE_4
+     4'b 1111, // index[30] LC_CTRL_MANUF_STATE_5
+     4'b 1111, // index[31] LC_CTRL_MANUF_STATE_6
+-    4'b 1111  // index[32] LC_CTRL_MANUF_STATE_7
++    4'b 1111, // index[32] LC_CTRL_MANUF_STATE_7
++    4'b 0001  // index[33] LC_CTRL_CLAIM_TRANSITION_IF_REGWEN
+   };
+ 
+ endpackage
+diff --git a/hw/ip/lc_ctrl/rtl/lc_ctrl_reg_top.sv b/hw/ip/lc_ctrl/rtl/lc_ctrl_reg_top.sv
+index 47846d044..fbeed2c08 100644
+--- a/hw/ip/lc_ctrl/rtl/lc_ctrl_reg_top.sv
++++ b/hw/ip/lc_ctrl/rtl/lc_ctrl_reg_top.sv
+@@ -55,9 +55,9 @@ module lc_ctrl_reg_top (
+ 
+   // also check for spurious write enables
+   logic reg_we_err;
+-  logic [32:0] reg_we_check;
++  logic [33:0] reg_we_check;
+   prim_reg_we_check #(
+-    .OneHotWidth(33)
++    .OneHotWidth(34)
+   ) u_prim_reg_we_check (
+     .clk_i(clk_i),
+     .rst_ni(rst_ni),
+@@ -219,6 +219,9 @@ module lc_ctrl_reg_top (
+   logic [31:0] manuf_state_6_qs;
+   logic manuf_state_7_re;
+   logic [31:0] manuf_state_7_qs;
++  logic claim_transition_if_regwen_we;
++  logic claim_transition_if_regwen_qs;
++  logic claim_transition_if_regwen_wd;
+ 
+   // Register instances
+   // R[alert_test]: V(True)
+@@ -445,11 +448,14 @@ module lc_ctrl_reg_top (
+   logic claim_transition_if_qe;
+   logic [0:0] claim_transition_if_flds_we;
+   assign claim_transition_if_qe = &claim_transition_if_flds_we;
++  // Create REGWEN-gated WE signal
++  logic claim_transition_if_gated_we;
++  assign claim_transition_if_gated_we = claim_transition_if_we & claim_transition_if_regwen_qs;
+   prim_subreg_ext #(
+     .DW    (8)
+   ) u_claim_transition_if (
+     .re     (claim_transition_if_re),
+-    .we     (claim_transition_if_we),
++    .we     (claim_transition_if_gated_we),
+     .wd     (claim_transition_if_wd),
+     .d      (hw2reg.claim_transition_if.d),
+     .qre    (),
+@@ -1033,8 +1039,35 @@ module lc_ctrl_reg_top (
+   );
+ 
+ 
++  // R[claim_transition_if_regwen]: V(False)
++  prim_subreg #(
++    .DW      (1),
++    .SwAccess(prim_subreg_pkg::SwAccessW0C),
++    .RESVAL  (1'h1)
++  ) u_claim_transition_if_regwen (
++    .clk_i   (clk_i),
++    .rst_ni  (rst_ni),
++
++    // from register interface
++    .we     (claim_transition_if_regwen_we),
++    .wd     (claim_transition_if_regwen_wd),
++
++    // from internal hardware
++    .de     (1'b0),
++    .d      ('0),
++
++    // to internal hardware
++    .qe     (),
++    .q      (),
++    .ds     (),
+ 
+-  logic [32:0] addr_hit;
++    // to register interface (read)
++    .qs     (claim_transition_if_regwen_qs)
++  );
++
++
++
++  logic [33:0] addr_hit;
+   always_comb begin
+     addr_hit = '0;
+     addr_hit[ 0] = (reg_addr == LC_CTRL_ALERT_TEST_OFFSET);
+@@ -1070,6 +1103,7 @@ module lc_ctrl_reg_top (
+     addr_hit[30] = (reg_addr == LC_CTRL_MANUF_STATE_5_OFFSET);
+     addr_hit[31] = (reg_addr == LC_CTRL_MANUF_STATE_6_OFFSET);
+     addr_hit[32] = (reg_addr == LC_CTRL_MANUF_STATE_7_OFFSET);
++    addr_hit[33] = (reg_addr == LC_CTRL_CLAIM_TRANSITION_IF_REGWEN_OFFSET);
+   end
+ 
+   assign addrmiss = (reg_re || reg_we) ? ~|addr_hit : 1'b0 ;
+@@ -1109,7 +1143,8 @@ module lc_ctrl_reg_top (
+                (addr_hit[29] & (|(LC_CTRL_PERMIT[29] & ~reg_be))) |
+                (addr_hit[30] & (|(LC_CTRL_PERMIT[30] & ~reg_be))) |
+                (addr_hit[31] & (|(LC_CTRL_PERMIT[31] & ~reg_be))) |
+-               (addr_hit[32] & (|(LC_CTRL_PERMIT[32] & ~reg_be)))));
++               (addr_hit[32] & (|(LC_CTRL_PERMIT[32] & ~reg_be))) |
++               (addr_hit[33] & (|(LC_CTRL_PERMIT[33] & ~reg_be)))));
+   end
+ 
+   // Generate write-enables
+@@ -1178,13 +1213,16 @@ module lc_ctrl_reg_top (
+   assign manuf_state_5_re = addr_hit[30] & reg_re & !reg_error;
+   assign manuf_state_6_re = addr_hit[31] & reg_re & !reg_error;
+   assign manuf_state_7_re = addr_hit[32] & reg_re & !reg_error;
++  assign claim_transition_if_regwen_we = addr_hit[33] & reg_we & !reg_error;
++
++  assign claim_transition_if_regwen_wd = reg_wdata[0];
+ 
+   // Assign write-enables to checker logic vector.
+   always_comb begin
+     reg_we_check = '0;
+     reg_we_check[0] = alert_test_we;
+     reg_we_check[1] = 1'b0;
+-    reg_we_check[2] = claim_transition_if_we;
++    reg_we_check[2] = claim_transition_if_gated_we;
+     reg_we_check[3] = 1'b0;
+     reg_we_check[4] = transition_cmd_gated_we;
+     reg_we_check[5] = transition_ctrl_gated_we;
+@@ -1215,6 +1253,7 @@ module lc_ctrl_reg_top (
+     reg_we_check[30] = 1'b0;
+     reg_we_check[31] = 1'b0;
+     reg_we_check[32] = 1'b0;
++    reg_we_check[33] = claim_transition_if_regwen_we;
+   end
+ 
+   // Read data return
+@@ -1366,6 +1405,10 @@ module lc_ctrl_reg_top (
+         reg_rdata_next[31:0] = manuf_state_7_qs;
+       end
+ 
++      addr_hit[33]: begin
++        reg_rdata_next[0] = claim_transition_if_regwen_qs;
++      end
++
+       default: begin
+         reg_rdata_next = '1;
+       end
+diff --git a/sw/device/lib/dif/dif_lc_ctrl.c b/sw/device/lib/dif/dif_lc_ctrl.c
+index 7c8102287..fed75b5c3 100644
+--- a/sw/device/lib/dif/dif_lc_ctrl.c
++++ b/sw/device/lib/dif/dif_lc_ctrl.c
+@@ -264,8 +264,24 @@ dif_result_t dif_lc_ctrl_mutex_release(const dif_lc_ctrl_t *lc) {
+     return kDifError;
+   }
+ 
+-  mmio_region_write32(lc->base_addr, LC_CTRL_CLAIM_TRANSITION_IF_REG_OFFSET,
+-                      kMultiBitBool8False);
++  mmio_region_write32(lc->base_addr, LC_CTRL_CLAIM_TRANSITION_IF_REG_OFFSET, 0);
++  return kDifOk;
++}
++
++dif_result_t dif_lc_ctrl_disable_sw_transitions(const dif_lc_ctrl_t *lc) {
++  if (lc == NULL) {
++    return kDifBadArg;
++  }
++
++  // The claim register becomes read-only after the lock, so release it first.
++  uint32_t claim =
++      mmio_region_read32(lc->base_addr, LC_CTRL_CLAIM_TRANSITION_IF_REG_OFFSET);
++  if (claim == kMultiBitBool8True) {
++    return kDifUnavailable;
++  }
++
++  mmio_region_write32(lc->base_addr,
++                      LC_CTRL_CLAIM_TRANSITION_IF_REGWEN_REG_OFFSET, 0);
+   return kDifOk;
+ }
+ 
+diff --git a/sw/device/lib/dif/dif_lc_ctrl.h b/sw/device/lib/dif/dif_lc_ctrl.h
+index 642789d1f..65d57184a 100644
+--- a/sw/device/lib/dif/dif_lc_ctrl.h
++++ b/sw/device/lib/dif/dif_lc_ctrl.h
+@@ -357,8 +357,8 @@ dif_result_t dif_lc_ctrl_get_device_id(const dif_lc_ctrl_t *lc,
+ /**
+  * Attempts to acquire the lifecycle controller's HW mutex.
+  *
+- * Returns `kDifLcCtrlMutexHeld` if acquisition fails. It is recommended to
+- * call this function in a busy loop to acquire the mutex.
++ * Returns `kDifUnavailable` if acquisition fails. It is recommended to
++ * call this function in a busy loop only while software claims are enabled.
+  *
+  * @param lc A lifecycle handle.
+  * @return The result of the operation.
+@@ -380,6 +380,19 @@ dif_result_t dif_lc_ctrl_mutex_try_acquire(const dif_lc_ctrl_t *lc);
+ OT_WARN_UNUSED_RESULT
+ dif_result_t dif_lc_ctrl_mutex_release(const dif_lc_ctrl_t *lc);
+ 
++/**
++ * Disables further system-bus claims of the lifecycle transition interface.
++ *
++ * The software mutex must be released first. Once disabled, system-bus writes
++ * cannot claim it again until reset. The JTAG claim path remains available.
++ *
++ * @param lc A lifecycle handle.
++ * @return `kDifUnavailable` if software still holds the mutex, or the result
++ * of the operation otherwise.
++ */
++OT_WARN_UNUSED_RESULT
++dif_result_t dif_lc_ctrl_disable_sw_transitions(const dif_lc_ctrl_t *lc);
++
+ /**
+  * Configures the lifecycle controller to perform a transition.
+  *
+diff --git a/sw/device/lib/dif/dif_lc_ctrl_unittest.cc b/sw/device/lib/dif/dif_lc_ctrl_unittest.cc
+index 212ea6b9f..d44bec9dd 100644
+--- a/sw/device/lib/dif/dif_lc_ctrl_unittest.cc
++++ b/sw/device/lib/dif/dif_lc_ctrl_unittest.cc
+@@ -167,16 +167,26 @@ TEST_F(MutexTest, Acquire) {
+ 
+ TEST_F(MutexTest, Release) {
+   EXPECT_READ32(LC_CTRL_CLAIM_TRANSITION_IF_REG_OFFSET, kMultiBitBool8True);
+-  EXPECT_WRITE32(LC_CTRL_CLAIM_TRANSITION_IF_REG_OFFSET, kMultiBitBool8False);
++  EXPECT_WRITE32(LC_CTRL_CLAIM_TRANSITION_IF_REG_OFFSET, 0);
+   EXPECT_DIF_OK(dif_lc_ctrl_mutex_release(&lc_));
+ 
+-  EXPECT_READ32(LC_CTRL_CLAIM_TRANSITION_IF_REG_OFFSET, kMultiBitBool8False);
++  EXPECT_READ32(LC_CTRL_CLAIM_TRANSITION_IF_REG_OFFSET, 0);
+   EXPECT_EQ(dif_lc_ctrl_mutex_release(&lc_), kDifError);
+ }
+ 
+ TEST_F(MutexTest, NullArgs) {
+   EXPECT_DIF_BADARG(dif_lc_ctrl_mutex_try_acquire(nullptr));
+   EXPECT_DIF_BADARG(dif_lc_ctrl_mutex_release(nullptr));
++  EXPECT_DIF_BADARG(dif_lc_ctrl_disable_sw_transitions(nullptr));
++}
++
++TEST_F(MutexTest, DisableSwTransitions) {
++  EXPECT_READ32(LC_CTRL_CLAIM_TRANSITION_IF_REG_OFFSET, kMultiBitBool8True);
++  EXPECT_EQ(dif_lc_ctrl_disable_sw_transitions(&lc_), kDifUnavailable);
++
++  EXPECT_READ32(LC_CTRL_CLAIM_TRANSITION_IF_REG_OFFSET, 0);
++  EXPECT_WRITE32(LC_CTRL_CLAIM_TRANSITION_IF_REGWEN_REG_OFFSET, 0);
++  EXPECT_DIF_OK(dif_lc_ctrl_disable_sw_transitions(&lc_));
+ }
+ 
+ class ConfigureTest : public LcCtrlTest {};
+diff --git a/sw/host/opentitanlib/src/dif/lc_ctrl.rs b/sw/host/opentitanlib/src/dif/lc_ctrl.rs
+index bee47575a..0d45ed542 100644
+--- a/sw/host/opentitanlib/src/dif/lc_ctrl.rs
++++ b/sw/host/opentitanlib/src/dif/lc_ctrl.rs
+@@ -104,6 +104,7 @@ pub enum LcCtrlReg {
+     ManufState5 = bindgen::dif::LC_CTRL_MANUF_STATE_5_REG_OFFSET,
+     ManufState6 = bindgen::dif::LC_CTRL_MANUF_STATE_6_REG_OFFSET,
+     ManufState7 = bindgen::dif::LC_CTRL_MANUF_STATE_7_REG_OFFSET,
++    ClaimTransitionIfRegwen = bindgen::dif::LC_CTRL_CLAIM_TRANSITION_IF_REGWEN_REG_OFFSET,
+ }
+ 
+ impl LcCtrlReg {

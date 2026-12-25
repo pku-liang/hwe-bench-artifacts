@@ -1,0 +1,183 @@
+diff --git a/src/entropy_src/data/entropy_src.hjson b/src/entropy_src/data/entropy_src.hjson
+index 65202ba..2466caf 100644
+--- a/src/entropy_src/data/entropy_src.hjson
++++ b/src/entropy_src/data/entropy_src.hjson
+@@ -1187,7 +1187,9 @@
+                 in the Observe FIFO. The RNG data rate is slow enough that firmware should always
+                 be able to keep up. This register meanwhile provides an additional check to confirm
+                 that bytes read from the !!FW_OV_RD_DATA register represent contiguous RNG samples.
+-                If an overflow event occurs, this bit must be cleared by software.
++                Once set, this bit remains set while firmware drains the Observe FIFO. Hardware
++                clears this bit after the FIFO becomes empty, allowing a new contiguous stream of
++                samples to be collected.
+                 '''
+         }
+       ]
+diff --git a/src/entropy_src/data/entropy_src.json b/src/entropy_src/data/entropy_src.json
+index 522b340..3a96afe 100644
+--- a/src/entropy_src/data/entropy_src.json
++++ b/src/entropy_src/data/entropy_src.json
+@@ -1079,7 +1079,7 @@
+         {
+           "bits": "0",
+           "name": "FW_OV_RD_FIFO_OVERFLOW",
+-          "desc": "This bit is set by hardware whenever RNG data is lost due to an overflow condition\nin the Observe FIFO. The RNG data rate is slow enough that firmware should always\nbe able to keep up. This register meanwhile provides an additional check to confirm\nthat bytes read from the !!FW_OV_RD_DATA register represent contiguous RNG samples.\nIf an overflow event occurs, this bit must be cleared by software."
++          "desc": "This bit is set by hardware whenever RNG data is lost due to an overflow condition\nin the Observe FIFO. The RNG data rate is slow enough that firmware should always\nbe able to keep up. This register meanwhile provides an additional check to confirm\nthat bytes read from the !!FW_OV_RD_DATA register represent contiguous RNG samples.\nOnce set, this bit remains set while firmware drains the Observe FIFO. Hardware\nclears this bit after the FIFO becomes empty, allowing a new contiguous stream of\nsamples to be collected."
+         }
+       ]
+     },
+diff --git a/src/entropy_src/data/entropy_src.rdl b/src/entropy_src/data/entropy_src.rdl
+index 7647403..aff3e8a 100644
+--- a/src/entropy_src/data/entropy_src.rdl
++++ b/src/entropy_src/data/entropy_src.rdl
+@@ -688,7 +688,9 @@ addrmap entropy_src {
+             in the Observe FIFO. The RNG data rate is slow enough that firmware should always
+             be able to keep up. This register meanwhile provides an additional check to confirm
+             that bytes read from the !!FW_OV_RD_DATA register represent contiguous RNG samples.
+-            If an overflow event occurs, this bit must be cleared by software.";
++            Once set, this bit remains set while firmware drains the Observe FIFO. Hardware
++            clears this bit after the FIFO becomes empty, allowing a new contiguous stream of
++            samples to be collected.";
+             sw = rw;
+             onwrite = woclr;
+         } FW_OV_RD_FIFO_OVERFLOW[0:0];
+diff --git a/src/entropy_src/rtl/entropy_src_core.sv b/src/entropy_src/rtl/entropy_src_core.sv
+index be691a1..b9f1fcd 100644
+--- a/src/entropy_src/rtl/entropy_src_core.sv
++++ b/src/entropy_src/rtl/entropy_src_core.sv
+@@ -2336,8 +2336,8 @@ module entropy_src_core
+   // contiguous as possible.
+   logic sfifo_observe_gate_d, sfifo_observe_gate_q;
+ 
+-  assign sfifo_observe_gate_d = (sfifo_observe_push && sfifo_observe_full) ? 1'b0 :
+-                                !sfifo_observe_not_empty                   ? 1'b1 :
++  assign sfifo_observe_gate_d = (pfifo_postht_pop && sfifo_observe_full) ? 1'b0 :
++                                !sfifo_observe_not_empty                  ? 1'b1 :
+                                 sfifo_observe_gate_q;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -2348,7 +2348,7 @@ module entropy_src_core
+     end
+   end
+ 
+-  assign hw2reg.fw_ov_rd_fifo_overflow.d  = (pfifo_postht_pop && sfifo_observe_full);
++  assign hw2reg.fw_ov_rd_fifo_overflow.d  = !sfifo_observe_gate_q;
+   assign hw2reg.fw_ov_rd_fifo_overflow.de = 1'b1;
+ 
+   assign observe_fifo_thresh_met = fw_ov_mode && (observe_fifo_thresh != '0) &&
+diff --git a/src/entropy_src/tb/entropy_src_tb.sv b/src/entropy_src/tb/entropy_src_tb.sv
+index c01cb59..04cdeab 100644
+--- a/src/entropy_src/tb/entropy_src_tb.sv
++++ b/src/entropy_src/tb/entropy_src_tb.sv
+@@ -386,9 +386,103 @@ module entropy_src_tb
+     repeat (1) @(posedge clk_tb);
+     entropy_src_hw_if_req.es_req = 0;
+     repeat (1000) @(posedge clk_tb);
++    tc_ctr += 1;
+ 
+   endtask // run_hw_if_test
+ 
++  task run_fw_ov_overflow_test;
++    int unsigned timeout;
++
++    $display("*** Run firmware override observe FIFO overflow test.");
++    reset_dut();
++    write_single_word(ADDR_CONF, 32'h909099);
++    write_single_word(ADDR_FW_OV_CONTROL, 32'h66);
++    write_single_word(ADDR_MODULE_ENABLE, 32'h6);
++
++    timeout = 0;
++    while (!dut.u_entropy_src_core.sfifo_observe_full && (timeout < 400000)) begin
++      @(posedge clk_tb);
++      timeout += 1;
++    end
++    if (!dut.u_entropy_src_core.sfifo_observe_full) begin
++      $display("ERROR: Timed out waiting for the observe FIFO to fill.");
++      error_ctr += 1;
++    end else begin
++      timeout = 0;
++      while (!(dut.u_entropy_src_core.pfifo_postht_pop &&
++               dut.u_entropy_src_core.sfifo_observe_full) && (timeout < 10000)) begin
++        @(posedge clk_tb);
++        timeout += 1;
++      end
++      repeat (20) @(posedge clk_tb);
++
++      read_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW);
++      if (read_data[0] !== 1'b1) begin
++        $display("ERROR: Observe FIFO overflow status did not remain set.");
++        error_ctr += 1;
++      end else begin
++        repeat (4) begin
++          read_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW);
++          if (read_data[0] !== 1'b1) begin
++            $display("ERROR: Observe FIFO overflow status was not stable across reads.");
++            error_ctr += 1;
++          end
++        end
++
++        write_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW, 32'h0);
++        read_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW);
++        if (read_data[0] !== 1'b1) begin
++          $display("ERROR: Observe FIFO overflow status cleared before the FIFO was drained.");
++          error_ctr += 1;
++        end
++
++        for (int ii = 0; ii < 64; ii += 1) begin
++          read_single_word(ADDR_FW_OV_RD_DATA);
++          read_single_word(ADDR_OBSERVE_FIFO_DEPTH);
++          if (read_data !== (63 - ii)) begin
++            $display("ERROR: Observe FIFO depth was %0d, expected %0d.", read_data, 63 - ii);
++            error_ctr += 1;
++          end
++          read_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW);
++          if ((ii < 63) && (read_data[0] !== 1'b1)) begin
++            $display("ERROR: Observe FIFO overflow status cleared at depth %0d.", 63 - ii);
++            error_ctr += 1;
++          end
++        end
++
++        timeout = 0;
++        while ((read_data[0] !== 1'b0) && (timeout < 20)) begin
++          read_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW);
++          timeout += 1;
++        end
++        if (read_data[0] !== 1'b0) begin
++          $display("ERROR: Observe FIFO overflow status did not clear after draining.");
++          error_ctr += 1;
++        end
++
++        timeout = 0;
++        while ((dut.u_entropy_src_core.sfifo_observe_depth == 0) && (timeout < 10000)) begin
++          @(posedge clk_tb);
++          timeout += 1;
++        end
++        if (dut.u_entropy_src_core.sfifo_observe_depth == 0) begin
++          $display("ERROR: Observe FIFO sampling did not restart after draining.");
++          error_ctr += 1;
++        end else begin
++          read_single_word(ADDR_FW_OV_RD_FIFO_OVERFLOW);
++          if (read_data[0] !== 1'b0) begin
++            $display("ERROR: Observe FIFO overflow status was set after sampling restarted.");
++            error_ctr += 1;
++          end
++        end
++      end
++    end
++
++    write_single_word(ADDR_MODULE_ENABLE, 32'h9);
++    write_single_word(ADDR_FW_OV_CONTROL, 32'h99);
++    tc_ctr += 1;
++  endtask // run_fw_ov_overflow_test
++
+   //----------------------------------------------------------------
+   // Scoreboard RNG Data
+   //----------------------------------------------------------------
+@@ -431,6 +525,7 @@ module entropy_src_tb
+       reset_dut();
+ 
+       run_hw_if_test();
++      run_fw_ov_overflow_test();
+ 
+       display_test_result();
+ 

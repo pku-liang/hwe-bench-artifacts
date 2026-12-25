@@ -1,0 +1,637 @@
+diff --git a/dv/verilator/branch_predict_recovery/branch_predict_recovery.cc b/dv/verilator/branch_predict_recovery/branch_predict_recovery.cc
+new file mode 100644
+index 00000000..81ad012d
+--- /dev/null
++++ b/dv/verilator/branch_predict_recovery/branch_predict_recovery.cc
+@@ -0,0 +1,110 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include "Vbranch_predict_recovery_tb.h"
++
++#include <cstdint>
++#include <cstdlib>
++#include <cstdio>
++
++static void tick(Vbranch_predict_recovery_tb &dut) {
++  dut.clk_i = 0;
++  dut.eval();
++  dut.clk_i = 1;
++  dut.eval();
++}
++
++int main(int argc, char **argv) {
++  if (argc != 2) {
++    std::fprintf(stderr, "usage: %s expected_fallthrough_pc\n", argv[0]);
++    return 2;
++  }
++  const uint32_t fallthrough_pc = static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0));
++
++  Vbranch_predict_recovery_tb dut;
++  dut.rst_ni = 0;
++  dut.pc_set_i = 0;
++  dut.id_in_ready_i = 1;
++  dut.instr_valid_clear_i = 1;
++  dut.nt_branch_mispredict_i = 0;
++  tick(dut);
++  tick(dut);
++
++  dut.rst_ni = 1;
++  dut.pc_set_i = 1;
++  tick(dut);
++  dut.pc_set_i = 0;
++
++  // Model an older load delaying the branch by holding it in ID while IF continues fetching.
++  bool first_branch_in_id = false;
++  bool younger_jump_in_skid = false;
++  for (int cycle = 0; cycle < 100; ++cycle) {
++    dut.id_in_ready_i = !first_branch_in_id;
++    dut.instr_valid_clear_i = !first_branch_in_id;
++    tick(dut);
++    if (dut.instr_valid_id_o && dut.pc_id_o == 0x80 && dut.instr_bp_taken_o) {
++      first_branch_in_id = true;
++    }
++    if (first_branch_in_id && dut.skid_valid_o && dut.skid_addr_o == 0x70) {
++      younger_jump_in_skid = true;
++      break;
++    }
++  }
++  if (!first_branch_in_id || !younger_jump_in_skid) {
++    std::fprintf(stderr, "Failed to reach nested prediction\n");
++    return 1;
++  }
++
++  // Keep ID stalled long enough for the jump's target to become buffered in fetch.
++  bool wrong_path_fetched = false;
++  for (int cycle = 0; cycle < 12; ++cycle) {
++    dut.id_in_ready_i = 0;
++    dut.instr_valid_clear_i = 0;
++    tick(dut);
++    if (dut.pc_id_o != 0x80 || !dut.skid_valid_o || dut.skid_addr_o != 0x70) {
++      std::fprintf(stderr, "Lost unresolved branch or younger skid instruction\n");
++      return 1;
++    }
++    wrong_path_fetched |= dut.fetch_valid_o && dut.fetch_addr_o == 0x90;
++  }
++  if (!wrong_path_fetched) {
++    std::fprintf(stderr, "Wrong-path jump target did not reach the fetch buffer\n");
++    return 1;
++  }
++
++  // Resolve the first branch not taken while the younger jump is still buffered in IF.
++  dut.id_in_ready_i = 1;
++  dut.instr_valid_clear_i = 1;
++  dut.nt_branch_mispredict_i = 1;
++  dut.clk_i = 0;
++  dut.eval();
++  if (dut.pc_if_o != fallthrough_pc || dut.if_instr_valid_o) {
++    std::fprintf(stderr, "Recovery did not suppress the wrong-path instruction or select 0x%x\n",
++                 fallthrough_pc);
++    return 1;
++  }
++  dut.clk_i = 1;
++  dut.eval();
++  if (dut.instr_valid_id_o || dut.skid_valid_o) {
++    std::fprintf(stderr, "Wrong-path instruction survived recovery\n");
++    return 1;
++  }
++  dut.nt_branch_mispredict_i = 0;
++
++  for (int cycle = 0; cycle < 100; ++cycle) {
++    tick(dut);
++    if (dut.instr_valid_id_o) {
++      if (dut.pc_id_o != fallthrough_pc ||
++          dut.instr_is_compressed_id_o != (fallthrough_pc == 0x82)) {
++        std::fprintf(stderr, "Fetched 0x%x after recovery, expected 0x%x\n", dut.pc_id_o,
++                     fallthrough_pc);
++        return 1;
++      }
++      std::printf("Recovered at 0x%x after nested prediction\n", dut.pc_id_o);
++      return 0;
++    }
++  }
++  std::fprintf(stderr, "Timed out waiting for recovered instruction\n");
++  return 1;
++}
+diff --git a/dv/verilator/branch_predict_recovery/branch_predict_recovery_tb.sv b/dv/verilator/branch_predict_recovery/branch_predict_recovery_tb.sv
+new file mode 100644
+index 00000000..a62557d4
+--- /dev/null
++++ b/dv/verilator/branch_predict_recovery/branch_predict_recovery_tb.sv
+@@ -0,0 +1,132 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module branch_predict_recovery_tb import ibex_pkg::*; #(
++  parameter bit ICache = 1'b0,
++  parameter bit CompressedBranch = 1'b0
++) (
++  input  logic        clk_i,
++  input  logic        rst_ni,
++  input  logic        pc_set_i,
++  input  logic        id_in_ready_i,
++  input  logic        instr_valid_clear_i,
++  input  logic        nt_branch_mispredict_i,
++  output logic        instr_valid_id_o,
++  output logic        instr_new_id_o,
++  output logic        instr_bp_taken_o,
++  output logic        instr_is_compressed_id_o,
++  output logic [31:0] pc_id_o,
++  output logic        if_instr_valid_o,
++  output logic [31:0] pc_if_o,
++  output logic        skid_valid_o,
++  output logic [31:0] skid_addr_o,
++  output logic        fetch_valid_o,
++  output logic [31:0] fetch_addr_o
++);
++
++  logic        instr_req;
++  logic [31:0] instr_addr;
++  logic        instr_rvalid_q;
++  logic [31:0] instr_rdata_q;
++
++  logic [IC_TAG_SIZE-1:0]  ic_tag_rdata [IC_NUM_WAYS];
++  logic [IC_LINE_SIZE-1:0] ic_data_rdata [IC_NUM_WAYS];
++
++  for (genvar way = 0; way < IC_NUM_WAYS; way++) begin : gen_unused_rams
++    assign ic_tag_rdata[way]  = '0;
++    assign ic_data_rdata[way] = '0;
++  end
++
++  // The first branch at 0x80 predicts backwards to a jump at 0x70. The jump predicts forwards
++  // to 0x90. The branch resolves not taken, so the next instruction must be at 0x84 or 0x82.
++  function automatic logic [31:0] instruction_word(logic [31:0] addr);
++    case (addr)
++      32'h70: instruction_word = 32'h0200_006f;  // jal zero, 0x90
++      32'h80: instruction_word = CompressedBranch ? 32'h0001_f865 : // c.bnez s0, 0x70; c.nop
++                                                   32'hfe00_18e3;  // bne zero, zero, 0x70
++      32'h84: instruction_word = 32'h0010_0093;  // addi ra, zero, 1
++      32'h90: instruction_word = 32'h0020_0113;  // wrong-path addi sp, zero, 2
++      default: instruction_word = 32'h0000_0013; // nop
++    endcase
++  endfunction
++
++  // In-order instruction memory with one-cycle response latency.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      instr_rvalid_q <= 1'b0;
++      instr_rdata_q  <= '0;
++    end else begin
++      instr_rvalid_q <= instr_req;
++      if (instr_req) instr_rdata_q <= instruction_word(instr_addr);
++    end
++  end
++
++  ibex_if_stage #(
++    .BranchPredictor (1'b1),
++    .ICache          (ICache)
++  ) dut (
++    .clk_i,
++    .rst_ni,
++    .boot_addr_i              (32'b0),
++    .req_i                    (1'b1),
++    .instr_req_o              (instr_req),
++    .instr_addr_o             (instr_addr),
++    .instr_gnt_i              (1'b1),
++    .instr_rvalid_i           (instr_rvalid_q),
++    .instr_rdata_i            (instr_rdata_q),
++    .instr_err_i              (1'b0),
++    .instr_pmp_err_i          (1'b0),
++    .ic_tag_req_o             (),
++    .ic_tag_write_o           (),
++    .ic_tag_addr_o            (),
++    .ic_tag_wdata_o           (),
++    .ic_tag_rdata_i           (ic_tag_rdata),
++    .ic_data_req_o            (),
++    .ic_data_write_o          (),
++    .ic_data_addr_o           (),
++    .ic_data_wdata_o          (),
++    .ic_data_rdata_i          (ic_data_rdata),
++    .instr_valid_id_o,
++    .instr_new_id_o,
++    .instr_rdata_id_o         (),
++    .instr_rdata_alu_id_o     (),
++    .instr_rdata_c_id_o       (),
++    .instr_is_compressed_id_o,
++    .instr_bp_taken_o,
++    .instr_fetch_err_o        (),
++    .instr_fetch_err_plus2_o  (),
++    .illegal_c_insn_id_o      (),
++    .dummy_instr_id_o         (),
++    .pc_if_o,
++    .pc_id_o,
++    .instr_valid_clear_i,
++    .pc_set_i,
++    .pc_set_spec_i            (pc_set_i),
++    .pc_mux_i                 (PC_BOOT),
++    .nt_branch_mispredict_i,
++    .exc_pc_mux_i             (EXC_PC_EXC),
++    .exc_cause                (EXC_CAUSE_INSN_ADDR_MISA),
++    .dummy_instr_en_i         (1'b0),
++    .dummy_instr_mask_i       (3'b0),
++    .dummy_instr_seed_en_i    (1'b0),
++    .dummy_instr_seed_i       (32'b0),
++    .icache_enable_i          (1'b0),
++    .icache_inval_i           (1'b0),
++    .branch_target_ex_i       (32'b0),
++    .csr_mepc_i               (32'b0),
++    .csr_depc_i               (32'b0),
++    .csr_mtvec_i              (32'b0),
++    .csr_mtvec_init_o         (),
++    .id_in_ready_i,
++    .pc_mismatch_alert_o      (),
++    .if_busy_o                ()
++  );
++
++  assign if_instr_valid_o = dut.if_instr_valid;
++  assign skid_valid_o     = dut.g_branch_predictor.instr_skid_valid_q;
++  assign skid_addr_o      = dut.g_branch_predictor.instr_skid_addr_q;
++  assign fetch_valid_o    = dut.fetch_valid;
++  assign fetch_addr_o     = dut.fetch_addr;
++
++endmodule
+diff --git a/dv/verilator/branch_predict_recovery/run.sh b/dv/verilator/branch_predict_recovery/run.sh
+new file mode 100644
+index 00000000..5c474177
+--- /dev/null
++++ b/dv/verilator/branch_predict_recovery/run.sh
+@@ -0,0 +1,35 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++repo_root=$(cd "$(dirname "$0")/../../.." && pwd)
++test_dir="$repo_root/dv/verilator/branch_predict_recovery"
++
++for icache in 0 1; do
++  for compressed in 0 1; do
++    build_dir="${TMPDIR:-/tmp}/ibex_branch_predict_recovery_${icache}_${compressed}"
++    mkdir -p "$build_dir"
++    if ! verilator --cc --exe --build -j 2 --assert -DINC_ASSERT \
++      --top-module branch_predict_recovery_tb \
++      -GICache="1'b${icache}" -GCompressedBranch="1'b${compressed}" \
++      -I"$repo_root/vendor/lowrisc_ip/ip/prim/rtl" \
++      --Mdir "$build_dir" \
++      "$repo_root/rtl/ibex_pkg.sv" \
++      "$repo_root/rtl/ibex_branch_predict.sv" \
++      "$repo_root/rtl/ibex_compressed_decoder.sv" \
++      "$repo_root/rtl/ibex_dummy_instr.sv" \
++      "$repo_root/rtl/ibex_fetch_fifo.sv" \
++      "$repo_root/rtl/ibex_prefetch_buffer.sv" \
++      "$repo_root/rtl/ibex_icache.sv" \
++      "$repo_root/rtl/ibex_if_stage.sv" \
++      "$test_dir/branch_predict_recovery_tb.sv" \
++      "$test_dir/branch_predict_recovery.cc" >"$build_dir/build.log" 2>&1; then
++      cat "$build_dir/build.log"
++      exit 1
++    fi
++    if ((compressed)); then
++      "$build_dir/Vbranch_predict_recovery_tb" 0x82
++    else
++      "$build_dir/Vbranch_predict_recovery_tb" 0x84
++    fi
++  done
++done
+diff --git a/rtl/ibex_fetch_fifo.sv b/rtl/ibex_fetch_fifo.sv
+index 7353f2aa..294354c8 100644
+--- a/rtl/ibex_fetch_fifo.sv
++++ b/rtl/ibex_fetch_fifo.sv
+@@ -166,9 +166,7 @@ module ibex_fetch_fifo #(
+     end
+   end
+ 
+-  // Output both PC of current instruction and instruction following. PC of instruction following is
+-  // required for the branch predictor. It's used to fetch the instruction following a branch that
+-  // was not-taken but (mis)predicted taken.
++  // Report the next sequential PC as well as the PC at the FIFO head.
+   assign out_addr_next_o = {instr_addr_next, 1'b0};
+   assign out_addr_o      = {instr_addr_q, 1'b0};
+ 
+diff --git a/rtl/ibex_icache.sv b/rtl/ibex_icache.sv
+index 279af1da..6cec130f 100644
+--- a/rtl/ibex_icache.sv
++++ b/rtl/ibex_icache.sv
+@@ -30,9 +30,9 @@ module ibex_icache import ibex_pkg::*; #(
+   // Set the cache's address counter
+   input  logic                           branch_i,
+   input  logic                           branch_spec_i,
+-  input  logic                           predicted_branch_i,
++  input  logic                           predicted_branch_i, // retained for interface compatibility
+   input  logic                           branch_mispredict_i,
+-  input  logic [31:0]                    addr_i,
++  input  logic [31:0]                    addr_i, // branch target or mispredict fall-through PC
+ 
+   // IF stage interface: Pass fetched instructions to the core
+   input  logic                           ready_i,
+@@ -198,40 +198,12 @@ module ibex_icache import ibex_pkg::*; #(
+   // Instruction prefetch //
+   //////////////////////////
+ 
+-  if (BranchPredictor) begin : g_branch_predictor
+-    // Where the branch predictor is present record what address followed a predicted branch.  If
+-    // that branch is predicted taken but mispredicted (so not-taken) this is used to resume on
+-    // the not-taken code path.
+-    logic [31:0] branch_mispredict_addr_q;
+-    logic        branch_mispredict_addr_en;
++  // IF supplies the fall-through PC of the branch resolving in ID. A younger prediction may
++  // have occurred while that branch was stalled, so prediction-time state is insufficient.
++  assign branch_mispredict_addr = BranchPredictor ? addr_i : '0;
+ 
+-    assign branch_mispredict_addr_en = branch_i & predicted_branch_i;
+-
+-    if (ResetAll) begin : g_branch_misp_ra
+-      always_ff @(posedge clk_i or negedge rst_ni) begin
+-        if (!rst_ni) begin
+-          branch_mispredict_addr_q <= '0;
+-        end else if (branch_mispredict_addr_en) begin
+-          branch_mispredict_addr_q <= {output_addr_incr, 1'b0};
+-        end
+-      end
+-    end else begin : g_branch_misp_nr
+-      always_ff @(posedge clk_i) begin
+-        if (branch_mispredict_addr_en) begin
+-          branch_mispredict_addr_q <= {output_addr_incr, 1'b0};
+-        end
+-      end
+-    end
+-
+-    assign branch_mispredict_addr = branch_mispredict_addr_q;
+-
+-  end else begin : g_no_branch_predictor
+-    logic        unused_predicted_branch;
+-
+-    assign unused_predicted_branch   = predicted_branch_i;
+-
+-    assign branch_mispredict_addr = '0;
+-  end
++  logic unused_predicted_branch;
++  assign unused_predicted_branch = predicted_branch_i;
+ 
+   assign branch_or_mispredict = branch_i | branch_mispredict_i;
+ 
+diff --git a/rtl/ibex_if_stage.sv b/rtl/ibex_if_stage.sv
+index 0f9baa80..4db77a2c 100644
+--- a/rtl/ibex_if_stage.sv
++++ b/rtl/ibex_if_stage.sv
+@@ -150,6 +150,7 @@ module ibex_if_stage import ibex_pkg::*; #(
+ 
+   logic              predict_branch_taken;
+   logic       [31:0] predict_branch_pc;
++  logic       [31:0] branch_mispredict_addr;
+ 
+   ibex_pkg::pc_sel_e pc_mux_internal;
+ 
+@@ -179,19 +180,27 @@ module ibex_if_stage import ibex_pkg::*; #(
+   assign pc_mux_internal =
+     (BranchPredictor && predict_branch_taken && !pc_set_i) ? PC_BP : pc_mux_i;
+ 
++  // Recover from the branch currently in ID. A later prediction in IF may already have happened,
++  // so the fall-through address of the most recent prediction is not necessarily the right PC.
++  assign branch_mispredict_addr = pc_id_o + (instr_is_compressed_id_o ? 32'd2 : 32'd4);
++
+   // fetch address selection mux
+   always_comb begin : fetch_addr_mux
+-    unique case (pc_mux_internal)
+-      PC_BOOT: fetch_addr_n = { boot_addr_i[31:8], 8'h80 };
+-      PC_JUMP: fetch_addr_n = branch_target_ex_i;
+-      PC_EXC:  fetch_addr_n = exc_pc;                       // set PC to exception handler
+-      PC_ERET: fetch_addr_n = csr_mepc_i;                   // restore PC when returning from EXC
+-      PC_DRET: fetch_addr_n = csr_depc_i;
+-      // Without branch predictor will never get pc_mux_internal == PC_BP. We still handle no branch
+-      // predictor case here to ensure redundant mux logic isn't synthesised.
+-      PC_BP:   fetch_addr_n = BranchPredictor ? predict_branch_pc : { boot_addr_i[31:8], 8'h80 };
+-      default: fetch_addr_n = { boot_addr_i[31:8], 8'h80 };
+-    endcase
++    if (nt_branch_mispredict_i) begin
++      fetch_addr_n = branch_mispredict_addr;
++    end else begin
++      unique case (pc_mux_internal)
++        PC_BOOT: fetch_addr_n = { boot_addr_i[31:8], 8'h80 };
++        PC_JUMP: fetch_addr_n = branch_target_ex_i;
++        PC_EXC:  fetch_addr_n = exc_pc;                       // set PC to exception handler
++        PC_ERET: fetch_addr_n = csr_mepc_i;                   // restore PC when returning from EXC
++        PC_DRET: fetch_addr_n = csr_depc_i;
++        // Without branch predictor will never get pc_mux_internal == PC_BP. We still handle no branch
++        // predictor case here to ensure redundant mux logic isn't synthesised.
++        PC_BP:   fetch_addr_n = BranchPredictor ? predict_branch_pc : { boot_addr_i[31:8], 8'h80 };
++        default: fetch_addr_n = { boot_addr_i[31:8], 8'h80 };
++      endcase
++    end
+   end
+ 
+   // tell CS register file to initialize mtvec on boot
+@@ -305,7 +314,9 @@ module ibex_if_stage import ibex_pkg::*; #(
+   assign branch_req  = pc_set_i | predict_branch_taken;
+   assign branch_spec = pc_set_spec_i | predict_branch_taken;
+ 
+-  assign pc_if_o     = if_instr_addr;
++  // The next architectural PC is the fall-through PC as soon as a mispredict resolves, even if
++  // IF still holds an instruction from the predicted path until the clock edge.
++  assign pc_if_o     = nt_branch_mispredict_i ? branch_mispredict_addr : if_instr_addr;
+   assign if_busy_o   = prefetch_busy;
+ 
+   // compressed instruction decoding, or more precisely compressed instruction
+@@ -514,8 +525,10 @@ module ibex_if_stage import ibex_pkg::*; #(
+ 
+     assign instr_skid_en = predicted_branch & ~id_in_ready_i & ~instr_skid_valid_q;
+ 
+-    assign instr_skid_valid_d = (instr_skid_valid_q & ~id_in_ready_i & ~stall_dummy_instr) |
+-                                instr_skid_en;
++    // A redirect invalidates an instruction saved from the old fetch path.
++    assign instr_skid_valid_d = ~pc_set_i & ~nt_branch_mispredict_i &
++                                ((instr_skid_valid_q & ~id_in_ready_i & ~stall_dummy_instr) |
++                                 instr_skid_en);
+ 
+     always_ff @(posedge clk_i or negedge rst_ni) begin
+       if (!rst_ni) begin
+@@ -567,7 +580,8 @@ module ibex_if_stage import ibex_pkg::*; #(
+     // pc_set_i takes precendence over branch prediction
+     assign predicted_branch = predict_branch_taken & ~pc_set_i;
+ 
+-    assign if_instr_valid   = fetch_valid | instr_skid_valid_q;
++    // Fetch suppresses its output on a mispredict; suppress the IF skid output as well.
++    assign if_instr_valid   = (fetch_valid | instr_skid_valid_q) & ~nt_branch_mispredict_i;
+     assign if_instr_rdata   = instr_skid_valid_q ? instr_skid_data_q : fetch_rdata;
+     assign if_instr_addr    = instr_skid_valid_q ? instr_skid_addr_q : fetch_addr;
+ 
+@@ -614,79 +628,32 @@ module ibex_if_stage import ibex_pkg::*; #(
+ 
+ `ifdef INC_ASSERT
+     /**
+-     * Checks for branch prediction interface to fetch_fifo/icache
+-     *
+-     * The interface has two signals:
+-     * - predicted_branch_i: When set with a branch (branch_i) indicates the branch is a predicted
+-     *   one, it should be ignored when a branch_i isn't set.
+-     * - branch_mispredict_i: Indicates the previously predicted branch was mis-predicted and
+-     *   execution should resume with the not-taken side of the branch (i.e. continue with the PC
+-     *   that followed the predicted branch). This must be raised before the instruction that is
+-     *   made available following a predicted branch is accepted (Following a cycle with branch_i
+-     *   & predicted_branch_i, branch_mispredict_i can only be asserted before or on the same cycle
+-     *   as seeing fetch_valid & fetch_ready). When branch_mispredict_i is asserted, fetch_valid may
+-     *   be asserted in response. If fetch_valid is asserted on the same cycle as
+-     *   branch_mispredict_i this indicates the fetch_fifo/icache has the not-taken side of the
+-     *   branch immediately ready for use
++     * After a not-taken mispredict the first fetched instruction must come from the fall-through
++     * PC of the branch in ID. This also covers a younger branch being predicted before recovery.
+      */
+-    logic        predicted_branch_live_q, predicted_branch_live_d;
+-    logic [31:0] predicted_branch_nt_pc_q, predicted_branch_nt_pc_d;
+-    logic [31:0] awaiting_instr_after_mispredict_q, awaiting_instr_after_mispredict_d;
+-    logic [31:0] next_pc;
+-
+-    logic mispredicted, mispredicted_d, mispredicted_q;
+-
+-    assign next_pc = fetch_addr + (instr_is_compressed_out ? 32'd2 : 32'd4);
+-
+-    always_comb begin
+-      predicted_branch_live_d = predicted_branch_live_q;
+-      mispredicted_d          = mispredicted_q;
+-
+-      if (branch_req & predicted_branch) begin
+-        predicted_branch_live_d = 1'b1;
+-        mispredicted_d          = 1'b0;
+-      end else if (predicted_branch_live_q) begin
+-        if (fetch_valid & fetch_ready) begin
+-          predicted_branch_live_d = 1'b0;
+-        end else if (nt_branch_mispredict_i) begin
+-          mispredicted_d = 1'b1;
+-        end
+-      end
+-    end
++    logic        mispredict_pending_q;
++    logic [31:0] mispredict_addr_q;
+ 
+-    always @(posedge clk_i or negedge rst_ni) begin
++    always_ff @(posedge clk_i or negedge rst_ni) begin
+       if (!rst_ni) begin
+-        predicted_branch_live_q <= 1'b0;
+-        mispredicted_q          <= 1'b0;
+-      end else begin
+-        predicted_branch_live_q <= predicted_branch_live_d;
+-        mispredicted_q          <= mispredicted_d;
+-      end
+-    end
+-
+-    always @(posedge clk_i) begin
+-      if (branch_req & predicted_branch) begin
+-        predicted_branch_nt_pc_q <= next_pc;
++        mispredict_pending_q <= 1'b0;
++        mispredict_addr_q    <= '0;
++      end else if (nt_branch_mispredict_i) begin
++        mispredict_pending_q <= 1'b1;
++        mispredict_addr_q    <= branch_mispredict_addr;
++      end else if (fetch_valid | pc_set_i) begin
++        mispredict_pending_q <= 1'b0;
+       end
+     end
+ 
+-    // Must only see mispredict after we've performed a predicted branch but before we've accepted
+-    // any instruction (with fetch_ready & fetch_valid) that follows that predicted branch.
+-    `ASSERT(MispredictOnlyImmediatelyAfterPredictedBranch,
+-      nt_branch_mispredict_i |-> predicted_branch_live_q)
+-    // Check that on mispredict we get the correct PC for the non-taken side of the branch when
+-    // prefetch buffer/icache makes that PC available.
+     `ASSERT(CorrectPCOnMispredict,
+-      predicted_branch_live_q & mispredicted_d & fetch_valid |->
+-      fetch_addr == predicted_branch_nt_pc_q)
+-    // Must not signal mispredict over multiple cycles but it's possible to have back to back
+-    // mispredicts for different branches (core signals mispredict, prefetch buffer/icache immediate
+-    // has not-taken side of the mispredicted branch ready, which itself is a predicted branch,
+-    // following cycle core signal that that branch has mispredicted).
+-    `ASSERT(MispredictSingleCycle,
+-      nt_branch_mispredict_i & ~(fetch_valid & fetch_ready) |=> ~nt_branch_mispredict_i)
+-    // Note that we should never see a mispredict and an incoming branch on the same cycle.
+-    // The mispredict also cancels any predicted branch so overall branch_req must be low.
++      mispredict_pending_q & fetch_valid & ~pc_set_i |-> fetch_addr == mispredict_addr_q)
++    `ASSERT(NoSkidInstructionOnMispredict,
++      nt_branch_mispredict_i |-> ~if_instr_valid)
++    `ASSERT(SkidClearedOnMispredict,
++      nt_branch_mispredict_i |=> ~g_branch_predictor.instr_skid_valid_q)
++    // The mispredict cancels any prediction in IF, so no branch redirect can occur at the same
++    // time.
+     `ASSERT(NoMispredBranch, nt_branch_mispredict_i |-> ~branch_req)
+ `endif
+ 
+diff --git a/rtl/ibex_prefetch_buffer.sv b/rtl/ibex_prefetch_buffer.sv
+index df991c57..ba018f0a 100644
+--- a/rtl/ibex_prefetch_buffer.sv
++++ b/rtl/ibex_prefetch_buffer.sv
+@@ -20,9 +20,9 @@ module ibex_prefetch_buffer #(
+ 
+   input  logic        branch_i,
+   input  logic        branch_spec_i,
+-  input  logic        predicted_branch_i,
++  input  logic        predicted_branch_i, // retained for interface compatibility
+   input  logic        branch_mispredict_i,
+-  input  logic [31:0] addr_i,
++  input  logic [31:0] addr_i,              // branch target or mispredict fall-through PC
+ 
+ 
+   input  logic        ready_i,
+@@ -74,7 +74,7 @@ module ibex_prefetch_buffer #(
+ 
+   logic                valid_raw;
+ 
+-  logic [31:0]         addr_next;
++  logic [31:0]         unused_addr_next;
+ 
+   logic                branch_or_mispredict;
+ 
+@@ -128,7 +128,7 @@ module ibex_prefetch_buffer #(
+       .out_ready_i           ( ready_i           ),
+       .out_rdata_o           ( rdata_o           ),
+       .out_addr_o            ( addr_o            ),
+-      .out_addr_next_o       ( addr_next         ),
++      .out_addr_next_o       ( unused_addr_next  ),
+       .out_err_o             ( err_o             ),
+       .out_err_plus2_o       ( err_plus2_o       )
+   );
+@@ -199,41 +199,12 @@ module ibex_prefetch_buffer #(
+     end
+   end
+ 
+-  if (BranchPredictor) begin : g_branch_predictor
+-    // Where the branch predictor is present record what address followed a predicted branch.  If
+-    // that branch is predicted taken but mispredicted (so not-taken) this is used to resume on
+-    // the not-taken code path.
+-    logic [31:0] branch_mispredict_addr_q;
+-    logic        branch_mispredict_addr_en;
+-
+-    assign branch_mispredict_addr_en = branch_i & predicted_branch_i;
+-
+-    if (ResetAll) begin : g_branch_misp_addr_ra
+-      always_ff @(posedge clk_i or negedge rst_ni) begin
+-        if (!rst_ni) begin
+-          branch_mispredict_addr_q <= '0;
+-        end else if (branch_mispredict_addr_en) begin
+-          branch_mispredict_addr_q <= addr_next;
+-        end
+-      end
+-    end else begin : g_branch_misp_addr_nr
+-      always_ff @(posedge clk_i) begin
+-        if (branch_mispredict_addr_en) begin
+-          branch_mispredict_addr_q <= addr_next;
+-        end
+-      end
+-    end
++  // On a not-taken mispredict, IF supplies the fall-through PC of the branch resolving in ID.
++  // An address saved at prediction time could have been overwritten by a later prediction.
++  assign branch_mispredict_addr = BranchPredictor ? addr_i : '0;
+ 
+-    assign branch_mispredict_addr = branch_mispredict_addr_q;
+-  end else begin : g_no_branch_predictor
+-    logic        unused_predicted_branch;
+-    logic [31:0] unused_addr_next;
+-
+-    assign unused_predicted_branch = predicted_branch_i;
+-    assign unused_addr_next        = addr_next;
+-
+-    assign branch_mispredict_addr = '0;
+-  end
++  logic unused_predicted_branch;
++  assign unused_predicted_branch = predicted_branch_i;
+ 
+   // 2. fetch_addr_q
+ 

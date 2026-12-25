@@ -1,0 +1,348 @@
+diff --git a/hw/ip/pwrmgr/doc/_index.md b/hw/ip/pwrmgr/doc/_index.md
+index aa37f3d69..6ba9dbf83 100644
+--- a/hw/ip/pwrmgr/doc/_index.md
++++ b/hw/ip/pwrmgr/doc/_index.md
+@@ -202,6 +202,10 @@ In additional to external requests, the power manager maintains 2 internal reset
+ Alert escalation resets in general behave similarly to peripehral requested resets.
+ However, peripheral resets are always handled gracefully and follow the normal FSM transition.
+ 
++Escalation reset requests are latched in the escalation clock domain before being synchronized into the slow clock domain.
++This captures transient escalation requests even when they occur entirely between slow clock edges.
++Once captured, an escalation reset request remains asserted until the escalation domain is reset.
++
+ Alert escalations can happen at any time and do not always obey normal rules.
+ As a result, upon alert escalation, the power manager makes a best case effort to transition directly into reset handling.
+ 
+diff --git a/hw/ip/pwrmgr/doc/dv/index.md b/hw/ip/pwrmgr/doc/dv/index.md
+index 0c665ddef..69aa5ae64 100644
+--- a/hw/ip/pwrmgr/doc/dv/index.md
++++ b/hw/ip/pwrmgr/doc/dv/index.md
+@@ -123,6 +123,9 @@ The test sequences besides the base are as follows:
+ * `pwrmgr_lowpower_wakeup_race_vseq` aligns a wakeup event coming in proximity to low power entry.
+   Notice the wakeup is not expected to impact low power entry, since it is not sampled at this time.
+ 
++The standalone `pwrmgr_esc_reset_tb` checks transient escalation requests between slow clock edges, request persistence, and clearing by escalation reset.
++Run it with `fusesoc --cores-root=. run --target=sim --flag=fileset_top lowrisc:dv:pwrmgr_esc_reset_sim`.
++
+ ### Functional coverage
+ To ensure high quality constrained random stimulus, it is necessary to develop a functional coverage model.
+ The following covergroups have been developed to prove that the test intent has been adequately met:
+diff --git a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
+index 83b4461a6..d7e0d6f80 100644
+--- a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
++++ b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
+@@ -341,6 +341,14 @@ class pwrmgr_base_vseq extends cip_base_vseq #(
+           `FAST_RESPONSE_ACTION("rst_lc_src_n", cfg.pwrmgr_vif.fast_cb.pwr_rst_rsp.rst_lc_src_n,
+                                 ~cfg.pwrmgr_vif.fast_cb.pwr_rst_req.rst_lc_req,
+                                 cycles_before_rst_lc_src)
++          // The escalation receiver uses the always-on life-cycle reset. Reset
++          // its domain as well so that a captured escalation request can clear.
++          cfg.esc_clk_rst_vif.drive_rst_pin(
++              !cfg.pwrmgr_vif.fast_cb.pwr_rst_req.rst_lc_req[pwrmgr_pkg::ALWAYS_ON_DOMAIN]);
++          if (cfg.pwrmgr_vif.fast_cb.pwr_rst_req.rst_lc_req[pwrmgr_pkg::ALWAYS_ON_DOMAIN]) begin
++            // The escalation sender is in the same reset domain.
++            clear_escalation_reset();
++          end
+           // And clear all reset requests when rst_lc_req[1] goes low, because when
+           // peripherals are reset they should drop their reset requests.
+           if (cfg.pwrmgr_vif.fast_cb.pwr_rst_req.rst_lc_req[1] == 1'b0) begin
+diff --git a/hw/ip/pwrmgr/dv/pwrmgr_esc_reset_sim.core b/hw/ip/pwrmgr/dv/pwrmgr_esc_reset_sim.core
+new file mode 100644
+index 000000000..34f0bf48a
+--- /dev/null
++++ b/hw/ip/pwrmgr/dv/pwrmgr_esc_reset_sim.core
+@@ -0,0 +1,29 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:pwrmgr_esc_reset_sim:0.1"
++description: "Directed regression for escalation reset pulse capture"
++
++filesets:
++  files_dv:
++    depend:
++      - lowrisc:ip:pwrmgr
++    files:
++      - pwrmgr_esc_reset_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    default_tool: vcs
++    toplevel: pwrmgr_esc_reset_tb
++    filesets:
++      - files_dv
++    tools:
++      vcs:
++        vcs_options:
++          - -full64
++          - -timescale=1ns/1ps
++          - -assert svaext
++        run_options:
++          - -exitstatus
+diff --git a/hw/ip/pwrmgr/dv/pwrmgr_esc_reset_tb.sv b/hw/ip/pwrmgr/dv/pwrmgr_esc_reset_tb.sv
+new file mode 100644
+index 000000000..1b80752f1
+--- /dev/null
++++ b/hw/ip/pwrmgr/dv/pwrmgr_esc_reset_tb.sv
+@@ -0,0 +1,199 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Run with:
++// fusesoc --cores-root=. run --target=sim --flag=fileset_top lowrisc:dv:pwrmgr_esc_reset_sim
++module pwrmgr_esc_reset_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import pwrmgr_pkg::*;
++  import pwrmgr_reg_pkg::*;
++  import prim_esc_pkg::*;
++
++  logic clk = 1'b0;
++  logic clk_esc = 1'b0;
++  logic clk_slow = 1'b0;
++  logic rst_n = 1'b0;
++  logic rst_esc_n = 1'b0;
++  logic rst_slow_n = 1'b0;
++  logic rst_main_n = 1'b0;
++
++  always #5ns clk = ~clk;
++  always #4ns clk_esc = ~clk_esc;
++  always #200ns clk_slow = ~clk_slow;
++
++  esc_tx_t esc_tx = ESC_TX_DEFAULT;
++  pwr_ast_req_t ast_req;
++  pwr_ast_rsp_t ast_rsp = PWR_AST_RSP_DEFAULT;
++  pwr_rst_req_t rst_req;
++  pwr_rst_rsp_t rst_rsp = PWR_RST_RSP_DEFAULT;
++  pwr_clk_req_t clk_req;
++  pwr_clk_rsp_t clk_rsp = '0;
++  pwr_otp_req_t otp_req;
++  pwr_otp_rsp_t otp_rsp = PWR_OTP_RSP_DEFAULT;
++  pwr_lc_req_t lc_req;
++  pwr_lc_rsp_t lc_rsp = PWR_LC_RSP_DEFAULT;
++
++  pwrmgr dut (
++    .clk_i(clk),
++    .clk_esc_i(clk_esc),
++    .clk_slow_i(clk_slow),
++    .rst_ni(rst_n),
++    .rst_esc_ni(rst_esc_n),
++    .rst_slow_ni(rst_slow_n),
++    .rst_main_ni(rst_main_n),
++    .tl_i(tlul_pkg::TL_H2D_DEFAULT),
++    .tl_o(),
++    .alert_rx_i({NumAlerts{prim_alert_pkg::ALERT_RX_DEFAULT}}),
++    .alert_tx_o(),
++    .pwr_ast_i(ast_rsp),
++    .pwr_ast_o(ast_req),
++    .pwr_rst_i(rst_rsp),
++    .pwr_rst_o(rst_req),
++    .pwr_clk_i(clk_rsp),
++    .pwr_clk_o(clk_req),
++    .pwr_otp_i(otp_rsp),
++    .pwr_otp_o(otp_req),
++    .pwr_lc_i(lc_rsp),
++    .pwr_lc_o(lc_req),
++    .pwr_flash_i(PWR_FLASH_DEFAULT),
++    .pwr_cpu_i(PWR_CPU_DEFAULT),
++    .fetch_en_o(),
++    .lc_hw_debug_en_i(lc_ctrl_pkg::Off),
++    .lc_dft_en_i(lc_ctrl_pkg::Off),
++    .wakeups_i('0),
++    .rstreqs_i('0),
++    .strap_o(),
++    .low_power_o(),
++    .rom_ctrl_i(rom_ctrl_pkg::PWRMGR_DATA_DEFAULT),
++    .sw_rst_req_i(prim_mubi_pkg::MuBi4False),
++    .esc_rst_tx_i(esc_tx),
++    .esc_rst_rx_o(),
++    .intr_wakeup_o()
++  );
++
++  // Complete the normal power-up handshakes without forcing DUT state.
++  always @(posedge clk) begin
++    rst_rsp.rst_lc_src_n <= ~rst_req.rst_lc_req;
++    rst_rsp.rst_sys_src_n <= ~rst_req.rst_sys_req;
++    clk_rsp.main_status <= clk_req.main_ip_clk_en;
++    clk_rsp.io_status <= clk_req.io_ip_clk_en;
++    clk_rsp.usb_status <= clk_req.usb_ip_clk_en;
++    otp_rsp.otp_done <= otp_req.otp_init;
++    lc_rsp.lc_done <= lc_req.lc_init;
++  end
++
++  always @(posedge clk_slow) begin
++    ast_rsp.core_clk_val <= ast_req.core_clk_en;
++    ast_rsp.io_clk_val <= ast_req.io_clk_en;
++    ast_rsp.usb_clk_val <= ast_req.usb_clk_en;
++    ast_rsp.main_pok <= ast_req.main_pd_n;
++  end
++
++  bit saw_receiver_req;
++  int slow_edges = 0;
++  always @(posedge clk_slow) slow_edges++;
++  always @(posedge clk_esc or negedge rst_esc_n) begin
++    if (!rst_esc_n) saw_receiver_req <= 1'b0;
++    else if (dut.u_esc_rx.esc_req_o) saw_receiver_req <= 1'b1;
++  end
++
++  task automatic reset_and_start();
++    rst_n = 1'b0;
++    rst_esc_n = 1'b0;
++    rst_slow_n = 1'b0;
++    rst_main_n = 1'b0;
++    esc_tx = ESC_TX_DEFAULT;
++    repeat (4) @(negedge clk_slow);
++    rst_n = 1'b1;
++    rst_esc_n = 1'b1;
++    rst_slow_n = 1'b1;
++    rst_main_n = 1'b1;
++    wait (dut.u_fsm.state_q == FastPwrStateActive);
++    @(negedge clk);
++    if (rst_req.rstreqs !== '0 || rst_req.rst_lc_req !== '0 || dut.esc_rst_req !== 1'b0) begin
++      $fatal(1, "Escalation request did not clear after reset");
++    end
++  endtask
++
++  task automatic send_pulse(input int cycles, input time phase, input bit between_edges);
++    int initial_slow_edges;
++    @(posedge clk_slow);
++    #(phase);
++    @(negedge clk_esc);
++    initial_slow_edges = slow_edges;
++    esc_tx = '{esc_p: 1'b1, esc_n: 1'b0};
++    repeat (cycles) @(negedge clk_esc);
++    esc_tx = ESC_TX_DEFAULT;
++    if (between_edges && slow_edges != initial_slow_edges) begin
++      $fatal(1, "Test pulse crossed a slow clock sampling edge");
++    end
++  endtask
++
++  task automatic check_escalation();
++    if (!saw_receiver_req) $fatal(1, "Escalation receiver did not observe the pulse");
++    repeat (3) @(negedge clk_slow);
++    if (dut.slow_peri_reqs.rstreqs[ResetEscIdx] !== 1'b1 ||
++        rst_req.rstreqs[ResetEscIdx] !== 1'b1) begin
++      $fatal(1, "Escalation pulse was lost crossing into the slow clock domain");
++    end
++    wait (&rst_req.rst_lc_req);
++    repeat (8) begin
++      @(negedge clk_slow);
++      if (dut.esc_rst_req !== 1'b1 ||
++          dut.slow_peri_reqs.rstreqs[ResetEscIdx] !== 1'b1 ||
++          rst_req.rstreqs[ResetEscIdx] !== 1'b1) begin
++        $fatal(1, "Captured escalation request cleared before reset");
++      end
++    end
++  endtask
++
++  initial begin
++    // A single escalation-clock cycle is a ping and must not cause a reset.
++    reset_and_start();
++    send_pulse(1, 20ns, 1'b1);
++    repeat (4) @(negedge clk_slow);
++    if (saw_receiver_req || rst_req.rstreqs !== '0 || rst_req.rst_lc_req !== '0) begin
++      $fatal(1, "Ping incorrectly triggered an escalation reset");
++    end
++
++    // Vary both pulse width and position within a slow clock period. All these
++    // pulses are shorter than one slow cycle and avoid every slow sampling edge.
++    for (int cycles = 2; cycles <= 6; cycles += 2) begin
++      for (int phase = 20; phase <= 300; phase += 140) begin
++        reset_and_start();
++        $display("Checking %0d-cycle escalation pulse at phase %0d ns", cycles, phase);
++        send_pulse(cycles, phase * 1ns, 1'b1);
++        check_escalation();
++      end
++    end
++
++    // Sustained requests must continue to work as well.
++    reset_and_start();
++    send_pulse(150, 20ns, 1'b0);
++    check_escalation();
++    // Resetting only the escalation domain must clear the captured request and
++    // allow it to drain through both synchronizers without resetting pwrmgr.
++    @(negedge clk_esc);
++    rst_esc_n = 1'b0;
++    repeat (4) @(negedge clk_esc);
++    if (dut.esc_rst_req !== 1'b0) $fatal(1, "Escalation reset did not clear the capture");
++    rst_esc_n = 1'b1;
++    repeat (3) @(negedge clk_slow);
++    if (dut.slow_peri_reqs.rstreqs[ResetEscIdx] !== 1'b0 ||
++        rst_req.rstreqs[ResetEscIdx] !== 1'b0) begin
++      $fatal(1, "Escalation request did not clear through the synchronizers");
++    end
++    wait (dut.u_fsm.state_q == FastPwrStateActive);
++    reset_and_start();
++    $display("PASS: escalation pulses captured, propagated, held, and cleared by reset");
++    $finish;
++  end
++
++  initial begin
++    #500us;
++    $fatal(1, "Timeout waiting for escalation reset handling");
++  end
++endmodule
+diff --git a/hw/ip/pwrmgr/rtl/pwrmgr.sv b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+index e0506a474..5d7aaf44e 100644
+--- a/hw/ip/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+@@ -104,7 +104,7 @@ module pwrmgr
+     .clk_o(rst_esc_n)
+   );
+ 
+-  logic esc_rst_req;
++  logic esc_rst_req_raw, esc_rst_req;
+ 
+   prim_esc_receiver #(
+     .N_ESC_SEV   (alert_handler_reg_pkg::N_ESC_SEV),
+@@ -112,11 +112,22 @@ module pwrmgr
+   ) u_esc_rx (
+     .clk_i(clk_esc),
+     .rst_ni(rst_esc_n),
+-    .esc_req_o(esc_rst_req),
++    .esc_req_o(esc_rst_req_raw),
+     .esc_rx_o(esc_rst_rx_o),
+     .esc_tx_i(esc_rst_tx_i)
+   );
+ 
++  // Capture escalation requests before crossing into the slow clock domain so
++  // that even a pulse entirely between slow clock edges cannot be lost. Once
++  // captured, the request must remain asserted until the escalation domain resets.
++  always_ff @(posedge clk_esc or negedge rst_esc_n) begin
++    if (!rst_esc_n) begin
++      esc_rst_req <= 1'b0;
++    end else begin
++      esc_rst_req <= esc_rst_req | esc_rst_req_raw;
++    end
++  end
++
+   localparam int EscTimeOutCnt = 128;
+   logic esc_timeout;
+   // SEC_CM: ESC_RX.CLK.BKGN_CHK, ESC_RX.CLK.LOCAL_ESC
+@@ -387,9 +398,10 @@ module pwrmgr
+   // clock domains see it.  This creates redundant syncing but keeps the time
+   // scale approximately the same across all domains.
+   //
+-  // This also implies that these signals must be at least 1 clk_slow pulse long
++  // This also implies that these signals must be at least 1 clk_slow pulse long,
++  // except for escalation requests, which are latched in the escalation domain.
+   //
+-  // Since resets are not latched inside pwrmgr, there exists a corner case where
++  // Since peripheral resets are not latched inside pwrmgr, there exists a corner case where
+   // non-always-on reset requests may get wiped out by a graceful low power entry
+   // It's not clear if this is really an issue at the moment, but something to keep
+   // in mind if future changes are needed.
+@@ -590,6 +602,9 @@ module pwrmgr
+   `ASSERT_KNOWN(LcKnownO_A,        pwr_lc_o         )
+   `ASSERT_KNOWN(IntrKnownO_A,      intr_wakeup_o    )
+ 
++  `ASSERT(EscRstCapture_A, esc_rst_req_raw |=> esc_rst_req, clk_esc, !rst_esc_n)
++  `ASSERT(EscRstSticky_A, esc_rst_req |=> esc_rst_req, clk_esc, !rst_esc_n)
++
+   // EscTimeOutCnt also sets the required clock ratios between escalator and local clock
+   // Ie, clk_esc cannot be so slow that the timeout count is reached
+   `ifdef INC_ASSERT

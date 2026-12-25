@@ -1,0 +1,254 @@
+diff --git a/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala b/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
+index addac90f2..18ed90971 100644
+--- a/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
++++ b/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
+@@ -25,9 +25,12 @@ import xiangshan._
+ import utils._
+ import utility._
+ 
++class FMULToFADDWithRM(expWidth: Int, precision: Int) extends FMULToFADD(expWidth, precision) {
++  val rm = UInt(3.W)
++}
+ 
+ class MulToAddIO(val ftypes: Seq[FPU.FType])(implicit val p: Parameters) extends Bundle {
+-  val mul_out = MixedVec(ftypes.map(t => new FMULToFADD(t.expWidth, t.precision)))
++  val mul_out = MixedVec(ftypes.map(t => new FMULToFADDWithRM(t.expWidth, t.precision)))
+   val addend = UInt(ftypes.map(_.len).max.W)
+   val uop = new MicroOp
+ 
+@@ -89,7 +92,12 @@ class FMUL_pipe(val mulLat: Int = 2)(implicit p: Parameters)
+   val outSel = S2Reg(S1Reg(typeSel))
+ 
+   toAdd.addend := S2Reg(S1Reg(io.in.bits.src(2)))
+-  toAdd.mul_out.zip(s3.map(_.io.to_fadd)).foreach(x => x._1 := x._2)
++  toAdd.mul_out.zip(s3).foreach { case (out, stage) =>
++    out.fp_prod := stage.io.to_fadd.fp_prod
++    out.inter_flags := stage.io.to_fadd.inter_flags
++    // Forward the mode already captured by the multiply pipeline with its product.
++    out.rm := stage.io.in.rm
++  }
+   toAdd.uop := uopVec.last
+   io.out.bits.data := Mux1H(outSel, s3.zip(FPU.ftypes).map{
+     case (mod, t) => FPU.box(mod.io.result, t)
+@@ -135,7 +143,7 @@ class FADD_pipe(val addLat: Int = 2)(implicit p: Parameters) extends FPUPipeline
+         mulProd(i).inter_flags,
+         0.U.asTypeOf(s1.io.b_inter_flags)
+       )
+-      s1.io.rm := S1Reg(rm)
++      s1.io.rm := Mux(fma, mulProd(i).rm, S1Reg(rm))
+       s2.io.in := S2Reg(s1.io.out)
+       (s1, s2)
+   }
+@@ -149,22 +157,24 @@ class FADD_pipe(val addLat: Int = 2)(implicit p: Parameters) extends FPUPipeline
+   fflags := Mux1H(outSel, s2.map(_.io.fflags))
+ }
+ 
+-class FMAMidResult extends FMULToFADD(FPU.ftypes.last.expWidth, FPU.ftypes.last.precision) {
++class FMAMidResult extends FMULToFADDWithRM(FPU.ftypes.last.expWidth, FPU.ftypes.last.precision) {
+ 
+-  def toFloat: FMULToFADD = {
+-    val floatMidResult = Wire(new FMULToFADD(FPU.ftypes.head.expWidth, FPU.ftypes.head.precision))
++  def toFloat: FMULToFADDWithRM = {
++    val floatMidResult = Wire(new FMULToFADDWithRM(FPU.ftypes.head.expWidth, FPU.ftypes.head.precision))
+     floatMidResult.fp_prod.sign := fp_prod.sign
+     floatMidResult.fp_prod.exp := fp_prod.exp
+     floatMidResult.fp_prod.sig := fp_prod.sig
+     floatMidResult.inter_flags := inter_flags
++    floatMidResult.rm := rm
+     floatMidResult
+   }
+ 
+-  def fromFloat(float: FMULToFADD): FMULToFADD = {
++  def fromFloat(float: FMULToFADDWithRM): FMULToFADDWithRM = {
+     fp_prod.sign := float.fp_prod.sign
+     fp_prod.exp := float.fp_prod.exp
+     fp_prod.sig := float.fp_prod.sig
+     inter_flags := float.inter_flags
++    rm := float.rm
+     this
+   }
+ }
+diff --git a/src/test/scala/fu/FMARoundingMode.scala b/src/test/scala/fu/FMARoundingMode.scala
+new file mode 100644
+index 000000000..4859487f9
+--- /dev/null
++++ b/src/test/scala/fu/FMARoundingMode.scala
+@@ -0,0 +1,178 @@
++package futest
++
++import chisel3._
++import chisel3.util._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import xiangshan._
++import xiangshan.backend.fu.fpu.{FMA, FPU}
++
++class FMARoundingModeHarness(implicit p: Parameters) extends Module {
++  val io = IO(new Bundle {
++    val src = Input(Vec(3, UInt(64.W)))
++    val rm = Input(UInt(3.W))
++    val single = Input(Bool())
++    val isAdd = Input(Bool())
++    val inValid = Input(Bool())
++    val inReady = Output(Bool())
++    val waitForAdd = Input(Bool())
++    val resume = Input(Bool())
++    val midValid = Output(Bool())
++    val outValid = Output(Bool())
++    val result = Output(UInt(64.W))
++    val fflags = Output(UInt(5.W))
++  })
++
++  val fma = Module(new FMA)
++  fma.io.in.valid := io.inValid
++  fma.io.in.bits := 0.U.asTypeOf(fma.io.in.bits)
++  fma.io.in.bits.src := io.src
++  fma.io.in.bits.uop.ctrl.fpu.typeTagIn := Mux(io.single, FPU.S, FPU.D)
++  fma.io.in.bits.uop.ctrl.fpu.ren3 := !io.isAdd
++  fma.io.in.bits.uop.ctrl.fpu.isAddSub := io.isAdd
++  fma.io.redirectIn := 0.U.asTypeOf(fma.io.redirectIn)
++  fma.io.out.ready := true.B
++  fma.rm := io.rm
++  io.inReady := fma.io.in.ready
++
++  // Model the reservation station's two 64-bit slots for a saved multiply result.
++  require(fma.midResult.out.bits.getWidth <= 128)
++  val savedMid = Reg(UInt(128.W))
++  when (fma.midResult.out.valid) {
++    savedMid := fma.midResult.out.bits.asUInt
++  }
++  fma.midResult.waitForAdd := io.waitForAdd
++  fma.midResult.in.valid := io.resume
++  fma.midResult.in.bits := savedMid.asTypeOf(fma.midResult.in.bits)
++  io.midValid := RegNext(fma.midResult.out.valid, false.B)
++
++  // The backend announces the uop one cycle before its result data.
++  io.outValid := RegNext(fma.io.out.valid, false.B)
++  io.result := fma.io.out.bits.data
++  io.fflags := fma.fflags
++}
++
++class FMARoundingModeTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "FMA rounding mode"
++
++  it should "retain each issued mode through forwarding and saved intermediate results" in {
++    val defaultConfig = new DefaultConfig
++    implicit val config: Parameters = defaultConfig.alterPartial {
++      case XSCoreParamsKey => defaultConfig(XSTileKey).head
++      case DebugOptionsKey => DebugOptions(FPGAPlatform = true, EnablePerfDebug = false)
++    }
++
++    test(new FMARoundingModeHarness) { c =>
++      c.io.inValid.poke(false.B)
++      c.io.waitForAdd.poke(false.B)
++      c.io.resume.poke(false.B)
++      c.io.isAdd.poke(false.B)
++      c.io.single.poke(false.B)
++      c.io.rm.poke(0.U)
++      c.io.src.foreach(_.poke(0.U))
++      c.reset.poke(true.B)
++      c.clock.step(2)
++      c.reset.poke(false.B)
++
++      def operands(single: Boolean, negative: Boolean): (BigInt, BigInt, BigInt) = {
++        val one = if (single) BigInt("3f800000", 16) else BigInt("3ff0000000000000", 16)
++        val halfUlp = if (single) BigInt("33800000", 16) else BigInt("3ca0000000000000", 16)
++        val sign = if (negative) BigInt(1) << (if (single) 31 else 63) else BigInt(0)
++        val box = if (single) BigInt("ffffffff00000000", 16) else BigInt(0)
++        (box | sign | one, box | one, box | sign | halfUlp)
++      }
++
++      def expected(single: Boolean, negative: Boolean, rm: Int): BigInt = {
++        // +/- (1 * 1 + half an ulp) is exactly halfway between two results.
++        // RNE and RTZ choose 1; RMM and the directed mode away from zero choose its neighbor.
++        val away = rm == 4 || rm == (if (negative) 2 else 3)
++        operands(single, negative)._1 + (if (away) 1 else 0)
++      }
++
++      def drive(single: Boolean, negative: Boolean, rm: Int, isAdd: Boolean = false): Unit = {
++        val (a, b, addend) = operands(single, negative)
++        c.io.src(0).poke(a.U)
++        c.io.src(1).poke((if (isAdd) addend else b).U)
++        c.io.src(2).poke(addend.U)
++        c.io.single.poke(single.B)
++        c.io.isAdd.poke(isAdd.B)
++        c.io.rm.poke(rm.U)
++        c.io.inValid.poke(true.B)
++        c.io.inReady.expect(true.B)
++      }
++
++      def waitFor(signal: Bool): Unit = {
++        var cycles = 0
++        while (!signal.peek().litToBoolean && cycles < 12) {
++          c.clock.step()
++          cycles += 1
++        }
++        signal.expect(true.B)
++      }
++
++      def checkResult(result: BigInt): Unit = {
++        waitFor(c.io.outValid)
++        c.io.result.expect(result.U)
++        c.io.fflags.expect(1.U) // Inexact, with no other exception.
++        c.clock.step()
++      }
++
++      for {
++        single <- Seq(true, false)
++        negative <- Seq(false, true)
++        issuedRm <- 0 to 4
++        laterRm <- 0 to 4 if laterRm != issuedRm
++        saved <- Seq(false, true)
++      } {
++        withClue(s"single=$single negative=$negative rm=$issuedRm later=$laterRm saved=$saved: ") {
++          c.io.waitForAdd.poke(saved.B)
++          drive(single, negative, issuedRm)
++          c.clock.step()
++          c.io.inValid.poke(false.B)
++          c.io.waitForAdd.poke(false.B)
++          if (!saved) c.clock.step() // Change rm after the multiply result is ready.
++          c.io.rm.poke(laterRm.U)
++          if (saved) {
++            waitFor(c.io.midValid)
++            c.clock.step(3)
++            c.io.resume.poke(true.B)
++            drive(single, negative, laterRm)
++            c.clock.step()
++            c.io.inValid.poke(false.B)
++            c.io.resume.poke(false.B)
++          }
++          checkResult(expected(single, negative, issuedRm))
++        }
++      }
++
++      // Keep several FMAs in flight with different modes, formats and signs.
++      val pending = scala.collection.mutable.Queue.empty[BigInt]
++      for (i <- 0 until 12) {
++        val single = i % 2 == 0
++        val negative = i % 3 == 0
++        val rm = i % 5
++        drive(single, negative, rm)
++        pending.enqueue(expected(single, negative, rm))
++        if (c.io.outValid.peek().litToBoolean) {
++          c.io.result.expect(pending.dequeue().U)
++          c.io.fflags.expect(1.U)
++        }
++        c.clock.step()
++      }
++      c.io.inValid.poke(false.B)
++      c.io.rm.poke(0.U)
++      while (pending.nonEmpty) checkResult(pending.dequeue())
++
++      // Ordinary addition must still capture its own input mode.
++      for (single <- Seq(true, false); negative <- Seq(false, true); rm <- 0 to 4) {
++        drive(single, negative, rm, isAdd = true)
++        c.clock.step()
++        c.io.inValid.poke(false.B)
++        c.io.rm.poke(((rm + 1) % 5).U)
++        checkResult(expected(single, negative, rm))
++      }
++    }
++  }
++}

@@ -1,0 +1,171 @@
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index ae89e12c1..d97610bbe 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -87,19 +87,31 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   // or other downstream effects
+   assign intg_error_o = intg_error | intg_error_q;
+ 
++  // Byte writes are converted into full word accesses by tlul_sram_byte, which hides the
++  // size, address and mask of the original request from the error checks further below.
++  // Hence the original request is checked here, and erroneous requests are fed through.
++  logic byte_tlul_error;
++  tlul_err u_byte_err (
++    .clk_i,
++    .rst_ni,
++    .tl_i,
++    .err_o (byte_tlul_error)
++  );
++
+   // byte handling for integrity
+   tl_h2d_t tl_i_int;
+   tl_d2h_t tl_o_int;
++  tl_d2h_t tl_o_byte;
+   tlul_sram_byte #(
+     .EnableIntg(ByteAccess & CmdIntgCheck & !ErrOnWrite)
+   ) u_sram_byte (
+     .clk_i,
+     .rst_ni,
+     .tl_i,
+-    .tl_o,
++    .tl_o(tl_o_byte),
+     .tl_sram_o(tl_i_int),
+     .tl_sram_i(tl_o_int),
+-    .error_i(intg_error)
++    .error_i(intg_error | byte_tlul_error)
+   );
+ 
+   typedef struct packed {
+@@ -210,12 +222,16 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   };
+ 
+ 
++  assign tl_o_int = tl_out;
++
++  // The response integrity is generated on the response returned to the host, as
++  // tlul_sram_byte restores the original size in the response to a byte write.
+   tlul_rsp_intg_gen #(
+     .EnableRspIntgGen(EnableRspIntgGen),
+     .EnableDataIntgGen(EnableDataIntgGen)
+   ) u_rsp_gen (
+-    .tl_i(tl_out),
+-    .tl_o(tl_o_int)
++    .tl_i(tl_o_byte),
++    .tl_o
+   );
+ 
+   // a_ready depends on the FIFO full condition and grant from SRAM (or SRAM arbiter)
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index 440c583ce..4439239f3 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -27,7 +27,7 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   output tl_h2d_t tl_sram_o,
+   input tl_d2h_t tl_sram_i,
+ 
+-  // if incoming transaction already has an integrity error, do not
++  // if incoming transaction already has an error (e.g. integrity), do not
+   // attempt to handle the byte-write access.  Instead treat as
+   // feedthrough and allow the system to directly error back
+   input error_i
+@@ -77,7 +77,8 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   // when to select internal signals instead of passthru
+   if (EnableIntg) begin : gen_dyn_sel
+     assign byte_wr_txn = tl_i.a_valid & ~&tl_i.a_mask & wr_txn;
+-    assign sel_int = byte_wr_txn | stall_host ? SelInt : SelPassThru;
++    // erroneous byte writes are fed through so that they are errored back directly
++    assign sel_int = (byte_wr_txn & ~error_i) | stall_host ? SelInt : SelPassThru;
+   end else begin : gen_static_sel
+     assign byte_wr_txn = '0;
+     assign sel_int = SelPassThru;
+@@ -189,15 +190,25 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     end
+   end
+ 
++  // The read-modify-write always accesses the entire word containing the bytes to be
++  // written, so both the read and the write use the word aligned address and full size.
++  localparam int WordSize = $clog2(top_pkg::TL_DBW);
++  logic [top_pkg::TL_AW-1:0] int_addr;
++  assign int_addr = wr_phase ? held_data.a_address : tl_i.a_address;
++
++  // the byte offset within the word is conveyed by the mask only
++  logic unused_int_addr;
++  assign unused_int_addr = ^int_addr[WordSize-1:0];
++
+   assign tl_h2d_int = '{
+     // use incoming valid as long as we are not stalling the host
+     // otherwise look at whether there is a pending write.
+     a_valid:   (tl_i.a_valid & ~stall_host) | wr_phase,
+     a_opcode:  wr_phase ? PutFullData         : Get,
+     a_param:   wr_phase ? held_data.a_param   : tl_i.a_param,  // registered param
+-    a_size:    wr_phase ? held_data.a_size    : tl_i.a_size,   // registered size
++    a_size:    top_pkg::TL_SZW'(WordSize),                     // full word
+     a_source:  wr_phase ? held_data.a_source  : tl_i.a_source, // registered source
+-    a_address: wr_phase ? held_data.a_address : tl_i.a_address,// registered address
++    a_address: {int_addr[top_pkg::TL_AW-1:WordSize], {WordSize{1'b0}}}, // aligned word
+     a_mask:    '{default: '1},
+     a_data:    wr_phase ? combined_data       : tl_i.a_data,   // registered data
+     a_user:    wr_phase ? held_data.a_user    : tl_i.a_user,   // registered user
+@@ -212,6 +223,23 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     .tl_o(tl_h2d_intg)
+   );
+ 
++  // The completion of the internal write is returned to the host as the response to the
++  // original request.  Since the internal write is always a full word access, keep the
++  // original size around until that response has been returned.
++  logic wr_rsp_pend_q;
++  logic [top_pkg::TL_SZW-1:0] wr_rsp_size_q;
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      wr_rsp_pend_q <= 1'b0;
++      wr_rsp_size_q <= '0;
++    end else if (wr_phase && sram_a_ack) begin
++      wr_rsp_pend_q <= 1'b1;
++      wr_rsp_size_q <= held_data.a_size;
++    end else if (sram_d_ack) begin
++      wr_rsp_pend_q <= 1'b0;
++    end
++  end
++
+   if (EnableIntg) begin : gen_intg_hookup
+     assign tl_sram_o = (sel_int == SelInt) ? tl_h2d_intg : tl_i;
+ 
+@@ -224,11 +252,17 @@ module tlul_sram_byte import tlul_pkg::*; #(
+       // when internal logic has taken over, do not show response to host during
+       // read phase.  During write phase, allow the host to see the completion.
+       tl_o.d_valid = tl_sram_i.d_valid & ~stall_host;
++
++      // the completion of the internal write carries the size of the original request
++      if (wr_rsp_pend_q) begin
++        tl_o.d_size = wr_rsp_size_q;
++      end
+     end
+ 
+   end else begin : gen_tieoffs
+     logic unused_sigs;
+-    assign unused_sigs = |tl_h2d_intg ^ |sel_int ^ fifo_rdy ^ byte_req_ack ^ wr_txn ^ error_i;
++    assign unused_sigs = |tl_h2d_intg ^ |sel_int ^ fifo_rdy ^ byte_req_ack ^ wr_txn ^ error_i ^
++                         wr_rsp_pend_q ^ |wr_rsp_size_q;
+     assign tl_sram_o = tl_i;
+     assign tl_o = tl_sram_i;
+   end
+@@ -236,11 +270,18 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   // byte access should trigger state change
+   if (EnableIntg) begin : gen_intg_asserts
+     // when byte access detected, go to wait read
+-    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask |=> state_q == StWaitRd)
++    `ASSERT(ByteAccessStateChange_A,
++            a_ack & wr_txn & ~&tl_i.a_mask & ~error_i |=> state_q == StWaitRd)
+ 
+     // when in wait for read, a successful response should move to write phase
+     `ASSERT(ReadCompleteStateChange_A, (state_q == StWaitRd) & sram_d_ack |=> state_q == StWriteCmd)
+ 
++    // internally generated transactions always access the entire aligned word
++    `ASSERT(IntTxnFullWord_A, (sel_int == SelInt) & tl_sram_o.a_valid |->
++            (tl_sram_o.a_size == top_pkg::TL_SZW'(WordSize)) &&
++            (tl_sram_o.a_address[WordSize-1:0] == '0) &&
++            (&tl_sram_o.a_mask))
++
+   end else begin : gen_non_intg_asserts
+     // state should never change, internal signal should never be selected
+     `ASSERT(StableSignals_A, (state_q == StPassThru) & sel_int == (SelPassThru))

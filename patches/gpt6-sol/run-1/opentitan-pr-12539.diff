@@ -1,0 +1,130 @@
+diff --git a/hw/ip/spi_host/doc/_index.md b/hw/ip/spi_host/doc/_index.md
+index 09a9a66d7..846da0f0d 100644
+--- a/hw/ip/spi_host/doc/_index.md
++++ b/hw/ip/spi_host/doc/_index.md
+@@ -938,11 +938,14 @@ For his reason, the FSM uses the `wait_cntr` to track the number of timeslices s
+ 
+ 3. InternalClkHigh state: Entering this state drives `sck` high.
+ This state repeats many times per segment, and usually transitions to the `InternalClkLow` state.
+-The FSM transitions to the `WaitTrail` state only when the entire segment has been transmitted/received (as indicated by the signals last_bit and last_byte).
++With CPHA=0, the FSM can transition to `WaitTrail` when the entire segment has been transmitted/received (as indicated by the signals last_bit and last_byte).
++With CPHA=1, it returns to `InternalClkLow` for the final trailing `sck` edge.
+ This state machine usually only lasts stays in this state for one timeslice, except when the FSM is disabled or stalled.
+ 
+ 4. InternalClkLow state: This state serves to drive `sck` low between visits to the `InternalClkHigh` state.
+-This state always returns back to the `InternalClkHigh` state in the next timeslice.
++It usually returns to `InternalClkHigh` in the next timeslice.
++After the final CPHA=1 trailing edge, it completes the delayed byte read before finishing the segment or accepting the next one.
++In full-cycle mode, the final input bit is sampled during this read.
+ 
+ 5. WaitTrail state: Similar to the WaitLead, this state serves to control the timing of the `csb` line.
+ The FSM uses the `wait_cntr` register to ensure that it remains in this state for `csntrail+1` timeslices, during which time the active `csb` is still held low.
+@@ -1183,6 +1186,7 @@ Usually the end of each segment is detected in the `InternalClkHigh` state, at w
+ However, if CSAAT is enabled the `WaitTrail` state is skipped, and the next state depends on whether there is another command segment available for processing (i.e., both `command_ready_o` and `command_valid_i` are both asserted).
+ 
+ In order to support seamless, back-to-back segments the `ConfigSwitch` state can be skipped if a new segment is already available when the previous ends, in which case the FSM transitions directly to the `InternalClkLow` at the end of the previous segment.
++For CPHA=1, the FSM instead decides whether to accept the next segment while in `InternalClkLow`, after the final sampling edge.
+ 
+ If there is no segment available yet, the FSM must pause and idly wait for the next command in the special `IdleCSBActive` state.
+ This state serves a similar purpose to the `Idle` state since in this state the IP is doing nothing but waiting for new commands.
+diff --git a/hw/ip/spi_host/rtl/spi_host_fsm.sv b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+index 709f7cd86..265283bf3 100644
+--- a/hw/ip/spi_host/rtl/spi_host_fsm.sv
++++ b/hw/ip/spi_host/rtl/spi_host_fsm.sv
+@@ -208,7 +208,7 @@ module spi_host_fsm
+   logic         command_ready_idle_csb_active;
+   always_comb begin
+     if (command_valid_i) begin
+-      if (command_i.csid != csid_q) begin
++      if (command_i.csid != csid_q || config_changed) begin
+         //
+         // Do not acknowledge the command now, as it will trigger
+         // an update of the internal command and configuration registers.
+@@ -219,7 +219,11 @@ module spi_host_fsm
+         // Explicitly *suppress* command_ready
+         command_ready_idle_csb_active = 1'b0;
+       end else begin
+-        next_state_after_idle_csb_active = InternalClkLow;
++        // CPHA=1 finishes in the low state, so the next leading edge can
++        // start the following segment directly. Other entry points first
++        // need the low state to stage that edge.
++        next_state_after_idle_csb_active = (state_q == InternalClkLow) ?
++                                           InternalClkHigh : InternalClkLow;
+         command_ready_idle_csb_active = 1'b1;
+       end
+     end else begin
+@@ -251,13 +255,26 @@ module spi_host_fsm
+         end
+         InternalClkLow: begin
+           // One of two active clock states. sck is low when CPOL=0.
+-          state_d = InternalClkHigh;
++          if (cpha_q && byte_ending_cpha0_q && last_bit && last_byte) begin
++            // The final trailing SCK edge has occurred. In full-cycle mode,
++            // the final input bit is sampled on the transition out of this state.
++            // The delayed byte_ending pulse distinguishes this from the low
++            // state entered before the first bit of a new segment.
++            if (!csaat_q) begin
++              state_d = WaitTrail;
++            end else begin
++              state_d = next_state_after_idle_csb_active;
++              command_ready_int = command_ready_idle_csb_active;
++            end
++          end else begin
++            state_d = InternalClkHigh;
++          end
+         end
+         InternalClkHigh: begin
+           // One of two active clock states. sck is low when CPOL=0.
+-          // Typically often the last state in a command, and so the next state depends on CSAAT,
+-          // and of CSAAT is asserted, the details of the subsequent command.
+-          if (!last_bit || !last_byte) begin
++          // CPHA=0 commands can finish here. CPHA=1 commands must first return
++          // SCK to its idle level for the final trailing edge.
++          if (cpha_q || !last_bit || !last_byte) begin
+             state_d = InternalClkLow;
+           // Check value of csaat for the previously submitted segment
+           end else if (!csaat_q) begin
+@@ -348,15 +365,19 @@ module spi_host_fsm
+   // The <XYZ>_cpha0_q registers queue up a delayed <XYZ> pulse for use
+   // in CPHA=1 mode. Here we also have to ensure that the resulting
+   // pulse is only one cycle long.
+-  assign byte_starting_cpha1 = byte_starting_cpha0_q & state_changing;
++  // The final CPHA=1 bit also enters InternalClkLow. Only load a new byte
++  // when that low state is followed by another leading SCK edge.
++  assign byte_starting_cpha1 = byte_starting_cpha0_q & state_changing &
++                               (state_d == InternalClkHigh);
+   assign byte_ending_cpha1   = byte_ending_cpha0_q   & state_changing;
+   assign bit_shifting_cpha1  = bit_shifting_cpha0_q  & state_changing;
+ 
+   assign byte_starting = (cpha == 1'b0) ? byte_starting_cpha0 :
+                                           byte_starting_cpha1;
+ 
+-  assign byte_ending   = (cpha == 1'b0) ? byte_ending_cpha0 :
+-                                          byte_ending_cpha1;
++  // A byte ending at a segment boundary still belongs to the previous command.
++  assign byte_ending   = (cpha_q == 1'b0) ? byte_ending_cpha0 :
++                                            byte_ending_cpha1;
+ 
+   assign bit_shifting  = (cpha == 1'b0) ? bit_shifting_cpha0 :
+                                           bit_shifting_cpha1;
+@@ -461,7 +482,7 @@ module spi_host_fsm
+   assign rd_en_internal    = byte_ending & cmd_rd_en_q;
+   assign speed_o           = cmd_speed_q;
+   assign sample_en_d       = byte_starting | shift_en_o;
+-  assign full_cyc_o        = full_cyc;
++  assign full_cyc_o        = full_cyc_q;
+   assign last_read_o       = (byte_cntr_q == 'h0) & rd_en_o & sr_rd_ready_i;
+ 
+   // Timing the last_write pulse for back-to-back transactions is somewhat subtle
+@@ -469,8 +490,10 @@ module spi_host_fsm
+   // handle even 1 byte transactions (which perform a write to the SR at the very
+   // beginning of the segment.  However for CPHA=1, the write pulses
+   // are all later, and so we need to look at the later signal byte_cntr_q.
++  // If a new CPHA=1 segment starts at the boundary, its first write coincides
++  // with command acceptance, so the new length is available only in byte_cntr_d.
+   logic  [8:0] last_wrt_cntr;
+-  assign last_wrt_cntr     = cpha ? byte_cntr_q : byte_cntr_d;
++  assign last_wrt_cntr     = (cpha && !new_command) ? byte_cntr_q : byte_cntr_d;
+ 
+   assign last_write_o      = (last_wrt_cntr == 'h0) & wr_en_o & sr_wr_ready_i;
+ 

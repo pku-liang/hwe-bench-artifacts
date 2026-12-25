@@ -1,0 +1,82 @@
+diff --git a/src/main/scala/rocket/Frontend.scala b/src/main/scala/rocket/Frontend.scala
+index b290dcd3..da380e2d 100644
+--- a/src/main/scala/rocket/Frontend.scala
++++ b/src/main/scala/rocket/Frontend.scala
+@@ -56,6 +56,7 @@ class FrontendIO(implicit p: Parameters) extends CoreBundle()(p) {
+   val bht_update = Valid(new BHTUpdate)
+   val ras_update = Valid(new RASUpdate)
+   val flush_icache = Bool(OUTPUT)
++  val progress = Bool(OUTPUT)
+   val npc = UInt(INPUT, width = vaddrBitsExtended)
+   val perf = new FrontendPerfEvents().asInput
+ }
+@@ -121,6 +122,11 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   val s2_partial_insn = Reg(UInt(width = coreInstBits))
+   val wrong_path = RegInit(false.B)
+ 
++  // Bound speculative guest walks after repeated replays without retirement.
++  val recent_progress = RegInit(3.U(2.W))
++  val stall_speculative_tlb = usingHypervisor && io.ptw.status.v && recent_progress === 0.U
++  val s2_kill_speculative_tlb_refill = stall_speculative_tlb && s2_speculative && s2_tlb_resp.miss
++
+   val s1_base_pc = ~(~s1_pc | (fetchBytes - 1))
+   val ntpc = s1_base_pc + fetchBytes.U
+   val predicted_npc = Wire(init = ntpc)
+@@ -148,14 +154,14 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   }
+ 
+   io.ptw <> tlb.io.ptw
+-  tlb.io.req.valid := s1_valid && !s2_replay
++  tlb.io.req.valid := s1_valid && !s2_replay && !(stall_speculative_tlb && s1_speculative)
+   tlb.io.req.bits.vaddr := s1_pc
+   tlb.io.req.bits.passthrough := Bool(false)
+   tlb.io.req.bits.size := log2Ceil(coreInstBytes*fetchWidth)
+   tlb.io.req.bits.prv := io.ptw.status.prv
+   tlb.io.req.bits.v := io.ptw.status.v
+   tlb.io.sfence := io.cpu.sfence
+-  tlb.io.kill := !s2_valid
++  tlb.io.kill := !s2_valid || s2_kill_speculative_tlb_refill
+ 
+   icache.io.req.valid := s0_valid
+   icache.io.req.bits.addr := io.cpu.npc
+@@ -164,20 +170,25 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   icache.io.s2_vaddr := s2_pc
+   icache.io.s1_kill := s2_redirect || tlb.io.resp.miss || s2_replay
+   val s2_can_speculatively_refill = s2_tlb_resp.cacheable && !io.ptw.customCSRs.asInstanceOf[RocketCustomCSRs].disableSpeculativeICacheRefill
+-  icache.io.s2_kill := s2_speculative && !s2_can_speculatively_refill || s2_xcpt
++  icache.io.s2_kill := s2_speculative && !s2_can_speculatively_refill || s2_xcpt || s2_kill_speculative_tlb_refill
+   icache.io.s2_cacheable := s2_tlb_resp.cacheable
+   icache.io.s2_prefetch := s2_tlb_resp.prefetchable && !io.ptw.customCSRs.asInstanceOf[RocketCustomCSRs].disableICachePrefetch
+ 
+-  fq.io.enq.valid := RegNext(s1_valid) && s2_valid && (icache.io.resp.valid || !s2_tlb_resp.miss && icache.io.s2_kill)
++  fq.io.enq.valid := RegNext(s1_valid) && s2_valid && (icache.io.resp.valid || !s2_tlb_resp.miss && icache.io.s2_kill || s2_kill_speculative_tlb_refill)
+   fq.io.enq.bits.pc := s2_pc
+   io.cpu.npc := alignPC(Mux(io.cpu.req.valid, io.cpu.req.bits.pc, npc))
+ 
+   fq.io.enq.bits.data := icache.io.resp.bits.data
+   fq.io.enq.bits.mask := UInt((1 << fetchWidth)-1) << s2_pc.extract(log2Ceil(fetchWidth)+log2Ceil(coreInstBytes)-1, log2Ceil(coreInstBytes))
+-  fq.io.enq.bits.replay := icache.io.resp.bits.replay || icache.io.s2_kill && !icache.io.resp.valid && !s2_xcpt
++  fq.io.enq.bits.replay := icache.io.resp.bits.replay || icache.io.s2_kill && !icache.io.resp.valid && !s2_xcpt || s2_kill_speculative_tlb_refill
+   fq.io.enq.bits.btb := s2_btb_resp_bits
+   fq.io.enq.bits.btb.taken := s2_btb_taken
+   fq.io.enq.bits.xcpt := s2_tlb_resp
++  when (io.cpu.progress) {
++    recent_progress := 3.U
++  } .elsewhen (fq.io.enq.fire() && fq.io.enq.bits.replay && recent_progress =/= 0.U) {
++    recent_progress := recent_progress - 1.U
++  }
+   assert(!(s2_speculative && io.ptw.customCSRs.asInstanceOf[RocketCustomCSRs].disableSpeculativeICacheRefill && !icache.io.s2_kill))
+   when (icache.io.resp.valid && icache.io.resp.bits.ae) { fq.io.enq.bits.xcpt.ae.inst := true }
+ 
+diff --git a/src/main/scala/rocket/RocketCore.scala b/src/main/scala/rocket/RocketCore.scala
+index 6b81f047..76965790 100644
+--- a/src/main/scala/rocket/RocketCore.scala
++++ b/src/main/scala/rocket/RocketCore.scala
+@@ -829,6 +829,7 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
+   ctrl_killd := !ibuf.io.inst(0).valid || ibuf.io.inst(0).bits.replay || take_pc_mem_wb || ctrl_stalld || csr.io.interrupt
+ 
+   io.imem.req.valid := take_pc
++  io.imem.progress := wb_valid
+   io.imem.req.bits.speculative := !take_pc_wb
+   io.imem.req.bits.pc :=
+     Mux(wb_xcpt || csr.io.eret, csr.io.evec, // exception or [m|s]ret

@@ -1,0 +1,355 @@
+diff --git a/hw/ip/mbx/data/mbx.hjson b/hw/ip/mbx/data/mbx.hjson
+index 7618f7540..7c0d9d593 100644
+--- a/hw/ip/mbx/data/mbx.hjson
++++ b/hw/ip/mbx/data/mbx.hjson
+@@ -88,7 +88,10 @@
+         hwext: "true"
+         fields: [
+           { name: "abort"
+-            desc: "Alias of the DoE mailbox abort bit"
++            desc: '''Writing 1 acknowledges an SoC abort request and resets both mailbox
++                  control state machines. Firmware may also write 1 to recover a stalled
++                  transaction without a preceding SoC abort. This clears outbound Ready.
++                  '''
+             bits: "0"
+             resval: "0x0"
+             swaccess: "rw"
+diff --git a/hw/ip/mbx/rtl/mbx_fsm.sv b/hw/ip/mbx/rtl/mbx_fsm.sv
+index 1e51dfd21..08b7b9062 100644
+--- a/hw/ip/mbx/rtl/mbx_fsm.sv
++++ b/hw/ip/mbx/rtl/mbx_fsm.sv
+@@ -72,11 +72,13 @@ module mbx_fsm #(
+                             & mbx_idle
+                             & mbx_range_valid_i
+                             & writer_close_mbx_i
++                            & ~hostif_abort_ack_i
++                            & ~mbx_error_set_i
+                             & ~sysif_control_abort_set_i;
+ 
+-  // MbxRead is a common state for imbx and ombx
+-  // Exit of MbxRead is used to clear imbx.Busy and ombx.Ready
+-  assign ombx_clear_ready = CfgOmbx & (mbx_error_set_i |
++  // Clear outbound Ready when the response ends or the mailbox is reset.
++  assign ombx_clear_ready = CfgOmbx & (hostif_abort_ack_i |
++                                       mbx_error_set_i |
+                                        sysif_control_abort_set_i |
+                                        mbx_read_o & sys_read_all_i);
+ 
+@@ -99,7 +101,7 @@ module mbx_fsm #(
+           end
+         end
+ 
+-        // If system wants to error or abort, it has the highest priority
++        // Error and system abort take priority over starting a transaction.
+         if (mbx_error_set_i) begin
+           ctrl_state_d = MbxError;
+         end else if (sysif_control_abort_set_i) begin
+@@ -157,10 +159,7 @@ module mbx_fsm #(
+       end
+ 
+       MbxSysAbortHost: begin
+-        // Wait for the host to acknowledge the abort
+-        if (hostif_abort_ack_i) begin
+-          ctrl_state_d = MbxIdle;
+-        end
++        // Wait for the host to acknowledge the abort (handled below).
+       end
+ 
+       default: begin
+@@ -169,5 +168,18 @@ module mbx_fsm #(
+         mbx_state_error_o = 1'b1;
+       end
+     endcase
++
++    // Firmware can also use the abort acknowledgement to reset an active mailbox
++    // without waiting for the system to request an abort.
++    if (hostif_abort_ack_i) begin
++      ctrl_state_d = MbxIdle;
++    end
++  end
++
++  `ASSERT(AbortAckToIdle_A, hostif_abort_ack_i |=> ctrl_state_q == MbxIdle)
++
++  if (CfgOmbx) begin : gen_ombx_asserts
++    `ASSERT(AbortAckClearsReady_A,
++            hostif_abort_ack_i |-> (mbx_ready_update_o && !mbx_ready_o))
+   end
+ endmodule
+diff --git a/hw/ip/mbx/rtl/mbx_imbx.sv b/hw/ip/mbx/rtl/mbx_imbx.sv
+index e54e62689..3c3df9850 100644
+--- a/hw/ip/mbx/rtl/mbx_imbx.sv
++++ b/hw/ip/mbx/rtl/mbx_imbx.sv
+@@ -43,22 +43,25 @@ module mbx_imbx #(
+   logic [CfgSramAddrWidth-1:0] sram_write_ptr_d, sram_write_ptr_q;
+ 
+   // Status signals from the FSM
+-  logic mbx_empty, mbx_write, mbx_read, mbx_sys_abort;
++  logic mbx_empty, mbx_write, mbx_read;
+ 
+   // hostif_sram_write_req_o is actually sticky because the sys-side TLUL_adapter_reg is
+   // NOT ack'ed until the command is granted by the host-side TLUL_adapter_host
+   // RW2A = sticky from DEC/RW-stage to (srm command) ACK
+   logic   write_req;
+-  assign  write_req = (mbx_empty & sysif_data_write_valid_i) |
+-                      (mbx_write & sysif_data_write_valid_i & (sram_write_ptr_q <= hostif_limit_i));
++  assign  write_req = ~hostif_control_abort_clear_i &
++                      ((mbx_empty & sysif_data_write_valid_i) |
++                       (mbx_write & sysif_data_write_valid_i &
++                        (sram_write_ptr_q <= hostif_limit_i)));
+ 
+   // Raise an error if the requester tries to write out of the limits
+   assign imbx_overflow_error_set_o = mbx_write & sysif_data_write_valid_i &
+-                                    (sram_write_ptr_q > hostif_limit_i);
++                                    (sram_write_ptr_q > hostif_limit_i) &
++                                    ~hostif_control_abort_clear_i;
+ 
+-  // Create a sticky TLUL write request until its granted
++  // Hold a TLUL write request until granted, unless firmware resets the mailbox.
+   logic req_q;
+-  assign hostif_sram_write_req_o = write_req | req_q;
++  assign hostif_sram_write_req_o = (write_req | req_q) & ~hostif_control_abort_clear_i;
+ 
+   prim_flop #(
+     .Width(1)
+@@ -69,16 +72,12 @@ module mbx_imbx #(
+     .q_o   ( req_q                                              )
+   );
+ 
+-  // The abort requested was handled by the host. This re-initialzes the write pointer
+-  logic host_clear_abort;
+-  assign host_clear_abort = hostif_control_abort_clear_i & mbx_sys_abort;
+-
+   logic load_write_ptr, advance_write_ptr;
+ 
+   // Rewind the write pointer to the base
+   // Note: `mbx_empty` and `advance_write_ptr` can both be asserted if bus access is granted
+   // immediately on the initial word write of a message, and we must advance the write pointer.
+-  assign load_write_ptr = (mbx_empty & ~advance_write_ptr) | host_clear_abort |
++  assign load_write_ptr = (mbx_empty & ~advance_write_ptr) | hostif_control_abort_clear_i |
+                           (mbx_read & sys_read_all_i);
+ 
+   // Advance the write pointer when the valid write command is granted by the tlul_adapter_host
+@@ -117,7 +116,8 @@ module mbx_imbx #(
+   ) u_pending (
+     .clk_i ( clk_i                                           ),
+     .rst_ni( rst_ni                                          ),
+-    .d_i   ( ~clear_pending & (set_pending | imbx_pending_o) ),
++    .d_i   ( ~hostif_control_abort_clear_i & ~clear_pending &
++             (set_pending | imbx_pending_o) ),
+     .q_o   ( imbx_pending_o                                  )
+   );
+ 
+@@ -127,14 +127,16 @@ module mbx_imbx #(
+   // getting an abort or error request. Busy also gets set when there is an abort
+   // request, as this needs to be handled, and initially when the mailbox memory ranges
+   // are not yet configured
+-  assign imbx_set_busy  =
+-   (mbx_write & sysif_control_go_set_i & ~mbx_error_set_i & ~sysif_control_abort_set_i) |
+-   sysif_control_abort_set_i | ~hostif_range_valid_i;
++  assign imbx_set_busy = ~hostif_range_valid_i |
++                         (~hostif_control_abort_clear_i &
++                          (sysif_control_abort_set_i |
++                           (mbx_write & sysif_control_go_set_i & ~mbx_error_set_i &
++                            ~sysif_control_abort_set_i)));
+ 
+   // Clear the busy signal if
+   // - the private SRAM range becomes valid
+   // - all data has been been read from the outbound mailbox
+-  // - the host acknowledges an abort request from the sys
++  // - firmware acknowledges an abort or resets the mailbox
+   assign imbx_clear_busy = (hostif_range_valid_write_i & hostif_range_valid_i) |
+                            sys_read_all_i                                      |
+                            hostif_control_abort_clear_i;
+@@ -160,7 +162,7 @@ module mbx_imbx #(
+     .mbx_empty_o               ( mbx_empty                    ),
+     .mbx_write_o               ( mbx_write                    ),
+     .mbx_read_o                ( mbx_read                     ),
+-    .mbx_sys_abort_o           ( mbx_sys_abort                ),
++    .mbx_sys_abort_o           (                              ),
+     .mbx_ready_update_o        (                              ),
+     .mbx_ready_o               (                              ),
+     .mbx_irq_ready_o           ( imbx_irq_ready_o             ),
+@@ -200,6 +202,9 @@ module mbx_imbx #(
+   `ASSERT_IF(WrPtrShouldNotAdvanceIfNoAck_A, hostif_sram_write_gnt_i,
+              advance_write_ptr & imbx_pending_o)
+ 
++  `ASSERT(AbortAckRewindsWritePtr_A,
++          hostif_control_abort_clear_i |=> sram_write_ptr_q == $past(hostif_base_i))
++
+   // When writing to the mailbox, DOE status busy must be low; it shall be set after the request
+   // writing is complete, and no further requests shall be received until it has been cleared.
+   `ASSERT_NEVER(WriteToMbxBusyMustBeLow_A, sysif_data_write_valid_i & sysif_status_busy_i)
+diff --git a/hw/ip/mbx/rtl/mbx_ombx.sv b/hw/ip/mbx/rtl/mbx_ombx.sv
+index 8e56245ab..ce8f9382b 100644
+--- a/hw/ip/mbx/rtl/mbx_ombx.sv
++++ b/hw/ip/mbx/rtl/mbx_ombx.sv
+@@ -49,7 +49,7 @@ module mbx_ombx #(
+   logic [CfgSramAddrWidth-1:0] sram_read_ptr_limit_d, sram_read_ptr_limit_q;
+ 
+   // Status signals from the FSM
+-  logic mbx_empty, mbx_read, mbx_sys_abort;
++  logic mbx_empty, mbx_read;
+   logic set_first_req, clear_first_req;
+ 
+   // Generate the read request
+@@ -58,14 +58,17 @@ module mbx_ombx #(
+   // Note that pointer comparison with hostif_limit_i is inclusive, while comparison with internal
+   // limit of the object size is exclusive
+   logic read_req, first_req_q;
+-  assign read_req = first_req_q |
+-                    (mbx_read & sysif_read_data_write_valid_i   &
+-                    (sram_read_ptr_q <= hostif_limit_i)         &
+-                    (sram_read_ptr_q < sram_read_ptr_limit_q));
+-
+-  // Create a sticky TLUL read request until its granted
++  logic read_outstanding_q, discard_resp_q;
++  assign read_req = (first_req_q |
++                     (mbx_read & sysif_read_data_write_valid_i   &
++                      (sram_read_ptr_q <= hostif_limit_i)         &
++                      (sram_read_ptr_q < sram_read_ptr_limit_q))) &
++                    ~hostif_control_abort_clear_i & ~discard_resp_q;
++
++  // Hold a TLUL read request until granted, unless firmware resets the mailbox.
+   logic req_q;
+-  assign ombx_sram_read_req_o = read_req | req_q;
++  assign ombx_sram_read_req_o = (read_req | req_q) &
++                                ~hostif_control_abort_clear_i & ~discard_resp_q;
+ 
+   prim_flop #(
+     .Width(1)
+@@ -93,23 +96,21 @@ module mbx_ombx #(
+   ) u_pending (
+     .clk_i ( clk_i                                           ),
+     .rst_ni( rst_ni                                          ),
+-    .d_i   ( set_pending | (ombx_pending_o & ~clear_pending) ),
++    .d_i   ( ~hostif_control_abort_clear_i &
++             (set_pending | (ombx_pending_o & ~clear_pending)) ),
+     .q_o   ( ombx_pending_o                                  )
+   );
+ 
+   logic writer_close_mbx;
+   // move FSM to MbxRead (Ready) after the 1st read comes back
+-  assign writer_close_mbx = mbx_empty & ombx_sram_read_resp_valid_i;
++  assign writer_close_mbx = mbx_empty & ombx_sram_read_resp_valid_i &
++                            ~hostif_control_abort_clear_i & ~discard_resp_q;
+ 
+   // Terminate mbx_read state (Ready = 1 -> 0) if ombx is already drained (sram_read is not issued)
+   assign sys_read_all_o = mbx_read                       &
+                           sysif_read_data_write_valid_i  &
+                           (sram_read_ptr_q == sram_read_ptr_limit_q);
+ 
+-  // The abort requestet was handled by the host. This re-initialzes the read pointer
+-  logic host_clear_abort;
+-  assign host_clear_abort = hostif_control_abort_clear_i & mbx_sys_abort;
+-
+   // SRAM read pointer management
+   logic load_read_ptr, advance_read_ptr;
+ 
+@@ -118,11 +119,35 @@ module mbx_ombx #(
+   assign range_valid_set = hostif_range_valid_write_i & hostif_range_valid_i;
+ 
+   // Rewind the read pointer to the base
+-  assign load_read_ptr = range_valid_set | set_first_req | sys_read_all_o | host_clear_abort;
++  assign load_read_ptr = range_valid_set | set_first_req | sys_read_all_o |
++                         hostif_control_abort_clear_i;
+ 
+   // Advance the read pointer when one request went through
+   assign advance_read_ptr = ombx_sram_read_req_o & ombx_sram_read_gnt_i;
+ 
++  // A response for a read granted before the abort may arrive after the FSM
++  // returns to idle. Drain it before issuing a read for the next response.
++  prim_flop #(
++    .Width(1)
++  ) u_read_outstanding (
++    .clk_i ( clk_i                                                            ),
++    .rst_ni( rst_ni                                                           ),
++    .d_i   ( advance_read_ptr |
++             (read_outstanding_q & ~ombx_sram_read_resp_valid_i)             ),
++    .q_o   ( read_outstanding_q                                               )
++  );
++
++  prim_flop #(
++    .Width(1)
++  ) u_discard_resp (
++    .clk_i ( clk_i                                                          ),
++    .rst_ni( rst_ni                                                         ),
++    .d_i   ( ~ombx_sram_read_resp_valid_i &
++             (discard_resp_q | (hostif_control_abort_clear_i &
++                                read_outstanding_q))                       ),
++    .q_o   ( discard_resp_q                                                 )
++  );
++
+   always_comb begin
+     sram_read_ptr_d = sram_read_ptr_q;
+ 
+@@ -144,12 +169,13 @@ module mbx_ombx #(
+   );
+   assign ombx_sram_read_ptr_o = sram_read_ptr_q;
+ 
+-  // Clear ombx read data register in case of all data is read, an error happens,
+-  // or the requester aborts the transaction
++  // Clear outbound data when the transaction completes, fails, or is aborted.
+   logic clear_read_data;
+   assign clear_read_data = sys_read_all_o             |
+                            mbx_error_set_i            |
+-                           sysif_control_abort_set_i;
++                           sysif_control_abort_set_i   |
++                           hostif_control_abort_clear_i |
++                           (discard_resp_q & ombx_sram_read_resp_valid_i);
+   // Advance the SRAM read response to read data
+   prim_generic_flop_en #(
+     .Width(CfgSramDataWidth)
+@@ -177,17 +203,20 @@ module mbx_ombx #(
+     .clk_i ( clk_i                                                              ),
+     .rst_ni( rst_ni                                                             ),
+     // Ignore hardware-initiated changes to the OUTBOUND_OBJECT_SIZE register.
+-    .d_i   ( hostif_ombx_object_size_write_i & ~ombx_object_size_update_valid_q ),
++    .d_i   ( hostif_ombx_object_size_write_i & ~ombx_object_size_update_valid_q &
++             ~hostif_control_abort_clear_i ),
+     .q_o   ( host_write_object_size_q                                           )
+   );
+ 
+   logic [CfgObjectSizeWidth-1:0] hostif_ob_object_size_minus_one;
+   // Update the hostif.object_size register on every transaction or when aborting the transaction
+   assign hostif_ombx_object_size_update_o = (ombx_sram_read_req_o & ombx_sram_read_gnt_i) |
+-                                             sysif_control_abort_set_i;
++                                             sysif_control_abort_set_i |
++                                             hostif_control_abort_clear_i;
+   // The updated value is the decremented by 1 size or zero-ed out if the transaction is aborted
+   assign hostif_ob_object_size_minus_one = hostif_ombx_object_size_i - 1;
+-  assign hostif_ombx_object_size_o       = {CfgObjectSizeWidth{~sysif_control_abort_set_i}} &
++  assign hostif_ombx_object_size_o       = {CfgObjectSizeWidth{~(sysif_control_abort_set_i |
++                                                               hostif_control_abort_clear_i)}} &
+                                            hostif_ob_object_size_minus_one;
+ 
+   prim_flop #(
+@@ -226,7 +255,8 @@ module mbx_ombx #(
+   ) u_pop_entry (
+     .clk_i ( clk_i                                            ),
+     .rst_ni( rst_ni                                           ),
+-    .d_i   ( set_first_req | (first_req_q & ~clear_first_req) ),
++    .d_i   ( ~hostif_control_abort_clear_i &
++             (set_first_req | (first_req_q & ~clear_first_req)) ),
+     .q_o   ( first_req_q                                      )
+   );
+ 
+@@ -250,7 +280,7 @@ module mbx_ombx #(
+     .mbx_empty_o               ( mbx_empty                    ),
+     .mbx_write_o               (                              ),
+     .mbx_read_o                ( mbx_read                     ),
+-    .mbx_sys_abort_o           ( mbx_sys_abort                ),
++    .mbx_sys_abort_o           (                              ),
+     .mbx_ready_update_o        ( ombx_status_ready_update_o   ),
+     .mbx_ready_o               ( ombx_status_ready_o          ),
+     .mbx_irq_ready_o           (                              ),
+@@ -283,6 +313,10 @@ module mbx_ombx #(
+   // the mailbox is not active
+   `ASSERT_NEVER(NeverRunOutOfLimit_A, |{first_req_q, mbx_read} &
+                 (sram_read_ptr_q > sram_read_ptr_limit_q))
++  `ASSERT_NEVER(MultipleReadsOutstanding_A,
++                advance_read_ptr & read_outstanding_q & ~ombx_sram_read_resp_valid_i)
++  `ASSERT(AbortAckRewindsReadPtr_A,
++          hostif_control_abort_clear_i |=> sram_read_ptr_q == $past(hostif_base_i))
+ 
+ `ifdef INC_ASSERT
+   logic[CfgSramAddrWidth-1:0] sram_read_ptr_assert_q;

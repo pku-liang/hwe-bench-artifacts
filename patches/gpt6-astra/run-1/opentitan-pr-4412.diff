@@ -1,0 +1,359 @@
+diff --git a/hw/ip/kmac/doc/_index.md b/hw/ip/kmac/doc/_index.md
+index 827ba9ad..242bf3a8 100644
+--- a/hw/ip/kmac/doc/_index.md
++++ b/hw/ip/kmac/doc/_index.md
+@@ -262,7 +262,9 @@ The software can XOR the unmasked secret key with entropy.
+ The XORed value is a share and the entropy used is the other share.
+ 
+ After configuring, the software notifies the KMAC/SHA3 engine to accept incoming messages by issuing Start command into !!CMD .
+-If Start command is not issued, the incoming message is discarded.
++If Start command is not issued, writes to !!MSG_FIFO complete, but the incoming message is discarded.
++KMAC reports `ErrSwPushedMsgFifo` (error code `0x02` in !!ERR_CODE bits `[31:24]`) and sets !!INTR_STATE.kmac_err.
++The same behavior applies to software writes while KeyMgr owns the message path.
+ If KMAC is enabled, the software pushes the `right_encode(output_length)` value at the end of the message.
+ For example, if the desired output length is 256 bit, the software writes `0x00020100` to MSG_FIFO.
+ 
+diff --git a/hw/ip/kmac/dv/kmac_msgfifo_access_sim.core b/hw/ip/kmac/dv/kmac_msgfifo_access_sim.core
+new file mode 100644
+index 00000000..05599a41
+--- /dev/null
++++ b/hw/ip/kmac/dv/kmac_msgfifo_access_sim.core
+@@ -0,0 +1,20 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:kmac_msgfifo_access_sim:0.1"
++description: "Directed KMAC MSG_FIFO ownership and TL completion regression"
++filesets:
++  files_dv:
++    depend:
++      - lowrisc:ip:kmac
++    files:
++      - kmac_msgfifo_access_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    toplevel: kmac_msgfifo_access_tb
++    filesets:
++      - files_dv
++    default_tool: vcs
+diff --git a/hw/ip/kmac/dv/kmac_msgfifo_access_tb.sv b/hw/ip/kmac/dv/kmac_msgfifo_access_tb.sv
+new file mode 100644
+index 00000000..2d7fcc49
+--- /dev/null
++++ b/hw/ip/kmac/dv/kmac_msgfifo_access_tb.sv
+@@ -0,0 +1,223 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Directed regression for MSG_FIFO ownership, TL completion, and error reporting.
++module kmac_msgfifo_access_test #(
++  parameter int EnMasking = 0
++) (
++  output bit done_o
++);
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import kmac_pkg::*;
++  import kmac_reg_pkg::*;
++  import tlul_pkg::*;
++
++  bit clk_i = 0;
++  bit rst_ni = 0;
++  always #5 clk_i = ~clk_i;
++
++  tl_h2d_t tl_i;
++  tl_d2h_t tl_o;
++  keymgr_pkg::hw_key_req_t key;
++  keymgr_pkg::kmac_data_req_t key_req;
++  keymgr_pkg::kmac_data_rsp_t key_rsp;
++  logic intr_err;
++
++  typedef struct packed {
++    logic [MsgWidth-1:0] data;
++    logic [MsgWidth-1:0] mask;
++  } msg_t;
++  msg_t expected_msgs[$];
++
++  kmac #(.EnMasking(EnMasking)) dut (
++    .clk_i,
++    .rst_ni,
++    .tl_i,
++    .tl_o,
++    .keymgr_key_i(key),
++    .keymgr_kdf_i(key_req),
++    .keymgr_kdf_o(key_rsp),
++    .intr_kmac_done_o(),
++    .intr_fifo_empty_o(),
++    .intr_kmac_err_o(intr_err),
++    .idle_o()
++  );
++
++  // Check what actually reaches the FIFO, including concurrent KeyMgr traffic.
++  always @(posedge clk_i) begin
++    if (rst_ni && dut.mux2fifo_valid && dut.mux2fifo_ready) begin
++      msg_t expected_msg;
++      if (expected_msgs.size() == 0) $fatal(1, "Unexpected data reached MSG_FIFO");
++      expected_msg = expected_msgs.pop_front();
++      if ({dut.mux2fifo_data, dut.mux2fifo_mask} !== expected_msg) begin
++        $fatal(1, "Incorrect message data or mask reached MSG_FIFO");
++      end
++    end
++  end
++
++  task automatic access(input bit write, input logic [31:0] addr,
++                        input logic [31:0] data, output logic [31:0] result,
++                        input logic [3:0] mask = 4'hf, input int response_delay = 0);
++    @(negedge clk_i);
++    tl_i = TL_H2D_DEFAULT;
++    tl_i.a_valid = 1;
++    tl_i.a_opcode = write ? (mask == 4'hf ? PutFullData : PutPartialData) : Get;
++    tl_i.a_size = 2;
++    tl_i.a_source = 8'h37;
++    tl_i.a_address = addr;
++    tl_i.a_mask = mask;
++    tl_i.a_data = data;
++    tl_i.d_ready = 0;
++    for (int cycles = 0; ; cycles++) begin
++      @(posedge clk_i);
++      if (tl_o.a_ready === 1'b1) break;
++      if (cycles == 99) $fatal(1, "TL request timed out at address %h", addr);
++    end
++    @(negedge clk_i);
++    tl_i.a_valid = 0;
++    repeat (response_delay) @(negedge clk_i);
++    tl_i.d_ready = 1;
++    for (int cycles = 0; ; cycles++) begin
++      @(posedge clk_i);
++      if (tl_o.d_valid === 1'b1) break;
++      if (cycles == 99) $fatal(1, "TL response timed out at address %h", addr);
++    end
++    if (tl_o.d_error !== 1'b0 || tl_o.d_source !== 8'h37 || tl_o.d_size !== 2 ||
++        tl_o.d_opcode !== (write ? AccessAck : AccessAckData)) begin
++      $fatal(1, "Incorrect TL response at address %h", addr);
++    end
++    result = tl_o.d_data;
++    @(negedge clk_i);
++    tl_i = TL_H2D_DEFAULT;
++  endtask
++
++  task automatic write_reg(input logic [31:0] addr, input logic [31:0] data);
++    logic [31:0] unused_result;
++    access(1, addr, data, unused_result);
++  endtask
++
++  task automatic check_reg(input logic [31:0] addr, input logic [31:0] expected,
++                           input logic [31:0] mask = '1);
++    logic [31:0] result;
++    access(0, addr, '0, result);
++    if ((result & mask) !== expected) begin
++      $fatal(1, "Register %h: expected %h, got %h (mask %h)",
++             addr, expected, result, mask);
++    end
++  endtask
++
++  task automatic wait_status(input int status_bit);
++    logic [31:0] result;
++    for (int cycles = 0; cycles < 100; cycles++) begin
++      access(0, KMAC_STATUS_OFFSET, '0, result);
++      if (result[status_bit]) return;
++    end
++    $fatal(1, "KMAC status bit %0d timed out", status_bit);
++  endtask
++
++  task automatic check_sw_error();
++    check_reg(KMAC_ERR_CODE_OFFSET, {ErrSwPushedMsgFifo, 24'b0});
++    check_reg(KMAC_INTR_STATE_OFFSET, 32'h4, 32'h4);
++    if (intr_err !== 1'b1) $fatal(1, "Missing KMAC error interrupt");
++  endtask
++
++  task automatic send_key_msg(input logic [63:0] data);
++    @(negedge clk_i);
++    expected_msgs.push_back('{data: data, mask: '1});
++    key_req = '{valid: 1'b1, data: data, strb: '1, last: 1'b0};
++    do @(posedge clk_i); while (!key_rsp.ready);
++    @(negedge clk_i);
++    key_req = '0;
++  endtask
++
++  initial begin
++    logic [31:0] unused_result;
++    tl_i = TL_H2D_DEFAULT;
++    key = '0;
++    key_req = '0;
++    repeat (5) @(negedge clk_i);
++    rst_ni = 1;
++    write_reg(KMAC_INTR_ENABLE_OFFSET, 32'h4);
++
++    // An idle write must complete without accepting data, and expose the error.
++    write_reg(KMAC_MSG_FIFO_OFFSET, 32'hdeadbeef);
++    check_sw_error();
++    check_reg(KMAC_STATUS_OFFSET, 32'h4001);
++
++    // Repeat with a partial write at another window address and D backpressure.
++    write_reg(KMAC_INTR_STATE_OFFSET, 32'h4);
++    access(1, KMAC_MSG_FIFO_OFFSET + KMAC_MSG_FIFO_SIZE - 4,
++           32'h12345678, unused_result, 4'b0101, 5);
++    check_sw_error();
++
++    // Software can recover through the same TL port, start, and stream messages.
++    write_reg(KMAC_INTR_STATE_OFFSET, 32'h4);
++    write_reg(KMAC_CFG_OFFSET, 32'h104); // SHA3-256, no input byte swap.
++    write_reg(KMAC_CMD_OFFSET, CmdStart);
++    expected_msgs.push_back('{data: 64'h12345678, mask: 64'hffffffff});
++    write_reg(KMAC_MSG_FIFO_OFFSET, 32'h12345678);
++    expected_msgs.push_back('{data: 64'habcdef01, mask: 64'hffffffff});
++    write_reg(KMAC_MSG_FIFO_OFFSET, 32'habcdef01);
++    write_reg(KMAC_CMD_OFFSET, CmdProcess);
++    wait_status(2); // Squeeze: the operation completed.
++    check_reg(KMAC_INTR_STATE_OFFSET, '0, 32'h4);
++    write_reg(KMAC_CMD_OFFSET, CmdDone);
++    wait_status(0);
++
++    // Ownership ends at Done, so another write must again be rejected.
++    write_reg(KMAC_MSG_FIFO_OFFSET, 32'hbadc0ffe);
++    check_sw_error();
++    write_reg(KMAC_INTR_STATE_OFFSET, 32'h4);
++
++    // KeyMgr retains ownership and its message data despite invalid SW writes.
++    key.valid = 1;
++    send_key_msg(64'h0123456789abcdef);
++    write_reg(KMAC_MSG_FIFO_OFFSET, 32'hbadc0ffe);
++    check_sw_error();
++    send_key_msg(64'hfedcba9876543210);
++    if (expected_msgs.size() != 0) $fatal(1, "Expected messages were not accepted");
++
++    // A simultaneous KeyMgr key error retains priority over the SW access error.
++    @(negedge clk_i);
++    rst_ni = 0;
++    key = '0;
++    repeat (5) @(negedge clk_i);
++    rst_ni = 1;
++    fork
++      write_reg(KMAC_MSG_FIFO_OFFSET, 32'hdeadbeef);
++      begin
++        @(negedge clk_i);
++        key_req.valid = 1;
++      end
++    join
++    key_req = '0;
++    check_reg(KMAC_ERR_CODE_OFFSET, {ErrKeyNotValid, 24'b0});
++    // SW writes also complete in the resulting KeyMgr error state.
++    write_reg(KMAC_MSG_FIFO_OFFSET, 32'hbadc0ffe);
++    check_reg(KMAC_ERR_CODE_OFFSET, {ErrSwPushedMsgFifo, 24'b0});
++
++    $display("PASS: MSG_FIFO access regression, EnMasking=%0d", EnMasking);
++    done_o = 1;
++  end
++endmodule
++
++module kmac_msgfifo_access_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  wire [1:0] done;
++  kmac_msgfifo_access_test #(.EnMasking(0)) u_unmasked(.done_o(done[0]));
++  kmac_msgfifo_access_test #(.EnMasking(1)) u_masked(.done_o(done[1]));
++
++  initial begin
++    wait (&done);
++    $finish;
++  end
++  initial begin
++    #100us;
++    $fatal(1, "MSG_FIFO access regression timed out");
++  end
++endmodule
+diff --git a/hw/ip/kmac/rtl/kmac_keymgr.sv b/hw/ip/kmac/rtl/kmac_keymgr.sv
+index 9679e132..40c565b6 100644
+--- a/hw/ip/kmac/rtl/kmac_keymgr.sv
++++ b/hw/ip/kmac/rtl/kmac_keymgr.sv
+@@ -165,6 +165,7 @@ module kmac_keymgr
+   /////////////
+ 
+   keyctrl_st_e st, st_d;
++  err_t fsm_error;
+ 
+   // keymgr_pkg::keymgr_data_rsp_t signals
+   // The state machine controls mux selection, which controls the ready signal
+@@ -212,7 +213,7 @@ module kmac_keymgr
+     absorbed_o = 1'b 0;
+ 
+     // Error
+-    error_o = '{valid: 1'b 0, code: ErrNone, info: '0};
++    fsm_error = '{valid: 1'b 0, code: ErrNone, info: '0};
+ 
+     unique case (st)
+       StIdle: begin
+@@ -223,9 +224,9 @@ module kmac_keymgr
+         end else if (keymgr_data_i.valid && !keymgr_key_i.valid) begin
+           st_d = StKeyMgrErrKeyNotValid;
+ 
+-          error_o.valid = 1'b 1;
+-          error_o.code = ErrKeyNotValid;
+-          error_o.info = '0;
++          fsm_error.valid = 1'b 1;
++          fsm_error.code = ErrKeyNotValid;
++          fsm_error.info = '0;
+         end else if (sw_cmd_i == CmdStart) begin
+           st_d = StSw;
+           // Software initiates the sequence
+@@ -294,6 +295,16 @@ module kmac_keymgr
+     endcase
+   end
+ 
++  // Preserve FSM error priority when an invalid SW write occurs at the same time.
++  always_comb begin
++    error_o = fsm_error;
++    if (!fsm_error.valid && sw_valid_i && mux_sel != SelSw) begin
++      error_o.valid = 1'b 1;
++      error_o.code = ErrSwPushedMsgFifo;
++      error_o.info = '0;
++    end
++  end
++
+   //////////////
+   // Datapath //
+   //////////////
+@@ -311,7 +322,9 @@ module kmac_keymgr
+   // to OutLen. OutLen is pre-defined values. See `EncodeOutLen` parameter above.
+   always_comb begin
+     keymgr_data_ready = 1'b 0;
+-    sw_ready_o = 1'b 0;
++    // Complete and discard writes when SW does not own the message path so the
++    // TL-UL transaction cannot block subsequent commands. Report the misuse above.
++    sw_ready_o = 1'b 1;
+ 
+     kmac_valid_o = 1'b 0;
+     kmac_data_o = '0;
+@@ -417,5 +430,9 @@ module kmac_keymgr
+   `ASSERT_INIT(SideloadKeySameToDigest_A, KeyMgrKeyW == KeyMgrDigestW)
+   `ASSERT_INIT(KeyMgrInRange_A, KeyMgrDigestW inside {128, 192, 256, 384, 512})
+ 
++  `ASSERT(InvalidSwWriteCompletes_A, sw_valid_i && mux_sel != SelSw |-> sw_ready_o)
++  `ASSERT(InvalidSwWriteError_A, sw_valid_i && mux_sel != SelSw && !fsm_error.valid |->
++      error_o.valid && error_o.code == ErrSwPushedMsgFifo)
++  `ASSERT(IdleSwWriteDiscarded_A, st == StIdle && sw_valid_i |-> !kmac_valid_o)
+ 
+ endmodule
+diff --git a/hw/ip/kmac/rtl/kmac_pkg.sv b/hw/ip/kmac/rtl/kmac_pkg.sv
+index ba7dfc70..a078a99a 100644
+--- a/hw/ip/kmac/rtl/kmac_pkg.sv
++++ b/hw/ip/kmac/rtl/kmac_pkg.sv
+@@ -97,7 +97,11 @@ package kmac_pkg;
+ 
+     // ErrKeyNotValid: KeyMgr interface raises an error if the secret key is
+     // not valid when KeyMgr initiates KDF.
+-    ErrKeyNotValid = 8'h 01
++    ErrKeyNotValid = 8'h 01,
++
++    // ErrSwPushedMsgFifo: SW wrote to MSG_FIFO without owning the message path.
++    // The write is acknowledged but its data is discarded.
++    ErrSwPushedMsgFifo = 8'h 02
+   } err_code_e;
+ 
+   typedef struct packed {

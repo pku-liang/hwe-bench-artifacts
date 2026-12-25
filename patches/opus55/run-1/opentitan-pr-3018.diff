@@ -1,0 +1,110 @@
+diff --git a/hw/ip/aes/data/aes.hjson b/hw/ip/aes/data/aes.hjson
+index 01d5dddd..1fb633e7 100644
+--- a/hw/ip/aes/data/aes.hjson
++++ b/hw/ip/aes/data/aes.hjson
+@@ -151,6 +151,8 @@
+       AES unit is non-idle, writes to this register are ignored.
+       This register is shadowed, meaning two subsequent write operations are required to change its content.
+       If the two write operations try to set a different value, a ctrl_err alert is triggered.
++      A write to this register starts a new message and clears the status tracking of the IV registers.
++      Thus, if running in CBC or CTR mode, software must write all IV registers afterwards for the AES unit to automatically start.
+     '''
+     swaccess: "rw",
+     hwaccess: "hrw",
+diff --git a/hw/ip/aes/doc/_index.md b/hw/ip/aes/doc/_index.md
+index 116b145e..40837858 100644
+--- a/hw/ip/aes/doc/_index.md
++++ b/hw/ip/aes/doc/_index.md
+@@ -146,6 +146,7 @@ For a general introduction into these cipher modes, refer to [Recommendation for
+    The order in which the registers are written does not matter.
+    Note that while operating, the AES unit automatically updates the IV registers after having consumed the current IV value.
+    Whenever a new message is started, the processor must provide the corresponding IV value via TL-UL bus interface.
++   Every update of {{< regref "CTRL_SHADOWED" >}} starts a new message, i.e., the processor must write all IV registers again afterwards.
+    In ECB mode, no IV needs to be provided.
+    The content of the IV registers is ignored in ECB mode._
+ 1. The input data is provided to the AES unit via four CSRs.
+@@ -162,7 +163,8 @@ For a general introduction into these cipher modes, refer to [Recommendation for
+ 
+     _Note, for the AES unit to automatically start in CBC/CTR mode, also the IV must be ready.
+     The IV is ready if -- since the last IV update (either done by the processor or the AES unit itself) -- all IV registers have been written at least once or none of them.
+-    The AES unit will not automatically start the next encryption/decryption with a partially updated IV._
++    The AES unit will not automatically start the next encryption/decryption with a partially updated IV.
++    After an update of {{< regref "CTRL_SHADOWED" >}}, the IV is only ready once all IV registers have been written at least once._
+ 
+     By setting the MANUAL_OPERATION bit in {{< regref "CTRL_SHADOWED" >}} to `1`, the AES unit can be operated in manual mode.
+     In manual mode, the AES unit starts encryption/decryption whenever the START bit in {{< regref "TRIGGER" >}} is set to `1`, irrespective of the status of the IV and input data registers.
+@@ -330,6 +332,7 @@ Each IV register must be written at least once.
+ The order in which these registers are written does not matter.
+ Note that the AES unit automatically updates the IV registers when running in CBC or CTR mode (after having consumed the current IV value).
+ To start the encryption/decryption of a new message, software must wait for the AES unit to become idle and then provide new values to the IV registers.
++Updating {{< regref "CTRL_SHADOWED" >}} invalidates the current IV: software must first configure {{< regref "CTRL_SHADOWED" >}} and then write all four IV registers for the AES unit to automatically start in CBC or CTR mode.
+ 
+ ## Block Operation
+ 
+diff --git a/hw/ip/aes/rtl/aes_control.sv b/hw/ip/aes/rtl/aes_control.sv
+index af7f6ef3..44aabe1c 100644
+--- a/hw/ip/aes/rtl/aes_control.sv
++++ b/hw/ip/aes/rtl/aes_control.sv
+@@ -25,6 +25,10 @@ module aes_control (
+   input  logic                    data_out_clear_i,
+   input  logic                    prng_reseed_i,
+ 
++  // Control register write enable
++  input  logic                    ctrl_qe_i,
++  output logic                    ctrl_we_o,
++
+   // I/O register read/write enables
+   input  logic [7:0]              key_init_qe_i,
+   input  logic [3:0]              iv_qe_i,
+@@ -200,6 +204,9 @@ module aes_control (
+     prng_data_req_o   = 1'b0;
+     prng_reseed_req_o = 1'b0;
+ 
++    // Control register
++    ctrl_we_o = 1'b0;
++
+     // Trigger register control
+     start_we_o          = 1'b0;
+     key_clear_we_o      = 1'b0;
+@@ -241,6 +248,13 @@ module aes_control (
+         key_init_we_o = idle_o ? key_init_qe_i : 8'h00;
+         iv_we_o       = idle_o ? iv_qe         : 8'h00;
+ 
++        // Control register updates are ignored if we are not idle.
++        ctrl_we_o     = idle_o ? ctrl_qe_i     : 1'b0;
++
++        // Control register updates start a new message which requires a new IV. Clear the IV
++        // status tracker to prevent the use of a previous or partially updated IV.
++        iv_clear      = ctrl_we_o;
++
+         if (prng_reseed_i) begin
+           // Request a reseed of the PRNG, perform handshake.
+           prng_reseed_req_o = 1'b1;
+diff --git a/hw/ip/aes/rtl/aes_core.sv b/hw/ip/aes/rtl/aes_core.sv
+index ee2afd47..a69783eb 100644
+--- a/hw/ip/aes/rtl/aes_core.sv
++++ b/hw/ip/aes/rtl/aes_core.sv
+@@ -316,12 +316,11 @@ module aes_core #(
+ 
+   assign ctrl_d.manual_operation = reg2hw.ctrl_shadowed.manual_operation.q;
+ 
+-  // Get and forward write enable. Writes are only allowed if the module is idle.
++  // Get and forward write enable. Writes are only allowed if the module is idle (see aes_control).
+   assign ctrl_re = reg2hw.ctrl_shadowed.operation.re & reg2hw.ctrl_shadowed.mode.re &
+       reg2hw.ctrl_shadowed.key_len.re & reg2hw.ctrl_shadowed.manual_operation.re;
+   assign ctrl_qe = reg2hw.ctrl_shadowed.operation.qe & reg2hw.ctrl_shadowed.mode.qe &
+       reg2hw.ctrl_shadowed.key_len.qe & reg2hw.ctrl_shadowed.manual_operation.qe;
+-  assign ctrl_we = ctrl_qe & hw2reg.status.idle.d;
+ 
+   // Shadowed register primitve
+   prim_subreg_shadow #(
+@@ -372,6 +371,9 @@ module aes_core #(
+     .data_out_clear_i        ( reg2hw.trigger.data_out_clear.q  ),
+     .prng_reseed_i           ( reg2hw.trigger.prng_reseed.q     ),
+ 
++    .ctrl_qe_i               ( ctrl_qe                          ),
++    .ctrl_we_o               ( ctrl_we                          ),
++
+     .key_init_qe_i           ( key_init_qe                      ),
+     .iv_qe_i                 ( iv_qe                            ),
+     .data_in_qe_i            ( data_in_qe                       ),

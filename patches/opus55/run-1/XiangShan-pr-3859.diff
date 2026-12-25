@@ -1,0 +1,157 @@
+diff --git a/src/main/scala/xiangshan/Bundle.scala b/src/main/scala/xiangshan/Bundle.scala
+index d88924125..fa473424a 100644
+--- a/src/main/scala/xiangshan/Bundle.scala
++++ b/src/main/scala/xiangshan/Bundle.scala
+@@ -614,6 +614,8 @@ class CustomCSRCtrlIO(implicit p: Parameters) extends XSBundle {
+   val mem_trigger = new MemTdataDistributeIO()
+   // Virtualization Mode
+   val virtMode = Output(Bool())
++  // xstatus.fs field is off
++  val fsIsOff = Output(Bool())
+ }
+ 
+ class DistributedCSRIO(implicit p: Parameters) extends XSBundle {
+diff --git a/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala b/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
+index 8ecac7460..17d2def8e 100644
+--- a/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
++++ b/src/main/scala/xiangshan/backend/fu/wrapper/CSR.scala
+@@ -353,6 +353,8 @@ class CSR(cfg: FuConfig)(implicit p: Parameters) extends FuncUnit(cfg)
+       custom.mem_trigger      := csrMod.io.status.memTrigger
+       // virtual mode
+       custom.virtMode := csrMod.io.status.privState.V.asBool
++      // xstatus.fs field is off
++      custom.fsIsOff := csrMod.io.toDecode.illegalInst.fsIsOff
+   }
+ 
+   csrOut.instrAddrTransType := csrMod.io.status.instrAddrTransType
+diff --git a/src/main/scala/xiangshan/frontend/Frontend.scala b/src/main/scala/xiangshan/frontend/Frontend.scala
+index c91839cf9..a5b098a4b 100644
+--- a/src/main/scala/xiangshan/frontend/Frontend.scala
++++ b/src/main/scala/xiangshan/frontend/Frontend.scala
+@@ -105,6 +105,9 @@ class FrontendInlinedImp(outer: FrontendInlined) extends LazyModuleImp(outer)
+   // trigger
+   ifu.io.frontendTrigger := csrCtrl.frontend_trigger
+ 
++  // compressed FP loads/stores are illegal when xstatus.fs is off
++  ifu.io.csr_fsIsOff := csrCtrl.fsIsOff
++
+   // bpu ctrl
+   bpu.io.ctrl         := csrCtrl.bp_ctrl
+   bpu.io.reset_vector := io.reset_vector
+diff --git a/src/main/scala/xiangshan/frontend/IFU.scala b/src/main/scala/xiangshan/frontend/IFU.scala
+index b50a70c8a..effc360a8 100644
+--- a/src/main/scala/xiangshan/frontend/IFU.scala
++++ b/src/main/scala/xiangshan/frontend/IFU.scala
+@@ -80,6 +80,7 @@ class NewIFUIO(implicit p: Parameters) extends XSBundle {
+   val iTLBInter       = new TlbRequestIO
+   val pmp             = new ICachePMPBundle
+   val mmioCommitRead  = new mmioCommitRead
++  val csr_fsIsOff     = Input(Bool())
+ }
+ 
+ // record the situation in which fallThruAddr falls into
+@@ -523,7 +524,8 @@ class NewIFU(implicit p: Parameters) extends XSModule
+   val f3_instr = RegEnable(f2_instr, f2_fire)
+ 
+   expanders.zipWithIndex.foreach { case (expander, i) =>
+-    expander.io.in := f3_instr(i)
++    expander.io.in      := f3_instr(i)
++    expander.io.fsIsOff := io.csr_fsIsOff
+   }
+   // Use expanded instruction only when input is legal.
+   // Otherwise use origin illegal RVC instruction.
+@@ -919,7 +921,8 @@ class NewIFU(implicit p: Parameters) extends XSModule
+   mmioFlushWb.bits.instrRange := f3_mmio_range
+ 
+   val mmioRVCExpander = Module(new RVCExpander)
+-  mmioRVCExpander.io.in := Mux(f3_req_is_mmio, Cat(f3_mmio_data(1), f3_mmio_data(0)), 0.U)
++  mmioRVCExpander.io.in      := Mux(f3_req_is_mmio, Cat(f3_mmio_data(1), f3_mmio_data(0)), 0.U)
++  mmioRVCExpander.io.fsIsOff := io.csr_fsIsOff
+ 
+   /** external predecode for MMIO instruction */
+   when(f3_req_is_mmio) {
+diff --git a/src/main/scala/xiangshan/frontend/PreDecode.scala b/src/main/scala/xiangshan/frontend/PreDecode.scala
+index c645db22a..360601e2c 100644
+--- a/src/main/scala/xiangshan/frontend/PreDecode.scala
++++ b/src/main/scala/xiangshan/frontend/PreDecode.scala
+@@ -19,6 +19,14 @@ package xiangshan.frontend
+ import chisel3._
+ import chisel3.util._
+ import freechips.rocketchip.rocket.ExpandedInstruction
++import freechips.rocketchip.rocket.Instructions.C_FLD
++import freechips.rocketchip.rocket.Instructions.C_FLDSP
++import freechips.rocketchip.rocket.Instructions.C_FSD
++import freechips.rocketchip.rocket.Instructions.C_FSDSP
++import freechips.rocketchip.rocket.Instructions32.C_FLW
++import freechips.rocketchip.rocket.Instructions32.C_FLWSP
++import freechips.rocketchip.rocket.Instructions32.C_FSW
++import freechips.rocketchip.rocket.Instructions32.C_FSWSP
+ import freechips.rocketchip.rocket.RVCDecoder
+ import org.chipsalliance.cde.config.Parameters
+ import utility._
+@@ -281,16 +289,23 @@ class F3Predecoder(implicit p: Parameters) extends XSModule with HasPdConst {
+ 
+ class RVCExpander(implicit p: Parameters) extends XSModule {
+   val io = IO(new Bundle {
+-    val in  = Input(UInt(32.W))
+-    val out = Output(new ExpandedInstruction)
+-    val ill = Output(Bool())
++    val in      = Input(UInt(32.W))
++    val fsIsOff = Input(Bool())
++    val out     = Output(new ExpandedInstruction)
++    val ill     = Output(Bool())
+   })
+ 
+   val decoder = new RVCDecoder(io.in, XLEN, fLen, useAddiForMv = true)
+ 
++  // Compressed FP loads/stores are illegal when xstatus.fs is off. Mark them here so that the original
++  // instruction, rather than the expanded one, is sent to backend and reported in xtval.
++  // c.flw/c.fsw/c.flwsp/c.fswsp only exist in RV32, they are c.ld/c.sd/c.ldsp/c.sdsp in RV64.
++  val fpLdSt = Seq(C_FLD, C_FSD, C_FLDSP, C_FSDSP) ++ (if (XLEN == 32) Seq(C_FLW, C_FSW, C_FLWSP, C_FSWSP) else Seq())
++  val fpIll  = io.fsIsOff && fpLdSt.map(_ === io.in).reduce(_ || _)
++
+   if (HasCExtension) {
+     io.out := decoder.decode
+-    io.ill := decoder.ill
++    io.ill := decoder.ill || fpIll
+   } else {
+     io.out := decoder.passthrough
+     io.ill := false.B
+diff --git a/src/test/scala/xiangshan/frontend/RVCExpanderTest.scala b/src/test/scala/xiangshan/frontend/RVCExpanderTest.scala
+new file mode 100644
+index 000000000..ddcb96bb1
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/RVCExpanderTest.scala
+@@ -0,0 +1,32 @@
++package xiangshan.frontend
++
++import chisel3._
++import chiseltest._
++import xiangshan.XSTester
++
++class RVCExpanderTest extends XSTester {
++  behavior of "RVCExpander"
++
++  // c.fldsp fa0, 288(sp); c.fsdsp fa0, 288(sp); c.fld fa0, 8(a1); c.fsd fa0, 8(a1)
++  private val rvcFpLdSt = Seq(0x3512, 0xb22a, 0x2588, 0xa588)
++  // c.ldsp a0, 8(sp); c.sdsp a0, 8(sp); c.ld a0, 8(a1); c.sd a0, 8(a1)
++  private val rvcIntLdSt = Seq(0x6522, 0xe42a, 0x6588, 0xe588)
++  // fsd fa0, 288(sp); fld fa0, 8(a1); ld a0, 8(sp), fs of RVI instructions is checked in backend
++  private val rviLdSt = Seq(0x12a13027, 0x0085b507, 0x00813503)
++
++  it should "mark compressed fp loads/stores illegal only when fs is off" in {
++    test(new RVCExpander()(config)) { dut =>
++      // c.fldsp fa0, 288(sp) is expanded to fld fa0, 288(sp) when fs is on
++      dut.io.in.poke(0x3512.U)
++      dut.io.fsIsOff.poke(false.B)
++      dut.io.ill.expect(false.B)
++      dut.io.out.bits.expect(0x12013507.U)
++
++      for (fsIsOff <- Seq(false, true); inst <- rvcFpLdSt ++ rvcIntLdSt ++ rviLdSt) {
++        dut.io.in.poke(inst.U)
++        dut.io.fsIsOff.poke(fsIsOff.B)
++        dut.io.ill.expect((fsIsOff && rvcFpLdSt.contains(inst)).B)
++      }
++    }
++  }
++}

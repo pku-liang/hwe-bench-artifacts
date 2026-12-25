@@ -1,0 +1,179 @@
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index 963bb1a8a..fb6df1c4d 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -97,6 +97,9 @@ module tlul_adapter_sram
+   // from sram_byte to rsp_gen
+   tl_d2h_t tl_out;
+ 
++  logic error_det;      // Errors detected on the incoming request
++  logic error_internal; // Errors associated with the request forwarded by sram_byte
++
+   tlul_rsp_intg_gen #(
+     .EnableRspIntgGen(EnableRspIntgGen),
+     .EnableDataIntgGen(EnableDataIntgGen)
+@@ -116,7 +119,8 @@ module tlul_adapter_sram
+     .tl_o(tl_out),
+     .tl_sram_o(tl_i_int),
+     .tl_sram_i(tl_o_int),
+-    .error_i(intg_error)
++    .error_i(error_det),
++    .error_o(error_internal)
+   );
+ 
+   typedef struct packed {
+@@ -163,7 +167,6 @@ module tlul_adapter_sram
+   logic rspfifo_rvalid, rspfifo_rready;
+   rsp_t rspfifo_wdata,  rspfifo_rdata;
+ 
+-  logic error_internal; // Internal protocol error checker
+   logic wr_attr_error;
+   logic instr_error;
+   logic wr_vld_error;
+@@ -306,27 +309,33 @@ module tlul_adapter_sram
+ 
+ 
+   // Begin: Request Error Detection
++  //
++  // All checks are performed on the original incoming request (tl_i) rather than on the request
++  // forwarded by sram_byte (tl_i_int).  For sub-word writes, sram_byte may replace the incoming
++  // request with word-sized read-modify-write requests that use a full byte mask, which would
++  // hide protocol errors of the original request.  Erroneous requests are never converted by
++  // sram_byte, and the resulting error indication is returned through error_internal.
+ 
+   // wr_attr_error: Check if the request size,mask are permitted.
+   //    Basic check of size, mask, addr align is done in tlul_err module.
+   //    Here it checks any partial write if ByteAccess isn't allowed.
+-  assign wr_attr_error = (tl_i_int.a_opcode == PutFullData || tl_i_int.a_opcode == PutPartialData)
++  assign wr_attr_error = (tl_i.a_opcode == PutFullData || tl_i.a_opcode == PutPartialData)
+                          ? ((ByteAccess == 0) ?
+-                           (tl_i_int.a_mask != '1 || tl_i_int.a_size != 2'h2) : 1'b0)
++                           (tl_i.a_mask != '1 || tl_i.a_size != 2'h2) : 1'b0)
+                            : 1'b0;
+ 
+   // An instruction type transaction is only valid if en_ifetch is enabled
+-  assign instr_error = prim_mubi_pkg::mubi4_test_true_strict(tl_i_int.a_user.instr_type) &
++  assign instr_error = prim_mubi_pkg::mubi4_test_true_strict(tl_i.a_user.instr_type) &
+                        prim_mubi_pkg::mubi4_test_false_loose(en_ifetch_i);
+ 
+   if (ErrOnWrite == 1) begin : gen_no_writes
+-    assign wr_vld_error = tl_i_int.a_opcode != Get;
++    assign wr_vld_error = tl_i.a_opcode != Get;
+   end else begin : gen_writes_allowed
+     assign wr_vld_error = 1'b0;
+   end
+ 
+   if (ErrOnRead == 1) begin: gen_no_reads
+-    assign rd_vld_error = tl_i_int.a_opcode == Get;
++    assign rd_vld_error = tl_i.a_opcode == Get;
+   end else begin : gen_reads_allowed
+     assign rd_vld_error = 1'b0;
+   end
+@@ -334,13 +343,20 @@ module tlul_adapter_sram
+   tlul_err u_err (
+     .clk_i,
+     .rst_ni,
+-    .tl_i(tl_i_int),
++    .tl_i(tl_i),
+     .err_o (tlul_error)
+   );
+ 
+   // error return is transactional and thus does not used the "latched" intg_err signal
+-  assign error_internal = wr_attr_error | wr_vld_error | rd_vld_error | instr_error |
+-                          tlul_error    | intg_error;
++  assign error_det = wr_attr_error | wr_vld_error | rd_vld_error | instr_error |
++                     tlul_error    | intg_error;
++
++  // Since the checks above operate on tl_i, not all attributes of tl_i_int are used.
++  logic unused_tl_i_int;
++  assign unused_tl_i_int = ^{tl_i_int.a_param,
++                             tl_i_int.a_address,
++                             tl_i_int.a_user.rsvd,
++                             tl_i_int.a_user.cmd_intg};
+   // End: Request Error Detection
+ 
+   assign reqfifo_wvalid = a_ack ; // Push to FIFO only when granted
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index 937c21dc6..90a8bc30f 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -28,10 +28,15 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   output tl_h2d_t tl_sram_o,
+   input tl_d2h_t tl_sram_i,
+ 
+-  // if incoming transaction already has an integrity error, do not
+-  // attempt to handle the byte-write access.  Instead treat as
+-  // feedthrough and allow the system to directly error back
+-  input error_i
++  // if incoming transaction already has an error (e.g. integrity or protocol error),
++  // do not attempt to handle the byte-write access.  Instead treat as
++  // feedthrough and allow the system to directly error back.
++  // The error indication is ignored while the module is in the middle of a byte
++  // write access, since the incoming transaction is stalled during that time.
++  input error_i,
++
++  // error indication that belongs to the transaction forwarded on tl_sram_o
++  output logic error_o
+ );
+ 
+   // state enumeration
+@@ -78,7 +83,7 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   assign sram_a_ack = tl_sram_o.a_valid & tl_sram_i.a_ready;
+   assign sram_d_ack = tl_sram_i.d_valid & tl_sram_o.d_ready;
+   assign wr_txn = (tl_i.a_opcode == PutFullData) | (tl_i.a_opcode == PutPartialData);
+-  assign byte_req_ack = byte_wr_txn & a_ack & ~error_i;
++  assign byte_req_ack = byte_wr_txn & a_ack;
+ 
+   logic [3:0] txn_cnt;
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -93,7 +98,9 @@ module tlul_sram_byte import tlul_pkg::*; #(
+ 
+   // when to select internal signals instead of passthru
+   if (EnableIntg) begin : gen_dyn_sel
+-    assign byte_wr_txn = tl_i.a_valid & ~&tl_i.a_mask & wr_txn;
++    // erroneous transactions are never turned into a read-modify-write, since that
++    // would hide the error of the original transaction.
++    assign byte_wr_txn = tl_i.a_valid & ~&tl_i.a_mask & wr_txn & ~error_i;
+     assign sel_int = byte_wr_txn | stall_host ? SelInt : SelPassThru;
+     // TODO(#7461): remove this register, once this issue has been addressed.
+     always_ff @(posedge clk_i or negedge rst_ni) begin : p_regs
+@@ -295,6 +302,13 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   if (EnableIntg) begin : gen_intg_hookup
+     assign tl_sram_o = (sel_int == SelInt) ? tl_h2d_intg : tl_i;
+ 
++    // Erroneous transactions are always passed through (see byte_wr_txn), hence the error
++    // can be forwarded as is.  While the host is stalled, the incoming transaction has not
++    // been accepted and only internally generated read-modify-write transactions are
++    // forwarded.  These are derived from error-free transactions and must not inherit the
++    // error of the stalled transaction.
++    assign error_o = error_i & ~stall_host;
++
+     logic [top_pkg::TL_SZW-1:0] a_size;
+     prim_fifo_sync #(
+       .Width(top_pkg::TL_SZW),
+@@ -337,18 +351,22 @@ module tlul_sram_byte import tlul_pkg::*; #(
+                            sel_int,
+                            fifo_rdy,
+                            byte_req_ack,
+-                           wr_txn,
+-                           error_i};
++                           wr_txn};
+     assign tl_sram_o = tl_i;
+     assign tl_o = tl_sram_i;
++    assign error_o = error_i;
+   end
+ 
+   // byte access should trigger state change
+   if (EnableIntg) begin : gen_intg_asserts
+     // when byte access detected, go to wait read
+-    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask |=>
++    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask & ~error_i |=>
+       state_q inside {StWaitRd, StFlush})
+ 
++    // erroneous transactions must not be converted into a read-modify-write operation,
++    // they are forwarded as is together with their error indication
++    `ASSERT(ErrorPassThru_A, a_ack & error_i |-> (sel_int == SelPassThru) & error_o)
++
+     // when in wait for read, a successful response should move to write phase
+     `ASSERT(ReadCompleteStateChange_A, (state_q == StWaitRd) & sram_d_ack |=> state_q == StWriteCmd)
+ 

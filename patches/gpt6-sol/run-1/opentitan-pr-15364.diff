@@ -1,0 +1,137 @@
+diff --git a/hw/ip/entropy_src/data/entropy_src.hjson b/hw/ip/entropy_src/data/entropy_src.hjson
+index c0cd03a47..189f68076 100644
+--- a/hw/ip/entropy_src/data/entropy_src.hjson
++++ b/hw/ip/entropy_src/data/entropy_src.hjson
+@@ -1405,11 +1405,12 @@
+           name: "ES_FW_OV_DISABLE_ALERT",
+           desc: '''
+                 This bit is set when !!FW_OV_SHA3_START has been set to MuBi4 False, without
+-                waiting for the FW_OV packer FIFO to clear.  The final entropy entry in the FIFO
+-                will not be included in the SHA3 digest. (Rather it will be added to the
+-                subsequent SHA3 digest.) To avoid this alert, monitor !!FW_OV_WR_FIFO_FULL before
+-                clearing !!FW_OV_SHA3_START. This alert only applies when both FW_OV_MODE and
+-                FW_OV_ENTROPY_INSERT are set to MuBi4True.
++                waiting for the FW_OV packer FIFO to clear. The final entropy entry may miss
++                the current SHA3 digest and enter the subsequent digest instead. To avoid this
++                alert, monitor !!FW_OV_WR_FIFO_FULL before clearing !!FW_OV_SHA3_START.
++                When SHA3 conditioning is enabled, the next two SHA3 outputs are discarded,
++                even if the pending word drains in time and the digests are valid. This alert
++                only applies when both FW_OV_MODE and FW_OV_ENTROPY_INSERT are set to MuBi4True.
+                 Writing a zero resets this status bit.
+                 '''
+         }
+diff --git a/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv b/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
+index 544d9b97e..76ded8d17 100644
+--- a/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
++++ b/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
+@@ -35,6 +35,8 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+   // so we track it in a separate variable for fw_ov
+   bit fw_ov_sha_enabled    = 0;
+   bit fw_ov_pipe_enabled   = 0;
++  // A disable alert makes the next two conditioned outputs unusable.
++  int unsigned sha3_outputs_to_discard = 0;
+ 
+   // This scoreboard is not capable of anticipating with single-cycle accuracy whether the observe
+   // and entropy data FIFOs are empty.  However, we can note when they have been explicitly cleared
+@@ -942,6 +944,7 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+     if(rst_type == HardReset) begin
+       sha_process_q.delete();
+       raw_process_q.delete();
++      sha3_outputs_to_discard = 0;
+     end
+     if (rst_type == Disable) begin
+       raw_process_q.delete();
+@@ -1463,12 +1466,12 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+                 if (fw_ov_pipe_enabled) begin
+                   if (cfg.precon_fifo_vif.write_forbidden) begin
+                     // SW _shouldn't_ turn off the SHA3 processing until the last data word
+-                    // has been processed.  However if it _does_, we should note an alert.
+-                    // We can also make an accurate prediction of the output (to pass our sims).
++                    // has been processed. The current and following SHA3 outputs are discarded,
++                    // even if this word drains in time to produce a valid digest.
+                     //
+-                    // Process the entropy EXCEPT for the last stuck word
+-                    // which we load into the next round.
++                    // Model the usual case, in which the last word enters the next digest.
+                     bit [SHACondWidth - 1:0] sha_temp = sha_process_q.pop_back();
++                    sha3_outputs_to_discard = 2;
+                     `uvm_info(`gfn, "SHA3 disabled for FW_OV (Illegally, data present)", UVM_FULL)
+                     package_and_release_entropy();
+                     sha_process_q.push_back(sha_temp);
+@@ -1483,9 +1486,10 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+                   // SHA is disabled while the DUT is disabled.
+                   // Another Illegal use case, one that doesn't even process the data.
+                   // Expect an alert even though the dut won't do anything with it
++                  sha3_outputs_to_discard = 2;
+                   set_exp_alert(.alert_name("recov_alert"), .is_fatal(0));
+                   `DV_CHECK_FATAL(recov_sts_fld.predict(.value(1'b1), .kind(UVM_PREDICT_READ)));
+-                    `uvm_info(`gfn, "SHA3 disabled for FW_OV (Illegally, disabled)", UVM_FULL)
++                  `uvm_info(`gfn, "SHA3 disabled for FW_OV (Illegally, disabled)", UVM_FULL)
+                 end
+               end
+               fw_ov_sha_enabled = (start_mubi == MuBi4True);
+@@ -2082,6 +2086,12 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+     `uvm_info(`gfn, $sformatf("sha_process_q.size(): %01d", sha_process_q.size()), UVM_FULL)
+     fips_csrng = predict_fips_csrng();
+ 
++    if (do_condition_data() && sha3_outputs_to_discard != 0) begin
++      sha3_outputs_to_discard--;
++      `uvm_info(`gfn, "Discarding SHA3 output after FW_OV disable alert", UVM_MEDIUM)
++      return;
++    end
++
+     // package data for routing to SW and to CSRNG:
+     csrng_seed = get_csrng_seed(fips_csrng);
+ 
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 5b3980f65..19e3c52fa 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -479,6 +479,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic        sha3_start_mask_q, sha3_start_mask_d;
+   logic        main_sm_extd_en_n_d, main_sm_extd_en_n_q;
+   logic        sha3_flush_q, sha3_flush_d;
++  logic [1:0]  fw_ov_sha3_discard_q, fw_ov_sha3_discard_d;
++  logic        fw_ov_sha3_discard_alert;
++  logic        sha3_output_candidate;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -493,6 +496,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+       es_bypass_mode_q       <= '0;
+       mubi_mod_en_dly_q      <= prim_mubi_pkg::MuBi4False;
+       sha3_flush_q           <= '0;
++      fw_ov_sha3_discard_q   <= '0;
+       sha3_start_mask_q      <= '0;
+       main_sm_extd_en_n_q    <= 1'b1;
+       sha3_done_q            <= prim_mubi_pkg::MuBi4False;
+@@ -507,6 +511,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+       sha3_msg_rdy_mask_q    <= sha3_msg_rdy_mask_d;
+       es_bypass_mode_q       <= es_bypass_mode_d;
+       sha3_flush_q           <= sha3_flush_d;
++      fw_ov_sha3_discard_q   <= fw_ov_sha3_discard_d;
+       sha3_start_mask_q      <= sha3_start_mask_d;
+       main_sm_extd_en_n_q    <= main_sm_extd_en_n_d;
+       mubi_mod_en_dly_q      <= mubi_mod_en_dly_d;
+@@ -2594,7 +2599,20 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign sha3_flush_d = stale_seed_processing ? 1'b1 :
+                         main_stage_push_raw ? 1'b0 :
+                         sha3_flush_q;
+-  assign main_stage_push = main_stage_push_raw & !sha3_flush_q;
++
++  // An early FW override SHA3 stop can leave a word in the preconditioner FIFO. It may be
++  // absorbed into either of the next two digests, so discard both even if the FIFO drains in
++  // time and the digests happen to be correct. Count conditioner outputs, not FIFO writes: a
++  // discarded output must advance this count even when the final FIFO is full.
++  assign fw_ov_sha3_discard_alert = es_fw_ov_disable_alert && !es_bypass_mode;
++  assign sha3_output_candidate = main_stage_push_raw && !es_bypass_mode;
++  assign fw_ov_sha3_discard_d = fw_ov_sha3_discard_alert ?
++                                 (sha3_output_candidate ? 2'd1 : 2'd2) :
++                                 (sha3_output_candidate && (fw_ov_sha3_discard_q != 2'd0)) ?
++                                 fw_ov_sha3_discard_q - 2'd1 : fw_ov_sha3_discard_q;
++  assign main_stage_push = main_stage_push_raw & !sha3_flush_q &
++                           !(sha3_output_candidate &&
++                             ((fw_ov_sha3_discard_q != 2'd0) || fw_ov_sha3_discard_alert));
+ 
+   // If the SHA3 processing endures all the way through a disable pulse, the SM may miss
+   // disable events entirely.  This extends any disable pulses until they can be seen

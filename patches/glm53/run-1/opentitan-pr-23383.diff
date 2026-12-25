@@ -1,0 +1,251 @@
+diff --git a/hw/ip/hmac/dv/env/hmac_env_pkg.sv b/hw/ip/hmac/dv/env/hmac_env_pkg.sv
+index 06a48091a5..2e5cd72211 100644
+--- a/hw/ip/hmac/dv/env/hmac_env_pkg.sv
++++ b/hw/ip/hmac/dv/env/hmac_env_pkg.sv
+@@ -32,11 +32,18 @@ package hmac_env_pkg;
+   parameter uint32 HMAC_BLK_SIZE_SHA2_256     = 512/8;  // Nb bytes
+   parameter uint32 HMAC_BLK_SIZE_SHA2_384_512 = 1024/8; // Nb bytes
+   // 48 cycles of hashing, 16 cycles to rd next 16 words, 1 cycle to update digest
+-  parameter uint32 HMAC_MSG_PROCESS_CYCLES   = 65;
++  parameter uint32 HMAC_MSG_PROCESS_CYCLES         = 65;
++  // 80 cycles of hashing and 1 cycle to update digest for SHA-2 384/512, during which the
++  // msg fifo is not read anymore (except for the 2-word read-ahead into the 64-bit word
++  // assembly buffer of the SHA-2 384/512 datapath)
++  parameter uint32 HMAC_MSG_PROCESS_CYCLES_384_512 = 81;
+   // 80 cycles for hmac key padding
+-  parameter uint32 HMAC_KEY_PROCESS_CYCLES   = 80;
++  parameter uint32 HMAC_KEY_PROCESS_CYCLES         = 80;
++  // 32 cycles to stream the 1024-bit key block into the SHA-2 384/512 engine before the msg
++  // fifo is read (the key block itself is hashed as part of the hmac inner hash)
++  parameter uint32 HMAC_KEY_PROCESS_CYCLES_384_512 = 32;
+   // 1 cycles to write a msg word to hmac_msg_fifo
+-  parameter uint32 HMAC_WR_WORD_CYCLE        = 1;
++  parameter uint32 HMAC_WR_WORD_CYCLE               = 1;
+ 
+   parameter uint NUM_DIGESTS = 16;
+   parameter uint NUM_KEYS    = 32;
+diff --git a/hw/ip/hmac/dv/env/hmac_scoreboard.sv b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+index de35a2a868..b5aeaaf52a 100644
+--- a/hw/ip/hmac/dv/env/hmac_scoreboard.sv
++++ b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+@@ -18,6 +18,21 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+   bit [5:0]       key_length;
+   bit             invalid_cfg;
+   event           sample_cfg;
++  // Digest size started is SHA-2 384 or 512 (1024-bit block size datapath)
++  bit             sha2_384_512_started;
++  // Cycle counter (incremented on the rising clock edge) used to model the msg fifo read
++  // stalls of the SHA-2 384/512 datapath
++  int unsigned    cyc_cnt;
++  // Cycle at which the SHA-2 384/512 compression currently blocking the msg fifo reads ends
++  // (0 if no compression is currently blocking the reads)
++  int unsigned    fifo_rd_gap_end;
++  // Cycles at which the words counted in hmac_wr_cnt were written, in order, used to check
++  // whether a word is written before or after the cycle at which a compression completes
++  int unsigned    wr_cyc_q[$];
++  // Indicates that the complete 64-bit word read ahead into the SHA-2 384/512 word assembly
++  // buffer is pushed to the SHA-2 engine only when the next msg fifo word is written: reading
++  // that msg fifo word then takes one additional cycle
++  bit             fifo_rd_flush_pending;
+ 
+   function void build_phase(uvm_phase phase);
+     super.build_phase(phase);
+@@ -30,13 +45,18 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+       hmac_process_fifo_wr();
+       hmac_process_fifo_rd();
+       monitor_cov();
++      begin : count_cycles
++        forever begin
++          cfg.clk_rst_vif.wait_clks(1);
++          cyc_cnt++;
++        end
++      end
+     join_none
+   endtask
+ 
+   virtual task process_tl_access(tl_seq_item item, tl_channels_e channel, string ral_name);
+     uvm_reg csr;
+-    // TODO: enable back do_read_check once synchronization works for all digest sizes
+-    bit     do_read_check           = 1'b0;
++    bit     do_read_check           = 1'b1;
+     bit     do_cycle_accurate_check = 1'b1;
+     bit     write                   = item.is_write();
+     string  csr_name;
+@@ -59,11 +79,11 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     if (write && channel == AddrChannel) begin
+       // push the msg into msg_fifo
+       if ((item.a_addr & addr_mask) inside {[HMAC_MSG_FIFO_BASE : HMAC_MSG_FIFO_LAST_ADDR]}) begin
+-        if (!sha_en) begin
+-          update_err_intr_code(SwHashStartWhenShaDisabled);
+-        end else if (!hmac_start) begin
++        if (!hmac_start || invalid_cfg) begin
++          // the hash was not started, or it was blocked from starting because the
++          // configuration is invalid, so the DUT blocks the msg fifo write and raises an error
+           update_err_intr_code(SwPushMsgWhenDisallowed);
+-        end else if (hmac_start && !cfg.under_reset) begin
++        end else if (!cfg.under_reset) begin
+           bit [7:0] bytes[4];
+           bit [7:0] msg[$];
+           // Register coverage for the fact that a write occurs to the message FIFO during
+@@ -117,12 +137,25 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                   update_wr_msg_length(0);
+                   // update digest size to the new one only at the start signal
+                   previous_digest_size = ral.cfg.digest_size.get_mirrored_value();
++                  // the DUT latches the digest size at hash_start and only reads the msg fifo
++                  // accordingly (16-word blocks for SHA-2 256, 32-word blocks for SHA-2 384/512)
++                  sha2_384_512_started = previous_digest_size inside {SHA2_384, SHA2_512};
+                   `uvm_info(`gfn, $sformatf(
+                             "setting previous digest: %4b", previous_digest_size), UVM_LOW)
+                 end
+               end
+             end else if (item.a_data[HashStart]) begin
+-              if (!sha_en) begin
++              // check that HMAC is configured correctly: an invalid configuration has the
++              // highest priority in the DUT's error code, even when SHA-2 is disabled
++              invalid_cfg = (ral.cfg.digest_size.get_mirrored_value() == SHA2_None) |
++                            ((ral.cfg.key_length.get_mirrored_value() == Key_None)  &
++                              ral.cfg.hmac_en.get_mirrored_value())                  |
++                            ((ral.cfg.digest_size.get_mirrored_value() == SHA2_256) &
++                              (ral.cfg.key_length.get_mirrored_value() == Key_1024) &
++                              ral.cfg.hmac_en.get_mirrored_value());
++              if (invalid_cfg) begin
++                update_err_intr_code(SwInvalidConfig);
++              end else if (!sha_en) begin
+                 update_err_intr_code(SwHashStartWhenShaDisabled);
+               end else begin
+                 update_err_intr_code(SwHashStartWhenActive);
+@@ -228,9 +261,13 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+         bit [5:0]       hmac_fifo_depth  = hmac_wr_cnt - hmac_rd_cnt;
+         bit             hmac_fifo_full   = hmac_fifo_depth == HMAC_MSG_FIFO_DEPTH_WR;
+         bit             hmac_fifo_empty  = hmac_fifo_depth == 0;
+-        bit [TL_DW-1:0] hmac_status_data = (hmac_fifo_empty << HmacStaMsgFifoEmpty) |
+-                                           (hmac_fifo_full  << HmacStaMsgFifoFull)  |
+-                                           (hmac_fifo_depth << HmacStaMsgFifoDepthLsb);
++        // the DUT is idle when no hash is running (a hash started with an invalid
++        // configuration never runs) and all previously written msgs have been consumed
++        bit             hmac_idle        = !((hmac_start || hmac_process) && !invalid_cfg);
++        bit [TL_DW-1:0] hmac_status_data = (hmac_idle        << HmacIdle)           |
++                                           (hmac_fifo_empty  << HmacStaMsgFifoEmpty) |
++                                           (hmac_fifo_full   << HmacStaMsgFifoFull)  |
++                                           (hmac_fifo_depth  << HmacStaMsgFifoDepthLsb);
+         void'(ral.status.predict(.value(hmac_status_data), .kind(UVM_PREDICT_READ)));
+       end else if (csr_name == "intr_state") begin
+         if (fifo_empty && ral.intr_state.fifo_empty.get_mirrored_value() != 1) begin
+@@ -379,6 +416,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     sha_en      = ral.cfg.sha_en.get_reset();
+     key_length  = ral.cfg.key_length.get_reset();
+     digest_size = ral.cfg.digest_size.get_reset();
++    sha2_384_512_started = 0;
+     msg_q.delete();
+     cfg.wipe_secret_triggered = 0;
+   endfunction
+@@ -388,6 +426,9 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     hmac_wr_cnt  = 0;
+     hmac_rd_cnt  = 0;
+     hmac_process = 0;
++    fifo_rd_gap_end = 0;
++    fifo_rd_flush_pending = 0;
++    wr_cyc_q.delete();
+   endfunction
+ 
+   // hmac_wr_cnt was incremented every time when msg_q has 4 bytes streamed in
+@@ -415,6 +456,10 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                   wait((hmac_wr_cnt - hmac_rd_cnt) < HMAC_MSG_FIFO_DEPTH_WR);
+                 end
+                 @(negedge cfg.clk_rst_vif.clk);
++                // record the cycle at which the word is written before updating the write
++                // count, so that the msg fifo read model below can check whether the word is
++                // written before or after a compression completes
++                wr_cyc_q.push_back(cyc_cnt);
+                 hmac_wr_cnt++;
+                 `uvm_info(`gfn, $sformatf("increase wr cnt %0d", hmac_wr_cnt), UVM_HIGH)
+                 cfg.clk_rst_vif.wait_clks(HMAC_WR_WORD_CYCLE);
+@@ -452,6 +497,10 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+   // rd_cnt followed by wr_cnt with a clk cycle delay, except:
+   // 1). hmac process key: DUT will process the key first
+   // 2). read cnt reaches FIFO_MAX: DUT will process msg in the FIFO
++  // 3). for SHA-2 384/512, the msg fifo words are read in pairs to assemble the 64-bit words
++  //     of the 1024-bit block: while a block is being compressed, two more words are read
++  //     ahead into the word assembly buffer and the msg fifo is not read anymore until the
++  //     compression completes
+   virtual task hmac_process_fifo_rd();
+     bit key_processed;
+     fork
+@@ -465,10 +514,22 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+             begin : key_padding
+               wait(hmac_start && sha_en);
+               if (ral.cfg.hmac_en.get_mirrored_value() && hmac_rd_cnt == 0 && !invalid_cfg) begin
+-                // 80 cycles for hmac key padding, 1 cycle for hash_start reg to reset
+-                cfg.clk_rst_vif.wait_clks(HMAC_KEY_PROCESS_CYCLES + 1);
++                if (sha2_384_512_started) begin
++                  // 32 cycles to stream in the 1024-bit key block, 1 cycle for hash_start
++                  // reg to reset: the first msg fifo words are read (into the word assembly
++                  // buffer) while the key block is being compressed
++                  cfg.clk_rst_vif.wait_clks(HMAC_KEY_PROCESS_CYCLES_384_512 + 1);
++                end else begin
++                  // 80 cycles for hmac key padding, 1 cycle for hash_start reg to reset
++                  cfg.clk_rst_vif.wait_clks(HMAC_KEY_PROCESS_CYCLES + 1);
++                end
+                 @(negedge cfg.clk_rst_vif.clk);
+                 key_processed = 1;
++                if (sha2_384_512_started) begin
++                  // msg fifo reads are blocked at the read-ahead word pair until the
++                  // compression of the key block completes
++                  fifo_rd_gap_end = cyc_cnt + HMAC_MSG_PROCESS_CYCLES_384_512;
++                end
+               end
+               while (1) begin
+                 // TODO: check if we need the error checking here - might not be necessary
+@@ -497,6 +558,14 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+           fork
+             begin : hmac_fifo_rd
+               wait((hmac_wr_cnt > hmac_rd_cnt) && (sha_en));
++              if (fifo_rd_flush_pending) begin
++                // the word pair buffered in the word assembly buffer is pushed to the SHA-2
++                // engine first, so reading the next msg fifo word takes one additional cycle
++                fifo_rd_flush_pending = 0;
++                // delay 1 ps to make sure did not sample right at negedge clk
++                #1ps;
++                cfg.clk_rst_vif.wait_n_clks(1);
++              end
+               if (ral.cfg.hmac_en.get_mirrored_value() && hmac_rd_cnt == 0) begin
+                 `uvm_info(`gfn, $sformatf("waiting on key processing to complete"), UVM_HIGH)
+                 wait(key_processed);
+@@ -505,8 +574,36 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+               #1ps; // delay 1 ps to make sure did not sample right at negedge clk
+               cfg.clk_rst_vif.wait_n_clks(1);
+               hmac_rd_cnt++;
++              void'(wr_cyc_q.pop_front());
+               `uvm_info(`gfn, $sformatf("increase rd cnt %0d", hmac_rd_cnt), UVM_HIGH)
+-              if (hmac_rd_cnt % HMAC_MSG_FIFO_DEPTH_RD == 0) begin
++              if (sha2_384_512_started) begin
++                if (hmac_rd_cnt % HMAC_MSG_FIFO_DEPTH_512 == 0) begin
++                  // the last word pair of a 1024-bit block has been consumed by the SHA-2
++                  // engine, which starts compressing the block: the msg fifo read can only
++                  // resume once the compression completes
++                  fifo_rd_gap_end = cyc_cnt + HMAC_MSG_PROCESS_CYCLES_384_512 + 1;
++                end else if (hmac_rd_cnt % HMAC_MSG_FIFO_DEPTH_512 == 2 &&
++                              fifo_rd_gap_end != 0) begin
++                  // second word of the read-ahead pair: if the pair was completed while the
++                  // compression was still running, it remains buffered until the compression
++                  // completes and the msg fifo is not read in the meantime
++                  if (cyc_cnt < fifo_rd_gap_end) begin
++                    `uvm_info(`gfn, $sformatf("start waiting on message processing now"), UVM_HIGH)
++                    cfg.clk_rst_vif.wait_n_clks(fifo_rd_gap_end - cyc_cnt);
++                    `uvm_info(`gfn, $sformatf("message processing has completed"), UVM_HIGH)
++                    // if the msg fifo is empty when the compression completes, the buffered
++                    // word pair is pushed to the SHA-2 engine only once the next msg fifo
++                    // word is written, which holds that word in the msg fifo while it is
++                    // transferred
++                    if (wr_cyc_q.size() == 0 || wr_cyc_q[0] >= fifo_rd_gap_end) begin
++                      fifo_rd_flush_pending = 1;
++                      `uvm_info(`gfn, $sformatf("read-ahead pair buffered until next msg word"),
++                                UVM_HIGH)
++                    end
++                  end
++                  fifo_rd_gap_end = 0;
++                end
++              end else if (hmac_rd_cnt % HMAC_MSG_FIFO_DEPTH_RD == 0) begin
+                 `uvm_info(`gfn, $sformatf("start waiting on message processing now"), UVM_HIGH)
+                 cfg.clk_rst_vif.wait_n_clks(HMAC_MSG_PROCESS_CYCLES);
+                 `uvm_info(`gfn, $sformatf("message processing has completed"), UVM_HIGH)

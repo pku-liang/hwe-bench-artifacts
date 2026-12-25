@@ -1,0 +1,116 @@
+diff --git a/hw/ip/hmac/dv/env/hmac_scoreboard.sv b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+index ab823877ea..23a873e917 100644
+--- a/hw/ip/hmac/dv/env/hmac_scoreboard.sv
++++ b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+@@ -305,26 +305,29 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                        expected_digest_size), UVM_HIGH)
+ 
+           // If wipe_secret is triggered, ensure the predicted value does not match the readout
+-          // digest.
++          // digest, regardless of digest size or key length.
+           if (cfg.wipe_secret_triggered) begin
+-            if (expected_digest_size == SHA2_256) begin
+-              if (digest_idx < 8) begin
+-                `DV_CHECK_NE(real_digest_val, exp_digest[digest_idx]);
+-                // Update new digest data to the exp_digest variable.
+-                 exp_digest[digest_idx] = real_digest_val;
+-                `uvm_info(`gfn, $sformatf("Updating digest to read value after wiping 0x%0h",
+-                          exp_digest[digest_idx]), UVM_HIGH)
+-              end
++            if ((expected_digest_size == SHA2_256) && (digest_idx < 8)) begin
++              `DV_CHECK_NE(real_digest_val, exp_digest[digest_idx]);
++            end
++            if ((expected_digest_size == SHA2_384) && (digest_idx < 16)) begin
++              `DV_CHECK_NE(real_digest_val, exp_digest[digest_idx]);
+             end
++            if ((expected_digest_size == SHA2_512) && (digest_idx < 16)) begin
++              `DV_CHECK_NE(real_digest_val, exp_digest[digest_idx]);
++            end
++            // Update new digest data to the exp_digest variable.
++            exp_digest[digest_idx] = real_digest_val;
++            `uvm_info(`gfn, $sformatf("Updating digest to read value after wiping 0x%0h",
++                      exp_digest[digest_idx]), UVM_HIGH)
+           end else begin
+             `uvm_info(`gfn, $sformatf("expected digest[%0d] 0x%0h",
+                       digest_idx, exp_digest[digest_idx]), UVM_LOW)
+             if (expected_digest_size == SHA2_256) begin
+               if (digest_idx < 8) begin
+                 `DV_CHECK_EQ(real_digest_val, exp_digest[digest_idx]);
+-              end else begin
+-                `DV_CHECK_EQ(real_digest_val, '0);
+               end
++              // DIGEST_8..15 are not part of the 256-bit digest.
+             end else if (expected_digest_size == SHA2_512) begin
+                 if (expected_digest_swap == 1'b0) begin
+                    if (digest_idx % 2) begin // odd index then compare with smaller index
+@@ -336,9 +339,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                   `DV_CHECK_EQ(real_digest_val, exp_digest[digest_idx]);
+                 end
+             end else if (expected_digest_size == SHA2_384) begin
+-              if (digest_idx > 11) begin
+-                `DV_CHECK_EQ(real_digest_val, '0); // truncated digest words
+-              end else begin
++              if (digest_idx <= 11) begin
+                 if (expected_digest_swap == 1'b0) begin
+                    if (digest_idx % 2) begin // odd index then compare with smaller index
+                     `DV_CHECK_EQ(real_digest_val, exp_digest[digest_idx-1]);
+@@ -349,6 +350,7 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+                   `DV_CHECK_EQ(real_digest_val, exp_digest[digest_idx]);
+                 end
+               end
++              // DIGEST_12..15 are not part of the 384-bit digest.
+             end
+           end
+           return;
+diff --git a/hw/ip/hmac/rtl/hmac.sv b/hw/ip/hmac/rtl/hmac.sv
+index 316743a4bd..90035251a9 100644
+--- a/hw/ip/hmac/rtl/hmac.sv
++++ b/hw/ip/hmac/rtl/hmac.sv
+@@ -220,15 +220,14 @@ module hmac
+     assign hw2reg.key[31-i].d      = '0;
+   end
+ 
+-  // Retain the previous digest in CSRs until HMAC is actually started with a valid configuration
++  // Retain the previous digest in CSRs until HMAC is actually started with a valid configuration.
++  // The digest layout depends on the digest size that produced the retained digest.
+   always_comb begin : assign_digest_reg
+     for (int i = 0; i < 16; i++) begin
+       // default
+-      if (i < 8) begin
+-        // digest SW -> HW
+-        digest_sw[i]    = '0;
+-        digest_sw_we[i] = '0;
+-      end
++      // digest SW -> HW
++      digest_sw[i]    = '0;
++      digest_sw_we[i] = '0;
+       // digest HW -> SW
+       hw2reg.digest[i].d = '0;
+ 
+@@ -240,7 +239,10 @@ module hmac
+           digest_sw[i]       = {32'h0, conv_endian32(reg2hw.digest[i].q, digest_swap)};
+           digest_sw_we[i]    = reg2hw.digest[i].qe;
+         end else begin
+-          hw2reg.digest[i].d = '0;
++          // Only the first eight words belong to the 256-bit digest. The remaining
++          // words are not part of the digest and are returned from the retained
++          // value rather than being forced to zero.
++          hw2reg.digest[i].d = conv_endian32(digest[i % 8][31:0], digest_swap);
+         end
+       end else if ((digest_size_started_q == SHA2_384) || (digest_size_started_q == SHA2_512)) begin
+         if (i % 2 == 0 && i < 15) begin // even index
+diff --git a/hw/ip/prim/rtl/prim_sha2.sv b/hw/ip/prim/rtl/prim_sha2.sv
+index d6b66160cc..2f8a70bbd4 100644
+--- a/hw/ip/prim/rtl/prim_sha2.sv
++++ b/hw/ip/prim/rtl/prim_sha2.sv
+@@ -141,7 +141,9 @@ module prim_sha2 import prim_sha2_pkg::*;
+     always_comb begin : compute_digest_multimode
+       digest_d = digest_q;
+       if (wipe_secret_i) begin
+-        digest_d = {16{wipe_v_i}};
++        // Make every visible 32-bit digest word equal the wipe value, so the
++        // retained digest is fully corrupted regardless of digest size.
++        digest_d = {8{wipe_v_i, wipe_v_i}};
+       end else if (hash_start_i) begin
+         for (int i = 0 ; i < 8 ; i++) begin
+           if (digest_mode_i == SHA2_256) begin

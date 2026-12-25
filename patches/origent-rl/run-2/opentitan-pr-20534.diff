@@ -1,0 +1,161 @@
+diff --git a/hw/ip/rv_dm/rtl/rv_dm.sv b/hw/ip/rv_dm/rtl/rv_dm.sv
+index b19c6ec38..17a2b6bed 100644
+--- a/hw/ip/rv_dm/rtl/rv_dm.sv
++++ b/hw/ip/rv_dm/rtl/rv_dm.sv
+@@ -319,6 +319,7 @@ module rv_dm
+     .flush_ack_o   (),
+     .resp_pending_o(),
+     .lc_en_i       (pinmux_hw_debug_en[PmEnDmiTlulLcGate]),
++    .ErrOnGating   (1'b0),
+     .err_o         (dmi_gate_intg_error)
+   );
+ 
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_dmi.sv b/hw/ip/tlul/rtl/tlul_adapter_dmi.sv
+index 1da835c87..5170b3ee4 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_dmi.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_dmi.sv
+@@ -89,9 +89,12 @@ module tlul_adapter_dmi
+     end
+   end
+ 
+-  // Send back a bus error if the dm_csrs module responded with an error.
++  // A DTM_ERR response from dm_csrs means the debug module is unavailable. Return a blank,
++  // non-error response in that case; other errors are still reported as bus errors.
+   logic error_resp;
+-  assign error_resp = error_q || (dmi_resp_i.resp == dm::DTM_ERR);
++  logic dtm_err_resp;
++  assign dtm_err_resp = (dmi_resp_i.resp == dm::DTM_ERR);
++  assign error_resp = error_q || (dmi_resp_i.resp != dm::DTM_SUCCESS && !dtm_err_resp);
+ 
+   tlul_pkg::tl_d2h_t tl_d2h_o_pre;
+   assign tl_d2h_o_pre = '{
+@@ -106,8 +109,10 @@ module tlul_adapter_dmi
+     d_size:   reqsz_q,
+     d_source: reqid_q,
+     d_sink:   '0,
+-    // Blank data upon error in the same way as other TL-UL adapters would in OpenTitan.
+-    d_data:   (rd_req_q && !(error_resp || wr_req_q)) ? dmi_resp_i.data : {top_pkg::TL_DW{1'b1}},
++    // A DTM_ERR response means the debug module is unavailable. Return zeros for it in the same
++    // way as other TL-UL adapters blank data on instruction-fetch errors.
++    d_data:   (rd_req_q && (dmi_resp_i.resp == dm::DTM_SUCCESS)) ? dmi_resp_i.data :
++                dtm_err_resp ? '0 : {top_pkg::TL_DW{1'b1}},
+     d_user:   '0,
+     d_error:  error_resp
+   };
+diff --git a/hw/ip/tlul/rtl/tlul_err_resp.sv b/hw/ip/tlul/rtl/tlul_err_resp.sv
+index e79ad25ad..d5ed0def7 100644
+--- a/hw/ip/tlul/rtl/tlul_err_resp.sv
++++ b/hw/ip/tlul/rtl/tlul_err_resp.sv
+@@ -6,7 +6,9 @@
+ // to requests to no correct address space. Responses are always one cycle
+ // after request with no stalling unless response is stuck on the way out.
+ 
+-module tlul_err_resp (
++module tlul_err_resp #(
++  parameter bit ErrOnGating = 1'b1
++) (
+   input                     clk_i,
+   input                     rst_ni,
+   input  tlul_pkg::tl_h2d_t tl_h_i,
+@@ -50,15 +52,15 @@ module tlul_err_resp (
+ 
+   assign tl_h_o_int.a_ready  = ~err_rsp_pending & ~(err_req_pending & ~tl_h_i.d_ready);
+   assign tl_h_o_int.d_valid  = err_req_pending | err_rsp_pending;
+-  assign tl_h_o_int.d_data   = (mubi4_test_true_strict(err_instr_type)) ? DataWhenInstrError :
+-                                                                          DataWhenError;
++  assign tl_h_o_int.d_data   = ErrOnGating ? ((mubi4_test_true_strict(err_instr_type)) ?
++                                             DataWhenInstrError : DataWhenError) : '0;
+   assign tl_h_o_int.d_source = err_source;
+   assign tl_h_o_int.d_sink   = '0;
+   assign tl_h_o_int.d_param  = '0;
+   assign tl_h_o_int.d_size   = err_size;
+   assign tl_h_o_int.d_opcode = (err_opcode == Get) ? AccessAckData : AccessAck;
+   assign tl_h_o_int.d_user   = '0;
+-  assign tl_h_o_int.d_error  = 1'b1;
++  assign tl_h_o_int.d_error  = ErrOnGating;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+diff --git a/hw/ip/tlul/rtl/tlul_lc_gate.sv b/hw/ip/tlul/rtl/tlul_lc_gate.sv
+index d21f70032..f7b2111df 100644
+--- a/hw/ip/tlul/rtl/tlul_lc_gate.sv
++++ b/hw/ip/tlul/rtl/tlul_lc_gate.sv
+@@ -19,7 +19,9 @@ module tlul_lc_gate
+   // Number of LC gating muxes in each direction.
+   // It is recommended to set this parameter to 2, which results
+   // in a total of 4 gating muxes.
+-  parameter int NumGatesPerDirection = 2
++  parameter int NumGatesPerDirection = 2,
++  // If 0, return a blank, non-error response when access is gated.
++  parameter bit ErrOnGating = 1'b1
+ ) (
+   input clk_i,
+   input rst_ni,
+@@ -157,7 +159,7 @@ module tlul_lc_gate
+       outstanding_txn <= '0;
+     end else if (a_ack && !d_ack) begin
+       outstanding_txn <= outstanding_txn + 1'b1;
+-    end else if (d_ack && !a_ack) begin
++    end else if (d_ack && !a_ack && outstanding_txn != '0) begin
+       outstanding_txn <= outstanding_txn - 1'b1;
+     end
+   end
+@@ -228,29 +230,49 @@ module tlul_lc_gate
+   // in case the lc signal is not set to ON. Note that this logic does not have to be duplicated
+   // since erroring back is considered a convenience feature so that the bus does not lock up.
+   tl_h2d_t tl_h2d_error;
++  tl_h2d_t tl_h2d_blank_req;
++  tl_h2d_t tl_h2d_resp_req;
+   tl_d2h_t tl_d2h_error;
++  tl_d2h_t tl_d2h_blank;
++
++  assign tl_h2d_resp_req = ErrOnGating ? tl_h2d_error : tl_h2d_blank_req;
++
+   always_comb begin
+-    tl_h2d_int[0] = tl_h2d_i;
+-    tl_d2h_o      = tl_d2h_int[0];
+-    tl_h2d_error  = '0;
++    tl_h2d_int[0]   = tl_h2d_i;
++    tl_d2h_o        = tl_d2h_int[0];
++    tl_h2d_error    = '0;
++    tl_h2d_blank_req = '0;
+ 
+     if (lc_tx_test_true_loose(err_en)) begin
+       tl_h2d_error  = tl_h2d_i;
+       tl_d2h_o      = tl_d2h_error;
+     end
+ 
++    // When access is not granted, still capture incoming requests so that they receive a blank,
++    // non-error response even if they arrive before the gate enters its error state.
++    if (!ErrOnGating && !lc_tx_test_true_strict(lc_en_i) && !block_cmd) begin
++      tl_h2d_blank_req = tl_h2d_i;
++    end
++
+     if (block_cmd) begin
+-      tl_d2h_o.a_ready = 1'b0;
+-      tl_h2d_int[0].a_valid = 1'b0;
+-      tl_h2d_error.a_valid = 1'b0;
++      tl_d2h_o.a_ready        = 1'b0;
++      tl_h2d_int[0].a_valid   = 1'b0;
++      tl_h2d_error.a_valid    = 1'b0;
++    end
++
++    // In blank mode, prefer the gated response even if the adapter has not been blanked yet.
++    if (!ErrOnGating) begin
++      tl_d2h_o = tl_d2h_blank.d_valid ? tl_d2h_blank : tl_d2h_int[0];
+     end
+   end
+ 
+-  tlul_err_resp u_tlul_err_resp (
++  tlul_err_resp #(
++    .ErrOnGating(ErrOnGating)
++  ) u_tlul_err_resp (
+     .clk_i,
+     .rst_ni,
+-    .tl_h_i(tl_h2d_error),
+-    .tl_h_o(tl_d2h_error)
++    .tl_h_i(tl_h2d_resp_req),
++    .tl_h_o(tl_d2h_blank)
+   );
+ 
+   // Add assertion

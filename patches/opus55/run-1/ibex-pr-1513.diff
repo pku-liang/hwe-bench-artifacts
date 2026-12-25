@@ -1,0 +1,239 @@
+diff --git a/doc/03_reference/cs_registers.rst b/doc/03_reference/cs_registers.rst
+index c73894a6..9b420e1b 100644
+--- a/doc/03_reference/cs_registers.rst
++++ b/doc/03_reference/cs_registers.rst
+@@ -531,7 +531,7 @@ CSR Address: ``0x7C0``
+ 
+ Reset Value: ``0x0000_0000``
+ 
+-Custom CSR to control runtime configuration of CPU components.
++Custom CSR to control runtime configuration of CPU components and to report CPU status.
+ Accessible in Machine Mode only.
+ Ibex implements the following bit fields.
+ Other bit fields read as zero.
+@@ -539,6 +539,14 @@ Other bit fields read as zero.
+ +-------+------+------------------------------------------------------------------+
+ | Bit#  | R/W  | Description                                                      |
+ +-------+------+------------------------------------------------------------------+
++| 7     | RW   | **double_fault_seen:** A synchronous exception was taken whilst  |
++|       |      | ``sync_exc_seen`` was set. Not cleared by ``mret``, it remains   |
++|       |      | set until cleared by software (see :ref:`double-fault-detect`).  |
+++-------+------+------------------------------------------------------------------+
++| 6     | RW   | **sync_exc_seen:** A synchronous exception has been taken. This  |
++|       |      | field is cleared when ``mret`` is executed                       |
++|       |      | (see :ref:`double-fault-detect`).                                |
+++-------+------+------------------------------------------------------------------+
+ | 5:3   | WARL | **dummy_instr_mask:** Mask to control frequency of dummy         |
+ |       |      | instruction insertion. If the core has not been configured with  |
+ |       |      | security features (SecureIbex parameter == 0), this field will   |
+diff --git a/doc/03_reference/exception_interrupts.rst b/doc/03_reference/exception_interrupts.rst
+index a80dd474..01cbc312 100644
+--- a/doc/03_reference/exception_interrupts.rst
++++ b/doc/03_reference/exception_interrupts.rst
+@@ -99,6 +99,26 @@ Ibex can trigger an exception due to the following exception causes:
+ 
+ The illegal instruction exception, instruction access fault, LSU error exceptions and ECALL instruction exceptions cannot be disabled and are always active.
+ 
++.. _double-fault-detect:
++
++Double Fault Detection
++----------------------
++
++Ibex has a mechanism to detect when a double fault has occurred.
++A double fault is defined as a synchronous exception occurring whilst handling a synchronous exception.
++For example, if the first instruction of the exception handler raises an instruction access fault (due to a bus error or a PMP check failure), the core re-enters the exception handler indefinitely.
++
++The ``cpuctrl`` custom CSR has two fields to make this visible:
++
++* ``sync_exc_seen`` is set when a synchronous exception is taken and cleared when ``mret`` is executed.
++* ``double_fault_seen`` is set when a synchronous exception is taken whilst ``sync_exc_seen`` is set.
++  It is not cleared by ``mret`` and remains set until it is cleared by software.
++
++Both fields can also be written by software.
++Interrupts (including the NMI) do not update either field.
++Neither does entering Debug Mode, nor taking an exception in Debug Mode, as no registers are updated in these cases.
++Note that ``mret`` clears ``sync_exc_seen`` whichever handler it returns from, so returning from an NMI handler that interrupted a synchronous exception handler also clears ``sync_exc_seen``.
++
+ 
+ Nested Interrupt/Exception Handling
+ -----------------------------------
+diff --git a/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml b/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml
+index b8876f95..b9ede18d 100644
+--- a/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml
++++ b/dv/uvm/core_ibex/riscv_dv_extension/csr_description.yaml
+@@ -358,6 +358,20 @@
+   address: 0x7C0
+   privilege_mode: M
+   rv32:
++    - field_name: double_fault_seen
++      description: >
++        Synchronous exception seen whilst sync_exc_seen was set
++      type: WARL
++      reset_val: 0
++      msb: 7
++      lsb: 7
++    - field_name: sync_exc_seen
++      description: >
++        Synchronous exception seen, cleared by mret
++      type: WARL
++      reset_val: 0
++      msb: 6
++      lsb: 6
+     - field_name: dumm_instr_mask
+       description: >
+         Mask to control frequency of dummy instruction insertion
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 6779dc39..4fa08e45 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -175,6 +175,8 @@ module ibex_cs_registers #(
+ 
+   // CPU control register fields
+   typedef struct packed {
++    logic        double_fault_seen;
++    logic        sync_exc_seen;
+     logic [2:0]  dummy_instr_mask;
+     logic        dummy_instr_en;
+     logic        data_ind_timing;
+@@ -251,7 +253,7 @@ module ibex_cs_registers #(
+   logic [31:0] tmatch_value_rdata;
+ 
+   // CPU control bits
+-  cpu_ctrl_t   cpuctrl_q, cpuctrl_d, cpuctrl_wdata;
++  cpu_ctrl_t   cpuctrl_q, cpuctrl_d, cpuctrl_wdata_raw, cpuctrl_wdata;
+   logic        cpuctrl_we;
+   logic        cpuctrl_err;
+ 
+@@ -537,6 +539,7 @@ module ibex_cs_registers #(
+     mhpmcounterh_we  = '0;
+ 
+     cpuctrl_we       = 1'b0;
++    cpuctrl_d        = cpuctrl_q;
+ 
+     if (csr_we_int) begin
+       unique case (csr_addr_i)
+@@ -635,7 +638,10 @@ module ibex_cs_registers #(
+           mhpmcounterh_we[mhpmcounter_idx] = 1'b1;
+         end
+ 
+-        CSR_CPUCTRL: cpuctrl_we = 1'b1;
++        CSR_CPUCTRL: begin
++          cpuctrl_d  = cpuctrl_wdata;
++          cpuctrl_we = 1'b1;
++        end
+ 
+         default:;
+       endcase
+@@ -685,6 +691,17 @@ module ibex_cs_registers #(
+           mcause_d       = {csr_mcause_i};
+           // save previous status for recoverable NMI
+           mstack_en      = 1'b1;
++
++          // Track synchronous exceptions (interrupts have the top bit of the cause set). Taking a
++          // synchronous exception whilst a previous one is still being handled (i.e. before MRET
++          // has been executed) is a double fault.
++          if (!csr_mcause_i[5]) begin
++            cpuctrl_we              = 1'b1;
++            cpuctrl_d.sync_exc_seen = 1'b1;
++            if (cpuctrl_q.sync_exc_seen) begin
++              cpuctrl_d.double_fault_seen = 1'b1;
++            end
++          end
+         end
+       end // csr_save_cause_i
+ 
+@@ -697,6 +714,11 @@ module ibex_cs_registers #(
+         mstatus_en     = 1'b1;
+         mstatus_d.mie  = mstatus_q.mpie; // re-enable interrupts
+ 
++        // Returning from the handler so no synchronous exception is in progress any more.
++        // double_fault_seen is sticky and must be cleared by software.
++        cpuctrl_we              = 1'b1;
++        cpuctrl_d.sync_exc_seen = 1'b0;
++
+         if (nmi_mode_i) begin
+           // when returning from an NMI restore state from mstack CSR
+           mstatus_d.mpie = mstack_q.mpie;
+@@ -1476,27 +1498,27 @@ module ibex_cs_registers #(
+   //////////////////////////
+ 
+   // Cast register write data
+-  assign cpuctrl_wdata = cpu_ctrl_t'(csr_wdata_int[$bits(cpu_ctrl_t)-1:0]);
++  assign cpuctrl_wdata_raw = cpu_ctrl_t'(csr_wdata_int[$bits(cpu_ctrl_t)-1:0]);
+ 
+   // Generate fixed time execution bit
+   if (DataIndTiming) begin : gen_dit
+-    assign cpuctrl_d.data_ind_timing = cpuctrl_wdata.data_ind_timing;
++    assign cpuctrl_wdata.data_ind_timing = cpuctrl_wdata_raw.data_ind_timing;
+ 
+   end else begin : gen_no_dit
+     // tieoff for the unused bit
+     logic unused_dit;
+-    assign unused_dit = cpuctrl_wdata.data_ind_timing;
++    assign unused_dit = cpuctrl_wdata_raw.data_ind_timing;
+ 
+     // field will always read as zero if not configured
+-    assign cpuctrl_d.data_ind_timing = 1'b0;
++    assign cpuctrl_wdata.data_ind_timing = 1'b0;
+   end
+ 
+   assign data_ind_timing_o = cpuctrl_q.data_ind_timing;
+ 
+   // Generate dummy instruction signals
+   if (DummyInstructions) begin : gen_dummy
+-    assign cpuctrl_d.dummy_instr_en   = cpuctrl_wdata.dummy_instr_en;
+-    assign cpuctrl_d.dummy_instr_mask = cpuctrl_wdata.dummy_instr_mask;
++    assign cpuctrl_wdata.dummy_instr_en   = cpuctrl_wdata_raw.dummy_instr_en;
++    assign cpuctrl_wdata.dummy_instr_mask = cpuctrl_wdata_raw.dummy_instr_mask;
+ 
+     // Signal a write to the seed register
+     assign dummy_instr_seed_en_o = csr_we_int && (csr_addr == CSR_SECURESEED);
+@@ -1506,14 +1528,14 @@ module ibex_cs_registers #(
+     // tieoff for the unused bit
+     logic       unused_dummy_en;
+     logic [2:0] unused_dummy_mask;
+-    assign unused_dummy_en   = cpuctrl_wdata.dummy_instr_en;
+-    assign unused_dummy_mask = cpuctrl_wdata.dummy_instr_mask;
++    assign unused_dummy_en   = cpuctrl_wdata_raw.dummy_instr_en;
++    assign unused_dummy_mask = cpuctrl_wdata_raw.dummy_instr_mask;
+ 
+     // field will always read as zero if not configured
+-    assign cpuctrl_d.dummy_instr_en   = 1'b0;
+-    assign cpuctrl_d.dummy_instr_mask = 3'b000;
+-    assign dummy_instr_seed_en_o      = 1'b0;
+-    assign dummy_instr_seed_o         = '0;
++    assign cpuctrl_wdata.dummy_instr_en   = 1'b0;
++    assign cpuctrl_wdata.dummy_instr_mask = 3'b000;
++    assign dummy_instr_seed_en_o          = 1'b0;
++    assign dummy_instr_seed_o             = '0;
+   end
+ 
+   assign dummy_instr_en_o   = cpuctrl_q.dummy_instr_en;
+@@ -1521,18 +1543,24 @@ module ibex_cs_registers #(
+ 
+   // Generate icache enable bit
+   if (ICache) begin : gen_icache_enable
+-    assign cpuctrl_d.icache_enable = cpuctrl_wdata.icache_enable;
++    assign cpuctrl_wdata.icache_enable = cpuctrl_wdata_raw.icache_enable;
+   end else begin : gen_no_icache
+     // tieoff for the unused icen bit
+     logic unused_icen;
+-    assign unused_icen = cpuctrl_wdata.icache_enable;
++    assign unused_icen = cpuctrl_wdata_raw.icache_enable;
+ 
+     // icen field will always read as zero if ICache not configured
+-    assign cpuctrl_d.icache_enable = 1'b0;
++    assign cpuctrl_wdata.icache_enable = 1'b0;
+   end
+ 
+   assign icache_enable_o = cpuctrl_q.icache_enable;
+ 
++  // Exception tracking fields are updated by the write logic above when a synchronous exception
++  // is taken or MRET is executed. They can also be freely written by software (e.g. to clear
++  // double_fault_seen, which MRET doesn't clear).
++  assign cpuctrl_wdata.double_fault_seen = cpuctrl_wdata_raw.double_fault_seen;
++  assign cpuctrl_wdata.sync_exc_seen     = cpuctrl_wdata_raw.sync_exc_seen;
++
+   ibex_csr #(
+     .Width     ($bits(cpu_ctrl_t)),
+     .ShadowCopy(ShadowCSR),

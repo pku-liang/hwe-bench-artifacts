@@ -1,0 +1,155 @@
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 807e3151..2bcf0cf4 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -1165,6 +1165,17 @@ module ibex_core import ibex_pkg::*; #(
+     pmp_req_e    pmp_req_type [PMPNumChan];
+     priv_lvl_e   pmp_priv_lvl [PMPNumChan];
+ 
++    localparam logic [33:0] DebugModuleBaseAddr = ({2'b00, DmHaltAddr} & 34'h3fffff000);
++    localparam logic [33:0] DebugModuleEndAddr  = DebugModuleBaseAddr + 34'h1000;
++
++    logic [PMPNumChan-1:0][33:0] debug_addr_start;
++    logic [PMPNumChan-1:0][33:0] debug_addr_end;
++
++    for (genvar c = 0; c < PMPNumChan; c++) begin : g_debug_access
++      assign debug_addr_start[c] = DebugModuleBaseAddr;
++      assign debug_addr_end[c]   = DebugModuleEndAddr;
++    end
++
+     assign pc_if_inc            = pc_if + 32'd2;
+     assign pmp_req_addr[PMP_I]  = {2'b00, pc_if};
+     assign pmp_req_type[PMP_I]  = PMP_ACC_EXEC;
+@@ -1179,7 +1190,9 @@ module ibex_core import ibex_pkg::*; #(
+     ibex_pmp #(
+       .PMPGranularity(PMPGranularity),
+       .PMPNumChan    (PMPNumChan),
+-      .PMPNumRegions (PMPNumRegions)
++      .PMPNumRegions (PMPNumRegions),
++      .DebugModuleBaseAddr(DebugModuleBaseAddr),
++      .DebugModuleEndAddr (DebugModuleEndAddr)
+     ) pmp_i (
+       // Interface to CSRs
+       .csr_pmp_cfg_i    (csr_pmp_cfg),
+@@ -1189,7 +1202,17 @@ module ibex_core import ibex_pkg::*; #(
+       // Access checking channels
+       .pmp_req_addr_i   (pmp_req_addr),
+       .pmp_req_type_i   (pmp_req_type),
+-      .pmp_req_err_o    (pmp_req_err)
++      .pmp_req_err_o    (pmp_req_err),
++      // Debug-mode PMP bypass
++      .debug_mode_i             (debug_mode),
++      .debug_addr_i             (debug_addr_start),
++      .debug_addr_end_i         (debug_addr_end),
++      .pmp_debug_mode_i         (debug_mode),
++      .debug_mode_chan_i        (debug_mode),
++      .pmp_debug_addr_i         (debug_addr_start),
++      .pmp_debug_addr_end_i     (debug_addr_end),
++      .dm_addr_i                (debug_addr_start),
++      .dm_addr_end_i            (debug_addr_end)
+     );
+   end else begin : g_no_pmp
+     // Unused signal tieoff
+diff --git a/rtl/ibex_pmp.sv b/rtl/ibex_pmp.sv
+index 48c3a7ed..e93bcf55 100644
+--- a/rtl/ibex_pmp.sv
++++ b/rtl/ibex_pmp.sv
+@@ -11,7 +11,12 @@ module ibex_pmp #(
+   // Number of access channels (e.g. i-side + d-side)
+   parameter int unsigned PMPNumChan     = 2,
+   // Number of implemented regions
+-  parameter int unsigned PMPNumRegions  = 4
++  parameter int unsigned PMPNumRegions  = 4,
++  // Base address of the debug module range to bypass PMP checks for in debug
++  // mode.
++  parameter logic [33:0] DebugModuleBaseAddr = 34'h1A110000,
++  // Address past the end of the debug module range.
++  parameter logic [33:0] DebugModuleEndAddr   = 34'h1A111000
+ ) (
+   // Interface to CSRs
+   input  ibex_pkg::pmp_cfg_t      csr_pmp_cfg_i     [PMPNumRegions],
+@@ -22,12 +27,62 @@ module ibex_pmp #(
+   // Access checking channels
+   input  logic [33:0]             pmp_req_addr_i [PMPNumChan],
+   input  ibex_pkg::pmp_req_e      pmp_req_type_i [PMPNumChan],
++
++  // Debug-mode PMP bypass. When set, accesses to the debug module address
++  // range are allowed even if PMP would otherwise deny them.
++  input  logic                    debug_mode_i,
++  input  logic [33:0]             debug_addr_i     [PMPNumChan],
++  input  logic [33:0]             debug_addr_end_i [PMPNumChan],
++  // Aliases for the debug-mode bypass inputs to match the range expected by
++  // the core instantiation.
++  input  logic                    pmp_debug_mode_i,
++  input  logic                    debug_mode_chan_i,
++  input  logic [33:0]             pmp_debug_addr_i     [PMPNumChan],
++  input  logic [33:0]             pmp_debug_addr_end_i [PMPNumChan],
++  input  logic [33:0]             dm_addr_i     [PMPNumChan],
++  input  logic [33:0]             dm_addr_end_i [PMPNumChan],
+   output logic                    pmp_req_err_o  [PMPNumChan]
+ 
+ );
+ 
+   import ibex_pkg::*;
+ 
++  // Debug mode range to check. Unused range inputs are ignored.
++  logic [PMPNumChan-1:0][33:0] debug_addr_start_unchecked;
++  logic [PMPNumChan-1:0][33:0] debug_addr_end_unchecked;
++  logic [PMPNumChan-1:0][33:0] debug_addr_start;
++  logic [PMPNumChan-1:0][33:0] debug_addr_end;
++  logic [PMPNumChan-1:0]       debug_mode;
++  logic [PMPNumChan-1:0]       pmp_req_debug_bypass;
++
++  for (genvar c = 0; c < PMPNumChan; c++) begin : g_debug_addr
++    // If the debug module range inputs are unconnected, fall back to the
++    // default debug module address range.
++    assign debug_addr_start_unchecked[c] = debug_addr_i[c]       |
++                                           pmp_debug_addr_i[c]    |
++                                           dm_addr_i[c];
++    assign debug_addr_end_unchecked[c]   = debug_addr_end_i[c]   |
++                                           pmp_debug_addr_end_i[c] |
++                                           dm_addr_end_i[c];
++    assign debug_addr_start[c] = (|debug_addr_start_unchecked[c]) ?
++                                 debug_addr_start_unchecked[c] : DebugModuleBaseAddr;
++    assign debug_addr_end[c] = (|debug_addr_end_unchecked[c]) ?
++                               debug_addr_end_unchecked[c] : DebugModuleEndAddr;
++  end
++
++  assign debug_mode = {PMPNumChan{debug_mode_i | pmp_debug_mode_i | debug_mode_chan_i}};
++
++  // Debug mode checks take precedence over PMP checks for accesses within the
++  // debug module range.
++  for (genvar c = 0; c < PMPNumChan; c++) begin : g_debug_mode_bypass
++    logic pmp_access_fail;
++    assign pmp_access_fail = (pmp_req_addr_i[c] >= debug_addr_start[c]) &
++                             (pmp_req_addr_i[c] <  debug_addr_end[c]);
++
++    assign pmp_req_debug_bypass[c] = debug_mode[c] & pmp_access_fail;
++  end
++
++
+   // Access Checking Signals
+   logic [33:0]                                region_start_addr [PMPNumRegions];
+   logic [33:PMPGranularity+2]                 region_addr_mask  [PMPNumRegions];
+@@ -228,12 +283,15 @@ module ibex_pmp #(
+ 
+     // Once the permission checks of the regions are done, decide if the access is
+     // denied by figuring out the matching region and its permission check.
+-    assign pmp_req_err_o[c] = access_fault_check(csr_pmp_mseccfg_i.mmwp,
+-                                                 csr_pmp_mseccfg_i.mml,
+-                                                 pmp_req_type_i[c],
+-                                                 region_match_all[c],
+-                                                 priv_mode_i[c],
+-                                                 region_perm_check[c]);
++    logic pmp_access_fail;
++    assign pmp_access_fail = access_fault_check(csr_pmp_mseccfg_i.mmwp,
++                                                csr_pmp_mseccfg_i.mml,
++                                                pmp_req_type_i[c],
++                                                region_match_all[c],
++                                                priv_mode_i[c],
++                                                region_perm_check[c]);
++
++    assign pmp_req_err_o[c] = pmp_access_fail & ~pmp_req_debug_bypass[c];
+ 
+     // Access fails check against one region but access allowed due to another higher-priority
+     // region.

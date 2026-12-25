@@ -1,0 +1,324 @@
+diff --git a/hw/ip/entropy_src/doc/_index.md b/hw/ip/entropy_src/doc/_index.md
+index 486e83488..526673c9c 100644
+--- a/hw/ip/entropy_src/doc/_index.md
++++ b/hw/ip/entropy_src/doc/_index.md
+@@ -126,6 +126,7 @@ This register allows for determining how close the threshold value should be set
+ Specific to the adaptive proportion test, there is also the {{< regref "ADAPTP_LO_WATERMARKS" >}} register, which will hold the lowest number of ones measured.
+ To help understand how well the thresholds work through time, a running count of test fails is kept in the {{< regref "ADAPTP_HI_TOTAL_FAILS" >}} register.
+ The above example for the adaptive proportion test also applies to the other health tests, with the exception of the low watermark registers.
++As the repetition count tests do not operate on a fixed window, their high watermark registers, {{< regref "REPCNT_HI_WATERMARKS" >}} and {{< regref "REPCNTS_HI_WATERMARKS" >}}, are updated continuously with the highest repetition count observed so far, i.e. the length of the longest run of repeated bits or symbols.
+ See the timing diagrams below for more details on how the health tests work.
+ It should be noted that for all error counter registers, they are sized for 16 bits, which prevents any case where counters might wrap.
+ 
+@@ -257,6 +258,7 @@ The following waveform shows an example of what the PTRNG timing looks like.
+ ### Repetition Count Test
+ The following waveform shows how a sampling of a data pattern will be tested by the Repetition Count test.
+ Operating on each bit stream, this test will count when a signal is at a stuck level.
++The test value is the highest of these counts, and the high watermark is updated as soon as the test value increases, without waiting for the end of the window.
+ This NIST test is intended to signal a catastrophic failure with the PTRNG noise source.
+ 
+ 
+@@ -274,7 +276,8 @@ This NIST test is intended to signal a catastrophic failure with the PTRNG noise
+    {name: 'rep_cntr_q[2] (hex)' , wave: '4444444444444444',data: ['0','1','0','1','0','1','0','0','1','2','0','1','2','3','0','0']},
+    {name: 'rep_cntr_q[1] (hex)' , wave: '4444444444444444',data: ['0','0','0','0','1','0','1','0','0','1','2','0','1','2','3','0']},
+    {name: 'rep_cntr_q[0] (hex)' , wave: '4444444444444444',data: ['0','0','0','1','0','0','1','2','0','1','2','3','0','0','0','0']},
+-   {name: 'test_cnt_q (hex)'    , wave: '4444444444444444',data: ['0','0','0','0','0','0','0','0','0','0','0','1','2','3','4','0']},
++   {name: 'test_cnt_o (hex)'    , wave: '4444444444444444',data: ['0','1','1','1','1','1','1','2','2','2','2','3','3','3','3','0']},
++   {name: 'hi_watermark_q (hex)', wave: '4444444444444444',data: ['0','0','1','1','1','1','1','1','2','2','2','2','3','3','3','3']},
+    {name: 'window_cnt_q (hex)'  , wave: '5555555555555555',data: ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']},
+ ], head:{
+    text:'Repetition Count Test',
+diff --git a/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv b/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
+index 846557593..f92906a6e 100644
+--- a/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
++++ b/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
+@@ -36,8 +36,9 @@ class entropy_src_scoreboard extends cip_base_scoreboard
+   // TODO: Document Initial Conditions for health check.
+   // This should make no practical difference, but it is important for successful verification.
+   rng_val_t                        prev_rng_val = '0;
+-  int                              repcnt      [RNG_BUS_WIDTH];
+-  int                              repcnt_symbol;
++  // As in the NIST algorithm, the repetition counts include the first sample of each run.
++  int                              repcnt      [RNG_BUS_WIDTH] = '{default: 1};
++  int                              repcnt_symbol = 1;
+   int                              max_repcnt, max_repcnt_symbol;
+ 
+   // TLM agent fifos
+@@ -73,22 +74,28 @@ class entropy_src_scoreboard extends cip_base_scoreboard
+   // Health check test routines
+   //
+ 
+-  task update_repcnts(rng_val_t rng_val);
++  // The repetition count tests are not windowed, so their watermarks are updated with every sample.
++  task update_repcnts(rng_val_t rng_val, bit fips_mode);
++    int max_lane_repcnt = 0;
+     for (int i = 0; i < RNG_BUS_WIDTH; i++) begin
+       if (rng_val[i] == prev_rng_val[i]) begin
+         repcnt[i]++;
+-        max_repcnt = (repcnt[i] > max_repcnt) ? repcnt[i] : max_repcnt;
+       end else begin
+-        repcnt[i] = 0;
++        repcnt[i] = 1;
+       end
++      max_lane_repcnt = (repcnt[i] > max_lane_repcnt) ? repcnt[i] : max_lane_repcnt;
+     end
+     if (rng_val == prev_rng_val) begin
+       repcnt_symbol++;
+     end else begin
+-      repcnt_symbol = 0;
++      repcnt_symbol = 1;
+     end
+     prev_rng_val = rng_val;
++    max_repcnt = (max_lane_repcnt > max_repcnt) ? max_lane_repcnt : max_repcnt;
+     max_repcnt_symbol = (repcnt_symbol > max_repcnt_symbol) ? repcnt_symbol : max_repcnt_symbol;
++
++    update_watermark("repcnt", fips_mode, max_lane_repcnt);
++    update_watermark("repcnts", fips_mode, repcnt_symbol);
+   endtask
+ 
+   // TODO: Revisit after resolution of #9759
+@@ -376,15 +383,13 @@ class entropy_src_scoreboard extends cip_base_scoreboard
+     return (fail_hi || fail_lo);
+   endfunction
+ 
+-  // The repetition counts are always running
++  // The repetition counts are always running, and their watermarks are updated in update_repcnts
+   function bit evaluate_repcnt_test(bit fips_mode);
+     int value;
+     bit fail;
+ 
+     value = max_repcnt;
+ 
+-    update_watermark("repcnt", fips_mode, value);
+-
+     fail = check_threshold("repcnt", fips_mode, value);
+ 
+     return fail;
+@@ -396,8 +401,6 @@ class entropy_src_scoreboard extends cip_base_scoreboard
+ 
+     value = max_repcnt_symbol;
+ 
+-    update_watermark("repcnts", fips_mode, value);
+-
+     fail = check_threshold("repcnts", fips_mode, value);
+ 
+     return fail;
+@@ -591,12 +594,8 @@ class entropy_src_scoreboard extends cip_base_scoreboard
+       "markov_lo_thresholds": begin
+       end
+       "repcnt_hi_watermarks": begin
+-        // TODO: KNOWN ISSUE: Github Issue pending
+-        do_read_check = 1'b0;
+       end
+       "repcnts_hi_watermarks": begin
+-        // TODO: KNOWN ISSUE: Github Issue pending
+-        do_read_check = 1'b0;
+       end
+       "adaptp_hi_watermarks": begin
+       end
+@@ -838,7 +837,7 @@ class entropy_src_scoreboard extends cip_base_scoreboard
+         window.push_back(rng_val);
+         // The repetition count is updated continuously.
+         // The other health checks only operate on complete windows, and are processed later.
+-        update_repcnts(rng_val);
++        update_repcnts(rng_val, ht_fips_mode);
+       end
+ 
+      `uvm_info(`gfn, "FULL_WINDOW", UVM_FULL)
+diff --git a/hw/ip/entropy_src/rtl/entropy_src.sv b/hw/ip/entropy_src/rtl/entropy_src.sv
+index 4f41add2b..2214e348a 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src.sv
+@@ -309,18 +309,10 @@ module entropy_src
+      alert_tx_o[1])
+   end : gen_rep_cntrs
+ 
+-  `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ALERT(CntAlertCheck6_A,
+-    u_entropy_src_core.u_entropy_src_repcnt_ht.u_prim_count_test_cnt,
+-    alert_tx_o[1])
+-
+   `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ALERT(CntAlertCheck7_A,
+     u_entropy_src_core.u_entropy_src_repcnts_ht.u_prim_count_rep_cntr,
+     alert_tx_o[1])
+ 
+-  `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ALERT(CntAlertCheck8_A,
+-    u_entropy_src_core.u_entropy_src_repcnts_ht.u_prim_count_test_cnt,
+-    alert_tx_o[1])
+-
+   `ASSERT_PRIM_FSM_ERROR_TRIGGER_ALERT(CtrlMainFsmCheck_A,
+     u_entropy_src_core.u_entropy_src_main_sm.u_state_regs,
+     alert_tx_o[1])
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_comparator_tree.sv b/hw/ip/entropy_src/rtl/entropy_src_comparator_tree.sv
+index f670ac627..ae9c843a1 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_comparator_tree.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_comparator_tree.sv
+@@ -5,7 +5,7 @@
+ //
+ // Synthesizeable block for computing the maximum of an array
+ //
+-// For use by the entropy_src bucket test.
++// For use by the entropy_src bucket and repetition count tests.
+ //
+ module entropy_src_comparator_tree
+   #(
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index b696bbb8f..7f9e9e98a 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -1231,6 +1231,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .count_err_o         (repcnt_cntr_err)
+   );
+ 
++  // The repetition count tests do not operate on a window, so the watermarks
++  // track the repetition count continuously instead of at the end of each window.
+   entropy_src_watermark_reg #(
+     .RegWidth(HalfRegWidth),
+     .HighWatermark(1)
+@@ -1239,7 +1241,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rst_ni              (rst_ni),
+     .clear_i             (health_test_clr),
+     .active_i            (repcnt_active),
+-    .event_i             (health_test_done_pulse && !es_bypass_mode),
++    .event_i             (!es_bypass_mode),
+     .value_i             (repcnt_event_cnt),
+     .value_o             (repcnt_event_hwm_fips)
+   );
+@@ -1252,7 +1254,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rst_ni              (rst_ni),
+     .clear_i             (health_test_clr),
+     .active_i            (repcnt_active),
+-    .event_i             (health_test_done_pulse && es_bypass_mode),
++    .event_i             (es_bypass_mode),
+     .value_i             (repcnt_event_cnt),
+     .value_o             (repcnt_event_hwm_bypass)
+   );
+@@ -1292,6 +1294,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .count_err_o         (repcnts_cntr_err)
+   );
+ 
++  // The repetition count tests do not operate on a window, so the watermarks
++  // track the repetition count continuously instead of at the end of each window.
+   entropy_src_watermark_reg #(
+     .RegWidth(HalfRegWidth),
+     .HighWatermark(1)
+@@ -1300,7 +1304,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rst_ni              (rst_ni),
+     .clear_i             (health_test_clr),
+     .active_i            (repcnts_active),
+-    .event_i             (health_test_done_pulse && !es_bypass_mode),
++    .event_i             (!es_bypass_mode),
+     .value_i             (repcnts_event_cnt),
+     .value_o             (repcnts_event_hwm_fips)
+   );
+@@ -1313,7 +1317,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rst_ni              (rst_ni),
+     .clear_i             (health_test_clr),
+     .active_i            (repcnts_active),
+-    .event_i             (health_test_done_pulse && es_bypass_mode),
++    .event_i             (es_bypass_mode),
+     .value_i             (repcnts_event_cnt),
+     .value_o             (repcnts_event_hwm_bypass)
+   );
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_repcnt_ht.sv b/hw/ip/entropy_src/rtl/entropy_src_repcnt_ht.sv
+index 5b83e3432..a8d1797d5 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_repcnt_ht.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_repcnt_ht.sv
+@@ -27,10 +27,9 @@ module entropy_src_repcnt_ht #(
+   logic [RngBusWidth-1:0] samples_match_pulse;
+   logic [RngBusWidth-1:0] samples_no_match_pulse;
+   logic [RngBusWidth-1:0] rep_cnt_fail;
+-  logic [RegWidth-1:0]    rep_cntr[RngBusWidth];
++  logic [RngBusWidth-1:0][RegWidth-1:0] rep_cntr;
+   logic [RngBusWidth-1:0] rep_cntr_err;
+-  logic [RegWidth-1:0]    test_cnt;
+-  logic                   test_cnt_err;
++  logic [RegWidth-1:0]    rep_cntr_max;
+ 
+   // flops
+   logic [RngBusWidth-1:0] prev_sample_q, prev_sample_d;
+@@ -85,27 +84,21 @@ module entropy_src_repcnt_ht #(
+   end : gen_cntrs
+ 
+ 
+-  // Test event counter
+-    prim_count #(
+-      .Width(RegWidth),
+-      .OutSelDnCnt(1'b0), // count up
+-      .CntStyle(prim_count_pkg::DupCnt)
+-    ) u_prim_count_test_cnt (
+-      .clk_i,
+-      .rst_ni,
+-      .clr_i(1'b0),
+-      .set_i(!active_i || clear_i),
+-      .set_cnt_i(RegWidth'(0)),
+-      .en_i(entropy_bit_vld_i && (|rep_cnt_fail)),
+-      .step_i(RegWidth'(1)),
+-      .cnt_o(test_cnt),
+-      .err_o(test_cnt_err)
+-    );
++  // Test value
++  //  The test value is the longest run of repeated bits currently seen on any of the
++  //  bit streams, i.e. the largest of the repetition counters.
++  entropy_src_comparator_tree #(
++    .Width(RegWidth),
++    .Depth($clog2(RngBusWidth))
++  ) u_comp (
++    .i(rep_cntr),
++    .o(rep_cntr_max)
++  );
+ 
+   // the pulses will be only one clock in length
+   assign test_fail_pulse_o = active_i && entropy_bit_vld_i && (|rep_cnt_fail);
+-  assign test_cnt_o = test_cnt;
+-  assign count_err_o = test_cnt_err || (|rep_cntr_err);
++  assign test_cnt_o = rep_cntr_max;
++  assign count_err_o = (|rep_cntr_err);
+ 
+ 
+ endmodule
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_repcnts_ht.sv b/hw/ip/entropy_src/rtl/entropy_src_repcnts_ht.sv
+index 1f41e6aaf..a1941a14e 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_repcnts_ht.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_repcnts_ht.sv
+@@ -29,8 +29,6 @@ module entropy_src_repcnts_ht #(
+   logic  rep_cnt_fail;
+   logic [RegWidth-1:0]    rep_cntr;
+   logic                   rep_cntr_err;
+-  logic [RegWidth-1:0]    test_cnt;
+-  logic                   test_cnt_err;
+ 
+   // flops
+   logic [RngBusWidth-1:0] prev_sample_q, prev_sample_d;
+@@ -80,29 +78,11 @@ module entropy_src_repcnts_ht #(
+     assign rep_cnt_fail = (rep_cntr >= thresh_i);
+ 
+ 
+-
+-  // Test event counter
+-    prim_count #(
+-      .Width(RegWidth),
+-      .OutSelDnCnt(1'b0), // count up
+-      .CntStyle(prim_count_pkg::DupCnt)
+-    ) u_prim_count_test_cnt (
+-      .clk_i,
+-      .rst_ni,
+-      .clr_i(1'b0),
+-      .set_i(!active_i || clear_i),
+-      .set_cnt_i(RegWidth'(0)),
+-      .en_i(entropy_bit_vld_i && (|rep_cnt_fail)),
+-      .step_i(RegWidth'(1)),
+-      .cnt_o(test_cnt),
+-      .err_o(test_cnt_err)
+-    );
+-
+-
+   // the pulses will be only one clock in length
+   assign test_fail_pulse_o = active_i && entropy_bit_vld_i && (|rep_cnt_fail);
+-  assign test_cnt_o = test_cnt;
+-  assign count_err_o = test_cnt_err || (|rep_cntr_err);
++  // the test value is the length of the current run of repeated symbols
++  assign test_cnt_o = rep_cntr;
++  assign count_err_o = (|rep_cntr_err);
+ 
+ 
+ endmodule

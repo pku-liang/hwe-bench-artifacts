@@ -1,0 +1,132 @@
+diff --git a/hw/ip/entropy_src/data/entropy_src.hjson b/hw/ip/entropy_src/data/entropy_src.hjson
+index a805cac8e..b32dd5d53 100644
+--- a/hw/ip/entropy_src/data/entropy_src.hjson
++++ b/hw/ip/entropy_src/data/entropy_src.hjson
+@@ -1205,6 +1205,10 @@
+           name: "MAIN_SM_IDLE",
+           desc: "The entropy_src main state machine is in the idle state."
+         }
++        { bits: "17",
++          name: "MAIN_SM_BOOT_DONE",
++          desc: "Asserted when the BOOT phase has completed and remains asserted while waiting for firmware to configure post-boot FIPS thresholds."
++        }
+         { bits: "31:24",
+           name: "MAIN_SM_STATE",
+           desc: "This is the state of the entropy_src main state machine."
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 385c2aba2..7e60e9910 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -173,6 +173,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                     boot_bypass_disable_pfe;
+   logic                     boot_bypass_disable_pfa;
+   logic                     fips_compliance;
++  logic                     fips_thresh_prog;
+ 
+   logic [HalfRegWidth-1:0] health_test_fips_window;
+   logic [HalfRegWidth-1:0] health_test_bypass_window;
+@@ -375,6 +376,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                     es_thresh_cfg_alert;
+   logic                     es_main_sm_idle;
+   logic [7:0]               es_main_sm_state;
++  logic                     es_main_sm_boot_done;
+   logic                     fifo_write_err_sum;
+   logic                     fifo_read_err_sum;
+   logic                     fifo_status_err_sum;
+@@ -796,6 +798,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+   // state machine status
+   assign hw2reg.debug_status.main_sm_idle.d = es_main_sm_idle;
++  assign hw2reg.debug_status.main_sm_boot_done.d = es_main_sm_boot_done;
+   assign hw2reg.debug_status.main_sm_state.d = es_main_sm_state;
+ 
+   //--------------------------------------------
+@@ -2331,11 +2334,13 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .sha3_done_o          (sha3_done),
+     .cs_aes_halt_req_o    (cs_aes_halt_req),
+     .cs_aes_halt_ack_i    (cs_aes_halt_i.cs_aes_halt_ack),
+-    .local_escalate_i     (es_cntr_err_sum),
+-    .main_sm_alert_o      (es_main_sm_alert),
+-    .main_sm_idle_o       (es_main_sm_idle),
+-    .main_sm_state_o      (es_main_sm_state),
+-    .main_sm_err_o        (es_main_sm_err)
++     .local_escalate_i     (es_cntr_err_sum),
++     .fips_thresh_prog_i   (fips_thresh_prog),
++     .main_sm_alert_o      (es_main_sm_alert),
++     .main_sm_idle_o       (es_main_sm_idle),
++     .main_sm_boot_done_o  (es_main_sm_boot_done),
++     .main_sm_state_o      (es_main_sm_state),
++     .main_sm_err_o        (es_main_sm_err)
+   );
+ 
+   // es to cs halt request to reduce power spikes
+@@ -2366,6 +2371,17 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+   assign fips_compliance = !es_bypass_mode && es_enable_q_fo[33] && !rng_bit_en;
+ 
++  assign fips_thresh_prog =
++          repcnt_fips_threshold < 16'hFFFF ||
++          repcnts_fips_threshold < 16'hFFFF ||
++          adaptp_hi_fips_threshold < 16'hFFFF ||
++          adaptp_lo_fips_threshold > 16'h0000 ||
++          bucket_fips_threshold < 16'hFFFF ||
++          markov_hi_fips_threshold < 16'hFFFF ||
++          markov_lo_fips_threshold > 16'h0000 ||
++          extht_hi_fips_threshold < 16'hFFFF ||
++          extht_lo_fips_threshold > 16'h0000;
++
+   // fifo controls
+   assign sfifo_esfinal_push = sfifo_esfinal_not_full && main_stage_push;
+   assign sfifo_esfinal_clr  = !es_enable_q_fo[34];
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+index 77f03f9eb..2cf82cc62 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+@@ -31,8 +31,10 @@ module entropy_src_main_sm #(
+   output logic                  cs_aes_halt_req_o,
+   input logic                   cs_aes_halt_ack_i,
+   input logic                   local_escalate_i,
++  input logic                   fips_thresh_prog_i,
+   output logic                  main_sm_alert_o,
+   output logic                  main_sm_idle_o,
++  output logic                  main_sm_boot_done_o,
+   output logic [StateWidth-1:0] main_sm_state_o,
+   output logic                  main_sm_err_o
+ );
+@@ -113,6 +115,7 @@ module entropy_src_main_sm #(
+     cs_aes_halt_req_o = 1'b0;
+     main_sm_alert_o = 1'b0;
+     main_sm_idle_o = 1'b0;
++    main_sm_boot_done_o = 1'b0;
+     main_sm_err_o = 1'b0;
+     unique case (state_q)
+       Idle: begin
+@@ -150,11 +153,14 @@ module entropy_src_main_sm #(
+           state_d = Idle;
+         end else begin
+           if (!bypass_stage_rdy_i) begin
++          end else if (!fips_thresh_prog_i) begin
++            main_sm_boot_done_o = 1'b1;
+           end else begin
+             rst_alert_cntr_o = 1'b1;
+             rst_bypass_mode_o = 1'b1;
+             bypass_stage_pop_o = 1'b1;
+             main_stage_push_o = 1'b1;
++            main_sm_boot_done_o = 1'b1;
+             state_d = StartupHTStart;
+           end
+         end
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv b/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv
+index cffe8f05f..f60d6cc1c 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv
+@@ -553,6 +553,9 @@ package entropy_src_reg_pkg;
+     struct packed {
+       logic        d;
+     } main_sm_idle;
++    struct packed {
++      logic        d;
++    } main_sm_boot_done;
+     struct packed {
+       logic [7:0]  d;
+     } main_sm_state;

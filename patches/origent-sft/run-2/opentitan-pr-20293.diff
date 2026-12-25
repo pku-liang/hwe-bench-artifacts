@@ -1,0 +1,175 @@
+diff --git a/hw/ip/edn/README.md b/hw/ip/edn/README.md
+index 3d75226767..087892f7d7 100644
+--- a/hw/ip/edn/README.md
++++ b/hw/ip/edn/README.md
+@@ -68,7 +68,8 @@ This sequence fetches the initial random values needed for the system to boot.
+ Use of boot-time request mode, though simpler in operation, is only for applications which do not require FIPS-approved random values.
+ Please see the [entropy_src IP documentation](../entropy_src/README.md) for more information on trade-offs when creating CSRNG seeds before the completion of the FIPS-required health checks.
+ In boot-time request mode the generate commands continue until `EDN_ENABLE` field is cleared (set to false), the `BOOT_REQ_MODE` field is cleared, or the EDN is reset.
+-Note that when the `EDN_ENABLE` field is cleared or the `BOOT_REQ_MODE` field is cleared, an `uninstantiate` command needs to be sent by firmware to destroy the instance in csrng.
++Note that the `EDN_ENABLE` field clears generate commands immediately.
++When the `BOOT_REQ_MODE` field is cleared while `EDN_ENABLE` remains set, the EDN block automatically sends an `uninstantiate` command to destroy the instance in csrng.
+ Note that the EDNs and CSRNG should always be reset together to ensure proper instantiation or uninstantiation of state variables.
+ 
+ ### Security
+diff --git a/hw/ip/edn/rtl/edn_core.sv b/hw/ip/edn/rtl/edn_core.sv
+index 9c73b12093..9ee4d11d7b 100644
+--- a/hw/ip/edn/rtl/edn_core.sv
++++ b/hw/ip/edn/rtl/edn_core.sv
+@@ -125,6 +125,9 @@ module edn_core import edn_pkg::*;
+   logic                      boot_req_mode_pfa;
+   logic                      boot_wr_cmd_reg;
+   logic                      boot_wr_cmd_genfifo;
++  logic                      boot_uninst;
++  logic                      boot_uninst_vld;
++  logic                      boot_uninst_ack_wait;
+   logic                      auto_first_ack_wait;
+   logic                      auto_req_mode_busy;
+   logic                      auto_set_intr_gate;
+@@ -476,12 +479,13 @@ module edn_core import edn_pkg::*;
+   assign cs_cmd_req_d =
+          (!edn_enable_fo[CsrngCmdReq]) ? '0 :
+          boot_wr_cmd_reg ? boot_ins_cmd :
++         boot_uninst ? UninstCmd :
+          sw_cmd_req_load ? sw_cmd_req_bus :
+          cs_cmd_req_q;
+ 
+   assign cs_cmd_req_vld_d =
+          (!edn_enable_fo[CsrngCmdReqValid]) ? '0 :
+-         (sw_cmd_req_load || boot_wr_cmd_reg); // cmd reg write
++         (sw_cmd_req_load || boot_wr_cmd_reg || boot_uninst); // cmd reg write
+ 
+   assign cs_cmd_req_out_d =
+          (!edn_enable_fo[CsrngCmdReqOut]) ? '0 :
+@@ -490,8 +494,10 @@ module edn_core import edn_pkg::*;
+          cs_cmd_req_q;
+ 
+   assign cs_cmd_req_vld_out_d =
+-         (!edn_enable_fo[CsrngCmdReqValidOut]) ? '0 :
+-         (send_rescmd || send_gencmd || (boot_send_gencmd && cmd_sent)) ? 1'b1 :
++         (!edn_enable_fo[CsrngCmdReqValidOut]) ? 1'b0 :
++         (send_rescmd || send_gencmd || (boot_send_gencmd && cmd_sent) ||
++          boot_uninst_vld) ? 1'b1 :
++         boot_uninst_ack_wait ? 1'b0 :
+          cs_cmd_req_vld_q;
+ 
+ 
+@@ -651,6 +657,9 @@ module edn_core import edn_pkg::*;
+     .sw_cmd_valid_o         (sw_cmd_valid),
+     .boot_wr_cmd_reg_o      (boot_wr_cmd_reg),
+     .boot_wr_cmd_genfifo_o  (boot_wr_cmd_genfifo),
++    .boot_uninst_o          (boot_uninst),
++    .boot_uninst_vld_o      (boot_uninst_vld),
++    .boot_uninst_ack_wait_o (boot_uninst_ack_wait),
+     .auto_set_intr_gate_o   (auto_set_intr_gate),
+     .auto_clr_intr_gate_o   (auto_clr_intr_gate),
+     .auto_first_ack_wait_o  (auto_first_ack_wait),
+diff --git a/hw/ip/edn/rtl/edn_main_sm.sv b/hw/ip/edn/rtl/edn_main_sm.sv
+index 6f5679ca52..1b722a70c3 100644
+--- a/hw/ip/edn/rtl/edn_main_sm.sv
++++ b/hw/ip/edn/rtl/edn_main_sm.sv
+@@ -19,6 +19,9 @@ module edn_main_sm import edn_pkg::*; #(
+   output logic                  sw_cmd_valid_o,
+   output logic                  boot_wr_cmd_reg_o,
+   output logic                  boot_wr_cmd_genfifo_o,
++  output logic                  boot_uninst_o,
++  output logic                  boot_uninst_vld_o,
++  output logic                  boot_uninst_ack_wait_o,
+   output logic                  auto_set_intr_gate_o,
+   output logic                  auto_clr_intr_gate_o,
+   output logic                  auto_first_ack_wait_o,
+@@ -70,6 +73,9 @@ module edn_main_sm import edn_pkg::*; #(
+     state_d                = state_q;
+     boot_wr_cmd_reg_o      = 1'b0;
+     boot_wr_cmd_genfifo_o  = 1'b0;
++    boot_uninst_o          = 1'b0;
++    boot_uninst_vld_o      = 1'b0;
++    boot_uninst_ack_wait_o = 1'b0;
+     boot_send_gencmd_o     = 1'b0;
+     auto_set_intr_gate_o   = 1'b0;
+     auto_clr_intr_gate_o   = 1'b0;
+@@ -126,6 +132,29 @@ module edn_main_sm import edn_pkg::*; #(
+         state_d = BootDone;
+       end
+       BootDone: begin
++        sw_cmd_valid_o = 1'b0;
++        if (!boot_req_mode_i && edn_enable_i) begin
++          main_sm_done_pulse_o = 1'b1;
++          state_d              = BootUninst;
++        end
++      end
++      BootUninst: begin
++        sw_cmd_valid_o = 1'b0;
++        boot_uninst_o    = 1'b1;
++        state_d          = BootUninstSend;
++      end
++      BootUninstSend: begin
++        sw_cmd_valid_o   = 1'b0;
++        boot_uninst_vld_o = 1'b1;
++        state_d          = BootUninstAckWait;
++      end
++      BootUninstAckWait: begin
++        sw_cmd_valid_o = 1'b0;
++        boot_uninst_ack_wait_o = 1'b1;
++        if (csrng_cmd_ack_i) begin
++          main_sm_done_pulse_o = 1'b1;
++          state_d              = SWPortMode;
++        end
+       end
+       //-----------------------------------
+       AutoLoadIns: begin
+@@ -207,6 +236,9 @@ module edn_main_sm import edn_pkg::*; #(
+       // Tie off outputs, except for main_sm_err_o.
+       boot_wr_cmd_reg_o      = 1'b0;
+       boot_wr_cmd_genfifo_o  = 1'b0;
++      boot_uninst_o          = 1'b0;
++      boot_uninst_vld_o      = 1'b0;
++      boot_uninst_ack_wait_o = 1'b0;
+       boot_send_gencmd_o     = 1'b0;
+       auto_set_intr_gate_o   = 1'b0;
+       auto_clr_intr_gate_o   = 1'b0;
+@@ -219,7 +251,8 @@ module edn_main_sm import edn_pkg::*; #(
+       main_sm_done_pulse_o   = 1'b0;
+     end else if (!edn_enable_i && state_q inside {BootLoadIns, BootLoadGen, BootInsAckWait,
+                                                   BootCaptGenCnt, BootSendGenCmd, BootGenAckWait,
+-                                                  BootPulse, BootDone, AutoLoadIns,
++                                                  BootPulse, BootDone, BootUninst,
++                                                  BootUninstSend, BootUninstAckWait, AutoLoadIns,
+                                                   AutoFirstAckWait, AutoAckWait, AutoDispatch,
+                                                   AutoCaptGenCnt, AutoSendGenCmd,
+                                                   AutoCaptReseedCnt, AutoSendReseedCmd, SWPortMode
+@@ -230,6 +263,9 @@ module edn_main_sm import edn_pkg::*; #(
+       // Tie off outputs, except for main_sm_err_o.
+       boot_wr_cmd_reg_o      = 1'b0;
+       boot_wr_cmd_genfifo_o  = 1'b0;
++      boot_uninst_o          = 1'b0;
++      boot_uninst_vld_o      = 1'b0;
++      boot_uninst_ack_wait_o = 1'b0;
+       boot_send_gencmd_o     = 1'b0;
+       auto_set_intr_gate_o   = 1'b0;
+       auto_clr_intr_gate_o   = 1'b0;
+diff --git a/hw/ip/edn/rtl/edn_pkg.sv b/hw/ip/edn/rtl/edn_pkg.sv
+index 4e049918ec..db928c024f 100644
+--- a/hw/ip/edn/rtl/edn_pkg.sv
++++ b/hw/ip/edn/rtl/edn_pkg.sv
+@@ -26,6 +26,8 @@ package edn_pkg;
+   parameter edn_req_t EDN_REQ_DEFAULT = '0;
+   parameter edn_rsp_t EDN_RSP_DEFAULT = '0;
+ 
++  parameter logic [31:0] UninstCmd = 32'h0000_0005;
++
+   typedef enum logic [8:0] {
+     Idle              = 9'b110000101, // idle
+     BootLoadIns       = 9'b110110111, // boot: load the instantiate command
+@@ -35,7 +37,10 @@ package edn_pkg;
+     BootSendGenCmd    = 9'b011100100, // boot: send the generate command
+     BootGenAckWait    = 9'b101101100, // boot: wait for generate command ack
+     BootPulse         = 9'b100001010, // boot: signal a done pulse
+-    BootDone          = 9'b011011111, // boot: stay in done state until reset
++    BootDone          = 9'b011011111, // boot: wait for boot request mode to be deasserted
++    BootUninst        = 9'b011100000, // boot: load the uninstantiate command
++    BootUninstSend    = 9'b010000001, // boot: send the uninstantiate command
++    BootUninstAckWait = 9'b010000000, // boot: wait for uninstantiate command ack
+     AutoLoadIns       = 9'b001110000, // auto: load the instantiate command
+     AutoFirstAckWait  = 9'b001001101, // auto: wait for first instantiate command ack
+     AutoAckWait       = 9'b101100011, // auto: wait for instantiate command ack

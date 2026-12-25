@@ -1,0 +1,130 @@
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 74d5c47493..59dfda3e42 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -449,7 +449,6 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                    unused_sha3_state;
+   logic                    unused_entropy_data;
+   logic                    unused_fw_ov_rd_data;
+-  logic                    unused_sfifo_esrng_not_full;
+ 
+   prim_mubi_pkg::mubi8_t en_entropy_src_fw_read;
+   prim_mubi_pkg::mubi8_t en_entropy_src_fw_over;
+@@ -1024,7 +1023,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+   // fifo controls
+   assign sfifo_esrng_push = es_enable_fo[5] && es_delayed_enable && es_rng_src_valid &&
+-                            rng_enable_q;
++                            rng_enable_q && sfifo_esrng_not_full;
+ 
+   assign sfifo_esrng_clr   = ~es_delayed_enable;
+   assign sfifo_esrng_wdata = es_rng_bus;
+@@ -1032,8 +1031,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+                                                                    pfifo_postht_not_full);
+ 
+   // fifo err
+-  // Note: for prim_fifo_sync is not an error to push to a fifo that is full.  In fact, the
+-  // backpressure mechanism applied to the RNG inputs counts on this.
++  // Note: the RNG input may present new data while this FIFO is full. The push signal is gated by
++  // the FIFO ready condition above, so no write-when-full condition is signalled. Samples that
++  // arrive while the FIFO is full are simply dropped before the health tests.
+   assign sfifo_esrng_err =
+          {1'b0,
+           (sfifo_esrng_pop && !sfifo_esrng_not_empty),
+@@ -1042,9 +1042,13 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+   // Read the health test data from the esrng FIFO.
+   assign health_test_esbus = sfifo_esrng_rdata;
+-  // Set the valid signal to true whenever data is pushed into the next FIFO.
+-  assign health_test_esbus_vld = rng_bit_en ? pfifo_esbit_push && !pfifo_esbit_clr :
+-                                              pfifo_postht_push && !pfifo_postht_clr;
++  // Present a sample to the health tests exactly when it is consumed from the esrng FIFO. In RNG
++  // bit-select mode, every RNG sample is still consumed from the esrng FIFO, even though only a
++  // single bit is forwarded to the esbit packer FIFO. Using the actual pop condition rather than
++  // the downstream push condition keeps the health test stream aligned with the incoming RNG
++  // stream when the postht or esbit FIFO applies backpressure.
++  assign health_test_esbus_vld = sfifo_esrng_pop && !sfifo_esrng_clr &&
++                                 (rng_bit_en ? !pfifo_esbit_clr : !pfifo_postht_clr);
+ 
+   // Health test any data that comes in on the RNG interface.
+   assign repcnt_active = 1'b1;
+@@ -2336,7 +2340,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .depth_o    ()
+   );
+ 
+-  assign pfifo_esbit_push = rng_bit_en && sfifo_esrng_not_empty;
++  // Only push into the esbit packer FIFO if it can accept a new sample.
++  assign pfifo_esbit_push = rng_bit_en && sfifo_esrng_not_empty && pfifo_esbit_not_full;
+   assign pfifo_esbit_clr = ~es_delayed_enable;
+   assign pfifo_esbit_pop = rng_bit_en && pfifo_esbit_not_empty && pfifo_postht_not_full;
+   assign pfifo_esbit_wdata =
+@@ -2367,7 +2372,10 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .depth_o    ()
+   );
+ 
+-  assign pfifo_postht_push = rng_bit_en ? pfifo_esbit_not_empty : sfifo_esrng_not_empty;
++  // Only push into the postht packer FIFO when the selected source FIFO contains valid data and
++  // the postht FIFO can accept a new sample. In RNG bit-select mode, the esbit FIFO is the source.
++  assign pfifo_postht_push = rng_bit_en ? (pfifo_esbit_not_empty && pfifo_postht_not_full) :
++                                          (sfifo_esrng_not_empty && pfifo_postht_not_full);
+ 
+   assign pfifo_postht_wdata = rng_bit_en ? pfifo_esbit_rdata :
+                               sfifo_esrng_rdata;
+@@ -2391,8 +2399,13 @@ module entropy_src_core import entropy_src_pkg::*; #(
+                             // In firmware override mode (observe only) or during normal
+                             // operation, post-health test entropy bits continue to flow
+                             // through the hardware pipeline.
+-                            es_bypass_mode ? pfifo_bypass_push :
+-                            pfifo_precon_push & pfifo_precon_not_full;
++                            //
++                            // The bypass FIFO is intentionally non-blocking: after the single
++                            // boot seed has been produced, nothing consumes it anymore. Keep
++                            // draining postht so that health testing and the observe FIFO can
++                            // continue, while pfifo_bypass_push below only writes when the
++                            // bypass FIFO is ready.
++                            es_bypass_mode ? pfifo_postht_not_empty : pfifo_precon_push;
+ 
+ 
+   //--------------------------------------------
+@@ -2489,11 +2502,14 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   // going into the conditioner.
+   assign pfifo_precon_push = es_bypass_mode ? 1'b0 :
+                              // In firmware override mode with extract & insert enabled, only bits
+-                             // inserted by firmware continue down the pipeline.
++                             // inserted by firmware continue down the pipeline. Keep the raw write
++                             // pulse here so that firmware writes to a full FIFO are still detected
++                             // and reported through FW_OV_WR_FIFO_FULL.
+                              fw_ov_mode_entropy_insert ? fw_ov_fifo_wr_pulse :
+                              // Otherwise post-health test entropy bits continue to flow
+                              // downstream. This includes observe-only firmware override mode.
+-                             pfifo_postht_not_empty;
++                             // Only write the FIFO when it can accept the data.
++                             pfifo_postht_not_empty && pfifo_precon_not_full;
+ 
+   assign pfifo_precon_wdata = fw_ov_mode_entropy_insert ? fw_ov_wr_data :
+                               pfifo_postht_rdata;
+@@ -2643,11 +2659,14 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   // nothing is going into the bypass FIFO.
+   assign pfifo_bypass_push = !es_bypass_mode ? 1'b0 :
+                              // In firmware override mode with extract & insert enabled, only bits
+-                             // inserted by firmware continue down the pipeline
++                             // inserted by firmware continue down the pipeline. Keep the raw write
++                             // pulse here so that firmware writes to a full FIFO are still detected
++                             // and reported through FW_OV_WR_FIFO_FULL.
+                              fw_ov_mode_entropy_insert ? fw_ov_fifo_wr_pulse :
+                              // Otherwise post-health test entropy bits continue to flow
+                              // downstream. This includes observe-only firmware override mode.
+-                             pfifo_postht_not_empty;
++                             // Only write the FIFO when it can accept the data.
++                             pfifo_postht_not_empty && pfifo_bypass_not_full;
+ 
+   assign pfifo_bypass_wdata = fw_ov_mode_entropy_insert ? fw_ov_wr_data :
+                               pfifo_postht_rdata;
+@@ -2907,7 +2926,6 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign unused_sha3_state = (|sha3_state[0][sha3_pkg::StateW-1:SeedLen]);
+   assign unused_entropy_data = (|reg2hw.entropy_data.q);
+   assign unused_fw_ov_rd_data = (|reg2hw.fw_ov_rd_data.q);
+-  assign unused_sfifo_esrng_not_full = (|sfifo_esrng_not_full);
+ 
+   //--------------------------------------------
+   // Assertions

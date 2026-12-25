@@ -1,0 +1,113 @@
+diff --git a/hw/ip/edn/dv/env/seq_lib/edn_disable_auto_req_mode_vseq.sv b/hw/ip/edn/dv/env/seq_lib/edn_disable_auto_req_mode_vseq.sv
+index a49237843a..4fe33d7e25 100644
+--- a/hw/ip/edn/dv/env/seq_lib/edn_disable_auto_req_mode_vseq.sv
++++ b/hw/ip/edn/dv/env/seq_lib/edn_disable_auto_req_mode_vseq.sv
+@@ -37,6 +37,40 @@ class edn_disable_auto_req_mode_vseq extends edn_base_vseq;
+     )
+   endtask
+ 
++  task await_populated_auto_fifos();
++    string state_path = cfg.edn_vif.sm_err_path("edn_main_sm");
++    string gencmd_depth_path = {cfg.edn_vif.core_path, ".sfifo_gencmd_depth"};
++    string rescmd_depth_path = {cfg.edn_vif.core_path, ".sfifo_rescmd_depth"};
++
++    `DV_SPINWAIT(
++      forever begin
++        uvm_hdl_data_t state_val, gencmd_depth, rescmd_depth;
++        state_e state;
++        cfg.clk_rst_vif.wait_n_clks(1);
++        `DV_CHECK(uvm_hdl_read(state_path, state_val))
++        `DV_CHECK(uvm_hdl_read(gencmd_depth_path, gencmd_depth))
++        `DV_CHECK(uvm_hdl_read(rescmd_depth_path, rescmd_depth))
++        state = state_e'(state_val);
++        if (state inside {AutoLoadIns, AutoFirstAckWait, AutoAckWait, AutoDispatch,
++                          AutoCaptGenCnt, AutoSendGenCmd, AutoCaptReseedCnt,
++                          AutoSendReseedCmd} && gencmd_depth != 0 && rescmd_depth != 0) break;
++      end
++    )
++  endtask
++
++  task check_replay_fifos_empty();
++    uvm_hdl_data_t gencmd_depth, rescmd_depth;
++    string gencmd_depth_path = {cfg.edn_vif.core_path, ".sfifo_gencmd_depth"};
++    string rescmd_depth_path = {cfg.edn_vif.core_path, ".sfifo_rescmd_depth"};
++
++    csr_spinwait(.ptr(ral.main_sm_state), .exp_data(edn_pkg::Idle), .backdoor(1'b1));
++    cfg.clk_rst_vif.wait_n_clks(1);
++    `DV_CHECK(uvm_hdl_read(gencmd_depth_path, gencmd_depth))
++    `DV_CHECK(uvm_hdl_read(rescmd_depth_path, rescmd_depth))
++    `DV_CHECK_EQ(gencmd_depth, 0, "Generate replay FIFO must be empty after disable")
++    `DV_CHECK_EQ(rescmd_depth, 0, "Reseed replay FIFO must be empty after disable")
++  endtask
++
+   task disable_edn(bit backdoor);
+     bit [TL_DW-1:0] ctrl_val;
+ 
+@@ -66,6 +100,7 @@ class edn_disable_auto_req_mode_vseq extends edn_base_vseq;
+       await_random_main_sm_auto_state();
+     end
+ 
++    await_populated_auto_fifos();
+     `uvm_info(`gfn, $sformatf("Wait complete, disabling EDN."), UVM_LOW)
+     disable_edn(.backdoor(1));
+   endtask
+@@ -88,11 +123,12 @@ class edn_disable_auto_req_mode_vseq extends edn_base_vseq;
+         // thread would create problems later due to unterminated accesses.
+         cfg.abort_sw_cmd = 1;
+         wait_no_outstanding_access();
++        check_replay_fifos_empty();
+         // Kill EDN initialization and endpoint requests if necessary.
+         mbox_kill_edn_init.put(1'b1);
+         mbox_kill_endpoint_reqs.put(1'b1);
+-        // TODO: Remove the following lines resetting the FIFOs based on decision in #19653.
+-        // Reset cmd FIFO to prevent FIFO from overflowing after re-enabling EDN.
++        // The backdoor disable bypasses the scoreboard's TL monitor. Reset its FIFO model
++        // before re-enabling EDN; the checks above already verified the hardware FIFOs.
+         csr_wr(.ptr(ral.ctrl.cmd_fifo_rst), .value(MuBi4True));
+         csr_wr(.ptr(ral.ctrl.cmd_fifo_rst), .value(MuBi4False));
+         // Wait before re-enabling EDN.
+diff --git a/hw/ip/edn/rtl/edn_core.sv b/hw/ip/edn/rtl/edn_core.sv
+index 9c73b12093..dd66e78fc3 100644
+--- a/hw/ip/edn/rtl/edn_core.sv
++++ b/hw/ip/edn/rtl/edn_core.sv
+@@ -599,6 +599,9 @@ module edn_core import edn_pkg::*;
+ 
+   assign sfifo_gencmd_clr = (cmd_fifo_rst_fo[2] || main_sm_done_pulse);
+ 
++  `ASSERT(ReplayFifosClearOnMainSmDone_A,
++          main_sm_done_pulse |=> !sfifo_rescmd_not_empty && !sfifo_gencmd_not_empty)
++
+   assign sfifo_gencmd_err =
+          {(sfifo_gencmd_push && sfifo_gencmd_full),
+           (sfifo_gencmd_pop && !sfifo_gencmd_not_empty),
+diff --git a/hw/ip/edn/rtl/edn_main_sm.sv b/hw/ip/edn/rtl/edn_main_sm.sv
+index 6f5679ca52..d24183bf34 100644
+--- a/hw/ip/edn/rtl/edn_main_sm.sv
++++ b/hw/ip/edn/rtl/edn_main_sm.sv
+@@ -227,7 +227,8 @@ module edn_main_sm import edn_pkg::*; #(
+       // Only go to idle if the state is legal and not Idle or Error.
+       // Even when disabled, illegal states must result in a transition to Error.
+       state_d = Idle;
+-      // Tie off outputs, except for main_sm_err_o.
++      // Tie off command outputs. The done pulse clears the auto-command replay FIFOs
++      // and resets the command word counter as the session ends.
+       boot_wr_cmd_reg_o      = 1'b0;
+       boot_wr_cmd_genfifo_o  = 1'b0;
+       boot_send_gencmd_o     = 1'b0;
+@@ -239,7 +240,7 @@ module edn_main_sm import edn_pkg::*; #(
+       send_gencmd_o          = 1'b0;
+       capt_rescmd_fifo_cnt_o = 1'b0;
+       send_rescmd_o          = 1'b0;
+-      main_sm_done_pulse_o   = 1'b0;
++      main_sm_done_pulse_o   = 1'b1;
+     end
+   end
+ 
+@@ -251,4 +252,7 @@ module edn_main_sm import edn_pkg::*; #(
+   // This assertion does not have `FpvSecCm` prefix because the sec_cm FPV environment will
+   // blackbox the `prim_sparse_fsm` `state_q` output.
+   `ASSERT(ErrorStStable_A, state_q == Error |=> $stable(state_q))
++
++  `ASSERT(DonePulseOnIdleTransition_A,
++          state_q != Idle && state_d == Idle |-> main_sm_done_pulse_o)
+ endmodule

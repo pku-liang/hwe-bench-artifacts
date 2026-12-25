@@ -1,0 +1,217 @@
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index b59833d..4b51483 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -53,6 +53,7 @@ module ibex_controller #(
+                                                            // mispredicted (predicted taken)
+     output ibex_pkg::exc_pc_sel_e exc_pc_mux_o,            // IF stage selector for exception PC
+     output ibex_pkg::exc_cause_e  exc_cause_o,             // for IF stage, CSRs
++    output logic                  instr_id_trap_o,         // instruction in ID causes an exception
+ 
+     // LSU
+     input  logic [31:0]           lsu_addr_last_i,         // for mtval
+@@ -215,6 +216,10 @@ module ibex_controller #(
+   // LSU exception requests
+   assign exc_req_lsu = store_err_i | load_err_i;
+ 
++  // Exception or fault caused by the instruction currently in ID (including load/store
++  // errors when there is no writeback stage).
++  assign instr_id_trap_o = instr_valid_i & (exc_req_d | exc_req_lsu);
++
+ 
+   // special requests: special instructions, pipeline flushes, exceptions...
+ 
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 4ea3cd0..233d3c9 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -300,6 +300,11 @@ module ibex_core #(
+   logic        instr_id_done;
+   logic        instr_id_done_compressed;
+   logic        instr_done_wb;
++  logic        id_trap;
++  logic        wb_exception_id;
++  logic        instr_retire;
++  logic        instr_retire_wb;
++  logic        instr_retire_compressed;
+ 
+   logic        perf_iside_wait;
+   logic        perf_dside_wait;
+@@ -628,12 +633,18 @@ module ibex_core #(
+       .perf_mul_wait_o              ( perf_mul_wait            ),
+       .perf_div_wait_o              ( perf_div_wait            ),
+       .instr_id_done_o              ( instr_id_done            ),
+-      .instr_id_done_compressed_o   ( instr_id_done_compressed )
++      .instr_id_done_compressed_o   ( instr_id_done_compressed ),
++      .instr_id_trap_o              ( id_trap                  ),
++      .wb_exception_o               ( wb_exception_id          )
+   );
+ 
+   // for RVFI only
+   assign unused_illegal_insn_id = illegal_insn_id;
+ 
++  // Compressed instruction retirement is tracked at ID/EX because loads (which are not
++  // compressed) are the only instrument that can fault later in the writeback stage.
++  assign instr_retire_compressed = instr_id_done_compressed & ~id_trap;
++
+   ibex_ex_block #(
+       .RV32M                    ( RV32M                    ),
+       .RV32B                    ( RV32B                    ),
+@@ -760,8 +771,11 @@ module ibex_core #(
+     .rf_we_wb_o                 ( rf_we_wb                 ),
+ 
+     .lsu_resp_valid_i           ( lsu_resp_valid           ),
++    .instr_trap_i               ( id_trap                    ),
++    .wb_exception_i             ( wb_exception_id            ),
+ 
+-    .instr_done_wb_o            ( instr_done_wb            )
++    .instr_done_wb_o            ( instr_done_wb            ),
++    .instr_retire_o             ( instr_retire_wb          )
+   );
+ 
+   ///////////////////////
+@@ -938,6 +952,10 @@ module ibex_core #(
+     data_rvalid_i |-> outstanding_load_resp | outstanding_store_resp, clk_i, !rst_ni)
+   `endif
+ 
++  // Retirement is observed at writeback for the multi-stage configuration, or at ID/EX
++  // for the two-stage configuration.
++  assign instr_retire = WritebackStage ? instr_retire_wb : (instr_id_done & ~id_trap);
++
+   ////////////////////////
+   // RF (Register File) //
+   ////////////////////////
+@@ -1041,8 +1059,8 @@ module ibex_core #(
+       .illegal_csr_insn_o      ( illegal_csr_insn_id      ),
+ 
+       // performance counter related signals
+-      .instr_ret_i             ( instr_id_done            ),
+-      .instr_ret_compressed_i  ( instr_id_done_compressed ),
++      .instr_ret_i             ( instr_retire             ),
++      .instr_ret_compressed_i  ( instr_retire_compressed  ),
+       .iside_wait_i            ( perf_iside_wait          ),
+       .jump_i                  ( perf_jump                ),
+       .branch_i                ( perf_branch              ),
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index fb65298..2ee6433 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -55,6 +55,7 @@ module ibex_id_stage #(
+     output logic                      nt_branch_mispredict_o,
+     output ibex_pkg::exc_pc_sel_e     exc_pc_mux_o,
+     output ibex_pkg::exc_cause_e      exc_cause_o,
++    output logic                      wb_exception_o,
+ 
+     input  logic                      illegal_c_insn_i,
+     input  logic                      instr_fetch_err_i,
+@@ -180,7 +181,8 @@ module ibex_id_stage #(
+     output logic                      perf_mul_wait_o,
+     output logic                      perf_div_wait_o,
+     output logic                      instr_id_done_o,
+-    output logic                      instr_id_done_compressed_o
++    output logic                      instr_id_done_compressed_o,
++    output logic                      instr_id_trap_o
+ );
+ 
+   import ibex_pkg::*;
+@@ -194,6 +196,7 @@ module ibex_id_stage #(
+   logic        wfi_insn_dec;
+ 
+   logic        wb_exception;
++  logic        instr_id_trap;
+ 
+   logic        branch_in_dec;
+   logic        branch_spec, branch_set_spec;
+@@ -563,6 +566,7 @@ module ibex_id_stage #(
+       .nt_branch_mispredict_o         ( nt_branch_mispredict_o  ),
+       .exc_pc_mux_o                   ( exc_pc_mux_o            ),
+       .exc_cause_o                    ( exc_cause_o             ),
++      .instr_id_trap_o              ( instr_id_trap          ),
+ 
+       // LSU
+       .lsu_addr_last_i                ( lsu_addr_last_i         ),
+@@ -986,6 +990,13 @@ module ibex_id_stage #(
+ 
+   assign instr_id_done_compressed_o = instr_id_done_o & instr_is_compressed_i;
+ 
++  // The exception status of the instruction in ID is passed on for performance counter retirement
++  // tracking.
++  assign instr_id_trap_o = instr_id_trap;
++
++  // Whether the instruction in the writeback stage is raising an exception.
++  assign wb_exception_o = wb_exception;
++
+   ////////////////
+   // Assertions //
+   ////////////////
+diff --git a/rtl/ibex_wb_stage.sv b/rtl/ibex_wb_stage.sv
+index ffe380f..3744b67 100644
+--- a/rtl/ibex_wb_stage.sv
++++ b/rtl/ibex_wb_stage.sv
+@@ -42,9 +42,12 @@ module ibex_wb_stage #(
+   output logic [31:0]              rf_wdata_wb_o,
+   output logic                     rf_we_wb_o,
+ 
+-  input logic                      lsu_resp_valid_i,
++  input  logic                      lsu_resp_valid_i,
++  input  logic                      instr_trap_i,      // instruction entering WB caused an exception
++  input  logic                      wb_exception_i,    // instruction in WB is raising an exception
+ 
+-  output logic                     instr_done_wb_o
++  output logic                      instr_done_wb_o,
++  output logic                      instr_retire_o
+ );
+ 
+   import ibex_pkg::*;
+@@ -64,6 +67,7 @@ module ibex_wb_stage #(
+     logic           wb_valid_q;
+     logic [31:0]    wb_pc_q;
+     wb_instr_type_e wb_instr_type_q;
++    logic           instr_trap_q;
+ 
+     logic           wb_valid_d;
+ 
+@@ -91,6 +95,7 @@ module ibex_wb_stage #(
+         rf_wdata_wb_q   <= rf_wdata_id_i;
+         wb_instr_type_q <= instr_type_wb_i;
+         wb_pc_q         <= pc_id_i;
++        instr_trap_q    <= instr_trap_i;
+       end
+     end
+ 
+@@ -109,7 +114,8 @@ module ibex_wb_stage #(
+ 
+     assign pc_wb_o = wb_pc_q;
+ 
+-    assign instr_done_wb_o = wb_valid_q & wb_done;
++    assign instr_done_wb_o     = wb_valid_q & wb_done;
++    assign instr_retire_o      = wb_valid_q & wb_done & ~instr_trap_q & ~wb_exception_i;
+ 
+     // Forward data that will be written to the RF back to ID to resolve data hazards. The flopped
+     // rf_wdata_wb_q is used rather than rf_wdata_wb_o as the latter includes read data from memory
+@@ -130,6 +136,8 @@ module ibex_wb_stage #(
+     logic           unused_clk;
+     logic           unused_rst;
+     logic           unused_en_wb;
++    logic           unused_instr_trap;
++    logic           unused_wb_exception;
+     wb_instr_type_e unused_instr_type_wb;
+     logic [31:0]    unused_pc_id;
+     logic           unused_lsu_resp_valid;
+@@ -137,6 +145,8 @@ module ibex_wb_stage #(
+     assign unused_clk            = clk_i;
+     assign unused_rst            = rst_ni;
+     assign unused_en_wb          = en_wb_i;
++    assign unused_instr_trap     = instr_trap_i;
++    assign unused_wb_exception   = wb_exception_i;
+     assign unused_instr_type_wb  = instr_type_wb_i;
+     assign unused_pc_id          = pc_id_i;
+     assign unused_lsu_resp_valid = lsu_resp_valid_i;
+@@ -147,6 +157,7 @@ module ibex_wb_stage #(
+     assign rf_write_wb_o          = 1'b0;
+     assign rf_wdata_fwd_wb_o      = 32'b0;
+     assign instr_done_wb_o        = 1'b0;
++    assign instr_retire_o         = 1'b0;
+   end
+ 
+   assign rf_wdata_wb_mux[1]    = rf_wdata_lsu_i;

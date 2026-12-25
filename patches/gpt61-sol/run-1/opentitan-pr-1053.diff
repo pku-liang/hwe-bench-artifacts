@@ -1,0 +1,843 @@
+diff --git a/hw/ip/aes/data/aes.hjson b/hw/ip/aes/data/aes.hjson
+index 2fae9e9..1ae972f 100644
+--- a/hw/ip/aes/data/aes.hjson
++++ b/hw/ip/aes/data/aes.hjson
+@@ -86,9 +86,13 @@
+ ##############################################################################
+ # control and status registers
+   { name: "CTRL",
+-    desc: "Control Register",
++    desc: '''
++      Control Register. Can only be updated when the AES unit is idle. Writes
++      while the AES unit is busy are ignored and do not affect later blocks.
++    ''',
+     swaccess: "rw",
+-    hwaccess: "hro",
++    hwaccess: "hrw",
++    hwext: "true",
+     hwqe: "true",
+     fields: [
+       { bits: "0",
+@@ -100,7 +104,6 @@
+       { bits: "3:1",
+         name: "KEY_LEN",
+         resval: "1",
+-        hwaccess: "hrw",
+         desc:  '''
+           3-bit one-hot field to select AES key length: 128 bit (3'b001), 192 bit (3'b010)
+           or 256 bit (3'b100). Invalid input values, i.e., value with multiple bits set,
+diff --git a/hw/ip/aes/dv/aes_ctrl_reg_sim.core b/hw/ip/aes/dv/aes_ctrl_reg_sim.core
+new file mode 100644
+index 0000000..8c4c344
+--- /dev/null
++++ b/hw/ip/aes/dv/aes_ctrl_reg_sim.core
+@@ -0,0 +1,33 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:aes_ctrl_reg_sim:0.1"
++description: "AES control register busy-write regression"
++
++filesets:
++  files_dv:
++    depend:
++      - lowrisc:ip:aes:0.5
++    files:
++      - tb/aes_ctrl_reg_tb.sv
++    file_type: systemVerilogSource
++
++parameters:
++  AES192Enable:
++    datatype: int
++    paramtype: vlogparam
++    default: 1
++
++targets:
++  sim:
++    toplevel: aes_ctrl_reg_tb
++    tools:
++      vcs:
++        vcs_options:
++          - -timescale=1ns/1ps
++    filesets:
++      - files_dv
++    parameters:
++      - AES192Enable
++    default_tool: vcs
+diff --git a/hw/ip/aes/dv/tb/aes_ctrl_reg_tb.sv b/hw/ip/aes/dv/tb/aes_ctrl_reg_tb.sv
+new file mode 100644
+index 0000000..9d59f5d
+--- /dev/null
++++ b/hw/ip/aes/dv/tb/aes_ctrl_reg_tb.sv
+@@ -0,0 +1,237 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module aes_ctrl_reg_tb #(
++  parameter bit AES192Enable = 1
++);
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import aes_pkg::*;
++  import aes_reg_pkg::*;
++  import tlul_pkg::*;
++
++  // FIPS 197 examples, also used in model/aes_example.h. Byte zero occupies
++  // the least significant byte of the AES data and key registers.
++  localparam logic [127:0] PlainText = 128'h00112233445566778899aabbccddeeff;
++  localparam logic [255:0] Key =
++      256'h1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100;
++
++  logic clk = 1'b0;
++  logic rst_n = 1'b0;
++  tl_h2d_t tl_i;
++  tl_d2h_t tl_o;
++
++  always #5 clk = ~clk;
++
++  aes #(.AES192Enable(AES192Enable)) dut (
++    .clk_i(clk),
++    .rst_ni(rst_n),
++    .tl_i,
++    .tl_o
++  );
++
++  function automatic logic [127:0] reg_order(logic [127:0] data);
++    for (int i = 0; i < 16; i++) begin
++      reg_order[8*i +: 8] = data[127-8*i -: 8];
++    end
++  endfunction
++
++  function automatic logic [127:0] cipher_text(key_len_e key_len);
++    case (key_len)
++      AES_128: return 128'h69c4e0d86a7b0430d8cdb78070b4c55a;
++      AES_192: return 128'hdda97ca4864cdfe06eaf70a0ec0d7191;
++      AES_256: return 128'h8ea2b7ca516745bfeafc49904b496089;
++      default: $fatal(1, "Invalid test key length");
++    endcase
++  endfunction
++
++  function automatic logic [31:0] ctrl_value(mode_e mode, key_len_e key_len,
++                                            bit manual_start = 1'b1,
++                                            bit overwrite = 1'b0);
++    return {26'b0, overwrite, manual_start, key_len, mode};
++  endfunction
++
++  task automatic csr_access(bit write, logic [31:0] addr, logic [31:0] data,
++                            output logic [31:0] result, input bit busy_write = 1'b0);
++    @(negedge clk);
++    tl_i = '0;
++    tl_i.a_valid = 1'b1;
++    tl_i.a_opcode = write ? PutFullData : Get;
++    tl_i.a_size = 2;
++    tl_i.a_address = addr;
++    tl_i.a_mask = '1;
++    tl_i.a_data = data;
++    tl_i.d_ready = 1'b1;
++    do @(posedge clk); while (!tl_o.a_ready);
++    // Check at the acceptance edge that the regression actually writes busy.
++    if (busy_write && dut.hw2reg.status.idle.d !== 1'b0) begin
++      $fatal(1, "CTRL write missed the busy interval");
++    end
++    @(negedge clk);
++    tl_i.a_valid = 1'b0;
++    while (!tl_o.d_valid) @(negedge clk);
++    if (tl_o.d_error) $fatal(1, "TL access failed at address %h", addr);
++    result = tl_o.d_data;
++    @(posedge clk);
++  endtask
++
++  task automatic csr_write(logic [31:0] addr, logic [31:0] data,
++                           bit busy_write = 1'b0);
++    logic [31:0] unused_result;
++    csr_access(1'b1, addr, data, unused_result, busy_write);
++  endtask
++
++  task automatic csr_read(logic [31:0] addr, output logic [31:0] data);
++    csr_access(1'b0, addr, '0, data);
++  endtask
++
++  task automatic check_ctrl(logic [31:0] expected);
++    logic [31:0] actual;
++    csr_read(AES_CTRL_OFFSET, actual);
++    if (actual !== expected) begin
++      $fatal(1, "CTRL readback: got %h, expected %h", actual, expected);
++    end
++  endtask
++
++  task automatic wait_status(int bit_index, bit expected = 1'b1);
++    logic [31:0] status;
++    for (int i = 0; i < 100; i++) begin
++      csr_read(AES_STATUS_OFFSET, status);
++      if (status[bit_index] === expected) return;
++    end
++    $fatal(1, "Timed out waiting for STATUS bit %0d = %b", bit_index, expected);
++  endtask
++
++  task automatic write_data(logic [127:0] data);
++    logic [127:0] words;
++    words = reg_order(data);
++    for (int i = 0; i < 4; i++) begin
++      csr_write(AES_DATA_IN0_OFFSET + 4*i, words[32*i +: 32]);
++    end
++  endtask
++
++  task automatic check_output(logic [127:0] expected);
++    logic [127:0] actual;
++    logic [31:0] word;
++    wait_status(2);
++    for (int i = 0; i < 4; i++) begin
++      csr_read(AES_DATA_OUT0_OFFSET + 4*i, word);
++      actual[32*i +: 32] = word;
++    end
++    if (actual !== reg_order(expected)) begin
++      $fatal(1, "AES output: got %h, expected %h", reg_order(actual), expected);
++    end
++  endtask
++
++  task automatic reset_dut();
++    @(negedge clk);
++    rst_n = 1'b0;
++    tl_i = '0;
++    repeat (4) @(posedge clk);
++    @(negedge clk);
++    rst_n = 1'b1;
++    check_ctrl(32'h2);
++  endtask
++
++  task automatic setup_block(mode_e mode, key_len_e key_len, bit manual_start = 1'b1);
++    csr_write(AES_CTRL_OFFSET, ctrl_value(mode, key_len, manual_start));
++    check_ctrl(ctrl_value(mode, key_len, manual_start));
++    for (int i = 0; i < 8; i++) begin
++      csr_write(AES_KEY0_OFFSET + 4*i, Key[32*i +: 32]);
++    end
++    write_data(mode == AES_ENC ? PlainText : cipher_text(key_len));
++    if (mode == AES_DEC && manual_start) begin
++      // Manual decryption first generates and caches the decryption start key.
++      csr_write(AES_TRIGGER_OFFSET, 32'h1);
++      wait_status(0);
++    end
++  endtask
++
++  task automatic busy_write_case(mode_e mode, key_len_e key_len, int delay_cycles);
++    logic [31:0] original_ctrl, rejected_ctrl;
++    logic [127:0] expected;
++    mode_e new_mode;
++    key_len_e new_key_len;
++    original_ctrl = ctrl_value(mode, key_len);
++    new_mode = mode == AES_ENC ? AES_DEC : AES_ENC;
++    new_key_len = key_len == AES_128 ? AES_256 : AES_128;
++    // Change every field, including manual start and output overwrite.
++    rejected_ctrl = ctrl_value(new_mode, new_key_len, 1'b0, 1'b1);
++    expected = mode == AES_ENC ? cipher_text(key_len) : PlainText;
++    reset_dut();
++    setup_block(mode, key_len);
++    csr_write(AES_TRIGGER_OFFSET, 32'h1);
++    repeat (delay_cycles) @(posedge clk);
++    csr_write(AES_CTRL_OFFSET, rejected_ctrl, 1'b1);
++    check_output(expected);
++    check_ctrl(original_ctrl);
++
++    // The rejected write must also have no effect on the following block.
++    csr_write(AES_TRIGGER_OFFSET, 32'h1);
++    check_output(expected);
++    check_ctrl(original_ctrl);
++
++    // The same configuration is accepted when software writes it again idle.
++    csr_write(AES_CTRL_OFFSET, rejected_ctrl);
++    check_ctrl(rejected_ctrl);
++    $display("Busy CTRL write passed: mode=%0d key_len=%0d delay=%0d",
++             mode, key_len, delay_cycles);
++  endtask
++
++  task automatic stalled_write_case();
++    logic [31:0] status;
++    reset_dut();
++    setup_block(AES_ENC, AES_128);
++    csr_write(AES_TRIGGER_OFFSET, 32'h1);
++    wait_status(2);
++    // Leave the first output unread so the next block stalls in FINISH.
++    csr_write(AES_TRIGGER_OFFSET, 32'h1);
++    wait_status(1);
++    csr_write(AES_CTRL_OFFSET, ctrl_value(AES_DEC, AES_256, 1'b0, 1'b1), 1'b1);
++    check_ctrl(ctrl_value(AES_ENC, AES_128));
++    csr_read(AES_STATUS_OFFSET, status);
++    if (status[1:0] !== 2'b10) $fatal(1, "Busy CTRL write released the output stall");
++    check_output(cipher_text(AES_128));
++    check_output(cipher_text(AES_128));
++    check_ctrl(ctrl_value(AES_ENC, AES_128));
++    $display("Stalled CTRL write passed");
++  endtask
++
++  initial begin
++    key_len_e key_len;
++    mode_e mode;
++    logic [31:0] raw_ctrl;
++    reset_dut();
++    // Validate normalization on accepted writes, including AES-192 disabled.
++    for (int i = 0; i < 8; i++) begin
++      raw_ctrl = 32'h10 | (i << 1);
++      key_len = (i == 4) ? AES_256 : (i == 2 && AES192Enable) ? AES_192 : AES_128;
++      csr_write(AES_CTRL_OFFSET, raw_ctrl);
++      check_ctrl(ctrl_value(AES_ENC, key_len));
++    end
++    for (int length = 0; length < 3; length++) begin
++      key_len = key_len_e'(3'b001 << length);
++      if (key_len == AES_192 && !AES192Enable) continue;
++      for (int direction = 0; direction < 2; direction++) begin
++        mode = mode_e'(direction);
++        for (int delay_cycles = 0; delay_cycles <= 6; delay_cycles += 3) begin
++          busy_write_case(mode, key_len, delay_cycles);
++        end
++      end
++    end
++    stalled_write_case();
++    // Automatic start must continue to use the accepted control fields.
++    reset_dut();
++    setup_block(AES_ENC, AES_256, 1'b0);
++    check_output(cipher_text(AES_256));
++    $display("TEST PASSED CHECKS: AES192Enable=%0d", AES192Enable);
++    $finish;
++  end
++
++  initial begin
++    #100000;
++    $fatal(1, "Regression timed out");
++  end
++endmodule
+diff --git a/hw/ip/aes/rtl/aes_core.sv b/hw/ip/aes/rtl/aes_core.sv
+index 7ebe92d..72420e5 100644
+--- a/hw/ip/aes/rtl/aes_core.sv
++++ b/hw/ip/aes/rtl/aes_core.sv
+@@ -24,8 +24,11 @@ module aes_core #(
+   logic     [7:0][31:0] key_init;
+   logic     [7:0]       key_init_qe;
+ 
+-  mode_e                mode, key_expand_mode;
+-  key_len_e             key_len_q, key_len;
++  mode_e                mode_q, key_expand_mode;
++  key_len_e             key_len_raw, key_len_d, key_len_q;
++  logic                 manual_start_trigger_q;
++  logic                 force_data_overwrite_q;
++  logic                 ctrl_we;
+ 
+   logic [3:0][3:0][7:0] state_init;
+   logic [3:0][3:0][7:0] state_d;
+@@ -66,9 +69,6 @@ module aes_core #(
+ 
+   // Unused signals
+   logic     [3:0][31:0] unused_data_out_q;
+-  logic                 unused_mode_qe;
+-  logic                 unused_manual_start_trigger_qe;
+-  logic                 unused_force_data_overwrite_qe;
+ 
+   // Inputs
+   assign key_init[0] = reg2hw.key[0].q;
+@@ -94,17 +94,15 @@ module aes_core #(
+   // Convert input data to state (every input data word contains one state column)
+   assign state_init = aes_transpose(data_in);
+ 
+-  assign mode = mode_e'(reg2hw.ctrl.mode.q);
+-
+-  assign key_len_q = key_len_e'(reg2hw.ctrl.key_len.q);
++  assign key_len_raw = key_len_e'(reg2hw.ctrl.key_len.q);
+   always_comb begin : get_key_len
+-    unique case (key_len_q)
+-      AES_128: key_len = AES_128;
+-      AES_256: key_len = AES_256;
++    unique case (key_len_raw)
++      AES_128: key_len_d = AES_128;
++      AES_256: key_len_d = AES_256;
+       AES_192: begin
+-        key_len = AES192Enable ? AES_192 : AES_128;
++        key_len_d = AES192Enable ? AES_192 : AES_128;
+       end
+-      default: key_len = AES_128; // unsupported values are mapped to AES_128
++      default: key_len_d = AES_128; // unsupported values are mapped to AES_128
+     endcase
+   end
+ 
+@@ -118,10 +116,25 @@ module aes_core #(
+   assign unused_data_out_q[2] = reg2hw.data_out[2].q;
+   assign unused_data_out_q[3] = reg2hw.data_out[3].q;
+ 
+-  // key_len is hrw and hwqe, other fields of ctrl reg are hro and don't need hwqe
+-  assign unused_mode_qe                 = reg2hw.ctrl.mode.qe;
+-  assign unused_manual_start_trigger_qe = reg2hw.ctrl.manual_start_trigger.qe;
+-  assign unused_force_data_overwrite_qe = reg2hw.ctrl.force_data_overwrite.qe;
++  // Control register. Use the controller's idle indication directly so writes
++  // are also ignored in the cycle in which a block starts.
++  assign ctrl_we = reg2hw.ctrl.mode.qe & reg2hw.ctrl.key_len.qe &
++                   reg2hw.ctrl.manual_start_trigger.qe & reg2hw.ctrl.force_data_overwrite.qe &
++                   hw2reg.status.idle.d;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin : ctrl_reg
++    if (!rst_ni) begin
++      mode_q                 <= AES_ENC;
++      key_len_q              <= AES_128;
++      manual_start_trigger_q <= 1'b0;
++      force_data_overwrite_q <= 1'b0;
++    end else if (ctrl_we) begin
++      mode_q                 <= mode_e'(reg2hw.ctrl.mode.q);
++      key_len_q              <= key_len_d;
++      manual_start_trigger_q <= reg2hw.ctrl.manual_start_trigger.q;
++      force_data_overwrite_q <= reg2hw.ctrl.force_data_overwrite.q;
++    end
++  end
+ 
+   // State registers
+   always_comb begin : state_mux
+@@ -143,19 +156,19 @@ module aes_core #(
+ 
+   // Cipher data path
+   aes_sub_bytes aes_sub_bytes (
+-    .mode_i ( mode          ),
++    .mode_i ( mode_q        ),
+     .data_i ( state_q       ),
+     .data_o ( sub_bytes_out )
+   );
+ 
+   aes_shift_rows aes_shift_rows (
+-    .mode_i ( mode           ),
++    .mode_i ( mode_q         ),
+     .data_i ( sub_bytes_out  ),
+     .data_o ( shift_rows_out )
+   );
+ 
+   aes_mix_columns aes_mix_columns (
+-    .mode_i ( mode            ),
++    .mode_i ( mode_q          ),
+     .data_i ( shift_rows_out  ),
+     .data_o ( mix_columns_out )
+   );
+@@ -217,7 +230,7 @@ module aes_core #(
+     .step_i    ( key_expand_step  ),
+     .clear_i   ( key_expand_clear ),
+     .round_i   ( key_expand_round ),
+-    .key_len_i ( key_len          ),
++    .key_len_i ( key_len_q        ),
+     .key_i     ( key_full_q       ),
+     .key_o     ( key_expand_out   )
+   );
+@@ -271,10 +284,10 @@ module aes_core #(
+     .clk_i                  ( clk_i                              ),
+     .rst_ni                 ( rst_ni                             ),
+ 
+-    .mode_i                 ( mode                               ),
+-    .key_len_i              ( key_len                            ),
+-    .force_data_overwrite_i ( reg2hw.ctrl.force_data_overwrite.q ),
+-    .manual_start_trigger_i ( reg2hw.ctrl.manual_start_trigger.q ),
++    .mode_i                 ( mode_q                             ),
++    .key_len_i              ( key_len_q                          ),
++    .force_data_overwrite_i ( force_data_overwrite_q             ),
++    .manual_start_trigger_i ( manual_start_trigger_q             ),
+     .start_i                ( reg2hw.trigger.start.q             ),
+     .key_clear_i            ( reg2hw.trigger.key_clear.q         ),
+     .data_out_clear_i       ( reg2hw.trigger.data_out_clear.q    ),
+@@ -321,7 +334,9 @@ module aes_core #(
+   assign hw2reg.data_out[2].d = data_out_q[2];
+   assign hw2reg.data_out[3].d = data_out_q[3];
+ 
+-  assign hw2reg.ctrl.key_len.d  = {key_len};
+-  assign hw2reg.ctrl.key_len.de = reg2hw.ctrl.key_len.qe;
++  assign hw2reg.ctrl.mode.d                 = mode_q;
++  assign hw2reg.ctrl.key_len.d              = key_len_q;
++  assign hw2reg.ctrl.manual_start_trigger.d = manual_start_trigger_q;
++  assign hw2reg.ctrl.force_data_overwrite.d = force_data_overwrite_q;
+ 
+ endmodule
+diff --git a/hw/ip/aes/rtl/aes_reg_pkg.sv b/hw/ip/aes/rtl/aes_reg_pkg.sv
+index 1bd03a3..cccf8a6 100644
+--- a/hw/ip/aes/rtl/aes_reg_pkg.sv
++++ b/hw/ip/aes/rtl/aes_reg_pkg.sv
+@@ -10,111 +10,130 @@ package aes_reg_pkg;
+   localparam int NumRegsKey = 8;
+   localparam int NumRegsData = 4;
+ 
+-/////////////////////////////////////////////////////////////////////
+-// Typedefs for multiregs
+-/////////////////////////////////////////////////////////////////////
+-
+-typedef struct packed {
+-  logic [31:0] q;
+-  logic qe;
+-} aes_reg2hw_key_mreg_t;
+-typedef struct packed {
+-  logic [31:0] q;
+-  logic qe;
+-} aes_reg2hw_data_in_mreg_t;
+-typedef struct packed {
+-  logic [31:0] q;
+-  logic re;
+-} aes_reg2hw_data_out_mreg_t;
+-
+-typedef struct packed {
+-  logic [31:0] d;
+-} aes_hw2reg_data_out_mreg_t;
+-
+-/////////////////////////////////////////////////////////////////////
+-// Register to internal design logic
+-/////////////////////////////////////////////////////////////////////
+-
+-typedef struct packed {
+-  aes_reg2hw_key_mreg_t [7:0] key; // [540:277]
+-  aes_reg2hw_data_in_mreg_t [3:0] data_in; // [276:145]
+-  aes_reg2hw_data_out_mreg_t [3:0] data_out; // [144:13]
+-  struct packed {
+-    struct packed {
+-      logic q; // [12]
+-      logic qe; // [11]
++  ////////////////////////////
++  // Typedefs for registers //
++  ////////////////////////////
++  typedef struct packed {
++    logic [31:0] q;
++    logic        qe;
++  } aes_reg2hw_key_mreg_t;
++
++  typedef struct packed {
++    logic [31:0] q;
++    logic        qe;
++  } aes_reg2hw_data_in_mreg_t;
++
++  typedef struct packed {
++    logic [31:0] q;
++    logic        re;
++  } aes_reg2hw_data_out_mreg_t;
++
++  typedef struct packed {
++    struct packed {
++      logic        q;
++      logic        qe;
+     } mode;
+     struct packed {
+-      logic [2:0] q; // [10:8]
+-      logic qe; // [7]
++      logic [2:0]  q;
++      logic        qe;
+     } key_len;
+     struct packed {
+-      logic q; // [6]
+-      logic qe; // [5]
++      logic        q;
++      logic        qe;
+     } manual_start_trigger;
+     struct packed {
+-      logic q; // [4]
+-      logic qe; // [3]
++      logic        q;
++      logic        qe;
+     } force_data_overwrite;
+-  } ctrl;
+-  struct packed {
++  } aes_reg2hw_ctrl_reg_t;
++
++  typedef struct packed {
+     struct packed {
+-      logic q; // [2]
++      logic        q;
+     } start;
+     struct packed {
+-      logic q; // [1]
++      logic        q;
+     } key_clear;
+     struct packed {
+-      logic q; // [0]
++      logic        q;
+     } data_out_clear;
+-  } trigger;
+-} aes_reg2hw_t;
++  } aes_reg2hw_trigger_reg_t;
+ 
+-/////////////////////////////////////////////////////////////////////
+-// Internal design logic to register
+-/////////////////////////////////////////////////////////////////////
+ 
+-typedef struct packed {
+-  aes_hw2reg_data_out_mreg_t [3:0] data_out; // [145:18]
+-  struct packed {
++  typedef struct packed {
++    logic [31:0] d;
++  } aes_hw2reg_data_out_mreg_t;
++
++  typedef struct packed {
++    struct packed {
++      logic        d;
++    } mode;
+     struct packed {
+-      logic [2:0] d; // [17:15]
+-      logic de; // [14]
++      logic [2:0]  d;
+     } key_len;
+-  } ctrl;
+-  struct packed {
+     struct packed {
+-      logic d; // [13]
+-      logic de; // [12]
++      logic        d;
++    } manual_start_trigger;
++    struct packed {
++      logic        d;
++    } force_data_overwrite;
++  } aes_hw2reg_ctrl_reg_t;
++
++  typedef struct packed {
++    struct packed {
++      logic        d;
++      logic        de;
+     } start;
+     struct packed {
+-      logic d; // [11]
+-      logic de; // [10]
++      logic        d;
++      logic        de;
+     } key_clear;
+     struct packed {
+-      logic d; // [9]
+-      logic de; // [8]
++      logic        d;
++      logic        de;
+     } data_out_clear;
+-  } trigger;
+-  struct packed {
++  } aes_hw2reg_trigger_reg_t;
++
++  typedef struct packed {
+     struct packed {
+-      logic d; // [7]
+-      logic de; // [6]
++      logic        d;
++      logic        de;
+     } idle;
+     struct packed {
+-      logic d; // [5]
+-      logic de; // [4]
++      logic        d;
++      logic        de;
+     } stall;
+     struct packed {
+-      logic d; // [3]
+-      logic de; // [2]
++      logic        d;
++      logic        de;
+     } output_valid;
+     struct packed {
+-      logic d; // [1]
+-      logic de; // [0]
++      logic        d;
++      logic        de;
+     } input_ready;
+-  } status;
+-} aes_hw2reg_t;
++  } aes_hw2reg_status_reg_t;
++
++
++  ///////////////////////////////////////
++  // Register to internal design logic //
++  ///////////////////////////////////////
++  typedef struct packed {
++    aes_reg2hw_key_mreg_t [7:0] key; // [540:277]
++    aes_reg2hw_data_in_mreg_t [3:0] data_in; // [276:145]
++    aes_reg2hw_data_out_mreg_t [3:0] data_out; // [144:13]
++    aes_reg2hw_ctrl_reg_t ctrl; // [12:3]
++    aes_reg2hw_trigger_reg_t trigger; // [2:0]
++  } aes_reg2hw_t;
++
++  ///////////////////////////////////////
++  // Internal design logic to register //
++  ///////////////////////////////////////
++  typedef struct packed {
++    aes_hw2reg_data_out_mreg_t [3:0] data_out; // [147:20]
++    aes_hw2reg_ctrl_reg_t ctrl; // [19:10]
++    aes_hw2reg_trigger_reg_t trigger; // [9:7]
++    aes_hw2reg_status_reg_t status; // [6:7]
++  } aes_hw2reg_t;
+ 
+   // Register Address
+   parameter AES_KEY0_OFFSET = 7'h 0;
+diff --git a/hw/ip/aes/rtl/aes_reg_top.sv b/hw/ip/aes/rtl/aes_reg_top.sv
+index 70207d0..df33fbf 100644
+--- a/hw/ip/aes/rtl/aes_reg_top.sv
++++ b/hw/ip/aes/rtl/aes_reg_top.sv
+@@ -104,15 +104,19 @@ module aes_reg_top (
+   logic ctrl_mode_qs;
+   logic ctrl_mode_wd;
+   logic ctrl_mode_we;
++  logic ctrl_mode_re;
+   logic [2:0] ctrl_key_len_qs;
+   logic [2:0] ctrl_key_len_wd;
+   logic ctrl_key_len_we;
++  logic ctrl_key_len_re;
+   logic ctrl_manual_start_trigger_qs;
+   logic ctrl_manual_start_trigger_wd;
+   logic ctrl_manual_start_trigger_we;
++  logic ctrl_manual_start_trigger_re;
+   logic ctrl_force_data_overwrite_qs;
+   logic ctrl_force_data_overwrite_wd;
+   logic ctrl_force_data_overwrite_we;
++  logic ctrl_force_data_overwrite_re;
+   logic trigger_start_qs;
+   logic trigger_start_wd;
+   logic trigger_start_we;
+@@ -510,108 +514,64 @@ module aes_reg_top (
+   );
+ 
+ 
+-  // R[ctrl]: V(False)
++  // R[ctrl]: V(True)
+ 
+   //   F[mode]: 0:0
+-  prim_subreg #(
+-    .DW      (1),
+-    .SWACCESS("RW"),
+-    .RESVAL  (1'h0)
++  prim_subreg_ext #(
++    .DW    (1)
+   ) u_ctrl_mode (
+-    .clk_i   (clk_i    ),
+-    .rst_ni  (rst_ni  ),
+-
+-    // from register interface
++    .re     (ctrl_mode_re),
+     .we     (ctrl_mode_we),
+     .wd     (ctrl_mode_wd),
+-
+-    // from internal hardware
+-    .de     (1'b0),
+-    .d      ('0  ),
+-
+-    // to internal hardware
++    .d      (hw2reg.ctrl.mode.d),
++    .qre    (),
+     .qe     (reg2hw.ctrl.mode.qe),
+     .q      (reg2hw.ctrl.mode.q ),
+-
+-    // to register interface (read)
+     .qs     (ctrl_mode_qs)
+   );
+ 
+ 
+   //   F[key_len]: 3:1
+-  prim_subreg #(
+-    .DW      (3),
+-    .SWACCESS("RW"),
+-    .RESVAL  (3'h1)
++  prim_subreg_ext #(
++    .DW    (3)
+   ) u_ctrl_key_len (
+-    .clk_i   (clk_i    ),
+-    .rst_ni  (rst_ni  ),
+-
+-    // from register interface
++    .re     (ctrl_key_len_re),
+     .we     (ctrl_key_len_we),
+     .wd     (ctrl_key_len_wd),
+-
+-    // from internal hardware
+-    .de     (hw2reg.ctrl.key_len.de),
+-    .d      (hw2reg.ctrl.key_len.d ),
+-
+-    // to internal hardware
++    .d      (hw2reg.ctrl.key_len.d),
++    .qre    (),
+     .qe     (reg2hw.ctrl.key_len.qe),
+     .q      (reg2hw.ctrl.key_len.q ),
+-
+-    // to register interface (read)
+     .qs     (ctrl_key_len_qs)
+   );
+ 
+ 
+   //   F[manual_start_trigger]: 4:4
+-  prim_subreg #(
+-    .DW      (1),
+-    .SWACCESS("RW"),
+-    .RESVAL  (1'h0)
++  prim_subreg_ext #(
++    .DW    (1)
+   ) u_ctrl_manual_start_trigger (
+-    .clk_i   (clk_i    ),
+-    .rst_ni  (rst_ni  ),
+-
+-    // from register interface
++    .re     (ctrl_manual_start_trigger_re),
+     .we     (ctrl_manual_start_trigger_we),
+     .wd     (ctrl_manual_start_trigger_wd),
+-
+-    // from internal hardware
+-    .de     (1'b0),
+-    .d      ('0  ),
+-
+-    // to internal hardware
++    .d      (hw2reg.ctrl.manual_start_trigger.d),
++    .qre    (),
+     .qe     (reg2hw.ctrl.manual_start_trigger.qe),
+     .q      (reg2hw.ctrl.manual_start_trigger.q ),
+-
+-    // to register interface (read)
+     .qs     (ctrl_manual_start_trigger_qs)
+   );
+ 
+ 
+   //   F[force_data_overwrite]: 5:5
+-  prim_subreg #(
+-    .DW      (1),
+-    .SWACCESS("RW"),
+-    .RESVAL  (1'h0)
++  prim_subreg_ext #(
++    .DW    (1)
+   ) u_ctrl_force_data_overwrite (
+-    .clk_i   (clk_i    ),
+-    .rst_ni  (rst_ni  ),
+-
+-    // from register interface
++    .re     (ctrl_force_data_overwrite_re),
+     .we     (ctrl_force_data_overwrite_we),
+     .wd     (ctrl_force_data_overwrite_wd),
+-
+-    // from internal hardware
+-    .de     (1'b0),
+-    .d      ('0  ),
+-
+-    // to internal hardware
++    .d      (hw2reg.ctrl.force_data_overwrite.d),
++    .qre    (),
+     .qe     (reg2hw.ctrl.force_data_overwrite.qe),
+     .q      (reg2hw.ctrl.force_data_overwrite.q ),
+-
+-    // to register interface (read)
+     .qs     (ctrl_force_data_overwrite_qs)
+   );
+ 
+@@ -896,15 +856,19 @@ module aes_reg_top (
+ 
+   assign ctrl_mode_we = addr_hit[16] & reg_we & ~wr_err;
+   assign ctrl_mode_wd = reg_wdata[0];
++  assign ctrl_mode_re = addr_hit[16] && reg_re;
+ 
+   assign ctrl_key_len_we = addr_hit[16] & reg_we & ~wr_err;
+   assign ctrl_key_len_wd = reg_wdata[3:1];
++  assign ctrl_key_len_re = addr_hit[16] && reg_re;
+ 
+   assign ctrl_manual_start_trigger_we = addr_hit[16] & reg_we & ~wr_err;
+   assign ctrl_manual_start_trigger_wd = reg_wdata[4];
++  assign ctrl_manual_start_trigger_re = addr_hit[16] && reg_re;
+ 
+   assign ctrl_force_data_overwrite_we = addr_hit[16] & reg_we & ~wr_err;
+   assign ctrl_force_data_overwrite_wd = reg_wdata[5];
++  assign ctrl_force_data_overwrite_re = addr_hit[16] && reg_re;
+ 
+   assign trigger_start_we = addr_hit[17] & reg_we & ~wr_err;
+   assign trigger_start_wd = reg_wdata[0];
+@@ -1021,6 +985,8 @@ module aes_reg_top (
+ 
+   `ASSERT(en2addrHit, (reg_we || reg_re) |-> $onehot0(addr_hit), clk_i, !rst_ni)
+ 
++  // this is formulated as an assumption such that the FPV testbenches do disprove this
++  // property by mistake
+   `ASSUME(reqParity, tl_reg_h2d.a_valid |-> tl_reg_h2d.a_user.parity_en == 1'b0, clk_i, !rst_ni)
+ 
+ endmodule

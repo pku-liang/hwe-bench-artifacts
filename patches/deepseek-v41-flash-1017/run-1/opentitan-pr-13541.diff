@@ -1,0 +1,196 @@
+diff --git a/hw/ip_templates/alert_handler/doc/_index.md b/hw/ip_templates/alert_handler/doc/_index.md
+index a84966952..ae3966857 100644
+--- a/hw/ip_templates/alert_handler/doc/_index.md
++++ b/hw/ip_templates/alert_handler/doc/_index.md
+@@ -177,7 +177,7 @@ This can be useful for extracting more information about possible failures or bu
+ It is recommended for the top level to store this information in an always-on location.
+ 
+ Note that the crashdump state is continuously output via `crashdump_o` until the latching trigger condition is true for the first time (see {{< regref CLASSA_CRASHDUMP_TRIGGER_SHADOWED >}}).
+-After that, the `crashdump_o` is held constant and the alert handler has to be reset in order to re-arm the crashdump latching mechanism.
++After that, the `crashdump_o` is held constant until the alert handler is reset or the class whose escalation triggered the capture is cleared (see {{< regref CLASSA_CLR_SHADOWED >}}). Clearing a class that did not trigger the capture does not re-arm the crashdump latching mechanism.
+ This is done so that it is possible to capture the true alert cause before spurious alert events start to pop up due to escalation countermeasures with excessive side effects (like life cycle scrapping for example).
+ 
+ ## Design Details
+diff --git a/hw/ip_templates/alert_handler/dv/env/alert_handler_scoreboard.sv b/hw/ip_templates/alert_handler/dv/env/alert_handler_scoreboard.sv
+index b569ba56c..4cd750ba2 100644
+--- a/hw/ip_templates/alert_handler/dv/env/alert_handler_scoreboard.sv
++++ b/hw/ip_templates/alert_handler/dv/env/alert_handler_scoreboard.sv
+@@ -575,7 +575,8 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+ 
+         if (!cfg.under_reset) begin
+           // If crashdump reached the phase programmed at `crashdump_trigger_shadowed`,
+-          // `crashdump_o` value should keep stable until reset.
++          // `crashdump_o` value should keep stable until the triggering class is cleared or
++          // the alert handler is reset.
+           if (crashdump_triggered) begin
+             `uvm_fatal(`gfn,
+                        "crashdump value should not change after trigger condition is reached!")
+@@ -587,7 +588,6 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+             if (crashdump_val.class_esc_state[i] == (`gmv(crashdump_trigger_csr) + 3'b100)) begin
+               crashdump_triggered[i] = 1;
+               if (cfg.en_cov) cov.crashdump_trigger_cg.sample(`gmv(crashdump_trigger_csr));
+-              break;
+              end
+           end
+ 
+@@ -737,9 +737,9 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+       automatic int class_i = i;
+       begin
+         cfg.clk_rst_vif.wait_clks(1);
+-        // TODO(#13026): Update `crashdump_triggered`.
+-        // crashdump_triggered[class_i] = 0;
+-        crashdump_triggered = 0;
++        // Only clearing the class whose escalation triggered the crashdump re-arms the latching
++        // mechanism. A clear of an unrelated (e.g. still idle) class must not release the snapshot.
++        if (crashdump_triggered[class_i]) crashdump_triggered = 0;
+         if (under_intr_classes[class_i]) begin
+           if (cfg.en_cov) cov.clear_intr_cnt_cg.sample(class_i);
+           clr_esc_under_intr[class_i] = 1;
+diff --git a/hw/ip_templates/alert_handler/rtl/alert_handler_reg_wrap.sv b/hw/ip_templates/alert_handler/rtl/alert_handler_reg_wrap.sv
+index 26062c4e7..e8c8e0cee 100644
+--- a/hw/ip_templates/alert_handler/rtl/alert_handler_reg_wrap.sv
++++ b/hw/ip_templates/alert_handler/rtl/alert_handler_reg_wrap.sv
+@@ -314,8 +314,19 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+   //////////////////////
+ 
+   logic crashump_latched_q;
++  // Tracks the class(es) whose escalation caused the crashdump to be latched. Only a clear of one
++  // of these classes may re-arm the crashdump latching mechanism.
++  logic [N_CLASSES-1:0] crashdump_owners_q;
+   alert_crashdump_t crashdump_d, crashdump_q;
+ 
++  // Determine which classes are currently in the escalation phase configured as their crashdump
++  // trigger. These are the classes that contribute to a crashdump capture in this cycle.
++  logic [N_CLASSES-1:0] class_crashdump_trig;
++  for (genvar k = 0; k < N_CLASSES; k++) begin : gen_crashdump_trigger
++    assign class_crashdump_trig[k] =
++        (hw2reg_wrap.class_esc_state[k] == cstate_e'(4 + reg2hw_wrap.class_crashdump_phase[k]));
++  end
++
+   // alert cause output
+   for (genvar k = 0; k < NAlerts; k++) begin : gen_alert_cause_dump
+     assign crashdump_d.alert_cause[k]  = reg2hw.alert_cause[k].q;
+@@ -333,6 +344,7 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+   always_ff @(posedge clk_i or negedge rst_ni) begin : p_crashdump
+     if (!rst_ni) begin
+       crashump_latched_q <= 1'b0;
++      crashdump_owners_q <= '0;
+       crashdump_q <= '0;
+     end else begin
+       // We latch the crashdump upon triggering any of the escalation protocols. The reason for this
+@@ -341,11 +353,16 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+       // registers. Note that the alert handler only captures the crashdump once upon first
+       // assertion of this signal, and needs to be cleared or reset to re-arm the crashdump latching
+       // mechanism.
+-      if (|reg2hw_wrap.class_clr) begin
++      // Only a clear of a class whose escalation triggered the capture may re-arm the latch.
++      // Clearing an unrelated class (e.g. one that is still idle) must not release the snapshot,
++      // since this would allow a later escalation to overwrite the first captured crashdump.
++      if (crashump_latched_q && |(reg2hw_wrap.class_clr & crashdump_owners_q)) begin
+         crashump_latched_q <= 1'b0;
++        crashdump_owners_q <= '0;
+         crashdump_q <= '0;
+       end else if (latch_crashdump_i && !crashump_latched_q) begin
+         crashump_latched_q <= 1'b1;
++        crashdump_owners_q <= class_crashdump_trig;
+         crashdump_q <= crashdump_d;
+       end
+     end
+diff --git a/hw/top_earlgrey/ip_autogen/alert_handler/doc/_index.md b/hw/top_earlgrey/ip_autogen/alert_handler/doc/_index.md
+index a84966952..ae3966857 100644
+--- a/hw/top_earlgrey/ip_autogen/alert_handler/doc/_index.md
++++ b/hw/top_earlgrey/ip_autogen/alert_handler/doc/_index.md
+@@ -177,7 +177,7 @@ This can be useful for extracting more information about possible failures or bu
+ It is recommended for the top level to store this information in an always-on location.
+ 
+ Note that the crashdump state is continuously output via `crashdump_o` until the latching trigger condition is true for the first time (see {{< regref CLASSA_CRASHDUMP_TRIGGER_SHADOWED >}}).
+-After that, the `crashdump_o` is held constant and the alert handler has to be reset in order to re-arm the crashdump latching mechanism.
++After that, the `crashdump_o` is held constant until the alert handler is reset or the class whose escalation triggered the capture is cleared (see {{< regref CLASSA_CLR_SHADOWED >}}). Clearing a class that did not trigger the capture does not re-arm the crashdump latching mechanism.
+ This is done so that it is possible to capture the true alert cause before spurious alert events start to pop up due to escalation countermeasures with excessive side effects (like life cycle scrapping for example).
+ 
+ ## Design Details
+diff --git a/hw/top_earlgrey/ip_autogen/alert_handler/dv/env/alert_handler_scoreboard.sv b/hw/top_earlgrey/ip_autogen/alert_handler/dv/env/alert_handler_scoreboard.sv
+index b569ba56c..4cd750ba2 100644
+--- a/hw/top_earlgrey/ip_autogen/alert_handler/dv/env/alert_handler_scoreboard.sv
++++ b/hw/top_earlgrey/ip_autogen/alert_handler/dv/env/alert_handler_scoreboard.sv
+@@ -575,7 +575,8 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+ 
+         if (!cfg.under_reset) begin
+           // If crashdump reached the phase programmed at `crashdump_trigger_shadowed`,
+-          // `crashdump_o` value should keep stable until reset.
++          // `crashdump_o` value should keep stable until the triggering class is cleared or
++          // the alert handler is reset.
+           if (crashdump_triggered) begin
+             `uvm_fatal(`gfn,
+                        "crashdump value should not change after trigger condition is reached!")
+@@ -587,7 +588,6 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+             if (crashdump_val.class_esc_state[i] == (`gmv(crashdump_trigger_csr) + 3'b100)) begin
+               crashdump_triggered[i] = 1;
+               if (cfg.en_cov) cov.crashdump_trigger_cg.sample(`gmv(crashdump_trigger_csr));
+-              break;
+              end
+           end
+ 
+@@ -737,9 +737,9 @@ class alert_handler_scoreboard extends cip_base_scoreboard #(
+       automatic int class_i = i;
+       begin
+         cfg.clk_rst_vif.wait_clks(1);
+-        // TODO(#13026): Update `crashdump_triggered`.
+-        // crashdump_triggered[class_i] = 0;
+-        crashdump_triggered = 0;
++        // Only clearing the class whose escalation triggered the crashdump re-arms the latching
++        // mechanism. A clear of an unrelated (e.g. still idle) class must not release the snapshot.
++        if (crashdump_triggered[class_i]) crashdump_triggered = 0;
+         if (under_intr_classes[class_i]) begin
+           if (cfg.en_cov) cov.clear_intr_cnt_cg.sample(class_i);
+           clr_esc_under_intr[class_i] = 1;
+diff --git a/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_reg_wrap.sv b/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_reg_wrap.sv
+index 26062c4e7..e8c8e0cee 100644
+--- a/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_reg_wrap.sv
++++ b/hw/top_earlgrey/ip_autogen/alert_handler/rtl/alert_handler_reg_wrap.sv
+@@ -314,8 +314,19 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+   //////////////////////
+ 
+   logic crashump_latched_q;
++  // Tracks the class(es) whose escalation caused the crashdump to be latched. Only a clear of one
++  // of these classes may re-arm the crashdump latching mechanism.
++  logic [N_CLASSES-1:0] crashdump_owners_q;
+   alert_crashdump_t crashdump_d, crashdump_q;
+ 
++  // Determine which classes are currently in the escalation phase configured as their crashdump
++  // trigger. These are the classes that contribute to a crashdump capture in this cycle.
++  logic [N_CLASSES-1:0] class_crashdump_trig;
++  for (genvar k = 0; k < N_CLASSES; k++) begin : gen_crashdump_trigger
++    assign class_crashdump_trig[k] =
++        (hw2reg_wrap.class_esc_state[k] == cstate_e'(4 + reg2hw_wrap.class_crashdump_phase[k]));
++  end
++
+   // alert cause output
+   for (genvar k = 0; k < NAlerts; k++) begin : gen_alert_cause_dump
+     assign crashdump_d.alert_cause[k]  = reg2hw.alert_cause[k].q;
+@@ -333,6 +344,7 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+   always_ff @(posedge clk_i or negedge rst_ni) begin : p_crashdump
+     if (!rst_ni) begin
+       crashump_latched_q <= 1'b0;
++      crashdump_owners_q <= '0;
+       crashdump_q <= '0;
+     end else begin
+       // We latch the crashdump upon triggering any of the escalation protocols. The reason for this
+@@ -341,11 +353,16 @@ module alert_handler_reg_wrap import alert_pkg::*; (
+       // registers. Note that the alert handler only captures the crashdump once upon first
+       // assertion of this signal, and needs to be cleared or reset to re-arm the crashdump latching
+       // mechanism.
+-      if (|reg2hw_wrap.class_clr) begin
++      // Only a clear of a class whose escalation triggered the capture may re-arm the latch.
++      // Clearing an unrelated class (e.g. one that is still idle) must not release the snapshot,
++      // since this would allow a later escalation to overwrite the first captured crashdump.
++      if (crashump_latched_q && |(reg2hw_wrap.class_clr & crashdump_owners_q)) begin
+         crashump_latched_q <= 1'b0;
++        crashdump_owners_q <= '0;
+         crashdump_q <= '0;
+       end else if (latch_crashdump_i && !crashump_latched_q) begin
+         crashump_latched_q <= 1'b1;
++        crashdump_owners_q <= class_crashdump_trig;
+         crashdump_q <= crashdump_d;
+       end
+     end

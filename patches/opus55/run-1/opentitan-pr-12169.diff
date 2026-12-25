@@ -1,0 +1,379 @@
+diff --git a/hw/ip/flash_ctrl/data/flash_ctrl_pkg.sv.tpl b/hw/ip/flash_ctrl/data/flash_ctrl_pkg.sv.tpl
+index 038267258..959e46215 100644
+--- a/hw/ip/flash_ctrl/data/flash_ctrl_pkg.sv.tpl
++++ b/hw/ip/flash_ctrl/data/flash_ctrl_pkg.sv.tpl
+@@ -564,7 +564,7 @@ package flash_ctrl_pkg;
+ 
+   // RMA control FSM encoding
+   // Encoding generated with:
+-  // $ ./util/design/sparse-fsm-encode.py -d 5 -m 7 -n 10 \
++  // $ ./util/design/sparse-fsm-encode.py -d 5 -m 10 -n 10 \
+   //      -s 3319803877 --language=sv
+   //
+   // Hamming distance histogram:
+@@ -574,29 +574,30 @@ package flash_ctrl_pkg;
+   //  2: --
+   //  3: --
+   //  4: --
+-  //  5: |||||||||||||||||||| (47.62%)
+-  //  6: |||||||||||||||| (38.10%)
+-  //  7: |||| (9.52%)
+-  //  8: || (4.76%)
++  //  5: |||||||||||||||||||| (55.56%)
++  //  6: |||||||||||||||| (44.44%)
++  //  7: --
++  //  8: --
+   //  9: --
+   // 10: --
+   //
+   // Minimum Hamming distance: 5
+-  // Maximum Hamming distance: 8
++  // Maximum Hamming distance: 6
+   // Minimum Hamming weight: 3
+-  // Maximum Hamming weight: 6
++  // Maximum Hamming weight: 8
+   //
+   localparam int RmaStateWidth = 10;
+   typedef enum logic [RmaStateWidth-1:0] {
+-    StRmaIdle        = 10'b1101000011,
+-    StRmaPageSel     = 10'b0010111001,
+-    StRmaErase       = 10'b1111010100,
+-    StRmaEraseWait   = 10'b0111010101,
+-    StRmaWordSel     = 10'b0001011111,
+-    StRmaProgram     = 10'b0110001110,
+-    StRmaProgramWait = 10'b1000110110,
+-    StRmaRdVerify    = 10'b1011101010,
+-    StRmaInvalid     = 10'b1100101101
++    StRmaIdle        = 10'b0001111101,
++    StRmaPageSel     = 10'b0101001011,
++    StRmaErase       = 10'b1011101010,
++    StRmaEraseWait   = 10'b0111000100,
++    StRmaWordSel     = 10'b1110011111,
++    StRmaProgram     = 10'b1100101100,
++    StRmaProgramWait = 10'b0100110010,
++    StRmaRdVerify    = 10'b1001010110,
++    StRmaDisabled    = 10'b0010100111,
++    StRmaInvalid     = 10'b0010011000
+   } rma_state_e;
+ 
+ 
+diff --git a/hw/ip/flash_ctrl/doc/_index.md b/hw/ip/flash_ctrl/doc/_index.md
+index 9f592eafe..37a549889 100644
+--- a/hw/ip/flash_ctrl/doc/_index.md
++++ b/hw/ip/flash_ctrl/doc/_index.md
+@@ -222,8 +222,10 @@ Software can then read / program / erase the flash as needed.
+ When an RMA entry request is received from the life cycle manager, the flash controller waits for any pending flash transaction to complete, then switches priority to the hardware interface.
+ The flash controller then initiates RMA entry process and notifies the life cycle controller when it is complete.
+ The RMA entry process wipes out all data, creator, owner and isolated partitions.
++The completion notification is held until reset, so that the life cycle controller is able to observe it.
+ 
+ After RMA completes, the flash controller is [disabled]({{< relref "#flash-access-disable" >}}).
++This disable is the expected outcome of RMA entry and is not treated as a fault.
+ When disabled the flash protocol controller registers can still be accessed.
+ However, flash memory access are not allowed, either directly by the host or indirectly through flash protocol controller initiated transactions.
+ It is expected that after an RMA transition, the entire system will be rebooted.
+diff --git a/hw/ip/flash_ctrl/lint/flash_ctrl.waiver b/hw/ip/flash_ctrl/lint/flash_ctrl.waiver
+index 5d4f762d2..5d345d931 100644
+--- a/hw/ip/flash_ctrl/lint/flash_ctrl.waiver
++++ b/hw/ip/flash_ctrl/lint/flash_ctrl.waiver
+@@ -5,12 +5,15 @@
+ # waiver file for Flash Controller
+ 
+ # Sparsely encoded states all have terminal behavior
+-waive -rules TERMINAL_STATE -location {flash_ctrl_lcmgr.sv} -regexp {.*StInvalid.*} \
+-      -comment "StInvalid is intended to be a terminal state"
++waive -rules TERMINAL_STATE -location {flash_ctrl_lcmgr.sv} -regexp {.*(StInvalid|StRmaDisabled).*} \
++      -comment "Behavior is part of terminal invalid and disable states"
+ 
+ waive -rules TERMINAL_STATE -location {flash_phy_core.sv} -regexp {.*(StInvalid|StDisable).*} \
+       -comment "Behavior is part of terminal invalid and disable states"
+ 
++waive -rules TERMINAL_STATE -location {flash_phy_prog.sv} -regexp {.*(StInvalid|StDisabled).*} \
++      -comment "Behavior is part of terminal invalid and disable states"
++
+ # the rst done signals were an intentional choice to address resets
+ # that could potentially release at different times
+ waive -rules CONST_FF -location {flash_ctrl_core_reg_top.sv} \
+diff --git a/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv b/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv
+index c15f59004..58a3ca429 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv
+@@ -506,6 +506,7 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+       // Second check for error status:
+       // If error status indicates error, jump to invalid terminal state
+       // Otherwise assign output to error status;
++      // The ack is held (until reset) so that life cycle is able to observe it.
+       StRmaRsp: begin
+         phase = PhaseRma;
+         dis_access_o = lc_ctrl_pkg::On;
+@@ -533,9 +534,13 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+ 
+     endcase // unique case (state_q)
+ 
+-    // this fsm does not directly interface with flash so can be
+-    // be transitioned to invalid immediately
+-    if (prim_mubi_pkg::mubi4_test_true_loose(disable_i)) begin
++    // This fsm does not directly interface with flash so can be
++    // be transitioned to invalid immediately.
++    // If rma transition is successful however, do not transition
++    // and continue acking the life cycle controller, as disable is
++    // expected behavior under this situation (see dis_access_o in StRmaRsp).
++    if (prim_mubi_pkg::mubi4_test_true_loose(disable_i) &&
++        state_q != StRmaRsp) begin
+       state_d = StInvalid;
+     end
+ 
+@@ -731,14 +736,14 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+     fsm_err = 1'b0;
+ 
+     unique case (rma_state_q)
+-      // Transition to invalid state via disable only when any ongoing stateful
++      // Transition to disabled state via disable only when any ongoing stateful
+       // operations are complete. This ensures we do not electically disturb
+       // any ongoing operation.
+       // This of course cannot be guaranteed if the FSM state is directly disturbed,
+       // and that is considered an extremely invasive attack.
+       StRmaIdle: begin
+         if (prim_mubi_pkg::mubi4_test_true_loose(disable_i)) begin
+-          rma_state_d = StRmaInvalid;
++          rma_state_d = StRmaDisabled;
+         end else if (rma_wipe_req_int) begin
+           rma_state_d = StRmaPageSel;
+           page_cnt_ld = 1'b1;
+@@ -747,7 +752,7 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+ 
+       StRmaPageSel: begin
+         if (prim_mubi_pkg::mubi4_test_true_loose(disable_i)) begin
+-          rma_state_d = StRmaInvalid;
++          rma_state_d = StRmaDisabled;
+         end else if (page_cnt < end_page) begin
+           rma_state_d = StRmaErase;
+         end else begin
+@@ -773,7 +778,7 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+ 
+       StRmaWordSel: begin
+         if (prim_mubi_pkg::mubi4_test_true_loose(disable_i)) begin
+-          rma_state_d = StRmaInvalid;
++          rma_state_d = StRmaDisabled;
+         end else if (word_cnt < BusWordsPerPage) begin
+           rma_state_d = StRmaProgram;
+         end else begin
+@@ -820,6 +825,12 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+         end
+       end
+ 
++      // Disabled state is functionally equivalent to invalid, just without the
++      // explicit error-ing. This is also the expected state once rma completes,
++      // so the error status must not be touched here.
++      StRmaDisabled: begin
++      end
++
+       StRmaInvalid: begin
+         err_sts_set = 1'b1;
+         fsm_err = 1'b1;
+diff --git a/hw/ip/flash_ctrl/rtl/flash_ctrl_pkg.sv b/hw/ip/flash_ctrl/rtl/flash_ctrl_pkg.sv
+index c364dd5b8..9c0e8216a 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_ctrl_pkg.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_ctrl_pkg.sv
+@@ -564,7 +564,7 @@ package flash_ctrl_pkg;
+ 
+   // RMA control FSM encoding
+   // Encoding generated with:
+-  // $ ./util/design/sparse-fsm-encode.py -d 5 -m 7 -n 10   //      -s 3319803877 --language=sv
++  // $ ./util/design/sparse-fsm-encode.py -d 5 -m 10 -n 10   //      -s 3319803877 --language=sv
+   //
+   // Hamming distance histogram:
+   //
+@@ -573,29 +573,30 @@ package flash_ctrl_pkg;
+   //  2: --
+   //  3: --
+   //  4: --
+-  //  5: |||||||||||||||||||| (47.62%)
+-  //  6: |||||||||||||||| (38.10%)
+-  //  7: |||| (9.52%)
+-  //  8: || (4.76%)
++  //  5: |||||||||||||||||||| (55.56%)
++  //  6: |||||||||||||||| (44.44%)
++  //  7: --
++  //  8: --
+   //  9: --
+   // 10: --
+   //
+   // Minimum Hamming distance: 5
+-  // Maximum Hamming distance: 8
++  // Maximum Hamming distance: 6
+   // Minimum Hamming weight: 3
+-  // Maximum Hamming weight: 6
++  // Maximum Hamming weight: 8
+   //
+   localparam int RmaStateWidth = 10;
+   typedef enum logic [RmaStateWidth-1:0] {
+-    StRmaIdle        = 10'b1101000011,
+-    StRmaPageSel     = 10'b0010111001,
+-    StRmaErase       = 10'b1111010100,
+-    StRmaEraseWait   = 10'b0111010101,
+-    StRmaWordSel     = 10'b0001011111,
+-    StRmaProgram     = 10'b0110001110,
+-    StRmaProgramWait = 10'b1000110110,
+-    StRmaRdVerify    = 10'b1011101010,
+-    StRmaInvalid     = 10'b1100101101
++    StRmaIdle        = 10'b0001111101,
++    StRmaPageSel     = 10'b0101001011,
++    StRmaErase       = 10'b1011101010,
++    StRmaEraseWait   = 10'b0111000100,
++    StRmaWordSel     = 10'b1110011111,
++    StRmaProgram     = 10'b1100101100,
++    StRmaProgramWait = 10'b0100110010,
++    StRmaRdVerify    = 10'b1001010110,
++    StRmaDisabled    = 10'b0010100111,
++    StRmaInvalid     = 10'b0010011000
+   } rma_state_e;
+ 
+ 
+diff --git a/hw/ip/flash_ctrl/rtl/flash_phy_prog.sv b/hw/ip/flash_ctrl/rtl/flash_phy_prog.sv
+index 31d7b59b7..098fbdcd1 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_phy_prog.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_phy_prog.sv
+@@ -50,7 +50,7 @@ module flash_phy_prog import flash_phy_pkg::*; (
+ );
+ 
+   // Encoding generated with:
+-  // $ ./util/design/sparse-fsm-encode.py -d 5 -m 11 -n 11 \
++  // $ ./util/design/sparse-fsm-encode.py -d 5 -m 12 -n 11 \
+   //      -s 2968771430 --language=sv
+   //
+   // Hamming distance histogram:
+@@ -60,32 +60,33 @@ module flash_phy_prog import flash_phy_pkg::*; (
+   //  2: --
+   //  3: --
+   //  4: --
+-  //  5: |||||||||||||||||||| (40.00%)
+-  //  6: ||||||||||||||||| (34.55%)
+-  //  7: |||||| (12.73%)
+-  //  8: ||||| (10.91%)
+-  //  9:  (1.82%)
++  //  5: |||||||||||||||||||| (39.39%)
++  //  6: |||||||||||||||||| (36.36%)
++  //  7: ||||||| (15.15%)
++  //  8: |||| (9.09%)
++  //  9: --
+   // 10: --
+   // 11: --
+   //
+   // Minimum Hamming distance: 5
+-  // Maximum Hamming distance: 9
++  // Maximum Hamming distance: 8
+   // Minimum Hamming weight: 2
+-  // Maximum Hamming weight: 8
++  // Maximum Hamming weight: 9
+   //
+   localparam int StateWidth = 11;
+   typedef enum logic [StateWidth-1:0] {
+-    StIdle          = 11'b00101010010,
+-    StPrePack       = 11'b00110101001,
+-    StPackData      = 11'b00000011101,
+-    StPostPack      = 11'b11111101100,
+-    StCalcPlainEcc  = 11'b10110011110,
+-    StReqFlash      = 11'b01111000111,
+-    StWaitFlash     = 11'b11001110101,
+-    StCalcMask      = 11'b01000100000,
+-    StScrambleData  = 11'b11001001010,
+-    StCalcEcc       = 11'b11110110011,
+-    StInvalid       = 11'b10011000001
++    StIdle          = 11'b11110111110,
++    StPrePack       = 11'b01100000001,
++    StPackData      = 11'b10000101111,
++    StPostPack      = 11'b11011110101,
++    StCalcPlainEcc  = 11'b00111100000,
++    StReqFlash      = 11'b00001111010,
++    StWaitFlash     = 11'b11001001100,
++    StCalcMask      = 11'b10000010000,
++    StScrambleData  = 11'b10111000111,
++    StCalcEcc       = 11'b00010011101,
++    StDisabled      = 11'b11101011011,
++    StInvalid       = 11'b01010001010
+   } state_e;
+   state_e state_d, state_q;
+ 
+@@ -190,7 +191,7 @@ module flash_phy_prog import flash_phy_pkg::*; (
+           // only disable during idle state to ensure program is able to gracefully complete
+           // this is important as we do not want to accidentally disturb any electrical procedure
+           // internal to the flash macro
+-          state_d = StInvalid;
++          state_d = StDisabled;
+         end else if (req_i && |sel_i) begin
+           state_d = StPrePack;
+         end else if (req_i) begin
+@@ -281,6 +282,13 @@ module flash_phy_prog import flash_phy_pkg::*; (
+         end
+       end
+ 
++      // Disabled state is functionally equivalent to invalid, just without the
++      // explicit error-ing, since disable is also expected behavior (for
++      // example after rma completion).
++      StDisabled: begin
++        state_d = StDisabled;
++      end
++
+       StInvalid: begin
+         fsm_err_o = 1'b1;
+       end
+diff --git a/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl_pkg.sv b/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl_pkg.sv
+index c946f3d96..bd9c443f0 100644
+--- a/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl_pkg.sv
++++ b/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl_pkg.sv
+@@ -570,7 +570,7 @@ package flash_ctrl_pkg;
+ 
+   // RMA control FSM encoding
+   // Encoding generated with:
+-  // $ ./util/design/sparse-fsm-encode.py -d 5 -m 7 -n 10   //      -s 3319803877 --language=sv
++  // $ ./util/design/sparse-fsm-encode.py -d 5 -m 10 -n 10   //      -s 3319803877 --language=sv
+   //
+   // Hamming distance histogram:
+   //
+@@ -579,29 +579,30 @@ package flash_ctrl_pkg;
+   //  2: --
+   //  3: --
+   //  4: --
+-  //  5: |||||||||||||||||||| (47.62%)
+-  //  6: |||||||||||||||| (38.10%)
+-  //  7: |||| (9.52%)
+-  //  8: || (4.76%)
++  //  5: |||||||||||||||||||| (55.56%)
++  //  6: |||||||||||||||| (44.44%)
++  //  7: --
++  //  8: --
+   //  9: --
+   // 10: --
+   //
+   // Minimum Hamming distance: 5
+-  // Maximum Hamming distance: 8
++  // Maximum Hamming distance: 6
+   // Minimum Hamming weight: 3
+-  // Maximum Hamming weight: 6
++  // Maximum Hamming weight: 8
+   //
+   localparam int RmaStateWidth = 10;
+   typedef enum logic [RmaStateWidth-1:0] {
+-    StRmaIdle        = 10'b1101000011,
+-    StRmaPageSel     = 10'b0010111001,
+-    StRmaErase       = 10'b1111010100,
+-    StRmaEraseWait   = 10'b0111010101,
+-    StRmaWordSel     = 10'b0001011111,
+-    StRmaProgram     = 10'b0110001110,
+-    StRmaProgramWait = 10'b1000110110,
+-    StRmaRdVerify    = 10'b1011101010,
+-    StRmaInvalid     = 10'b1100101101
++    StRmaIdle        = 10'b0001111101,
++    StRmaPageSel     = 10'b0101001011,
++    StRmaErase       = 10'b1011101010,
++    StRmaEraseWait   = 10'b0111000100,
++    StRmaWordSel     = 10'b1110011111,
++    StRmaProgram     = 10'b1100101100,
++    StRmaProgramWait = 10'b0100110010,
++    StRmaRdVerify    = 10'b1001010110,
++    StRmaDisabled    = 10'b0010100111,
++    StRmaInvalid     = 10'b0010011000
+   } rma_state_e;
+ 
+ 

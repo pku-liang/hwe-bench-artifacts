@@ -1,0 +1,180 @@
+diff --git a/hw/ip/i2c/data/i2c.hjson b/hw/ip/i2c/data/i2c.hjson
+index f316e58936..98b1650b24 100644
+--- a/hw/ip/i2c/data/i2c.hjson
++++ b/hw/ip/i2c/data/i2c.hjson
+@@ -486,7 +486,7 @@
+       fields: [
+         { bits: "15:0"
+           name: "THIGH"
+-          desc: "The actual time to hold SCL high in a given pulse: in host mode, when there is no stretching this value is 3 cycles longer as tracked in issue #18962"
++          desc: "The actual time to hold SCL high in a given pulse"
+         }
+         { bits: "31:16"
+           name: "TLOW"
+diff --git a/hw/ip/i2c/doc/programmers_guide.md b/hw/ip/i2c/doc/programmers_guide.md
+index f88e58b677..570e2500c5 100644
+--- a/hw/ip/i2c/doc/programmers_guide.md
++++ b/hw/ip/i2c/doc/programmers_guide.md
+@@ -69,10 +69,9 @@ $$ \textrm{TIMING0.TLOW}=\textrm{TLOW_MIN} $$
+ 1. THIGH is then set to satisfy both constraints in the desired SCL period and in the minimum permissible values for t<sub>HIGH</sub>:
+ $$ \textrm{TIMING0.THIGH}=\max(\textrm{PERIOD}-\textrm{T_R} - \textrm{TIMING0.TLOW} -\textrm{T_F}, \textrm{THIGH_MIN}) $$
+ 
+-We are aware of two issues with timing calculations.
+-First, the fall time (T_F) is counted twice in host mode as is tracked in [issue #18958](https://github.com/lowRISC/opentitan/issues/18958).
+-Second, the high time (THIGH) is 3 cycles longer when no clock stretching is detected as tracked in [issue #18962](https://github.com/lowRISC/opentitan/issues/18962).
+-Due to these two discrepancies and the tendency of the above equations to create an underestimate of the eventual clock frequency, we recommend that the internal clock is driven at least 50x higher than the line speed.
++We are aware of one issue with timing calculations.
++The fall time (T_F) is counted twice in host mode as is tracked in [issue #18958](https://github.com/lowRISC/opentitan/issues/18958).
++Due to this discrepancy and the tendency of the above equations to create an underestimate of the eventual clock frequency, we recommend that the internal clock is driven at least 50x higher than the line speed.
+ 
+ #### Timing parameter examples
+ 
+diff --git a/hw/ip/i2c/doc/registers.md b/hw/ip/i2c/doc/registers.md
+index 4debf8afdf..a45b28c475 100644
+--- a/hw/ip/i2c/doc/registers.md
++++ b/hw/ip/i2c/doc/registers.md
+@@ -377,7 +377,7 @@ These must be greater than 2 in order for the change in SCL to propagate to the
+ |  Bits  |  Type  |  Reset  | Name   | Description                                                                                                                                           |
+ |:------:|:------:|:-------:|:-------|:------------------------------------------------------------------------------------------------------------------------------------------------------|
+ | 31:16  |   rw   |   0x0   | TLOW   | The actual time to hold SCL low between any two SCL pulses                                                                                            |
+-|  15:0  |   rw   |   0x0   | THIGH  | The actual time to hold SCL high in a given pulse: in host mode, when there is no stretching this value is 3 cycles longer as tracked in issue #18962 |
++|  15:0  |   rw   |   0x0   | THIGH  | The actual time to hold SCL high in a given pulse                                                                                                     |
+ 
+ ## TIMING1
+ Detailed I2C Timings (directly corresponding to table 10 in the I2C Specification).
+diff --git a/hw/ip/i2c/dv/env/seq_lib/i2c_host_perf_vseq.sv b/hw/ip/i2c/dv/env/seq_lib/i2c_host_perf_vseq.sv
+index add2fda127..864f1cf961 100644
+--- a/hw/ip/i2c/dv/env/seq_lib/i2c_host_perf_vseq.sv
++++ b/hw/ip/i2c/dv/env/seq_lib/i2c_host_perf_vseq.sv
+@@ -169,9 +169,7 @@ class i2c_host_perf_vseq extends i2c_rx_tx_vseq;
+     thigh.rand_mode(0);
+     // Coerce value after quantization. Actual frequency is different from the
+     // randomized setting, due to the granularity of the dividers.
+-    // TODO(#18492): Remove round-trip latency of 3 cycles when appropriate fixes
+-    // go into the RTL.
+-    coerced_scl_period = t_r + t_f + thigh + tlow + 3;
++    coerced_scl_period = t_r + t_f + thigh + tlow;
+     coerced_scl_frequency = 10**9/(coerced_scl_period*cfg.clk_rst_vif.clk_period_ps);
+   endfunction
+ 
+diff --git a/hw/ip/i2c/rtl/i2c_fsm.sv b/hw/ip/i2c/rtl/i2c_fsm.sv
+index bcf46b5e80..df75f8d27a 100644
+--- a/hw/ip/i2c/rtl/i2c_fsm.sv
++++ b/hw/ip/i2c/rtl/i2c_fsm.sv
+@@ -96,6 +96,15 @@ module i2c_fsm import i2c_pkg::*;
+   logic        stretch_en;
+   logic        actively_stretching; // Only high when this target is holding SCL low to stretch.
+ 
++  // A target can stretch the clock by holding SCL low after the host releases
++  // it. The released high level does not appear on the synchronized SCL input
++  // until after the SCL output register and the input synchronizer, so the low
++  // level at the start of the high phase can also be caused by this normal
++  // observation latency. Only treat SCL as stretched once the high phase timer
++  // has expired and the target is still holding SCL low.
++  logic host_scl_stretch;   // High phase timer expired while SCL is still low
++  logic host_scl_stretch_q; // SCL was stretched during this high phase
++
+   logic        nack_next_byte_q;     // Flop whether the next byte needs to be nack'ed.
+   logic        set_nack_next_byte;   // Set the nack next byte flag.
+   logic        clear_nack_next_byte; // Clear the nack next byte flag.
+@@ -182,10 +191,10 @@ module i2c_fsm import i2c_pkg::*;
+         tNoDelay    : tcount_d = 20'h00001;
+         default     : tcount_d = 20'h00001;
+       endcase
+-    end else if (stretch_idle_cnt == '0 || target_enable_i) begin
+-      tcount_d = tcount_q - 1'b1;
+-    end else begin
++    end else if (host_scl_stretch_q && !target_enable_i) begin
+       tcount_d = tcount_q;  // pause timer if clock is stretched
++    end else begin
++      tcount_d = tcount_q - 1'b1;
+     end
+   end
+ 
+@@ -220,6 +229,24 @@ module i2c_fsm import i2c_pkg::*;
+     end
+   end
+ 
++  // The high phase timer counts down from t_r + thigh. If SCL is still low
++  // when it expires, the target is stretching the clock: the normal output
++  // register and synchronizer latency has already elapsed and even the
++  // programmed rise time has passed. Reload the timer in the pulse states (see
++  // below) and hold it until SCL is released so the target gets a full high
++  // phase afterwards.
++  assign host_scl_stretch = stretch_en && scl_d && !scl_i && (tcount_q == 20'd1);
++
++  always_ff @ (posedge clk_i or negedge rst_ni) begin : clk_host_scl_stretch
++    if (!rst_ni) begin
++      host_scl_stretch_q <= 1'b0;
++    end else if (!stretch_en || scl_i) begin
++      host_scl_stretch_q <= 1'b0;
++    end else if (host_scl_stretch) begin
++      host_scl_stretch_q <= 1'b1;
++    end
++  end
++
+   // Keep track of how long the target has been stretching. This is used to
+   // timeout and send a NACK instead.
+   always_ff @ (posedge clk_i or negedge rst_ni) begin : clk_nack_after_stretch
+@@ -991,7 +1018,11 @@ module i2c_fsm import i2c_pkg::*;
+       // ClockPulse: SCL is released, SDA keeps the indexed bit value
+       ClockPulse : begin
+         en_sda_interf_det = 1'b1;
+-        if (tcount_q == 20'd1) begin
++        if (host_scl_stretch && !host_scl_stretch_q) begin
++          // The target is stretching the clock: restart the high phase timer.
++          load_tcount = 1'b1;
++          tcount_sel = tClockPulse;
++        end else if (tcount_q == 20'd1) begin
+           state_d = HoldBit;
+           load_tcount = 1'b1;
+           tcount_sel = tHoldBit;
+@@ -1024,7 +1055,10 @@ module i2c_fsm import i2c_pkg::*;
+       end
+       // ClockPulseAck: SCL is released
+       ClockPulseAck : begin
+-        if (tcount_q == 20'd1) begin
++        if (host_scl_stretch && !host_scl_stretch_q) begin
++          load_tcount = 1'b1;
++          tcount_sel = tClockPulse;
++        end else if (tcount_q == 20'd1) begin
+           state_d = HoldDevAck;
+           load_tcount = 1'b1;
+           tcount_sel = tHoldBit;
+@@ -1054,7 +1088,10 @@ module i2c_fsm import i2c_pkg::*;
+       end
+       // ReadClockPulse: SCL is released, the indexed bit value is read off SDA
+       ReadClockPulse : begin
+-        if (tcount_q == 20'd1) begin
++        if (host_scl_stretch && !host_scl_stretch_q) begin
++          load_tcount = 1'b1;
++          tcount_sel = tClockPulse;
++        end else if (tcount_q == 20'd1) begin
+           state_d = ReadHoldBit;
+           load_tcount = 1'b1;
+           tcount_sel = tHoldBit;
+@@ -1089,7 +1126,10 @@ module i2c_fsm import i2c_pkg::*;
+       // HostClockPulseAck: SCL is released
+       HostClockPulseAck : begin
+         en_sda_interf_det = 1'b1;
+-        if (tcount_q == 20'd1) begin
++        if (host_scl_stretch && !host_scl_stretch_q) begin
++          load_tcount = 1'b1;
++          tcount_sel = tClockPulse;
++        end else if (tcount_q == 20'd1) begin
+           state_d = HostHoldBitAck;
+           load_tcount = 1'b1;
+           tcount_sel = tHoldBit;
+diff --git a/sw/device/tests/pmod/i2c_host_fram_test.c b/sw/device/tests/pmod/i2c_host_fram_test.c
+index 40bc232366..dd907886a8 100644
+--- a/sw/device/tests/pmod/i2c_host_fram_test.c
++++ b/sw/device/tests/pmod/i2c_host_fram_test.c
+@@ -209,7 +209,7 @@ const test_setup_t kSetup[] = {
+     // kbps: We discount 85% for the start and stop bits plus a difference
+     // between the frequency configured and the frequency measured on the clk
+     // verified on the cw310.
+-    // TODO: To be adjusted when #18958 #18962 are fixed.
++    // TODO: To be adjusted when #18958 is fixed.
+     {.speed = kDifI2cSpeedStandard, .kbps = (uint32_t)(100 * 0.92 * 0.85)},
+     {.speed = kDifI2cSpeedFast, .kbps = (uint32_t)(400 * 0.74 * 0.85)},
+     {.speed = kDifI2cSpeedFastPlus, .kbps = (uint32_t)(1000 * 0.42 * 0.85)}};

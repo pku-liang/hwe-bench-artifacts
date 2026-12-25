@@ -1,0 +1,197 @@
+diff --git a/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala b/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
+index addac90f2..e714270af 100644
+--- a/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
++++ b/src/main/scala/xiangshan/backend/fu/fpu/FMA.scala
+@@ -29,6 +29,7 @@ import utility._
+ class MulToAddIO(val ftypes: Seq[FPU.FType])(implicit val p: Parameters) extends Bundle {
+   val mul_out = MixedVec(ftypes.map(t => new FMULToFADD(t.expWidth, t.precision)))
+   val addend = UInt(ftypes.map(_.len).max.W)
++  val rm = UInt(3.W)
+   val uop = new MicroOp
+ 
+   def getFloat = mul_out.head
+@@ -89,6 +90,8 @@ class FMUL_pipe(val mulLat: Int = 2)(implicit p: Parameters)
+   val outSel = S2Reg(S1Reg(typeSel))
+ 
+   toAdd.addend := S2Reg(S1Reg(io.in.bits.src(2)))
++  // Keep the issue-time rounding mode aligned with the unrounded product.
++  toAdd.rm := S2Reg(S1Reg(rm))
+   toAdd.mul_out.zip(s3.map(_.io.to_fadd)).foreach(x => x._1 := x._2)
+   toAdd.uop := uopVec.last
+   io.out.bits.data := Mux1H(outSel, s3.zip(FPU.ftypes).map{
+@@ -135,7 +138,7 @@ class FADD_pipe(val addLat: Int = 2)(implicit p: Parameters) extends FPUPipeline
+         mulProd(i).inter_flags,
+         0.U.asTypeOf(s1.io.b_inter_flags)
+       )
+-      s1.io.rm := S1Reg(rm)
++      s1.io.rm := S1Reg(Mux(isFMA, mulToAdd.rm, rm))
+       s2.io.in := S2Reg(s1.io.out)
+       (s1, s2)
+   }
+@@ -150,6 +153,7 @@ class FADD_pipe(val addLat: Int = 2)(implicit p: Parameters) extends FPUPipeline
+ }
+ 
+ class FMAMidResult extends FMULToFADD(FPU.ftypes.last.expWidth, FPU.ftypes.last.precision) {
++  val rm = UInt(3.W)
+ 
+   def toFloat: FMULToFADD = {
+     val floatMidResult = Wire(new FMULToFADD(FPU.ftypes.head.expWidth, FPU.ftypes.head.precision))
+@@ -202,14 +206,18 @@ class FMA(implicit p: Parameters) extends FPUSubModule {
+ 
+   add_pipe.mulToAdd <> mul_pipe.toAdd
+   midResult.out.valid := RegNext(mul_pipe.io.out.valid && waitAddOperand && !mulFlushed)
+-  midResult.out.bits := mul_pipe.toAdd.getDouble
++  midResult.out.bits.fp_prod := mul_pipe.toAdd.getDouble.fp_prod
++  midResult.out.bits.inter_flags := mul_pipe.toAdd.getDouble.inter_flags
++  midResult.out.bits.rm := mul_pipe.toAdd.rm
+   when (RegNext(mul_pipe.io.out.bits.uop.ctrl.fpu.typeTagIn === FPU.S)) {
+     midResult.out.bits.fromFloat(mul_pipe.toAdd.getFloat)
+   }
+   when (midResult.in.valid && !isFMAReg) {
+-    add_pipe.mulToAdd.getDouble := midResult.in.bits
++    add_pipe.mulToAdd.getDouble.fp_prod := midResult.in.bits.fp_prod
++    add_pipe.mulToAdd.getDouble.inter_flags := midResult.in.bits.inter_flags
+     add_pipe.mulToAdd.getFloat := midResult.in.bits.toFloat
+     add_pipe.mulToAdd.addend := io.in.bits.src(2)
++    add_pipe.mulToAdd.rm := midResult.in.bits.rm
+     add_pipe.mulToAdd.uop := io.in.bits.uop
+   }
+ 
+diff --git a/src/test/scala/xiangshan/FMARoundingModeTest.scala b/src/test/scala/xiangshan/FMARoundingModeTest.scala
+new file mode 100644
+index 000000000..9fbcd6dcd
+--- /dev/null
++++ b/src/test/scala/xiangshan/FMARoundingModeTest.scala
+@@ -0,0 +1,132 @@
++/***************************************************************************************
++* Copyright (c) 2020-2021 Institute of Computing Technology, Chinese Academy of Sciences
++* Copyright (c) 2020-2021 Peng Cheng Laboratory
++*
++* XiangShan is licensed under Mulan PSL v2.
++* You can use this software according to the terms and conditions of the Mulan PSL v2.
++* You may obtain a copy of Mulan PSL v2 at:
++*          http://license.coscl.org.cn/MulanPSL2
++*
++* THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
++* EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
++* MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
++*
++* See the Mulan PSL v2 for more details.
++***************************************************************************************/
++
++package xiangshan
++
++import chisel3._
++import chiseltest._
++import xiangshan.backend.fu.fpu.FMA
++
++class FMARoundingModeTest extends XSTester {
++  behavior of "FMA rounding mode"
++
++  it should "preserve the issued mode through direct and deferred multiply results" in {
++    // Disable logging helpers that reference signals in the full SimTop.
++    val fmaConfig = config.alterPartial {
++      case DebugOptionsKey => config(DebugOptionsKey).copy(FPGAPlatform = true)
++    }
++    test(new FMA()(fmaConfig)).withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
++      dut.io.in.valid.poke(false.B)
++      dut.io.out.ready.poke(true.B)
++      dut.io.redirectIn.valid.poke(false.B)
++      dut.io.in.bits.uop.robIdx.flag.poke(false.B)
++      dut.io.in.bits.uop.robIdx.value.poke(0.U)
++      dut.io.in.bits.uop.ctrl.fpu.fmaCmd.poke(0.U)
++      dut.io.in.bits.uop.ctrl.fpu.rm.poke(7.U)
++      dut.midResult.in.valid.poke(false.B)
++      dut.midResult.waitForAdd.poke(false.B)
++      dut.rm.poke(0.U)
++      dut.clock.step(3)
++
++      def operands(double: Boolean, negative: Boolean, addOnly: Boolean): (BigInt, BigInt) = {
++        val width = if (double) 64 else 32
++        val one = BigInt(if (double) "3ff0000000000000" else "3f800000", 16)
++        val halfUlp = BigInt(if (double) "3ca0000000000000" else "33800000", 16)
++        val sign = if (negative) BigInt(1) << (width - 1) else BigInt(0)
++        val boxMask = if (double) BigInt(0) else BigInt("ffffffff00000000", 16)
++        def box(bits: BigInt): BigInt = bits | boxMask
++
++        // +/- (1 * 1 + half an ulp) is exactly halfway between adjacent results.
++        dut.io.in.bits.src(0).poke(box(one | sign).U)
++        dut.io.in.bits.src(1).poke(box(if (addOnly) halfUlp | sign else one).U)
++        dut.io.in.bits.src(2).poke(box(halfUlp | sign).U)
++        dut.io.in.bits.uop.ctrl.fpu.typeTagIn.poke((if (double) 1 else 0).U)
++        dut.io.in.bits.uop.ctrl.fpu.typeTagOut.poke((if (double) 1 else 0).U)
++        dut.io.in.bits.uop.ctrl.fpu.isAddSub.poke(addOnly.B)
++        dut.io.in.bits.uop.ctrl.fpu.ren3.poke((!addOnly).B)
++        (box(one | sign), box((one + 1) | sign))
++      }
++
++      def expected(rm: Int, negative: Boolean, adjacent: (BigInt, BigInt)): BigInt = {
++        val awayFromZero = rm == 4 || (if (negative) rm == 2 else rm == 3)
++        if (awayFromZero) adjacent._2 else adjacent._1
++      }
++
++      def finish(result: BigInt): Unit = {
++        var cycles = 0
++        while (!dut.io.out.valid.peek().litToBoolean && cycles < 10) {
++          dut.clock.step()
++          cycles += 1
++        }
++        dut.io.out.valid.expect(true.B)
++        // The fast uop output precedes the result data by one cycle.
++        dut.clock.step()
++        dut.io.out.bits.data.expect(result.U)
++        dut.fflags.expect(1.U) // inexact
++        dut.clock.step()
++      }
++
++      for {
++        deferred <- Seq(false, true)
++        double <- Seq(false, true)
++        negative <- Seq(false, true)
++        issuedRm <- 0 to 4
++        laterRm <- 0 to 4 if laterRm != issuedRm
++      } {
++        val adjacent = operands(double, negative, addOnly = false)
++        dut.midResult.waitForAdd.poke(deferred.B)
++        dut.rm.poke(issuedRm.U)
++        dut.io.in.valid.poke(true.B)
++        dut.io.in.ready.expect(true.B)
++        dut.clock.step()
++        dut.io.in.valid.poke(false.B)
++        dut.clock.step()
++        // Change rm after multiplication, before the add stage accepts its result.
++        dut.rm.poke(laterRm.U)
++
++        if (deferred) {
++          dut.midResult.out.valid.expect(true.B)
++          val saved = dut.midResult.out.bits.peek()
++          dut.clock.step(3)
++          dut.midResult.in.bits.poke(saved)
++          dut.midResult.in.valid.poke(true.B)
++          dut.midResult.waitForAdd.poke(false.B)
++          dut.io.in.valid.poke(true.B)
++          dut.io.in.ready.expect(true.B)
++          dut.clock.step()
++          dut.io.in.valid.poke(false.B)
++          dut.midResult.in.valid.poke(false.B)
++        }
++        finish(expected(issuedRm, negative, adjacent))
++      }
++
++      for {
++        double <- Seq(false, true)
++        negative <- Seq(false, true)
++        issuedRm <- 0 to 4
++      } {
++        val adjacent = operands(double, negative, addOnly = true)
++        dut.rm.poke(issuedRm.U)
++        dut.io.in.valid.poke(true.B)
++        dut.io.in.ready.expect(true.B)
++        dut.clock.step()
++        dut.io.in.valid.poke(false.B)
++        dut.rm.poke(((issuedRm + 1) % 5).U)
++        finish(expected(issuedRm, negative, adjacent))
++      }
++    }
++  }
++}

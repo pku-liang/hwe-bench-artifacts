@@ -1,0 +1,270 @@
+diff --git a/hw/ip/entropy_src/doc/_index.md b/hw/ip/entropy_src/doc/_index.md
+index cec43a893..0eb34be87 100644
+--- a/hw/ip/entropy_src/doc/_index.md
++++ b/hw/ip/entropy_src/doc/_index.md
+@@ -169,7 +169,8 @@ The control bit `ES_TYPE` sets whether the entropy will come from the conditioni
+ A status bit will be set that can either be polled or generate an interrupt when the entropy bits are available to be read from the {{< regref "ENTROPY_DATA" >}} register.
+ The firmware needs to read the {{< regref "ENTROPY_DATA" >}} register twelve times in order to cleanly evacuate the 384-bit seed from the hardware path (12*32bits=384bits total).
+ The firmware will directly read out of the main entropy FIFO, and when the control bit `ES_ROUTE` is set, no entropy is being passed to the block hardware interface.
+-If the main entropy FIFO fills up, additional entropy that has been health checked and conditioned will be dropped at that point.
++If the main entropy FIFO fills up in normal conditioning mode, health-tested entropy is dropped at the 64-bit packer FIFO output.
++The SHA3 conditioner remains idle until space becomes available in the main entropy FIFO.
+ 
+ The above process will be repeated for as long as entropy bits are to be collected and processed.
+ 
+diff --git a/hw/ip/entropy_src/dv/entropy_src_sim.core b/hw/ip/entropy_src/dv/entropy_src_sim.core
+index bb92ea22c..826db1a06 100644
+--- a/hw/ip/entropy_src/dv/entropy_src_sim.core
++++ b/hw/ip/entropy_src/dv/entropy_src_sim.core
+@@ -17,6 +17,11 @@ filesets:
+       - tb/tb.sv
+     file_type: systemVerilogSource
+ 
++  files_backpressure:
++    files:
++      - tb/entropy_src_backpressure_tb.sv
++    file_type: systemVerilogSource
++
+ targets:
+   sim: &sim_target
+     toplevel: tb
+@@ -27,3 +32,17 @@ targets:
+ 
+   lint:
+     <<: *sim_target
++
++  backpressure:
++    toplevel: entropy_src_backpressure_tb
++    filesets:
++      - files_rtl
++      - files_backpressure
++    default_tool: vcs
++    tools:
++      vcs:
++        vcs_options:
++          - -full64
++          - -timescale=1ns/1ps
++        run_options:
++          - -exitstatus
+diff --git a/hw/ip/entropy_src/dv/tb/entropy_src_backpressure_tb.sv b/hw/ip/entropy_src/dv/tb/entropy_src_backpressure_tb.sv
+new file mode 100644
+index 000000000..38e2550b2
+--- /dev/null
++++ b/hw/ip/entropy_src/dv/tb/entropy_src_backpressure_tb.sv
+@@ -0,0 +1,165 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Directed regression for dropping entropy before SHA3 when esfinal is full.
++module entropy_src_backpressure_tb;
++  import entropy_src_pkg::*;
++  import entropy_src_reg_pkg::*;
++
++  localparam int EsFifoDepth = 4;
++
++  bit clk_i = 0;
++  bit rst_ni = 0;
++  entropy_src_reg2hw_t reg2hw;
++  entropy_src_hw_if_req_t entropy_req;
++  entropy_src_hw_if_rsp_t entropy_rsp;
++  int unsigned starts, conditioned_words, dropped_words, bypass_words;
++  bit was_full;
++
++  always #5ns clk_i = !clk_i;
++
++  entropy_src_core #(
++    .EsFifoDepth(EsFifoDepth)
++  ) dut (
++    .clk_i,
++    .rst_ni,
++    .reg2hw,
++    .hw2reg(),
++    .efuse_es_sw_reg_en_i(1'b0),
++    .rng_fips_o(),
++    .entropy_src_hw_if_i(entropy_req),
++    .entropy_src_hw_if_o(entropy_rsp),
++    .entropy_src_rng_o(),
++    .entropy_src_rng_i('0),
++    .cs_aes_halt_o(),
++    .cs_aes_halt_i('{cs_aes_halt_ack: 1'b1}),
++    .entropy_src_xht_o(),
++    .entropy_src_xht_i('0),
++    .recov_alert_test_o(),
++    .fatal_alert_test_o(),
++    .recov_alert_o(),
++    .fatal_alert_o(),
++    .intr_es_entropy_valid_o(),
++    .intr_es_health_test_failed_o(),
++    .intr_es_fatal_err_o()
++  );
++
++  always @(posedge clk_i) begin
++    if (!rst_ni) begin
++      starts = 0;
++      conditioned_words = 0;
++      dropped_words = 0;
++      bypass_words = 0;
++      was_full = 0;
++    end else begin
++      if (dut.sha3_start) starts++;
++      if (dut.pfifo_cond_push) conditioned_words++;
++      if (dut.pfifo_bypass_push) bypass_words++;
++      if (dut.sfifo_esfinal_full && !dut.es_bypass_mode) begin
++        assert (!dut.pfifo_cond_push)
++          else $fatal(1, "Conditioner accepted entropy while esfinal was full");
++        assert (!dut.sha3_start && !dut.sha3_process)
++          else $fatal(1, "SHA3 started while esfinal was full");
++        // SHA3 takes one cycle to flush the result that filled esfinal.
++        if (was_full) begin
++          assert (dut.sha3_fsm == sha3_pkg::StIdle)
++            else $fatal(1, "SHA3 did not remain idle while esfinal was full");
++        end
++        if (dut.pfifo_precon_pop) dropped_words++;
++      end
++      was_full = dut.sfifo_esfinal_full;
++    end
++  end
++
++  task automatic reset_and_enable(bit bypass);
++    @(negedge clk_i);
++    rst_ni = 0;
++    reg2hw = '0;
++    entropy_req = '0;
++    repeat (5) @(negedge clk_i);
++    rst_ni = 1;
++    // Use the deterministic LFSR source and disable statistical health tests.
++    reg2hw.seed.q = 1;
++    reg2hw.rate.q = 2;
++    reg2hw.pre_cond_fifo_depth.q = 64;
++    reg2hw.health_test_windows.fips_window.q = 512;
++    reg2hw.health_test_windows.bypass_window.q = 96;
++    reg2hw.conf.boot_bypass_disable.q = 1;
++    reg2hw.conf.repcnt_disable.q = 1;
++    reg2hw.conf.repcnts_disable.q = 1;
++    reg2hw.conf.adaptp_disable.q = 1;
++    reg2hw.conf.bucket_disable.q = 1;
++    reg2hw.conf.markov_disable.q = 1;
++    reg2hw.entropy_control.es_type.q = bypass;
++    @(negedge clk_i);
++    reg2hw.conf.enable.q = 2;
++  endtask
++
++  task automatic check_full;
++    int unsigned previous_drops, previous_starts, previous_words;
++    wait (dut.sfifo_esfinal_full);
++    @(negedge clk_i);
++    previous_drops = dropped_words;
++    previous_starts = starts;
++    previous_words = conditioned_words;
++    // Keep generating entropy across multiple health-test windows.
++    repeat (2200) @(negedge clk_i);
++    assert (dut.sfifo_esfinal_full && starts == previous_starts &&
++            conditioned_words == previous_words && dropped_words > previous_drops)
++      else $fatal(1, "Entropy was not dropped at the packer while esfinal stayed full");
++  endtask
++
++  initial begin
++    int unsigned previous_starts, previous_words;
++    reset_and_enable(0);
++    check_full();
++    assert (starts == EsFifoDepth && conditioned_words > 0)
++      else $fatal(1, "Conditioning did not fill esfinal normally");
++
++    // Exercise admission with a ready conditioner as well as the idle SHA3 block.
++    previous_words = dropped_words;
++    force dut.sha3_msgfifo_ready = 1'b1;
++    repeat (80) @(negedge clk_i);
++    release dut.sha3_msgfifo_ready;
++    assert (dropped_words > previous_words)
++      else $fatal(1, "No packer word reached the full-FIFO boundary with SHA3 ready");
++
++    previous_starts = starts;
++    previous_words = conditioned_words;
++    // Consume one seed through the hardware interface and allow one new operation.
++    entropy_req.es_req = 1;
++    do @(negedge clk_i); while (!entropy_rsp.es_ack);
++    entropy_req.es_req = 0;
++    @(negedge clk_i);
++    assert (!dut.sfifo_esfinal_full)
++      else $fatal(1, "Hardware read did not free space in esfinal");
++    check_full();
++    assert (starts == previous_starts + 1 && conditioned_words > previous_words)
++      else $fatal(1, "Conditioning did not resume after space became available");
++
++    // Disabling while waiting for space must return the main state machine to idle.
++    reg2hw.conf.enable.q = 0;
++    repeat (5) @(negedge clk_i);
++    assert (dut.es_main_sm_idle && dut.sha3_fsm == sha3_pkg::StIdle &&
++            dut.sfifo_esfinal_depth == 0)
++      else $fatal(1, "Disabling entropy_src while full did not return it to idle");
++
++    reset_and_enable(1);
++    wait (dut.sfifo_esfinal_full);
++    @(negedge clk_i);
++    previous_words = bypass_words;
++    repeat (300) @(negedge clk_i);
++    assert (dut.sfifo_esfinal_full && bypass_words > previous_words && starts == 0 &&
++            conditioned_words == 0)
++      else $fatal(1, "Bypass flow changed while esfinal was full");
++
++    $display("PASS: entropy_src full-FIFO drop, SHA3 idle, recovery, disable, and bypass");
++    $finish;
++  end
++
++  initial begin
++    repeat (30000) @(posedge clk_i);
++    $fatal(1, "Timed out waiting for entropy_src backpressure test");
++  end
++endmodule
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 05206ff19..404b99fd3 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -1894,6 +1894,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign pfifo_precon_wdata = sfifo_precon_rdata;
+ 
+   assign pfifo_precon_clr = !es_enable;
++  // Always drain the packer so conditioned-path entropy is dropped here when esfinal is full.
+   assign pfifo_precon_pop = pfifo_precon_not_empty;
+ 
+ 
+@@ -1906,7 +1907,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+ 
+   assign pfifo_cond_push = pfifo_precon_pop && sha3_msgfifo_ready &&
+-  !cs_aes_halt_req && !es_bypass_mode;
++         !cs_aes_halt_req && !es_bypass_mode && !sfifo_esfinal_full;
+ 
+   assign pfifo_cond_wdata = pfifo_precon_rdata;
+ 
+@@ -2011,6 +2012,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rst_bypass_mode_o  (rst_bypass_mode),
+     .main_stage_rdy_i   (pfifo_cond_not_empty),
+     .bypass_stage_rdy_i (pfifo_bypass_not_empty),
++    .final_fifo_full_i  (sfifo_esfinal_full),
+     .sha3_state_vld_i   (sha3_state_vld),
+     .main_stage_pop_o   (main_stage_pop),
+     .bypass_stage_pop_o (bypass_stage_pop),
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+index 45219ac9f..8a2b25140 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+@@ -20,6 +20,7 @@ module entropy_src_main_sm #(
+   output logic                  rst_bypass_mode_o,
+   input logic                   main_stage_rdy_i,
+   input logic                   bypass_stage_rdy_i,
++  input logic                   final_fifo_full_i,
+   input logic                   sha3_state_vld_i,
+   output logic                  main_stage_pop_o,
+   output logic                  bypass_stage_pop_o,
+@@ -139,7 +140,8 @@ module entropy_src_main_sm #(
+       NormHTStart: begin
+         if (!enable_i) begin
+           state_d = Idle;
+-        end else begin
++        end else if (!final_fifo_full_i) begin
++          // Keep SHA3 idle while the final entropy FIFO has no space.
+           sha3_start_o = 1'b1;
+           state_d = NormHTRunning;
+         end

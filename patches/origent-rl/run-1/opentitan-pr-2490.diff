@@ -1,0 +1,160 @@
+diff --git a/hw/ip/prim/rtl/prim_arbiter_tree.sv b/hw/ip/prim/rtl/prim_arbiter_tree.sv
+index e0b42679..2f77eaab 100644
+--- a/hw/ip/prim/rtl/prim_arbiter_tree.sv
++++ b/hw/ip/prim/rtl/prim_arbiter_tree.sv
+@@ -9,10 +9,10 @@
+ //   DW:   Data width
+ //   Lock: Lock arbiter decision when destination is not ready
+ //
+-// Hand optimized version which implements a binary tree to optimize
+-// timing. In particular, arbitration decisions and data mux steering happen
+-// simultaneously on the corresponding tree level, which leads to improved propagation
+-// delay compared to a solution that arbitrates first, followed by a data mux selection.
++// Hand optimized version which implements a circular round-robin arbiter.
++// The priority pointer rr_q selects the first request to consider; advancing
++// the pointer past each granted request rotates the grants across the
++// continuously active requesters without reuse bias.
+ //
+ // If Lock is turned on, the currently winning request is held if the
+ // data sink is not ready. This behavior is required by some interconnect
+@@ -56,15 +56,12 @@ module prim_arbiter_tree #(
+ 
+   end else begin : gen_normal_case
+ 
+-    // align to powers of 2 for simplicity
+-    // a full binary tree with N levels has 2**N + 2**N-1 nodes
+     localparam int unsigned NumLevels = $clog2(N);
+     logic [N-1:0]                             req;
+-    logic [2**(NumLevels+1)-2:0]               req_tree;
+-    logic [2**(NumLevels+1)-2:0]               gnt_tree;
+-    logic [2**(NumLevels+1)-2:0][NumLevels-1:0] idx_tree;
+-    logic [2**(NumLevels+1)-2:0][DW-1:0]       data_tree;
+-    logic [NumLevels-1:0]                      rr_q;
++    // Pointer to the request that should be considered next. Circularly
++    // advancing this pointer after each granted transfer yields the desired
++    // round-robin rotation across the active requesters.
++    logic [NumLevels-1:0]                     rr_q;
+ 
+     // req_locked
+     if (Lock) begin : gen_lock
+@@ -84,92 +81,40 @@ module prim_arbiter_tree #(
+     end else begin : gen_no_lock
+       assign req = req_i;
+     end
+-
+-    for (genvar level = 0; level < NumLevels+1; level++) begin : gen_tree
+-      //
+-      // level+1   C0   C1   <- "Base1" points to the first node on "level+1",
+-      //            \  /         these nodes are the children of the nodes one level below
+-      // level       Pa      <- "Base0", points to the first node on "level",
+-      //                         these nodes are the parents of the nodes one level above
+-      //
+-      // hence we have the following indices for the Pa, C0, C1 nodes:
+-      // Pa = 2**level     - 1 + offset       = Base0 + offset
+-      // C0 = 2**(level+1) - 1 + 2*offset     = Base1 + 2*offset
+-      // C1 = 2**(level+1) - 1 + 2*offset + 1 = Base1 + 2*offset + 1
+-      //
+-      localparam int unsigned Base0 = (2**level)-1;
+-      localparam int unsigned Base1 = (2**(level+1))-1;
+-
+-      for (genvar offset = 0; offset < 2**level; offset++) begin : gen_level
+-        localparam int unsigned Pa = Base0 + offset;
+-        localparam int unsigned C0 = Base1 + 2*offset;
+-        localparam int unsigned C1 = Base1 + 2*offset + 1;
+-
+-        // this assigns the gated interrupt source signals, their
+-        // corresponding IDs and priorities to the tree leafs
+-        if (level == NumLevels) begin : gen_leafs
+-          if (offset < N) begin : gen_assign
+-            // forward path
+-            assign req_tree[Pa]  = req[offset];
+-            assign idx_tree[Pa]  = offset;
+-            assign data_tree[Pa] = data_i[offset];
+-            // backward (grant) path
+-            assign gnt_o[offset] = gnt_tree[Pa];
+-          end else begin : gen_tie_off
+-            // forward path
+-            assign req_tree[Pa]  = '0;
+-            assign idx_tree[Pa]  = '0;
+-            assign data_tree[Pa] = '0;
+-          end
+-        // this creates the node assignments
+-        end else begin : gen_nodes
+-          // NOTE: the code below has been written in this way in order to work
+-          // around a synthesis issue in Vivado 2018.3 and 2019.2 where the whole
+-          // module would be optimized away if these assign statements contained
+-          // ternary statements to implement the muxes.
+-          //
+-          // TODO: rewrite these lines with ternary statmements onec the problem
+-          // has been fixed in the tool.
+-          //
+-          // See also originating issue:
+-          // https://github.com/lowRISC/opentitan/issues/1355
+-          // Xilinx issue:
+-          // https://forums.xilinx.com/t5/Synthesis/Simulation-Synthesis-Mismatch-with-Vivado-2018-3/m-p/1065923#M33849
+-
+-          // forward path
+-          logic sel; // local helper variable
+-          // this performs a (local) round robin arbitration using the associated rr counter bit
+-          assign sel = ~req_tree[C0] | req_tree[C1] & rr_q[NumLevels-1-level];
+-          // propagate requests
+-          assign req_tree[Pa]  = req_tree[C0] | req_tree[C1];
+-          // muxes
+-          assign idx_tree[Pa]  = ({NumLevels{sel}}  & idx_tree[C1]) |
+-                                 ({NumLevels{~sel}}  & idx_tree[C0]);
+-          assign data_tree[Pa] = ({DW{sel}} & data_tree[C1])       |
+-                                 ({DW{~sel}} & data_tree[C0]);
+-          // backward (grant) path
+-          assign gnt_tree[C0] = gnt_tree[Pa] & ~sel;
+-          assign gnt_tree[C1] = gnt_tree[Pa] &  sel;
++    // Rotate the priority circle to start at rr_q. The first asserted request
++    // in this order is granted.
++    logic gnt_found;
++    int unsigned idx;
++
++    always_comb begin
++      gnt_found = 1'b0;
++      idx = 0;
++      gnt_o = '0;
++      idx_o = '0;
++      data_o = '0;
++      valid_o = |req;
++
++      for (int i = 0; i < N; i++) begin
++        idx = (rr_q + i) % N;
++        if (!gnt_found && req[idx]) begin
++          gnt_o[idx] = ready_i;
++          idx_o = idx;
++          data_o    = data_i[idx];
++          gnt_found = 1'b1;
+         end
+-      end : gen_level
+-    end : gen_tree
+-
+-    // the results can be found at the tree root
+-    assign idx_o       = idx_tree[0];
+-    assign data_o      = data_tree[0];
+-    assign valid_o     = req_tree[0];
+-    // propagate the grant back to the requestors
+-    assign gnt_tree[0] = valid_o & ready_i;
++      end
++    end
+ 
+-    // this is the round robin counter
++    // Advance the round-robin pointer after a successful transfer. Wrapping
++    // the pointer produces the desired rotation across the active requesters.
+     always_ff @(posedge clk_i or negedge rst_ni) begin : p_regs
+       if (!rst_ni) begin
+         rr_q <= '0;
+-      end else begin
+-        if (gnt_tree[0] && (rr_q == N-1)) begin
++      end else if (|(gnt_o)) begin
++        if (idx_o == N-1) begin
+           rr_q <= '0;
+-        end else if (gnt_tree[0]) begin
+-          rr_q <= rr_q + 1'b1;
++        end else begin
++          rr_q <= idx_o + 1'b1;
+         end
+       end
+     end

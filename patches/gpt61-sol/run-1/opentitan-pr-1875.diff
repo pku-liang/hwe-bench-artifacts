@@ -1,0 +1,204 @@
+diff --git a/hw/ip/hmac/data/hmac_testplan.hjson b/hw/ip/hmac/data/hmac_testplan.hjson
+index f945f8b3..958801f4 100644
+--- a/hw/ip/hmac/data/hmac_testplan.hjson
++++ b/hw/ip/hmac/data/hmac_testplan.hjson
+@@ -66,7 +66,9 @@
+             - Write msg_fifo or set hash_start when sha is disabled
+             - Update secret key when hash is in process
+             - Set hash_start when hash is active
+-            - Write msg before hash_start is set'''
++            - Write more than the FIFO capacity before hash_start is set, check that writes
++              are discarded with error code 0x5, and complete a subsequent valid hash
++            - Write partial words before hash_start and check that no bytes reach the packer'''
+       milestone: V2
+       tests: ["hmac_error"]
+     }
+diff --git a/hw/ip/hmac/dv/env/hmac_env_pkg.sv b/hw/ip/hmac/dv/env/hmac_env_pkg.sv
+index 0896b861..c104b702 100644
+--- a/hw/ip/hmac/dv/env/hmac_env_pkg.sv
++++ b/hw/ip/hmac/dv/env/hmac_env_pkg.sv
+@@ -66,7 +66,7 @@ package hmac_env_pkg;
+     SwHashStartWhenShaDisabled = 32'h 0000_0002,
+     SwUpdateSecretKeyInProcess = 32'h 0000_0003,
+     SwHashStartWhenActive      = 32'h 0000_0004,
+-    SwPushMsgWhenIdle          = 32'h 0000_0005
++    SwPushMsgWhenDisallowed    = 32'h 0000_0005
+   } err_code_e;
+ 
+   typedef class hmac_env_cfg;
+diff --git a/hw/ip/hmac/dv/env/hmac_scoreboard.sv b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+index e6260838..309b0cad 100644
+--- a/hw/ip/hmac/dv/env/hmac_scoreboard.sv
++++ b/hw/ip/hmac/dv/env/hmac_scoreboard.sv
+@@ -50,10 +50,10 @@ class hmac_scoreboard extends cip_base_scoreboard #(.CFG_T (hmac_env_cfg),
+     if (write && channel == AddrChannel) begin
+       // push the msg into msg_fifo
+       if (item.a_addr inside {[HMAC_MSG_FIFO_BASE : HMAC_MSG_FIFO_LAST_ADDR]}) begin
+-        if (!hmac_start) begin
+-          update_err_intr_code(SwPushMsgWhenIdle);
+-        end else if (!sha_en) begin
++        if (!sha_en) begin
+           update_err_intr_code(SwPushMsgWhenShaDisabled);
++        end else if (!hmac_start) begin
++          update_err_intr_code(SwPushMsgWhenDisallowed);
+         end else if (hmac_start && !cfg.under_reset) begin
+           bit [7:0] bytes[4];
+           bit [7:0] msg[];
+diff --git a/hw/ip/hmac/dv/env/seq_lib/hmac_error_vseq.sv b/hw/ip/hmac/dv/env/seq_lib/hmac_error_vseq.sv
+index acd745af..600f0073 100644
+--- a/hw/ip/hmac/dv/env/seq_lib/hmac_error_vseq.sv
++++ b/hw/ip/hmac/dv/env/seq_lib/hmac_error_vseq.sv
+@@ -12,4 +12,48 @@ class hmac_error_vseq extends hmac_long_msg_vseq;
+     this.legal_seq_c.constraint_mode(0);
+   endfunction
+ 
++  task body();
++    // Exercise enough invalid writes to fill the FIFO if they are not discarded,
++    // then check that hash_start and a valid message still complete in both modes.
++    for (int mode = 0; mode < 2; mode++) begin
++      bit [TL_DW-1:0] previous_length;
++      bit [TL_DW-1:0] data;
++      hmac_init(.sha_en(1'b1), .hmac_en(bit'(mode)));
++      csr_rd(.ptr(ral.msg_length_lower), .value(previous_length));
++
++      data = 32'hdead_beef;
++      repeat (2 * HMAC_MSG_FIFO_DEPTH) begin
++        tl_access(.addr(HMAC_MSG_FIFO_BASE), .write(1'b1), .data(data),
++                  .mask('1), .blocking(1'b1));
++      end
++      csr_rd_check(.ptr(ral.err_code), .compare_value(SwPushMsgWhenDisallowed));
++      csr_rd_check(.ptr(ral.status), .compare_value(1 << HmacStaMsgFifoEmpty));
++      csr_rd_check(.ptr(ral.msg_length_lower), .compare_value(previous_length));
++      csr_rd_check(.ptr(ral.msg_length_upper), .compare_value(0));
++      check_error_code();
++
++      // Rejected sub-word writes must not leave bytes in the packer either.
++      data = 32'h0000_00ff;
++      repeat (3) begin
++        tl_access(.addr(HMAC_MSG_FIFO_BASE), .write(1'b1), .data(data),
++                  .mask(4'b0001), .blocking(1'b1));
++      end
++      csr_rd_check(.ptr(ral.err_code), .compare_value(SwPushMsgWhenDisallowed));
++      csr_rd_check(.ptr(ral.status), .compare_value(1 << HmacStaMsgFifoEmpty));
++      csr_rd_check(.ptr(ral.msg_length_lower), .compare_value(previous_length));
++      check_error_code();
++
++      trigger_hash();
++      data = 32'h0102_0304;
++      tl_access(.addr(HMAC_MSG_FIFO_BASE), .write(1'b1), .data(data),
++                .mask('1), .blocking(1'b1));
++      csr_rd_check(.ptr(ral.msg_length_lower), .compare_value(32));
++      trigger_process();
++      csr_spinwait(.ptr(ral.intr_state.hmac_done), .exp_data(1'b1));
++      csr_wr(.csr(ral.intr_state), .value(1 << HmacDone));
++      rd_digest();
++    end
++    super.body();
++  endtask
++
+ endclass : hmac_error_vseq
+diff --git a/hw/ip/hmac/rtl/hmac.sv b/hw/ip/hmac/rtl/hmac.sv
+index 24cce7e8..b3dec262 100644
+--- a/hw/ip/hmac/rtl/hmac.sv
++++ b/hw/ip/hmac/rtl/hmac.sv
+@@ -87,6 +87,7 @@ module hmac
+   logic        hash_start;      // Valid hash_start_signal
+   logic        reg_hash_process;
+   logic        sha_hash_process;
++  logic        msg_allowed;
+ 
+   logic        reg_hash_done;
+   logic        sha_hash_done;
+@@ -169,6 +170,18 @@ module hmac
+       cfg_block <= 1'b 0;
+     end
+   end
++
++  // Software may push messages only between hash_start and hash_process.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      msg_allowed <= 1'b0;
++    end else if (hash_start) begin
++      msg_allowed <= 1'b1;
++    end else if (reg_hash_process) begin
++      msg_allowed <= 1'b0;
++    end
++  end
++
+   // Hold the configuration during the process
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -231,7 +244,9 @@ module hmac
+   assign msg_fifo_rvalid = msg_fifo_req & ~msg_fifo_we;
+   assign msg_fifo_rdata  = '1;  // Return all F
+   assign msg_fifo_rerror = '1;  // Return error for read access
+-  assign msg_fifo_gnt    = msg_fifo_req & ~hmac_fifo_wsel & packer_ready;
++  // Discard disallowed writes without waiting for space in the message FIFO.
++  assign msg_fifo_gnt    = msg_fifo_req &
++                          (~msg_allowed | (~hmac_fifo_wsel & packer_ready));
+ 
+   // FIFO control
+   sha_fifo_t reg_fifo_wentry;
+@@ -308,7 +323,7 @@ module hmac
+       message_length <= '0;
+     end else if (hash_start) begin
+       message_length <= '0;
+-    end else if (msg_write && sha_en && packer_ready) begin
++    end else if (msg_write && sha_en && msg_allowed && packer_ready) begin
+       message_length <= message_length + 64'(wmask_ones);
+     end
+   end
+@@ -334,7 +349,7 @@ module hmac
+     .clk_i,
+     .rst_ni,
+ 
+-    .valid_i      (msg_write & sha_en),
++    .valid_i      (msg_write & sha_en & msg_allowed),
+     .data_i       (msg_fifo_wdata_endian),
+     .mask_i       (msg_fifo_wmask_endian),
+     .ready_o      (packer_ready),
+@@ -425,8 +440,10 @@ module hmac
+   // HMAC Error Handling //
+   /////////////////////////
+   logic msg_push_sha_disabled, hash_start_sha_disabled, update_seckey_inprocess;
++  logic msg_push_disallowed;
+   logic hash_start_active;  // `reg_hash_start` set when hash already in active
+   assign msg_push_sha_disabled = msg_write & ~sha_en;
++  assign msg_push_disallowed = msg_fifo_req & msg_fifo_we & sha_en & ~msg_allowed;
+   assign hash_start_sha_disabled = reg_hash_start & ~sha_en;
+   assign hash_start_active = reg_hash_start & cfg_block;
+ 
+@@ -449,7 +466,7 @@ module hmac
+   // is pending to avoid any race conditions.
+   assign err_valid = ~reg2hw.intr_state.hmac_err.q &
+                    ( msg_push_sha_disabled | hash_start_sha_disabled
+-                   | update_seckey_inprocess | hash_start_active);
++                   | update_seckey_inprocess | hash_start_active | msg_push_disallowed);
+ 
+   always_comb begin
+     err_code = NoError;
+@@ -469,6 +486,10 @@ module hmac
+         err_code = SwHashStartWhenActive;
+       end
+ 
++      msg_push_disallowed: begin
++        err_code = SwPushMsgWhenDisallowed;
++      end
++
+       default: begin
+         err_code = NoError;
+       end
+diff --git a/hw/ip/hmac/rtl/hmac_pkg.sv b/hw/ip/hmac/rtl/hmac_pkg.sv
+index 32dd7235..c93eae2a 100644
+--- a/hw/ip/hmac/rtl/hmac_pkg.sv
++++ b/hw/ip/hmac/rtl/hmac_pkg.sv
+@@ -96,7 +96,8 @@ package hmac_pkg;
+     SwPushMsgWhenShaDisabled   = 32'h 0000_0001,
+     SwHashStartWhenShaDisabled = 32'h 0000_0002,
+     SwUpdateSecretKeyInProcess = 32'h 0000_0003,
+-    SwHashStartWhenActive      = 32'h 0000_0004
++    SwHashStartWhenActive      = 32'h 0000_0004,
++    SwPushMsgWhenDisallowed    = 32'h 0000_0005
+   } err_code_e;
+ 
+ endpackage : hmac_pkg

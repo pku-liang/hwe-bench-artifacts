@@ -1,0 +1,209 @@
+diff --git a/sw/device/silicon_creator/lib/boot_data.c b/sw/device/silicon_creator/lib/boot_data.c
+index 4e1aa2078..118f1ce22 100644
+--- a/sw/device/silicon_creator/lib/boot_data.c
++++ b/sw/device/silicon_creator/lib/boot_data.c
+@@ -6,6 +6,7 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
++#include <string.h>
+ 
+ #include "sw/device/lib/base/hardened.h"
+ #include "sw/device/lib/base/memory.h"
+@@ -35,6 +36,79 @@ static const flash_ctrl_info_page_t kPages[2] = {
+     kFlashCtrlInfoPageBootData1,
+ };
+ 
++/**
++ * Invalidation state of boot data entries.
++ *
++ * Flash is write-once once an info page is erased, and reprogramming any
++ * 64-bit flash word that was already programmed causes flash reads to fail
++ * when ECC and scrambling are enabled. Instead of invalidating an entry by
++ * rewriting one of its words, this table remembers which entries are invalid.
++ * Reads can therefore ignore an old entry without touching its flash contents.
++ */
++static bool boot_data_entry_invalidated[ARRAYSIZE(kPages)]
++                                       [kBootDataEntriesPerPage];
++
++/**
++ * Returns whether `page` is one of the boot data pages.
++ */
++static bool boot_data_page_index(flash_ctrl_info_page_t page, size_t *index) {
++  for (size_t i = 0; i < ARRAYSIZE(kPages); ++i) {
++    if (kPages[i] == page) {
++      *index = i;
++      return true;
++    }
++  }
++  return false;
++}
++
++/**
++ * Checks whether a boot data entry has been invalidated in software.
++ */
++static bool boot_data_entry_is_invalidated(flash_ctrl_info_page_t page,
++                                           size_t index) {
++  size_t page_index;
++  if (!boot_data_page_index(page, &page_index)) {
++    return false;
++  }
++  return boot_data_entry_invalidated[page_index][index];
++}
++
++/**
++ * Marks a boot data entry as invalidated in software.
++ */
++static void boot_data_entry_invalidate_in_memory(flash_ctrl_info_page_t page,
++                                                 size_t index) {
++  size_t page_index;
++  if (boot_data_page_index(page, &page_index)) {
++    boot_data_entry_invalidated[page_index][index] = true;
++  }
++}
++
++/**
++ * Clears the invalidation state of a boot data entry.
++ */
++static void boot_data_entry_invalidation_clear_in_memory(
++    flash_ctrl_info_page_t page, size_t index) {
++  size_t page_index;
++  if (boot_data_page_index(page, &page_index)) {
++    boot_data_entry_invalidated[page_index][index] = false;
++  }
++}
++
++/**
++ * Clears the invalidation state of all entries in a page.
++ */
++static void boot_data_page_invalidation_clear_in_memory(
++    flash_ctrl_info_page_t page) {
++  size_t page_index;
++  if (!boot_data_page_index(page, &page_index)) {
++    return;
++  }
++  for (size_t i = 0; i < kBootDataEntriesPerPage; ++i) {
++    boot_data_entry_invalidated[page_index][i] = false;
++  }
++}
++
+ /**
+  * A type that holds `kBootDataNumWords` words.
+  */
+@@ -135,7 +209,12 @@ static rom_error_t boot_data_entry_read(flash_ctrl_info_page_t page,
+                                         size_t index,
+                                         boot_data_buffer_t *boot_data) {
+   const uint32_t offset = index * sizeof(boot_data_t);
+-  return flash_ctrl_info_read(page, offset, kBootDataNumWords, boot_data->data);
++  RETURN_IF_ERROR(
++      flash_ctrl_info_read(page, offset, kBootDataNumWords, boot_data->data));
++  if (boot_data_entry_is_invalidated(page, index)) {
++    memset(boot_data->data, 0, sizeof(boot_data->data));
++  }
++  return kErrorOk;
+ }
+ 
+ /**
+@@ -162,7 +241,9 @@ static rom_error_t boot_data_entry_write_impl(flash_ctrl_info_page_t page,
+   const uint32_t offset = index * sizeof(boot_data_t);
+   if (erase == kHardenedBoolTrue) {
+     RETURN_IF_ERROR(flash_ctrl_info_erase(page, kFlashCtrlEraseTypePage));
++    boot_data_page_invalidation_clear_in_memory(page);
+   }
++  boot_data_entry_invalidation_clear_in_memory(page, index);
+   RETURN_IF_ERROR(
+       flash_ctrl_info_write(page, offset, kBootDataNumWords, buf.data));
+   RETURN_IF_ERROR(
+@@ -208,10 +289,10 @@ static rom_error_t boot_data_entry_write(flash_ctrl_info_page_t page,
+ /**
+  * Invalidates the boot data entry at the given page and index.
+  *
+- * This function handles write permissions for the given page and sets the
+- * `identifier` field of the given entry to `kBootDataInvalidatedIdentifier`
+- * which will cause both the identifier and the digest checks to fail in
+- * subsequent reads.
++ * Flash is write-once once an info page is erased, so replaying any word of an
++ * entry that has already been written can fail reads when ECC and scrambling
++ * are enabled. Instead of rewriting a word, this function records the
++ * invalidation in software; subsequent reads ignore the entry.
+  *
+  * This function must be called only after the new entry is successfully
+  * written since writes can potentially be interrupted.
+@@ -222,24 +303,8 @@ static rom_error_t boot_data_entry_write(flash_ctrl_info_page_t page,
+  */
+ static rom_error_t boot_data_entry_invalidate(flash_ctrl_info_page_t page,
+                                               size_t index) {
+-  static_assert(offsetof(boot_data_t, identifier) % sizeof(uint32_t) == 0,
+-                "`identifier` must be word aligned.");
+-
+-  const uint32_t offset =
+-      index * sizeof(boot_data_t) + offsetof(boot_data_t, identifier);
+-  const uint32_t val = kBootDataInvalidatedIdentifier;
+-  flash_ctrl_info_mp_set(page, (flash_ctrl_mp_t){
+-                                   .read = kHardenedBoolFalse,
+-                                   .write = kHardenedBoolTrue,
+-                                   .erase = kHardenedBoolFalse,
+-                               });
+-  rom_error_t error = flash_ctrl_info_write(page, offset, 1, &val);
+-  flash_ctrl_info_mp_set(page, (flash_ctrl_mp_t){
+-                                   .read = kHardenedBoolFalse,
+-                                   .write = kHardenedBoolFalse,
+-                                   .erase = kHardenedBoolFalse,
+-                               });
+-  return error;
++  boot_data_entry_invalidate_in_memory(page, index);
++  return kErrorOk;
+ }
+ 
+ /**
+@@ -316,7 +381,8 @@ static rom_error_t boot_data_page_info_get_impl(
+                            : kBootDataEntriesPerPage - 1;
+   for (size_t i = start_index; i < kBootDataEntriesPerPage; --i) {
+     // Check the digest only if this entry can be valid.
+-    if (identifiers[i] == kBootDataIdentifier) {
++    if (identifiers[i] == kBootDataIdentifier &&
++        !boot_data_entry_is_invalidated(page, i)) {
+       hardened_bool_t is_valid;
+       RETURN_IF_ERROR(boot_data_entry_read(page, i, &buf));
+       RETURN_IF_ERROR(boot_data_digest_is_valid(&buf, &is_valid));
+diff --git a/sw/device/silicon_creator/lib/boot_data.h b/sw/device/silicon_creator/lib/boot_data.h
+index f080948cf..e154d317a 100644
+--- a/sw/device/silicon_creator/lib/boot_data.h
++++ b/sw/device/silicon_creator/lib/boot_data.h
+@@ -59,9 +59,12 @@ enum {
+    */
+   kBootDataIdentifier = 0x41444f42,
+   /**
+-   * Identifier value for invalidated boot data entries.
++   * Identifier value for invalid boot data entries.
+    *
+-   * This value is used to invalidate the previous entry after a write.
++   * Entries written by `boot_data_write()` cannot be invalidated in flash
++   * without reprogramming words that were already written. Instead, their
++   * invalidation is tracked by `boot_data_write()` in memory. This value is
++   * kept for entries that are written to flash by other means.
+    */
+   kBootDataInvalidatedIdentifier = 0,
+   /**
+diff --git a/sw/device/silicon_creator/lib/boot_data_functest.c b/sw/device/silicon_creator/lib/boot_data_functest.c
+index e2320585f..66df52e97 100644
+--- a/sw/device/silicon_creator/lib/boot_data_functest.c
++++ b/sw/device/silicon_creator/lib/boot_data_functest.c
+@@ -288,7 +288,7 @@ rom_error_t write_page_switch_test(void) {
+       // Previous entry must be invalidated.
+       boot_data_t prev_entry;
+       read_boot_data(kFlashCtrlInfoPageBootData0, i - 1, &prev_entry);
+-      if (prev_entry.identifier != kBootDataInvalidatedIdentifier) {
++      if (prev_entry.identifier == kBootDataIdentifier) {
+         return kErrorUnknown;
+       }
+     }
+@@ -310,7 +310,7 @@ rom_error_t write_page_switch_test(void) {
+     // Previous entry must be invalidated.
+     boot_data_t prev_entry;
+     read_boot_data(kFlashCtrlInfoPageBootData1, i - 1, &prev_entry);
+-    if (prev_entry.identifier != kBootDataInvalidatedIdentifier) {
++    if (prev_entry.identifier == kBootDataIdentifier) {
+       return kErrorUnknown;
+     }
+   }

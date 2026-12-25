@@ -1,0 +1,74 @@
+diff --git a/hw/ip/rom_ctrl/doc/_index.md b/hw/ip/rom_ctrl/doc/_index.md
+index e2fdd3970..04650d19c 100644
+--- a/hw/ip/rom_ctrl/doc/_index.md
++++ b/hw/ip/rom_ctrl/doc/_index.md
+@@ -85,6 +85,8 @@ The [Application Interface]({{< relref "hw/ip/kmac/doc#application-interface" >}
+ The checker reads the ROM contents in address order, resulting in a scattered access pattern on the ROM itself because of the address scrambling.
+ Each read produces 39 bits of data, which are padded with zeros to 64 bits to match the interface expected by the KMAC block.
+ The checker FSM loops through almost all the words in ROM (from bottom to top), passing each to the KMAC block with the ready/valid interface and setting the `kmac_data_o.last` bit for the last word that is sent.
++If the checker FSM detects an error, it stops sending words to KMAC.
++To respect the ready/valid protocol, a word that has already been presented to KMAC (with `kmac_data_o.valid` high) is held until KMAC accepts it.
+ Once the last word has been sent, the FSM releases the multiplexer; this now switches over permanently to allow access through the TL-UL SRAM adapter.
+ 
+ The top eight words in ROM (by logical address) are interpreted as a 256-bit expected hash.
+diff --git a/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv b/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
+index 6d6cc18d3..e437b21c8 100644
+--- a/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
++++ b/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
+@@ -133,6 +133,7 @@ module rom_ctrl_fsm
+ 
+   logic [9:0]  state_q, state_d;
+   logic        fsm_alert;
++  logic        kmac_rom_pending_q;
+ 
+   prim_sparse_fsm_flop #(
+     .StateEnumT(fsm_state_e),
+@@ -205,6 +206,15 @@ module rom_ctrl_fsm
+       state_d = Invalid;
+     end
+ 
++    // We can only leave ReadingLow with a beat still pending on the KMAC interface (see
++    // kmac_rom_pending_q below) if we are jumping to Invalid. If kmac_rom_pending_q is set in any
++    // other state, either it or state_q must have been glitched: jump to the Invalid state.
++    //
++    // SEC_CM: CHECKER.CTRL_FLOW.CONSISTENCY
++    if (kmac_rom_pending_q && !(state_q inside {ReadingLow, Invalid})) begin
++      state_d = Invalid;
++    end
++
+     // Jump to an invalid state if sending out an alert for any other reason
+     //
+     // SEC_CM: CHECKER.FSM.LOCAL_ESC
+@@ -255,10 +265,30 @@ module rom_ctrl_fsm
+   // This is almost handled by the counter, but we interpose ourselves once all but the top words
+   // have been sent, squashing the extra data beats that come out as the counter reads through the
+   // top words.
+-  assign counter_data_rdy = kmac_rom_rdy_i | (state_q != ReadingLow);
+-  assign kmac_rom_vld_o = counter_data_vld & (state_q == ReadingLow);
++  //
++  // We also stop sending data beats if we leave ReadingLow because we have seen an error and jumped
++  // to the Invalid state. If KMAC hadn't yet accepted the beat that we were sending at that point,
++  // dropping kmac_rom_vld_o would break the rdy/vld protocol. To avoid this, kmac_rom_pending_q
++  // tracks whether there is a beat that has been presented but not yet accepted. If so, we keep
++  // kmac_rom_vld_o high and stall the counter (so the data and last signals stay stable) until KMAC
++  // accepts the beat.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      kmac_rom_pending_q <= 1'b0;
++    end else begin
++      kmac_rom_pending_q <= kmac_rom_vld_o & ~kmac_rom_rdy_i;
++    end
++  end
++
++  assign counter_data_rdy = kmac_rom_rdy_i | ((state_q != ReadingLow) & ~kmac_rom_pending_q);
++  assign kmac_rom_vld_o = (counter_data_vld & (state_q == ReadingLow)) | kmac_rom_pending_q;
+   assign kmac_rom_last_o = counter_lnt;
+ 
++  // Once we have presented a data beat to KMAC, we must keep presenting the same beat until KMAC
++  // accepts it (even if we see an error in the meantime).
++  `ASSERT(KmacRomVldHeldUntilRdy_A,
++          kmac_rom_vld_o && !kmac_rom_rdy_i |=> kmac_rom_vld_o && $stable(counter_data_addr))
++
+   // Start the checker when transitioning into the "Checking" state
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin

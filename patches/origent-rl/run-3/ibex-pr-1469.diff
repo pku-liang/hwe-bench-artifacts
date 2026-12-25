@@ -1,0 +1,398 @@
+diff --git a/dv/uvm/icache/dv/tb/ic_top.sv b/dv/uvm/icache/dv/tb/ic_top.sv
+index b366594f..f3bf5364 100644
+--- a/dv/uvm/icache/dv/tb/ic_top.sv
++++ b/dv/uvm/icache/dv/tb/ic_top.sv
+@@ -10,6 +10,7 @@ module ic_top import ibex_pkg::*; #(parameter bit ICacheECC = 1'b0) (
+     input  logic                           branch_spec_i,
+     input  logic                           predicted_branch_i,
+     input  logic                           branch_mispredict_i,
++    input  logic                           branch_taken_i,
+     input  logic [31:0]                    addr_i,
+     input  logic                           ready_i,
+     output logic                           valid_o,
+@@ -62,6 +63,7 @@ module ic_top import ibex_pkg::*; #(parameter bit ICacheECC = 1'b0) (
+       .branch_spec_i       ( branch_spec_i              ),
+       .predicted_branch_i  ( predicted_branch_i         ),
+       .branch_mispredict_i ( branch_mispredict_i        ),
++      .branch_taken_i      ( branch_taken_i             ),
+       .addr_i              ( addr_i                     ),
+ 
+       .ready_i             ( ready_i                    ),
+diff --git a/dv/uvm/icache/dv/tb/tb.sv b/dv/uvm/icache/dv/tb/tb.sv
+index 94df9bde..e52e6e47 100644
+--- a/dv/uvm/icache/dv/tb/tb.sv
++++ b/dv/uvm/icache/dv/tb/tb.sv
+@@ -34,6 +34,7 @@ module tb #(parameter bit ICacheECC = 1'b0);
+     .branch_spec_i       (core_if.branch_spec),
+     .predicted_branch_i  (1'b0),
+     .branch_mispredict_i (1'b0),
++    .branch_taken_i      (1'b0),
+     .addr_i              (core_if.branch_addr),
+     .ready_i             (core_if.ready),
+     .valid_o             (core_if.valid),
+diff --git a/formal/icache/formal_tb.sv b/formal/icache/formal_tb.sv
+index 73849f2c..122b79b8 100644
+--- a/formal/icache/formal_tb.sv
++++ b/formal/icache/formal_tb.sv
+@@ -34,6 +34,7 @@ module formal_tb
+    input logic                 branch_spec_i,
+    input logic                 predicted_branch_i,
+    input logic                 branch_mispredict_i,
++   input logic                 branch_taken_i,
+    input logic [31:0]          addr_i,
+    input logic                 ready_i,
+    input logic                 valid_o,
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index b350745e..2505839e 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -193,6 +193,7 @@ module ibex_core import ibex_pkg::*; #(
+ 
+   logic        lsu_load_err;
+   logic        lsu_store_err;
++  logic        branch_taken;
+ 
+   // LSU signals
+   logic        lsu_addr_incr_req;
+@@ -423,6 +424,7 @@ module ibex_core import ibex_pkg::*; #(
+     .pc_set_spec_i         (pc_set_spec),
+     .pc_mux_i              (pc_mux_id),
+     .nt_branch_mispredict_i(nt_branch_mispredict),
++    .branch_taken_i        (branch_taken),
+     .exc_pc_mux_i          (exc_pc_mux_id),
+     .exc_cause             (exc_cause),
+     .dummy_instr_en_i      (dummy_instr_en),
+@@ -618,6 +620,11 @@ module ibex_core import ibex_pkg::*; #(
+     .instr_id_done_o  (instr_id_done)
+   );
+ 
++  // A queue entry for a predicted taken branch is no longer needed once that branch is known
++  // taken. perf_tbranch and instr_bp_taken are both high for the predicted taken branch that
++  // actually takes the branch.
++  assign branch_taken = perf_tbranch & instr_bp_taken_id;
++
+   // for RVFI only
+   assign unused_illegal_insn_id = illegal_insn_id;
+ 
+diff --git a/rtl/ibex_icache.sv b/rtl/ibex_icache.sv
+index 279af1da..56d73aa7 100644
+--- a/rtl/ibex_icache.sv
++++ b/rtl/ibex_icache.sv
+@@ -32,6 +32,7 @@ module ibex_icache import ibex_pkg::*; #(
+   input  logic                           branch_spec_i,
+   input  logic                           predicted_branch_i,
+   input  logic                           branch_mispredict_i,
++  input  logic                           branch_taken_i,
+   input  logic [31:0]                    addr_i,
+ 
+   // IF stage interface: Pass fetched instructions to the core
+@@ -202,29 +203,106 @@ module ibex_icache import ibex_pkg::*; #(
+     // Where the branch predictor is present record what address followed a predicted branch.  If
+     // that branch is predicted taken but mispredicted (so not-taken) this is used to resume on
+     // the not-taken code path.
+-    logic [31:0] branch_mispredict_addr_q;
+-    logic        branch_mispredict_addr_en;
++    localparam int unsigned BRQ_DEPTH = 8;
++    localparam int unsigned BRQ_INDEX_W = $clog2(BRQ_DEPTH);
++    localparam int unsigned BRQ_COUNT_W = $clog2(BRQ_DEPTH + 1);
++
++    // Where the branch predictor is present record what address followed each predicted branch. If
++    // a branch was predicted taken but mispredicted (so not-taken) this queue is used to resume on
++    // the not-taken code path. Later predictions cannot replace the recovery address of an
++    // earlier branch which may still need to resolve.
++    logic [BRQ_DEPTH-1:0][31:0]  branch_mispredict_addr_q,
++                                 branch_mispredict_addr_q_d;
++    logic [$clog2(BRQ_DEPTH+1)-1:0] branch_mispredict_addr_cnt_q,
++                                    branch_mispredict_addr_cnt_d;
++    logic [$clog2(BRQ_DEPTH)-1:0]  branch_mispredict_addr_wr_q,
++                                    branch_mispredict_addr_wr_d;
++    logic [$clog2(BRQ_DEPTH)-1:0]  branch_mispredict_addr_rd_q,
++                                    branch_mispredict_addr_rd_d;
++    logic                        branch_mispredict_addr_push;
++    logic                        branch_mispredict_addr_pop;
++    logic                        branch_mispredict_addr_head_pop;
++    logic                        branch_is_conditional;
++
++    assign branch_is_conditional =
++        (rdata_o[6:0] == OPCODE_BRANCH) |
++        ((rdata_o[1:0] == 2'b01) &
++         ((rdata_o[15:13] == 3'b110) | (rdata_o[15:13] == 3'b111)));
++
++    assign branch_mispredict_addr_push      = branch_i & predicted_branch_i & branch_is_conditional;
++    assign branch_mispredict_addr_pop       = branch_mispredict_i;
++    assign branch_mispredict_addr_head_pop  = branch_taken_i;
++
++
++    // Keep an entry only for conditional branches. Jumps are always predicted taken so their
++    // continuations cannot become recovery addresses. When a predicted taken branch resolves as
++    // taken, remove its entry but keep entries for branches fetched on its target path.
++    always_comb begin
++      branch_mispredict_addr_q_d = branch_mispredict_addr_q;
++      branch_mispredict_addr_cnt_d = branch_mispredict_addr_cnt_q;
++      branch_mispredict_addr_wr_d  = branch_mispredict_addr_wr_q;
++      branch_mispredict_addr_rd_d  = branch_mispredict_addr_rd_q;
++
++      if (branch_mispredict_addr_pop) begin
++        // Everything behind the mispredicted branch is on the wrong path and will be
++        // re-fetched on the correct path if needed.
++        branch_mispredict_addr_cnt_d = '0;
++        branch_mispredict_addr_rd_d  = branch_mispredict_addr_wr_q;
++      end else if (branch_mispredict_addr_head_pop) begin
++        if (branch_mispredict_addr_cnt_q != 0) begin
++          if (branch_mispredict_addr_cnt_q == 1) begin
++            // The entry to pop is also the current write position. Advance the read
++            // pointer to the next write position so the queue stays coherent for
++            // newly fetched instructions.
++            branch_mispredict_addr_cnt_d = '0;
++            branch_mispredict_addr_rd_d  = branch_mispredict_addr_wr_q;
++          end else begin
++            // Keep the entries further down the taken target path.
++            branch_mispredict_addr_cnt_d = branch_mispredict_addr_cnt_q - 1;
++            branch_mispredict_addr_rd_d  = (branch_mispredict_addr_rd_q == (BRQ_INDEX_W)'(BRQ_DEPTH-1)) ? '0 : branch_mispredict_addr_rd_q + 1;
++          end
++        end
++      end
+ 
+-    assign branch_mispredict_addr_en = branch_i & predicted_branch_i;
++      if (branch_mispredict_addr_push) begin
++        if (branch_mispredict_addr_cnt_q < (BRQ_COUNT_W)'(BRQ_DEPTH)) begin
++          branch_mispredict_addr_q_d[branch_mispredict_addr_wr_q] = {output_addr_incr, 1'b0};
++          if (branch_mispredict_addr_wr_q == (BRQ_INDEX_W)'(BRQ_DEPTH-1)) begin
++            branch_mispredict_addr_wr_d = '0;
++          end else begin
++            branch_mispredict_addr_wr_d = branch_mispredict_addr_wr_q + 1;
++          end
++          branch_mispredict_addr_cnt_d = branch_mispredict_addr_cnt_q + 1;
++        end
++      end
++    end
++
++    assign branch_mispredict_addr =
++        branch_mispredict_addr_cnt_q != 0 ?
++        branch_mispredict_addr_q[branch_mispredict_addr_rd_q] : '0;
+ 
+     if (ResetAll) begin : g_branch_misp_ra
+       always_ff @(posedge clk_i or negedge rst_ni) begin
+         if (!rst_ni) begin
+-          branch_mispredict_addr_q <= '0;
+-        end else if (branch_mispredict_addr_en) begin
+-          branch_mispredict_addr_q <= {output_addr_incr, 1'b0};
++          branch_mispredict_addr_q        <= '0;
++          branch_mispredict_addr_cnt_q    <= '0;
++          branch_mispredict_addr_wr_q     <= '0;
++          branch_mispredict_addr_rd_q     <= '0;
++        end else begin
++          branch_mispredict_addr_q        <= branch_mispredict_addr_q_d;
++          branch_mispredict_addr_cnt_q    <= branch_mispredict_addr_cnt_d;
++          branch_mispredict_addr_wr_q     <= branch_mispredict_addr_wr_d;
++          branch_mispredict_addr_rd_q     <= branch_mispredict_addr_rd_d;
+         end
+       end
+-    end else begin : g_branch_misp_nr
++    end else begin : g_branch_misp_addr_nr
+       always_ff @(posedge clk_i) begin
+-        if (branch_mispredict_addr_en) begin
+-          branch_mispredict_addr_q <= {output_addr_incr, 1'b0};
+-        end
++        branch_mispredict_addr_q        <= branch_mispredict_addr_q_d;
++        branch_mispredict_addr_cnt_q    <= branch_mispredict_addr_cnt_d;
++        branch_mispredict_addr_wr_q     <= branch_mispredict_addr_wr_d;
++        branch_mispredict_addr_rd_q     <= branch_mispredict_addr_rd_d;
+       end
+     end
+-
+-    assign branch_mispredict_addr = branch_mispredict_addr_q;
+-
+   end else begin : g_no_branch_predictor
+     logic        unused_predicted_branch;
+ 
+diff --git a/rtl/ibex_if_stage.sv b/rtl/ibex_if_stage.sv
+index 0f9baa80..7ff6c7c7 100644
+--- a/rtl/ibex_if_stage.sv
++++ b/rtl/ibex_if_stage.sv
+@@ -82,6 +82,7 @@ module ibex_if_stage import ibex_pkg::*; #(
+   input  pc_sel_e                     pc_mux_i,                 // selector for PC multiplexer
+   input  logic                        nt_branch_mispredict_i,   // Not-taken branch in ID/EX was
+                                                                 // mispredicted (predicted taken)
++  input  logic                        branch_taken_i,            // Predicted taken branch was taken
+   input  exc_pc_sel_e                 exc_pc_mux_i,             // selects ISR address
+   input  exc_cause_e                  exc_cause,                // selects ISR address for
+                                                                 // vectorized interrupt lines
+@@ -216,6 +217,7 @@ module ibex_if_stage import ibex_pkg::*; #(
+         .branch_spec_i       ( branch_spec                ),
+         .predicted_branch_i  ( predicted_branch           ),
+         .branch_mispredict_i ( nt_branch_mispredict_i     ),
++        .branch_taken_i      ( branch_taken_i             ),
+         .addr_i              ( {fetch_addr_n[31:1], 1'b0} ),
+ 
+         .ready_i             ( fetch_ready                ),
+@@ -263,6 +265,7 @@ module ibex_if_stage import ibex_pkg::*; #(
+         .branch_spec_i       ( branch_spec                ),
+         .predicted_branch_i  ( predicted_branch           ),
+         .branch_mispredict_i ( nt_branch_mispredict_i     ),
++        .branch_taken_i      ( branch_taken_i             ),
+         .addr_i              ( {fetch_addr_n[31:1], 1'b0} ),
+ 
+         .ready_i             ( fetch_ready                ),
+@@ -514,8 +517,9 @@ module ibex_if_stage import ibex_pkg::*; #(
+ 
+     assign instr_skid_en = predicted_branch & ~id_in_ready_i & ~instr_skid_valid_q;
+ 
+-    assign instr_skid_valid_d = (instr_skid_valid_q & ~id_in_ready_i & ~stall_dummy_instr) |
+-                                instr_skid_en;
++    assign instr_skid_valid_d =
++        (instr_skid_valid_q & ~id_in_ready_i & ~stall_dummy_instr & ~nt_branch_mispredict_i) |
++        (instr_skid_en & ~nt_branch_mispredict_i);
+ 
+     always_ff @(posedge clk_i or negedge rst_ni) begin
+       if (!rst_ni) begin
+@@ -567,7 +571,7 @@ module ibex_if_stage import ibex_pkg::*; #(
+     // pc_set_i takes precendence over branch prediction
+     assign predicted_branch = predict_branch_taken & ~pc_set_i;
+ 
+-    assign if_instr_valid   = fetch_valid | instr_skid_valid_q;
++    assign if_instr_valid   = fetch_valid | (instr_skid_valid_q & ~nt_branch_mispredict_i);
+     assign if_instr_rdata   = instr_skid_valid_q ? instr_skid_data_q : fetch_rdata;
+     assign if_instr_addr    = instr_skid_valid_q ? instr_skid_addr_q : fetch_addr;
+ 
+diff --git a/rtl/ibex_prefetch_buffer.sv b/rtl/ibex_prefetch_buffer.sv
+index df991c57..f603da9c 100644
+--- a/rtl/ibex_prefetch_buffer.sv
++++ b/rtl/ibex_prefetch_buffer.sv
+@@ -22,6 +22,7 @@ module ibex_prefetch_buffer #(
+   input  logic        branch_spec_i,
+   input  logic        predicted_branch_i,
+   input  logic        branch_mispredict_i,
++  input  logic        branch_taken_i,
+   input  logic [31:0] addr_i,
+ 
+ 
+@@ -62,6 +63,8 @@ module ibex_prefetch_buffer #(
+   logic                stored_addr_en;
+   logic [31:0]         fetch_addr_d, fetch_addr_q;
+   logic                fetch_addr_en;
++  localparam int unsigned BRANCH_MISPREDICT_QUEUE_DEPTH = 8;
++
+   logic [31:0]         branch_mispredict_addr;
+   logic [31:0]         instr_addr, instr_addr_w_aligned;
+   logic                instr_or_pmp_err;
+@@ -200,31 +203,106 @@ module ibex_prefetch_buffer #(
+   end
+ 
+   if (BranchPredictor) begin : g_branch_predictor
+-    // Where the branch predictor is present record what address followed a predicted branch.  If
+-    // that branch is predicted taken but mispredicted (so not-taken) this is used to resume on
+-    // the not-taken code path.
+-    logic [31:0] branch_mispredict_addr_q;
+-    logic        branch_mispredict_addr_en;
++    localparam int unsigned BRQ_DEPTH = BRANCH_MISPREDICT_QUEUE_DEPTH;
++    localparam int unsigned BRQ_INDEX_W = $clog2(BRQ_DEPTH);
++    localparam int unsigned BRQ_COUNT_W = $clog2(BRQ_DEPTH + 1);
++
++    // Where the branch predictor is present record what address followed each predicted branch. If
++    // a branch was predicted taken but mispredicted (so not-taken) this queue is used to resume on
++    // the not-taken code path. Later predictions cannot replace the recovery address of an
++    // earlier branch which may still need to resolve.
++    logic [BRQ_DEPTH-1:0][31:0]  branch_mispredict_addr_q,
++                                 branch_mispredict_addr_q_d;
++    logic [$clog2(BRQ_DEPTH+1)-1:0] branch_mispredict_addr_cnt_q,
++                                    branch_mispredict_addr_cnt_d;
++    logic [$clog2(BRQ_DEPTH)-1:0]  branch_mispredict_addr_wr_q,
++                                    branch_mispredict_addr_wr_d;
++    logic [$clog2(BRQ_DEPTH)-1:0]  branch_mispredict_addr_rd_q,
++                                    branch_mispredict_addr_rd_d;
++    logic                        branch_mispredict_addr_push;
++    logic                        branch_mispredict_addr_pop;
++    logic                        branch_mispredict_addr_head_pop;
++    logic                        branch_is_conditional;
++
++    assign branch_is_conditional =
++        (rdata_o[6:0] == 7'b1100011) |
++        ((rdata_o[1:0] == 2'b01) &
++         ((rdata_o[15:13] == 3'b110) | (rdata_o[15:13] == 3'b111)));
++
++    assign branch_mispredict_addr_push      = branch_i & predicted_branch_i & branch_is_conditional;
++    assign branch_mispredict_addr_pop       = branch_mispredict_i;
++    assign branch_mispredict_addr_head_pop  = branch_taken_i;
++
++    // Keep an entry only for conditional branches. Jumps are always predicted taken so their
++    // continuations cannot become recovery addresses. When a predicted taken branch resolves as
++    // taken, remove its entry but keep entries for branches fetched on its target path.
++    always_comb begin
++      branch_mispredict_addr_q_d = branch_mispredict_addr_q;
++      branch_mispredict_addr_cnt_d = branch_mispredict_addr_cnt_q;
++      branch_mispredict_addr_wr_d  = branch_mispredict_addr_wr_q;
++      branch_mispredict_addr_rd_d  = branch_mispredict_addr_rd_q;
++
++      if (branch_mispredict_addr_pop) begin
++        // Everything behind the mispredicted branch is on the wrong path and will be
++        // re-fetched on the correct path if needed.
++        branch_mispredict_addr_cnt_d = '0;
++        branch_mispredict_addr_rd_d  = branch_mispredict_addr_wr_q;
++      end else if (branch_mispredict_addr_head_pop) begin
++        if (branch_mispredict_addr_cnt_q != 0) begin
++          if (branch_mispredict_addr_cnt_q == 1) begin
++            // The entry to pop is also the current write position. Advance the read
++            // pointer to the next write position so the queue stays coherent for
++            // newly fetched instructions.
++            branch_mispredict_addr_cnt_d = '0;
++            branch_mispredict_addr_rd_d  = branch_mispredict_addr_wr_q;
++          end else begin
++            // Keep the entries further down the taken target path.
++            branch_mispredict_addr_cnt_d = branch_mispredict_addr_cnt_q - 1;
++            branch_mispredict_addr_rd_d  = (branch_mispredict_addr_rd_q == (BRQ_INDEX_W)'(BRQ_DEPTH-1)) ? '0 : branch_mispredict_addr_rd_q + 1;
++          end
++        end
++      end
++
++      if (branch_mispredict_addr_push) begin
++        if (branch_mispredict_addr_cnt_q < (BRQ_COUNT_W)'(BRQ_DEPTH)) begin
++          branch_mispredict_addr_q_d[branch_mispredict_addr_wr_q] = addr_next;
++          if (branch_mispredict_addr_wr_q == (BRQ_INDEX_W)'(BRQ_DEPTH-1)) begin
++            branch_mispredict_addr_wr_d = '0;
++          end else begin
++            branch_mispredict_addr_wr_d = branch_mispredict_addr_wr_q + 1;
++          end
++          branch_mispredict_addr_cnt_d = branch_mispredict_addr_cnt_q + 1;
++        end
++      end
++    end
+ 
+-    assign branch_mispredict_addr_en = branch_i & predicted_branch_i;
++    assign branch_mispredict_addr =
++        branch_mispredict_addr_cnt_q != 0 ?
++        branch_mispredict_addr_q[branch_mispredict_addr_rd_q] : '0;
+ 
+     if (ResetAll) begin : g_branch_misp_addr_ra
+       always_ff @(posedge clk_i or negedge rst_ni) begin
+         if (!rst_ni) begin
+-          branch_mispredict_addr_q <= '0;
+-        end else if (branch_mispredict_addr_en) begin
+-          branch_mispredict_addr_q <= addr_next;
++          branch_mispredict_addr_q        <= '0;
++          branch_mispredict_addr_cnt_q    <= '0;
++          branch_mispredict_addr_wr_q     <= '0;
++          branch_mispredict_addr_rd_q     <= '0;
++        end else begin
++          branch_mispredict_addr_q        <= branch_mispredict_addr_q_d;
++          branch_mispredict_addr_cnt_q    <= branch_mispredict_addr_cnt_d;
++          branch_mispredict_addr_wr_q     <= branch_mispredict_addr_wr_d;
++          branch_mispredict_addr_rd_q     <= branch_mispredict_addr_rd_d;
+         end
+       end
+     end else begin : g_branch_misp_addr_nr
+       always_ff @(posedge clk_i) begin
+-        if (branch_mispredict_addr_en) begin
+-          branch_mispredict_addr_q <= addr_next;
+-        end
++        branch_mispredict_addr_q        <= branch_mispredict_addr_q_d;
++        branch_mispredict_addr_cnt_q    <= branch_mispredict_addr_cnt_d;
++        branch_mispredict_addr_wr_q     <= branch_mispredict_addr_wr_d;
++        branch_mispredict_addr_rd_q     <= branch_mispredict_addr_rd_d;
+       end
+     end
+ 
+-    assign branch_mispredict_addr = branch_mispredict_addr_q;
+   end else begin : g_no_branch_predictor
+     logic        unused_predicted_branch;
+     logic [31:0] unused_addr_next;

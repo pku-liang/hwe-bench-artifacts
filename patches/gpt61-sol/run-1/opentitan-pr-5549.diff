@@ -1,0 +1,221 @@
+diff --git a/hw/ip/keymgr/data/keymgr_testplan.hjson b/hw/ip/keymgr/data/keymgr_testplan.hjson
+index 2f17d5869..e42a6b910 100644
+--- a/hw/ip/keymgr/data/keymgr_testplan.hjson
++++ b/hw/ip/keymgr/data/keymgr_testplan.hjson
+@@ -134,6 +134,8 @@
+             Force one of these or both
+             - Force advance, gen_id and gen_out to not one-hot
+               - Path: `dut.u_ctrl.adv_en_o/id_en_o/gen_en_o`
++              - Include a one-cycle multi-hot fault during an Advance from StInit,
++                releasing the fault before KMAC completes.
+             - Force KMAC FSM to default branch to trigger FSM error
+               - Path: `dut.u_kmac_if.state_d`
+ 
+@@ -144,7 +146,7 @@
+               StDisabled.
+             '''
+       milestone: V2
+-      tests: []
++      tests: ["keymgr_cmd_invalid", "keymgr_cmd_transient"]
+     }
+     {
+       name: kmac_error
+diff --git a/hw/ip/keymgr/dv/env/keymgr_env.core b/hw/ip/keymgr/dv/env/keymgr_env.core
+index c35d12954..ffa5e0f63 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_env.core
++++ b/hw/ip/keymgr/dv/env/keymgr_env.core
+@@ -31,6 +31,7 @@ filesets:
+       - seq_lib/keymgr_hwsw_invalid_input_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_kmac_rsp_err_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_cmd_invalid_vseq.sv: {is_include_file: true}
++      - seq_lib/keymgr_cmd_transient_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_stress_all_vseq.sv: {is_include_file: true}
+     file_type: systemVerilogSource
+ 
+diff --git a/hw/ip/keymgr/dv/env/keymgr_if.sv b/hw/ip/keymgr/dv/env/keymgr_if.sv
+index 1cd5b28d4..491122edb 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_if.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_if.sv
+@@ -206,31 +206,36 @@ interface keymgr_if(input clk, input rst_n);
+     return keymgr_en_sync2 === lc_ctrl_pkg::On;
+   endfunction
+ 
++  task automatic force_cmd_en_err(bit align_to_negedge = 1);
++    if (align_to_negedge) @(negedge clk);
++    `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(force_cmds, $countones(force_cmds) > 1;, , msg_id)
++
++    // Hold the multi-hot condition across exactly one sampling edge.
++    if (force_cmds[0]) force tb.dut.u_ctrl.adv_en_o = 1;
++    if (force_cmds[1]) force tb.dut.u_ctrl.id_en_o  = 1;
++    if (force_cmds[2]) force tb.dut.u_ctrl.gen_en_o = 1;
++    is_cmd_err = 1;
++    @(negedge clk);
++    if (force_cmds[0]) release tb.dut.u_ctrl.adv_en_o;
++    if (force_cmds[1]) release tb.dut.u_ctrl.id_en_o;
++    if (force_cmds[2]) release tb.dut.u_ctrl.gen_en_o;
++  endtask
++
+   task automatic force_cmd_err();
+-    @(posedge clk);
++    @(negedge clk);
+     randcase
+-      // force more than one force_cmds are issued
+-      // TODO disable this case due to design issue #5363
+-      0: begin
+-        `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(force_cmds, $countones(force_cmds) > 1;, , msg_id)
+-
+-        // these signals are wires, need force and then release at reset
+-        if (force_cmds[0]) force tb.dut.u_ctrl.adv_en_o = 1;
+-        if (force_cmds[1]) force tb.dut.u_ctrl.id_en_o  = 1;
+-        if (force_cmds[2]) force tb.dut.u_ctrl.gen_en_o = 1;
+-        @(posedge clk);
+-        if (force_cmds[0]) release tb.dut.u_ctrl.adv_en_o;
+-        if (force_cmds[1]) release tb.dut.u_ctrl.id_en_o;
+-        if (force_cmds[2]) release tb.dut.u_ctrl.gen_en_o;
+-        is_cmd_err = 1;
+-      end
++      // A transient command fault must occur during an active KMAC command.
++      // Between commands, a forced enable can start an unsolicited transaction
++      // whose completion is not acknowledged by the key manager controller.
++      (tb.dut.u_ctrl.load_key_o && !tb.dut.u_kmac_if.done_o):
++        force_cmd_en_err(.align_to_negedge(0));
+       1: begin
+         // Dynamic type in non-procedural context isn't allowed
+         static reg [2:0] invalid_state;
+         // 0-4 are illegal state
+         `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(invalid_state, invalid_state > 4;, , msg_id)
+         force tb.dut.u_kmac_if.state_q = invalid_state;
+-        @(posedge clk);
++        @(negedge clk);
+         release tb.dut.u_kmac_if.state_q;
+         is_fsm_err = 1;
+       end
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_cmd_transient_vseq.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_cmd_transient_vseq.sv
+new file mode 100644
+index 000000000..7f45e2755
+--- /dev/null
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_cmd_transient_vseq.sv
+@@ -0,0 +1,54 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// A one-cycle multi-hot command fault must survive until KMAC completes.
++class keymgr_cmd_transient_vseq extends keymgr_base_vseq;
++  `uvm_object_utils(keymgr_cmd_transient_vseq)
++  `uvm_object_new
++
++  virtual task body();
++    do_reset_at_end_of_seq = 1;
++    cfg.keymgr_vif.drive_random_hw_input_data();
++    keymgr_advance();
++    csr_rd_check(.ptr(ral.working_state), .compare_value(keymgr_pkg::StInit));
++
++    fork
++      begin
++        // Wait for an in-flight Advance, then restore legal enables well before
++        // KMAC responds. Advance has multiple data beats left at this point.
++        wait(cfg.keymgr_vif.kmac_data_req.valid);
++        cfg.en_scb = 0;
++        cfg.clk_rst_vif.wait_clks(1);
++        cfg.keymgr_vif.force_cmd_en_err();
++        `DV_CHECK_EQ(cfg.keymgr_vif.kmac_data_rsp.done, 0)
++      end
++      begin
++        keymgr_advance(.wait_done(0));
++      end
++    join
++
++    csr_spinwait(.ptr(ral.op_status.status), .exp_data(keymgr_pkg::OpWip),
++                 .compare_op(CompareOpNe));
++    csr_rd_check(.ptr(ral.op_status.status), .compare_value(keymgr_pkg::OpDoneFail));
++    csr_rd_check(.ptr(ral.err_code.invalid_cmd), .compare_value(1));
++    csr_rd_check(.ptr(ral.working_state), .compare_value(keymgr_pkg::StDisabled));
++    wait(cfg.m_alert_agent_cfg["fatal_fault_err"].vif.alert_tx_final.alert_p);
++    check_fatal_alert_nonblocking("fatal_fault_err");
++
++    // A later command must leave the key manager disabled.
++    // Write START explicitly since the disabled scoreboard no longer predicts
++    // its hardware clear in the register model.
++    csr_wr(.csr(ral.control), .value(1));
++    csr_spinwait(.ptr(ral.op_status.status), .exp_data(keymgr_pkg::OpWip),
++                 .compare_op(CompareOpNe));
++    csr_rd_check(.ptr(ral.op_status.status), .compare_value(keymgr_pkg::OpDoneFail));
++    csr_rd_check(.ptr(ral.working_state), .compare_value(keymgr_pkg::StDisabled));
++  endtask : body
++
++  virtual task post_start();
++    super.post_start();
++    cfg.en_scb = 1;
++  endtask : post_start
++
++endclass : keymgr_cmd_transient_vseq
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+index 45863e593..2fd8dd03b 100644
+--- a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+@@ -14,4 +14,5 @@
+ `include "keymgr_hwsw_invalid_input_vseq.sv"
+ `include "keymgr_kmac_rsp_err_vseq.sv"
+ `include "keymgr_cmd_invalid_vseq.sv"
++`include "keymgr_cmd_transient_vseq.sv"
+ `include "keymgr_stress_all_vseq.sv"
+diff --git a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+index ef7147936..d5a1e571a 100644
+--- a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
++++ b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+@@ -100,6 +100,11 @@
+       uvm_test_seq: keymgr_cmd_invalid_vseq
+     }
+ 
++    {
++      name: keymgr_cmd_transient
++      uvm_test_seq: keymgr_cmd_transient_vseq
++    }
++
+     {
+       name: keymgr_stress_all
+       uvm_test_seq: keymgr_stress_all_vseq
+diff --git a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+index adbf66564..07b7b6a96 100644
+--- a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
++++ b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+@@ -92,6 +92,7 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+   logic cnt_clr, cnt_set, cnt_en;
+   logic start;
+   logic [3:0] inputs_invalid_d, inputs_invalid_q;
++  logic cmd_error_d, cmd_error_q;
+   logic clr_err;
+ 
+   data_state_e state_q, state_d;
+@@ -120,9 +121,11 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       inputs_invalid_q <= '0;
++      cmd_error_q <= 1'b0;
+       state_q <= StIdle;
+     end else begin
+       inputs_invalid_q <= inputs_invalid_d;
++      cmd_error_q <= cmd_error_d;
+       state_q <= state_d;
+     end
+    end
+@@ -274,12 +277,15 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+   assign kmac_data_o.last  = last;
+   assign kmac_data_o.strb  = strb;
+ 
+-  // the enables must be 1 hot
++  // The enables must be one-hot or zero.
+   logic [2:0] enables, enables_sub;
+   assign enables = {adv_en_i, id_en_i, gen_en_i};
+   assign enables_sub = enables - 1'b1;
+-  // command error occurs if kmac errors or if the command itself is invalid
+-  assign cmd_error_o = |(enables & enables_sub);
++  // Latch command errors until the transaction is fully complete, since the
++  // control logic consumes them when KMAC asserts done. Assert immediately so
++  // that subsequent transfers use decoy data even for a transient error.
++  assign cmd_error_d = clr_err ? 1'b0 : cmd_error_q | (|(enables & enables_sub));
++  assign cmd_error_o = cmd_error_d;
+ 
+   // request entropy to churn whenever a transaction is accepted
+   assign prng_en_o = kmac_data_o.valid & kmac_data_i.ready;

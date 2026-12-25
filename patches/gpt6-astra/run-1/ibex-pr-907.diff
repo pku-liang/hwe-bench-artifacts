@@ -1,0 +1,355 @@
+diff --git a/dv/prefetch_buffer/Makefile b/dv/prefetch_buffer/Makefile
+new file mode 100644
+index 0000000..1ae92c0
+--- /dev/null
++++ b/dv/prefetch_buffer/Makefile
+@@ -0,0 +1,20 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++ROOT := $(abspath ../..)
++BUILD_DIR := $(ROOT)/build/prefetch_buffer
++VERILATOR ?= verilator
++RTL := $(ROOT)/rtl/ibex_prefetch_buffer.sv $(ROOT)/rtl/ibex_fetch_fifo.sv
++ASSERT_DIR := $(ROOT)/vendor/lowrisc_ip/prim/rtl
++
++.PHONY: test
++test: $(BUILD_DIR)/Vibex_prefetch_buffer
++	$<
++
++$(BUILD_DIR)/Vibex_prefetch_buffer: $(RTL) prefetch_buffer_test.cc $(ASSERT_DIR)/prim_assert.sv Makefile
++	mkdir -p $(BUILD_DIR)
++	$(VERILATOR) --cc --exe -Wall \
++		-I$(ASSERT_DIR) --top-module ibex_prefetch_buffer --Mdir $(BUILD_DIR) \
++		-CFLAGS "-std=c++11 -Wall -Wextra" $(RTL) $(abspath prefetch_buffer_test.cc)
++	$(MAKE) -C $(BUILD_DIR) -f Vibex_prefetch_buffer.mk
+diff --git a/dv/prefetch_buffer/README.md b/dv/prefetch_buffer/README.md
+new file mode 100644
+index 0000000..4591d5c
+--- /dev/null
++++ b/dv/prefetch_buffer/README.md
+@@ -0,0 +1,18 @@
++# Prefetch buffer regression
++
++Run with the locally installed Verilator, C++ compiler and Make:
++
++```sh
++make -C dv/prefetch_buffer test
++```
++
++The directed test fills the fetch FIFO, then consumes two 32-bit instructions,
++a compressed instruction and a 32-bit instruction spanning two fetched words.
++With a two-cycle memory response, the spanning instruction must be available
++immediately after the compressed instruction. The test also checks that requests
++stop when all FIFO slots are occupied or reserved for outstanding responses.
++
++A deterministic randomized test checks instruction data and addresses with mixed
++instruction lengths, delayed grants and responses, consumer stalls, request
++suppression and branches. A scoreboard checks that buffered words and pending
++requests never exceed FIFO capacity, including requests awaiting a grant.
+diff --git a/dv/prefetch_buffer/prefetch_buffer_test.cc b/dv/prefetch_buffer/prefetch_buffer_test.cc
+new file mode 100644
+index 0000000..83bc073
+--- /dev/null
++++ b/dv/prefetch_buffer/prefetch_buffer_test.cc
+@@ -0,0 +1,220 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <deque>
++#include <iostream>
++#include <map>
++#include <random>
++#include <stdexcept>
++#include <string>
++
++#include "Vibex_prefetch_buffer.h"
++#include "verilated.h"
++
++namespace {
++
++void Check(bool condition, const std::string &message) {
++  if (!condition) throw std::runtime_error(message);
++}
++
++struct Sample {
++  bool valid;
++  bool request;
++  uint32_t address;
++  uint32_t request_address;
++};
++
++class PrefetchTest {
++ public:
++  PrefetchTest() {
++    dut_.clk_i = 0;
++    dut_.rst_ni = 0;
++    dut_.req_i = 0;
++    dut_.ready_i = 0;
++    dut_.branch_i = 0;
++    dut_.branch_spec_i = 0;
++    dut_.addr_i = 0;
++    dut_.instr_gnt_i = 0;
++    dut_.instr_rvalid_i = 0;
++    dut_.instr_rdata_i = 0;
++    dut_.instr_err_i = 0;
++    dut_.instr_pmp_err_i = 0;
++    dut_.eval();
++    dut_.clk_i = 1;
++    dut_.eval();
++    dut_.clk_i = 0;
++    dut_.rst_ni = 1;
++    dut_.eval();
++  }
++
++  ~PrefetchTest() { dut_.final(); }
++
++  void SetWord(uint32_t address, uint32_t data) { memory_[address] = data; }
++
++  Sample Step(bool ready = false, bool grant = true, unsigned latency = 2,
++              bool branch = false, uint32_t target = 0, bool request = true,
++              bool speculative = false) {
++    dut_.clk_i = 0;
++    dut_.req_i = request;
++    dut_.ready_i = ready;
++    dut_.branch_i = branch;
++    dut_.branch_spec_i = branch || speculative;
++    dut_.addr_i = target;
++    dut_.instr_gnt_i = 0;
++    bool response = !pending_.empty() && pending_.front().due <= cycle_;
++    dut_.instr_rvalid_i = response;
++    dut_.instr_rdata_i = response ? Word(pending_.front().address) : 0;
++    dut_.eval();
++    dut_.instr_gnt_i = grant && dut_.instr_req_o;
++    dut_.eval();
++
++    Sample sample{bool(dut_.valid_o), bool(dut_.instr_req_o), dut_.addr_o,
++                  dut_.instr_addr_o};
++    if (held_) {
++      Check(sample.request && sample.request_address == held_address_,
++            "ungranted request changed at cycle " + std::to_string(cycle_));
++    }
++    bool discard_request = held_ && (held_discard_ || branch);
++    held_ = sample.request && !grant;
++    held_discard_ = held_ && discard_request;
++    held_address_ = sample.request_address;
++
++    if (branch) {
++      expected_pc_ = target;
++      stored_words_ = 0;
++      for (auto &pending : pending_) pending.discard = true;
++    } else if (response && !pending_.front().discard) {
++      Check(stored_words_ < 3, "response arrived while FIFO was full");
++      ++stored_words_;
++    }
++    if (!branch && sample.valid) {
++      Check(sample.address == expected_pc_, "incorrect instruction address");
++      uint32_t instruction = Word(expected_pc_ & ~3u) >> ((expected_pc_ & 2) * 8);
++      bool compressed = (instruction & 3) != 3;
++      if (!compressed && (expected_pc_ & 2)) {
++        instruction |= Word((expected_pc_ & ~3u) + 4) << 16;
++      }
++      uint32_t mask = compressed ? 0xffffu : 0xffffffffu;
++      Check((dut_.rdata_o & mask) == (instruction & mask), "incorrect instruction data");
++      Check(!dut_.err_o, "unexpected instruction error");
++      if (ready) {
++        if (!compressed || (expected_pc_ & 2)) {
++          Check(stored_words_ > 0, "consumed a word that was not fetched");
++          --stored_words_;
++        }
++        expected_pc_ += compressed ? 2 : 4;
++        ++consumed_;
++      }
++    }
++
++    if (response) pending_.pop_front();
++    if (sample.request && grant) {
++      Check((sample.request_address & 3) == 0, "unaligned memory request");
++      pending_.push_back({sample.request_address, cycle_ + latency, discard_request});
++      ++granted_;
++    }
++    Check(pending_.size() <= 2, "too many outstanding requests");
++    unsigned reserved_words = stored_words_ + (held_ && !held_discard_);
++    for (const auto &pending : pending_) reserved_words += !pending.discard;
++    Check(reserved_words <= 3, "buffered and reserved words exceeded FIFO capacity");
++    dut_.clk_i = 1;
++    dut_.eval();
++    ++cycle_;
++    return sample;
++  }
++
++  unsigned granted() const { return granted_; }
++  unsigned consumed() const { return consumed_; }
++
++ private:
++  struct Response {
++    uint32_t address;
++    unsigned due;
++    bool discard;
++  };
++
++  uint32_t Word(uint32_t address) const {
++    auto it = memory_.find(address);
++    return it == memory_.end() ? 0x00000013 : it->second;
++  }
++
++  Vibex_prefetch_buffer dut_;
++  std::deque<Response> pending_;
++  std::map<uint32_t, uint32_t> memory_;
++  unsigned cycle_ = 0;
++  unsigned granted_ = 0;
++  unsigned consumed_ = 0;
++  unsigned stored_words_ = 0;
++  uint32_t expected_pc_ = 0;
++  bool held_ = false;
++  bool held_discard_ = false;
++  uint32_t held_address_ = 0;
++};
++
++void TestSpanningInstruction() {
++  PrefetchTest test;
++  test.SetWord(0, 0x00000013);
++  test.SetWord(4, 0x00100093);
++  test.SetWord(8, 0x01130001);   // c.nop, then the low half of a 32-bit instruction.
++  test.SetWord(12, 0x00015678);  // High half of that instruction, then c.nop.
++
++  test.Step(false, true, 2, true, 0);
++  for (unsigned i = 0; i < 16; ++i) test.Step();
++  Check(test.granted() == 3, "fetches did not stop at FIFO capacity");
++  Check(!test.Step().request, "request issued while FIFO was full");
++
++  Check(test.Step(true).valid, "first buffered instruction missing");
++  Sample refill = test.Step(true);
++  Check(refill.valid, "second buffered instruction missing");
++  Sample compressed = test.Step(true);
++  Check(compressed.valid && compressed.address == 8, "compressed instruction missing");
++  Sample spanning = test.Step(true);
++  Check(spanning.valid && spanning.address == 10,
++        "fetch bubble: spanning instruction unavailable immediately after compressed instruction");
++  Check(refill.request && refill.request_address == 12,
++        "completion word was not requested while the compressed instruction was buffered");
++  Check(test.Step(true).valid, "instruction after spanning instruction missing");
++
++  // Stop consuming and allow all issued requests to return. No response may overflow the FIFO.
++  for (unsigned i = 0; i < 16; ++i) test.Step();
++  Check(!test.Step().request, "requests continued after the FIFO filled again");
++}
++
++void TestRandomTraffic() {
++  PrefetchTest test;
++  std::mt19937 random(0x1be5);
++  // Both halves vary independently to exercise aligned and spanning instructions.
++  for (uint32_t address = 0; address < 0x4000; address += 4) {
++    test.SetWord(address, random());
++  }
++  test.Step(false, true, 2, true, 0);
++  for (unsigned cycle = 0; cycle < 20000; ++cycle) {
++    bool branch = random() % 67 == 0;
++    uint32_t target = (random() % 0x1000) * 2;
++    bool ready = random() % 4 != 0;
++    bool grant = random() % 3 != 0;
++    unsigned latency = 1 + random() % 6;
++    bool request = random() % 7 != 0;
++    bool speculative = !branch && random() % 13 == 0;
++    test.Step(ready, grant, latency, branch, target, request, speculative);
++  }
++  Check(test.consumed() > 1000, "random traffic did not make enough progress");
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  try {
++    TestSpanningInstruction();
++    std::cout << "PASS: compressed and spanning instruction refill\n";
++    TestRandomTraffic();
++    std::cout << "PASS: 20000 cycles of randomized prefetch traffic\n";
++  } catch (const std::exception &error) {
++    std::cerr << "FAIL: " << error.what() << '\n';
++    return 1;
++  }
++  return 0;
++}
+diff --git a/rtl/ibex_fetch_fifo.sv b/rtl/ibex_fetch_fifo.sv
+index 3a3865b..438e731 100644
+--- a/rtl/ibex_fetch_fifo.sv
++++ b/rtl/ibex_fetch_fifo.sv
+@@ -23,7 +23,6 @@ module ibex_fetch_fifo #(
+ 
+     // input port
+     input  logic        in_valid_i,
+-    output logic        in_ready_o,
+     input  logic [31:0] in_addr_i,
+     input  logic [31:0] in_rdata_i,
+     input  logic        in_err_i,
+@@ -34,12 +33,14 @@ module ibex_fetch_fifo #(
+     output logic [31:0] out_addr_o,
+     output logic [31:0] out_rdata_o,
+     output logic        out_err_o,
+-    output logic        out_err_plus2_o
++    output logic        out_err_plus2_o,
++
++    // FIFO status
++    output logic [NUM_REQS-1:0] busy_o
+ );
+ 
+-  // To gain extra performance DEPTH should be increased, this is due to some inefficiencies in the
+-  // way the fetch fifo operates see issue #574 for more details
+-  localparam int unsigned DEPTH = NUM_REQS+1;
++  // Keep an extra word to allow for an unaligned instruction at the head of the FIFO.
++  localparam int unsigned DEPTH = NUM_REQS + 1;
+ 
+   // index 0 is used for output
+   logic [DEPTH-1:0] [31:0]  rdata_d,   rdata_q;
+@@ -163,10 +164,11 @@ module ibex_fetch_fifo #(
+   // input port //
+   ////////////////
+ 
+-  // Accept data as long as our FIFO has space to accept the maximum number of outstanding
+-  // requests. Note that the prefetch buffer does not count how many requests are actually
+-  // outstanding, so space must be reserved for the maximum number.
+-  assign in_ready_o = ~valid_q[DEPTH-NUM_REQS];
++  // busy_o[i] is set when there is not enough space for i + 1 fetch responses. This lets the
++  // prefetch buffer reserve space for the actual number of outstanding requests.
++  for (genvar i = 0; i < NUM_REQS; i++) begin : g_fifo_busy
++    assign busy_o[i] = valid_q[DEPTH-1-i];
++  end
+ 
+   /////////////////////
+   // FIFO management //
+diff --git a/rtl/ibex_prefetch_buffer.sv b/rtl/ibex_prefetch_buffer.sv
+index 067867e..a405180 100644
+--- a/rtl/ibex_prefetch_buffer.sv
++++ b/rtl/ibex_prefetch_buffer.sv
+@@ -61,6 +61,7 @@ module ibex_prefetch_buffer (
+ 
+   logic                fifo_valid;
+   logic                fifo_ready;
++  logic [NUM_REQS-1:0]  fifo_busy;
+   logic                fifo_clear;
+ 
+   ////////////////////////////
+@@ -94,7 +95,7 @@ module ibex_prefetch_buffer (
+       .in_addr_i             ( addr_i            ),
+       .in_rdata_i            ( instr_rdata_i     ),
+       .in_err_i              ( instr_or_pmp_err  ),
+-      .in_ready_o            ( fifo_ready        ),
++      .busy_o                ( fifo_busy         ),
+ 
+ 
+       .out_valid_o           ( valid_o           ),
+@@ -112,6 +113,10 @@ module ibex_prefetch_buffer (
+   // Suppress a new request on a not-taken branch (as the external address will be incorrect)
+   assign branch_suppress = branch_spec_i & ~branch_i;
+ 
++  // Reserve FIFO space for one new request plus the requests already outstanding. The request
++  // queue is packed towards bit 0, matching the FIFO's increasing space requirements.
++  assign fifo_ready = ~|(fifo_busy & {rdata_outstanding_q[NUM_REQS-2:0], 1'b1});
++
+   // Make a new request any time there is space in the FIFO, and space in the request queue
+   assign valid_new_req = ~branch_suppress & req_i & (fifo_ready | branch_i) &
+                          ~rdata_outstanding_q[NUM_REQS-1];

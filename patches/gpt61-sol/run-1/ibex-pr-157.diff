@@ -1,0 +1,301 @@
+diff --git a/dv/debug_req/Makefile b/dv/debug_req/Makefile
+new file mode 100644
+index 0000000..38fb287
+--- /dev/null
++++ b/dv/debug_req/Makefile
+@@ -0,0 +1,23 @@
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++# Run the standalone regression with: make -C dv/debug_req test
++ROOT := $(abspath ../..)
++BUILD_DIR ?= $(ROOT)/build/debug_req
++VERILATOR ?= verilator
++TOP := ibex_debug_req_tb
++
++.PHONY: test
++test: $(BUILD_DIR)/V$(TOP)
++	$(BUILD_DIR)/V$(TOP)
++
++$(BUILD_DIR)/V$(TOP): $(wildcard $(ROOT)/rtl/*.sv) $(ROOT)/examples/sim/rtl/prim_clock_gating.sv \
++                    $(TOP).sv debug_req_test.cc Makefile
++	mkdir -p $(BUILD_DIR)
++	$(VERILATOR) --cc --exe -DSYNTHESIS -Wno-fatal --top-module $(TOP) \
++	  --Mdir $(BUILD_DIR) -y $(ROOT)/rtl $(ROOT)/rtl/ibex_defines.sv \
++	  $(ROOT)/rtl/ibex_register_file_ff.sv \
++	  $(ROOT)/examples/sim/rtl/prim_clock_gating.sv $(CURDIR)/$(TOP).sv \
++	  $(CURDIR)/debug_req_test.cc
++	$(MAKE) -C $(BUILD_DIR) -f V$(TOP).mk
+diff --git a/dv/debug_req/debug_req_test.cc b/dv/debug_req/debug_req_test.cc
+new file mode 100644
+index 0000000..1e80728
+--- /dev/null
++++ b/dv/debug_req/debug_req_test.cc
+@@ -0,0 +1,156 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <functional>
++#include <iostream>
++#include <map>
++#include <sstream>
++#include <stdexcept>
++
++#include "Vibex_debug_req_tb.h"
++#include "verilated.h"
++
++namespace {
++constexpr uint32_t kBootPc = 0x80000080;
++constexpr uint32_t kHaltAddr = 0x1a110120;
++constexpr uint32_t kNop = 0x00000013;
++constexpr uint32_t kEbreak = 0x00100073;
++constexpr uint32_t kWriteDcsrX1 = 0x7b009073;
++constexpr uint32_t kEbreakCause = 1;
++constexpr uint32_t kHaltReqCause = 3;
++constexpr uint32_t kStepCause = 4;
++
++void check(bool condition, const char *message) {
++  if (!condition) throw std::runtime_error(message);
++}
++
++void check_equal(uint32_t actual, uint32_t expected, const char *name) {
++  if (actual != expected) {
++    std::ostringstream message;
++    message << name << ": got 0x" << std::hex << actual << ", expected 0x" << expected;
++    throw std::runtime_error(message.str());
++  }
++}
++
++class Simulation {
++ public:
++  Vibex_debug_req_tb dut;
++  std::map<uint32_t, uint32_t> program;
++  bool fetched_halt_addr = false;
++
++  Simulation() {
++    dut.clk_i = 0;
++    dut.rst_ni = 0;
++    dut.debug_req_i = 0;
++    dut.instr_rvalid_i = 0;
++    dut.instr_rdata_i = kNop;
++    dut.eval();
++    for (int i = 0; i < 3; ++i) tick();
++    dut.rst_ni = 1;
++    dut.eval();
++  }
++
++  ~Simulation() { dut.final(); }
++
++  void tick() {
++    dut.eval();
++    const bool request = dut.instr_req_o;
++    const uint32_t address = dut.instr_addr_o;
++    if (request && address == kHaltAddr) fetched_halt_addr = true;
++    dut.clk_i = 1;
++    dut.eval();
++    dut.clk_i = 0;
++    // Accept each fetch immediately and return its instruction one cycle later.
++    dut.instr_rvalid_i = request;
++    const auto instruction = program.find(address);
++    dut.instr_rdata_i = instruction == program.end() ? kNop : instruction->second;
++    dut.eval();
++  }
++
++  void until(const std::function<bool()> &condition) {
++    for (int i = 0; i < 200; ++i) {
++      if (condition()) return;
++      tick();
++    }
++    throw std::runtime_error("Timed out waiting for the core");
++  }
++
++  void wait_for_debug() {
++    until([this] { return dut.debug_mode_o && fetched_halt_addr; });
++  }
++};
++
++void halt_request(bool first_fetch, int width, int delay = 0) {
++  Simulation sim;
++  sim.until([&] {
++    return first_fetch ? sim.dut.first_fetch_o : sim.dut.instr_valid_o;
++  });
++  for (int i = 0; i < delay; ++i) sim.tick();
++  const uint32_t interrupted_pc = first_fetch ? sim.dut.pc_if_o : sim.dut.pc_id_o;
++  check(interrupted_pc >= kBootPc, "The interrupted PC must be in the test program");
++  sim.dut.debug_req_i = 1;
++  for (int i = 0; i < width; ++i) sim.tick();
++  // For width == 1, withdraw the request before the debug-entry state saves the CSRs.
++  sim.dut.debug_req_i = 0;
++  sim.dut.eval();
++  sim.wait_for_debug();
++  check_equal(sim.dut.dpc_o, interrupted_pc, "dpc");
++  check_equal(sim.dut.debug_cause_o, kHaltReqCause, "dcsr.cause");
++}
++
++void forced_ebreak() {
++  Simulation sim;
++  sim.program[kBootPc] = 0x000080b7;  // lui x1, 8: dcsr.ebreakm = 1
++  sim.program[kBootPc + 4] = kWriteDcsrX1;
++  sim.program[kBootPc + 8] = kEbreak;
++  sim.program[kHaltAddr] = kEbreak;
++  sim.wait_for_debug();
++  check_equal(sim.dut.dpc_o, kBootPc + 8, "EBREAK dpc");
++  check_equal(sim.dut.debug_cause_o, kEbreakCause, "EBREAK dcsr.cause");
++  // EBREAK in debug mode must jump back to the handler without overwriting either CSR.
++  for (int i = 0; i < 20; ++i) sim.tick();
++  check_equal(sim.dut.dpc_o, kBootPc + 8, "Debug-mode EBREAK dpc");
++  check_equal(sim.dut.debug_cause_o, kEbreakCause, "Debug-mode EBREAK dcsr.cause");
++}
++
++void single_step() {
++  Simulation sim;
++  sim.program[kBootPc] = 0x00400093;  // addi x1, x0, 4: dcsr.step = 1
++  sim.program[kBootPc + 4] = kWriteDcsrX1;
++  sim.wait_for_debug();
++  check_equal(sim.dut.dpc_o, kBootPc + 8, "Single-step dpc");
++  check_equal(sim.dut.debug_cause_o, kStepCause, "Single-step dcsr.cause");
++}
++
++void no_request() {
++  Simulation sim;
++  for (int i = 0; i < 30; ++i) sim.tick();
++  check(!sim.dut.debug_mode_o && !sim.fetched_halt_addr, "Unexpected debug entry");
++  check_equal(sim.dut.dpc_o, 0, "dpc without a request");
++}
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  int failures = 0;
++  const auto run = [&](const char *name, const std::function<void()> &test) {
++    try {
++      test();
++      std::cout << "PASS: " << name << '\n';
++    } catch (const std::exception &error) {
++      std::cerr << "FAIL: " << name << ": " << error.what() << '\n';
++      ++failures;
++    }
++  };
++  run("one-cycle halt request in decode", [] { halt_request(false, 1); });
++  run("one-cycle halt request later in decode", [] { halt_request(false, 1, 12); });
++  run("one-cycle halt request during first fetch", [] { halt_request(true, 1); });
++  run("held halt request in decode", [] { halt_request(false, 4); });
++  run("held halt request during first fetch", [] { halt_request(true, 4); });
++  run("forced EBREAK and EBREAK in debug mode", forced_ebreak);
++  run("single stepping", single_step);
++  run("no halt request", no_request);
++  return failures == 0 ? 0 : 1;
++}
+diff --git a/dv/debug_req/ibex_debug_req_tb.sv b/dv/debug_req/ibex_debug_req_tb.sv
+new file mode 100644
+index 0000000..bed4e61
+--- /dev/null
++++ b/dv/debug_req/ibex_debug_req_tb.sv
+@@ -0,0 +1,61 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Expose the PCs and debug CSRs for a directed, full-core debug-entry regression.
++module ibex_debug_req_tb (
++    input  logic        clk_i,
++    input  logic        rst_ni,
++    input  logic        debug_req_i,
++    input  logic        instr_rvalid_i,
++    input  logic [31:0] instr_rdata_i,
++    output logic        instr_req_o,
++    output logic [31:0] instr_addr_o,
++    output logic        first_fetch_o,
++    output logic        instr_valid_o,
++    output logic        debug_mode_o,
++    output logic [31:0] pc_if_o,
++    output logic [31:0] pc_id_o,
++    output logic [31:0] dpc_o,
++    output logic [2:0]  debug_cause_o
++);
++  ibex_core #(
++      // Use a non-default halt address to check that the configured address is used.
++      .DmHaltAddr (32'h1A11_0120)
++  ) core_i (
++      .clk_i,
++      .rst_ni,
++      .test_en_i      (1'b0),
++      .core_id_i      (4'b0),
++      .cluster_id_i   (6'b0),
++      .boot_addr_i    (32'h8000_0000),
++      .instr_req_o,
++      .instr_gnt_i    (instr_req_o),
++      .instr_rvalid_i,
++      .instr_addr_o,
++      .instr_rdata_i,
++      .data_req_o     (),
++      .data_gnt_i     (1'b0),
++      .data_rvalid_i  (1'b0),
++      .data_we_o      (),
++      .data_be_o      (),
++      .data_addr_o    (),
++      .data_wdata_o   (),
++      .data_rdata_i   (32'b0),
++      .data_err_i     (1'b0),
++      .irq_i         (1'b0),
++      .irq_id_i      (5'b0),
++      .irq_ack_o     (),
++      .irq_id_o      (),
++      .debug_req_i,
++      .fetch_enable_i(1'b1)
++  );
++
++  assign first_fetch_o = core_i.core_ctrl_firstfetch;
++  assign instr_valid_o = core_i.instr_valid_id;
++  assign debug_mode_o  = core_i.id_stage_i.controller_i.debug_mode_q;
++  assign pc_if_o       = core_i.pc_if;
++  assign pc_id_o       = core_i.pc_id;
++  assign dpc_o         = core_i.csr_depc;
++  assign debug_cause_o = core_i.cs_registers_i.dcsr_q.cause;
++endmodule
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index 573189c..84f9c47 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -368,10 +368,9 @@ module ibex_controller (
+         csr_save_cause_o = 1'b1;
+         if (debug_single_step_i) begin
+           debug_cause_o = DBG_CAUSE_STEP;
+-        end else if (debug_req_i) begin
++        end else begin
++          // The halt request committed to entry and may have already been deasserted.
+           debug_cause_o = DBG_CAUSE_HALTREQ;
+-        end else if (ebrk_insn_i) begin
+-          debug_cause_o = DBG_CAUSE_EBREAK;
+         end
+ 
+         // enter debug mode
+@@ -393,19 +392,18 @@ module ibex_controller (
+         pc_set_o     = 1'b1;
+         exc_pc_mux_o = EXC_PC_DBD;
+ 
+-        // update dcsr and dpc
+-        if ((ebrk_insn_i && debug_ebreakm_i && !debug_mode_q) || // ebreak with forced entry
+-            (enter_debug_mode)) begin // halt request
++        // Update dcsr and dpc on entry from normal mode. Entry has already been committed
++        // to by the previous state, so debug_req_i need not still be asserted.
++        if (!debug_mode_q) begin
+ 
+-          // dpc (set to the address of the EBREAK, i.e. set to PC in ID stage)
++          // dpc (set to the interrupted instruction or EBREAK address in ID)
+           csr_save_cause_o = 1'b1;
+           csr_save_id_o    = 1'b1;
+ 
+           // dcsr
+           debug_csr_save_o = 1'b1;
+-          if (debug_req_i) begin
+-            debug_cause_o = DBG_CAUSE_HALTREQ;
+-          end else if (ebrk_insn_i) begin
++          debug_cause_o = DBG_CAUSE_HALTREQ;
++          if (ebrk_insn_i && !debug_req_i) begin
+             debug_cause_o = DBG_CAUSE_EBREAK;
+           end
+         end

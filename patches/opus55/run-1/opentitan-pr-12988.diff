@@ -1,0 +1,254 @@
+diff --git a/hw/ip/pwrmgr/data/pwrmgr_sec_cm_testplan.hjson b/hw/ip/pwrmgr/data/pwrmgr_sec_cm_testplan.hjson
+index 0688c2fbf..621f8f5ac 100644
+--- a/hw/ip/pwrmgr/data/pwrmgr_sec_cm_testplan.hjson
++++ b/hw/ip/pwrmgr/data/pwrmgr_sec_cm_testplan.hjson
+@@ -149,6 +149,8 @@
+ 
+             **Stimulus**:
+             - Send escalation request to esc_rst_tx_i.
++              The request is either held for a while, or it is a short
++              pulse that can start and end between slow clock edges.
+ 
+             **Check**:
+             - Check fast state transition to FastPwrStateResetPrep
+diff --git a/hw/ip/pwrmgr/doc/_index.md b/hw/ip/pwrmgr/doc/_index.md
+index aa37f3d69..e38db2ea2 100644
+--- a/hw/ip/pwrmgr/doc/_index.md
++++ b/hw/ip/pwrmgr/doc/_index.md
+@@ -208,6 +208,10 @@ As a result, upon alert escalation, the power manager makes a best case effort t
+ This may not always be possible if the escalation happens while the FSM is in an invalid state.
+ In this scenario, the pwrmgr keeps everything powered off and silenced and requests escalation handling if the system ever wakes up.
+ 
++An escalation request is not guaranteed to be permanent, and may be much shorter than a slow clock cycle.
++The power manager therefore latches the request in the escalation clock domain before synchronizing it to the slow clock domain.
++Once latched, the request is only cleared by the escalation domain's reset, which is asserted as part of handling the escalation.
++
+ #### Escalation Clock Timeout
+ 
+ Under normal behavior, the power manager can receive escalation requests from the system and handle them [appropriately](#escalation-reset-request).
+diff --git a/hw/ip/pwrmgr/doc/dv/index.md b/hw/ip/pwrmgr/doc/dv/index.md
+index 0c665ddef..233bcb166 100644
+--- a/hw/ip/pwrmgr/doc/dv/index.md
++++ b/hw/ip/pwrmgr/doc/dv/index.md
+@@ -107,6 +107,8 @@ The tasks in question are:
+ * task `fast_responder`:
+   Handles input changes for the fast state machine.
+   * Completes the handshake with rstmgr for lc and sys resets: some random cycles after an output reset is requested the corresponding reset src input must go low.
++    As in the chip, the escalation domain is also reset by the non-aon lc reset.
++    The escalation sender shares that reset, so the escalation request is dropped whenever the lc reset request changes.
+   * Completes the handshake with clkmgr: the various `<clk>_status` inputs need to match the corresponding `<clk>_ip_clk_en` output after some cycles, for `io`, `main`, and `usb` clocks.
+   * Completes the handshake with lc and otp: both *_done inputs must match the corresponding *_init outputs after some cycles.
+ 
+diff --git a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
+index 83b4461a6..2da1a6616 100644
+--- a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
++++ b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_base_vseq.sv
+@@ -338,6 +338,10 @@ class pwrmgr_base_vseq extends cip_base_vseq #(
+       forever
+         @cfg.pwrmgr_vif.fast_cb.pwr_rst_req.rst_lc_req begin
+           raise_objection("rst_lc_src_n");
++          // The escalation sender is also reset by the non-aon lc reset, so it is idle while that
++          // reset is asserted. Drop the request first so it is not seen when leaving reset.
++          clear_escalation_reset();
++          cfg.clk_rst_vif.wait_clks(1);
+           `FAST_RESPONSE_ACTION("rst_lc_src_n", cfg.pwrmgr_vif.fast_cb.pwr_rst_rsp.rst_lc_src_n,
+                                 ~cfg.pwrmgr_vif.fast_cb.pwr_rst_req.rst_lc_req,
+                                 cycles_before_rst_lc_src)
+@@ -346,7 +350,6 @@ class pwrmgr_base_vseq extends cip_base_vseq #(
+           if (cfg.pwrmgr_vif.fast_cb.pwr_rst_req.rst_lc_req[1] == 1'b0) begin
+             cfg.pwrmgr_vif.update_resets('0);
+             cfg.pwrmgr_vif.update_sw_rst_req(prim_mubi_pkg::MuBi4False);
+-            clear_escalation_reset();
+             `uvm_info(`gfn, "Clearing resets", UVM_MEDIUM)
+           end
+           drop_objection("rst_lc_src_n");
+diff --git a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv
+index 83f954545..fca7fd8b0 100644
+--- a/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv
++++ b/hw/ip/pwrmgr/dv/env/seq_lib/pwrmgr_global_esc_vseq.sv
+@@ -5,41 +5,53 @@
+ // This test asserts global escalation reset to dut
+ // and check glocal escalation request is handled by
+ // dut properly.
++// The escalation request is either held for a while, or it is a short pulse
++// that starts and ends between two slow clock edges when the clocks allow it.
+ class pwrmgr_global_esc_vseq extends pwrmgr_base_vseq;
+   `uvm_object_utils(pwrmgr_global_esc_vseq)
+ 
+   `uvm_object_new
+ 
+-  int trans_cnt = 0;
++  // The escalation receiver needs 2 cycles to tell a request from a ping. Use one more,
++  // since the escalation clock is not aligned to the fast clock.
++  localparam int MinEscCycles = 3;
++
+   constraint num_trans_c {num_trans inside {[1 : 5]};}
+ 
+   virtual task body();
+-    fork
+-      send_esc();
+-      check_rst_req();
+-    join
++    for (int i = 0; i < num_trans; ++i) begin
++      wait_for_fast_fsm_active();
++      fork
++        send_esc();
++        check_rst_req();
++      join
++    end
++    // The request must be cleared by the reset it caused, or the dut would keep resetting.
++    wait_for_fast_fsm_active();
+   endtask : body
+ 
+   task send_esc();
+     int cycle;
+-    for (int i = 0; i < num_trans; ++i) begin
+-      wait_for_fast_fsm_active();
+-      cycle = $urandom_range(50, 300);
+-      send_escalation_reset();
+-      repeat(cycle) @(cfg.clk_rst_vif.cb);
+-      clear_escalation_reset();
+-    end
++    randcase
++      1: begin
++        // Start after a slow clock edge, and leave some margin before the next one.
++        int fast_per_slow = cfg.slow_clk_rst_vif.clk_period_ps / cfg.clk_rst_vif.clk_period_ps;
++        cycle = $urandom_range(MinEscCycles, max2(MinEscCycles, fast_per_slow - 2));
++        @(cfg.slow_clk_rst_vif.cb);
++      end
++      1: cycle = $urandom_range(50, 300);
++    endcase
++    `uvm_info(`gfn, $sformatf("Sending escalation for %0d cycles", cycle), UVM_MEDIUM)
++    send_escalation_reset();
++    repeat(cycle) @(cfg.clk_rst_vif.cb);
++    clear_escalation_reset();
+   endtask // send_esc
+ 
+   task check_rst_req();
+-    while(trans_cnt < num_trans) begin
+-      @(cfg.clk_rst_vif.cb);
+-      wait(cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateResetPrep &&
+-           cfg.pwrmgr_vif.pwr_rst_req.rstreqs == 4'h8);
+-
+-      trans_cnt++;
+-      dut_init();
+-    end
++    `DV_SPINWAIT(wait(cfg.pwrmgr_vif.fast_state == pwrmgr_pkg::FastPwrStateResetPrep &&
++                      cfg.pwrmgr_vif.pwr_rst_req.rstreqs == 4'h8);,
++                 "timeout waiting for the escalation reset",
++                 PropagationToSlowTimeoutInNanoSeconds)
+   endtask // check_rst_req
+ 
+ endclass
+diff --git a/hw/ip/pwrmgr/dv/sva/pwrmgr_rstmgr_bind.sv b/hw/ip/pwrmgr/dv/sva/pwrmgr_rstmgr_bind.sv
+index a8182430b..05b6d6c27 100644
+--- a/hw/ip/pwrmgr/dv/sva/pwrmgr_rstmgr_bind.sv
++++ b/hw/ip/pwrmgr/dv/sva/pwrmgr_rstmgr_bind.sv
+@@ -17,7 +17,7 @@ module pwrmgr_rstmgr_bind;
+     .reset_en(reg2hw.reset_en),
+     .sw_rst_req_i(prim_mubi_pkg::mubi4_test_true_strict(sw_rst_req_i)),
+     .main_rst_req_i(!rst_main_ni),
+-    .esc_rst_req_i(esc_rst_req),
++    .esc_rst_req_i(esc_rst_req_q),
+     // The outputs from pwrmgr.
+     .rst_lc_req(pwr_rst_o.rst_lc_req),
+     .rst_sys_req(pwr_rst_o.rst_sys_req),
+diff --git a/hw/ip/pwrmgr/dv/tb.sv b/hw/ip/pwrmgr/dv/tb.sv
+index cd1e5ba07..23c602f87 100644
+--- a/hw/ip/pwrmgr/dv/tb.sv
++++ b/hw/ip/pwrmgr/dv/tb.sv
+@@ -77,7 +77,8 @@ module tb;
+     .rst_slow_ni(rst_slow_n),
+     .rst_main_ni(pwrmgr_if.rst_main_n),
+     .clk_esc_i  (clk_esc),
+-    .rst_esc_ni (rst_esc_n),
++    // As in the chip, the escalation domain is also reset by the non-aon lc reset.
++    .rst_esc_ni (rst_esc_n & pwrmgr_if.pwr_rst_rsp.rst_lc_src_n[1]),
+ 
+     .tl_i(tl_if.h2d),
+     .tl_o(tl_if.d2h),
+diff --git a/hw/ip/pwrmgr/rtl/pwrmgr.sv b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+index e0506a474..4a636bf14 100644
+--- a/hw/ip/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+@@ -104,7 +104,7 @@ module pwrmgr
+     .clk_o(rst_esc_n)
+   );
+ 
+-  logic esc_rst_req;
++  logic esc_rst_req_d, esc_rst_req_q;
+ 
+   prim_esc_receiver #(
+     .N_ESC_SEV   (alert_handler_reg_pkg::N_ESC_SEV),
+@@ -112,11 +112,24 @@ module pwrmgr
+   ) u_esc_rx (
+     .clk_i(clk_esc),
+     .rst_ni(rst_esc_n),
+-    .esc_req_o(esc_rst_req),
++    .esc_req_o(esc_rst_req_d),
+     .esc_rx_o(esc_rst_rx_o),
+     .esc_tx_i(esc_rst_tx_i)
+   );
+ 
++  // An escalation request is not guaranteed to be permanent and can be much
++  // shorter than a slow clock cycle, so latch it before it is synchronized to
++  // the slow clock domain.
++  // Once latched, it is held until the escalation domain is reset, which happens
++  // as part of the reset the request triggers.
++  always_ff @(posedge clk_esc or negedge rst_esc_n) begin
++    if (!rst_esc_n) begin
++      esc_rst_req_q <= 1'b0;
++    end else if (esc_rst_req_d) begin
++      esc_rst_req_q <= 1'b1;
++    end
++  end
++
+   localparam int EscTimeOutCnt = 128;
+   logic esc_timeout;
+   // SEC_CM: ESC_RX.CLK.BKGN_CHK, ESC_RX.CLK.LOCAL_ESC
+@@ -144,7 +157,7 @@ module pwrmgr
+   assign peri_reqs_raw.rstreqs[NumRstReqs-1:0] = rstreqs_i;
+   assign peri_reqs_raw.rstreqs[ResetMainPwrIdx] = slow_rst_req;
+   // SEC_CM: ESC_RX.CLK.LOCAL_ESC, CTRL_FLOW.GLOBAL_ESC
+-  assign peri_reqs_raw.rstreqs[ResetEscIdx] = esc_rst_req | esc_timeout;
++  assign peri_reqs_raw.rstreqs[ResetEscIdx] = esc_rst_req_q | esc_timeout;
+ 
+   ////////////////////////////
+   ///  Software reset request
+@@ -388,8 +401,9 @@ module pwrmgr
+   // scale approximately the same across all domains.
+   //
+   // This also implies that these signals must be at least 1 clk_slow pulse long
++  // The escalation request is the exception, as it is latched beforehand.
+   //
+-  // Since resets are not latched inside pwrmgr, there exists a corner case where
++  // Since other resets are not latched inside pwrmgr, there exists a corner case where
+   // non-always-on reset requests may get wiped out by a graceful low power entry
+   // It's not clear if this is really an issue at the moment, but something to keep
+   // in mind if future changes are needed.
+diff --git a/hw/top_earlgrey/dv/sva/top_earlgrey_bind.sv b/hw/top_earlgrey/dv/sva/top_earlgrey_bind.sv
+index bb1121e5d..f5f765844 100644
+--- a/hw/top_earlgrey/dv/sva/top_earlgrey_bind.sv
++++ b/hw/top_earlgrey/dv/sva/top_earlgrey_bind.sv
+@@ -16,7 +16,7 @@ module top_earlgrey_bind;
+     .reset_en(u_pwrmgr_aon.reg2hw.reset_en),
+     .sw_rst_req_i(prim_mubi_pkg::mubi4_test_true_strict(u_pwrmgr_aon.sw_rst_req_i)),
+     .main_rst_req_i(!u_pwrmgr_aon.rst_main_ni),
+-    .esc_rst_req_i(u_pwrmgr_aon.esc_rst_req),
++    .esc_rst_req_i(u_pwrmgr_aon.esc_rst_req_q),
+     // The outputs from pwrmgr.
+     .rst_lc_req(u_pwrmgr_aon.pwr_rst_o.rst_lc_req),
+     .rst_sys_req(u_pwrmgr_aon.pwr_rst_o.rst_sys_req),
+diff --git a/hw/top_earlgrey/ip/pwrmgr/data/autogen/pwrmgr_sec_cm_testplan.hjson b/hw/top_earlgrey/ip/pwrmgr/data/autogen/pwrmgr_sec_cm_testplan.hjson
+index 857abe334..356971244 100644
+--- a/hw/top_earlgrey/ip/pwrmgr/data/autogen/pwrmgr_sec_cm_testplan.hjson
++++ b/hw/top_earlgrey/ip/pwrmgr/data/autogen/pwrmgr_sec_cm_testplan.hjson
+@@ -150,6 +150,8 @@
+ 
+             **Stimulus**:
+             - Send escalation request to esc_rst_tx_i.
++              The request is either held for a while, or it is a short
++              pulse that can start and end between slow clock edges.
+ 
+             **Check**:
+             - Check fast state transition to FastPwrStateResetPrep

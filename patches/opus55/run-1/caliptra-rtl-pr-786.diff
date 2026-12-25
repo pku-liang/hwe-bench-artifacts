@@ -1,0 +1,207 @@
+diff --git a/src/sha512/rtl/sha512.sv b/src/sha512/rtl/sha512.sv
+index 236f0a4..7449df7 100644
+--- a/src/sha512/rtl/sha512.sv
++++ b/src/sha512/rtl/sha512.sv
+@@ -301,8 +301,9 @@ module sha512
+                                              gen_hash_ip ? gen_hash_block_write_en & (gen_hash_block_write_offset == dword) :
+                                              (kv_src_write_en & (kv_src_write_offset == dword));
+       hwif_in.SHA512_BLOCK[dword].BLOCK.next = gen_hash_ip ? gen_hash_block_write_data : kv_src_write_data;
+-      hwif_in.SHA512_BLOCK[dword].BLOCK.hwclr = (zeroize_reg & ~block_reg_lock[dword]) | kv_read_data_present_reset;
+-      hwif_in.SHA512_BLOCK[dword].BLOCK.swwel = block_reg_lock[dword];
++      //The whole block is locked only while gen hash is in progress, so no lock is left behind once it is done
++      hwif_in.SHA512_BLOCK[dword].BLOCK.hwclr = (zeroize_reg & ~(block_reg_lock[dword] | gen_hash_ip)) | kv_read_data_present_reset;
++      hwif_in.SHA512_BLOCK[dword].BLOCK.swwel = block_reg_lock[dword] | gen_hash_ip;
+     end
+     //Set valid when fsm is done
+     hwif_in.SHA512_VAULT_RD_STATUS.ERROR.next = kv_src_error;
+@@ -347,8 +348,7 @@ always_comb begin
+     end
+     else begin
+       //Lock the block for any keyvault data
+-      block_reg_lock_nxt[dword] = (gen_hash_ip) ? '1 : 
+-                                  (kv_src_write_en & (kv_src_write_offset == dword)) ? '1 : block_reg_lock[dword];
++      block_reg_lock_nxt[dword] = (kv_src_write_en & (kv_src_write_offset == dword)) ? '1 : block_reg_lock[dword];
+     end
+   end
+ end
+diff --git a/src/sha512/tb/sha512_ctrl_32bit_tb.sv b/src/sha512/tb/sha512_ctrl_32bit_tb.sv
+index 839848b..5c962a9 100644
+--- a/src/sha512/tb/sha512_ctrl_32bit_tb.sv
++++ b/src/sha512/tb/sha512_ctrl_32bit_tb.sv
+@@ -46,6 +46,9 @@ module sha512_ctrl_32bit_tb
+   parameter NEXT_CMD             = (1 << `SHA512_REG_SHA512_CTRL_NEXT_LOW) & (`SHA512_REG_SHA512_CTRL_NEXT_MASK);
+   parameter RESTORE_CMD          = (1 << `SHA512_REG_SHA512_CTRL_RESTORE_LOW) & (`SHA512_REG_SHA512_CTRL_RESTORE_MASK);
+   parameter ZEROIZE_CMD          = (1 << `SHA512_REG_SHA512_CTRL_ZEROIZE_LOW) & (`SHA512_REG_SHA512_CTRL_ZEROIZE_MASK);
++  parameter GEN_HASH_START_CMD   = (1 << `SHA512_REG_SHA512_GEN_PCR_HASH_CTRL_START_LOW) & (`SHA512_REG_SHA512_GEN_PCR_HASH_CTRL_START_MASK);
++
++  parameter GEN_HASH_TIMEOUT     = 10000;
+ 
+   parameter AHB_HTRANS_IDLE      = 0;
+   parameter AHB_HTRANS_BUSY      = 1;
+@@ -462,6 +465,62 @@ module sha512_ctrl_32bit_tb
+     end
+   endtask // write_digest
+ 
++  //----------------------------------------------------------------
++  // write_gen_hash_nonce()
++  //
++  // Write the given nonce for the PCR gen hash function to the dut.
++  //----------------------------------------------------------------
++  task write_gen_hash_nonce(input [255 : 0] nonce);
++    begin
++      for (int i=0; i<8; i++)
++        begin
++          write_single_word(`SHA512_REG_SHA512_GEN_PCR_HASH_NONCE_0 + 4*i, nonce[32*i +: 32]);
++        end
++    end
++  endtask // write_gen_hash_nonce
++
++  //----------------------------------------------------------------
++  // wait_gen_hash_valid()
++  //
++  // Wait for the PCR gen hash function valid flag to be set.
++  //----------------------------------------------------------------
++  task wait_gen_hash_valid;
++    reg [31 : 0] start_time;
++    begin
++      read_data = 0;
++      start_time = cycle_ctr;
++      #(CLK_PERIOD);
++
++      while (((read_data & `SHA512_REG_SHA512_GEN_PCR_HASH_STATUS_VALID_MASK) == 0) &&
++             ((cycle_ctr - start_time) < GEN_HASH_TIMEOUT))
++        begin
++          read_single_word(`SHA512_REG_SHA512_GEN_PCR_HASH_STATUS);
++        end
++
++      if ((read_data & `SHA512_REG_SHA512_GEN_PCR_HASH_STATUS_VALID_MASK) == 0)
++        begin
++          $display("TC%01d: ERROR - timeout waiting for gen hash valid.", tc_ctr);
++          error_ctr = error_ctr + 1;
++        end
++    end
++  endtask // wait_gen_hash_valid
++
++  //----------------------------------------------------------------
++  // read_gen_hash_digest()
++  //
++  // Read the PCR gen hash digest in the dut. The resulting digest
++  // will be available in the global variable digest_data.
++  //----------------------------------------------------------------
++  task read_gen_hash_digest;
++    begin
++      for (int i=0; i<16; i++)
++        begin
++          read_single_word(`SHA512_REG_SHA512_GEN_PCR_HASH_DIGEST_0 + 4*i);
++          digest_data[511 - 32*i -: 32] = read_data;
++        end
++    end
++  endtask // read_gen_hash_digest
++
+   //----------------------------------------------------------------
+   // check_name_version()
+   //
+@@ -961,6 +1020,77 @@ module sha512_ctrl_32bit_tb
+     end
+   endtask // zeroize_test
+ 
++  //----------------------------------------------------------------
++  // gen_hash_zeroize_test()
++  //
++  // Run the PCR gen hash function, zeroize and then perform a
++  // single block digest. The gen hash function must not leave the
++  // block locked, so the new block must be used for the digest.
++  //----------------------------------------------------------------
++  task gen_hash_zeroize_test(input [7 : 0]    tc_number,
++                             input [255 : 0]  nonce,
++                             input [511 : 0]  gen_hash_expected,
++                             input [1 : 0]    mode,
++                             input [1023 : 0] block,
++                             input [511 : 0]  expected);
++    reg [511 : 0] mask;
++    begin
++      $display("*** TC%01d - gen hash zeroize test started.", tc_ctr);
++
++      // PCR gen hash, the PCRs are all zero in this testbench
++      write_gen_hash_nonce(nonce);
++      write_single_word(`SHA512_REG_SHA512_GEN_PCR_HASH_CTRL, GEN_HASH_START_CMD);
++      #CLK_PERIOD;
++      hsel_i_tb       = 0;
++
++      wait_gen_hash_valid();
++      read_gen_hash_digest();
++
++      if (digest_data == gen_hash_expected)
++        begin
++          $display("TC%01d gen hash: OK.", tc_ctr);
++        end
++      else
++        begin
++          $display("TC%01d: ERROR in gen hash digest", tc_ctr);
++          $display("TC%01d: Expected: 0x%0128x", tc_ctr, gen_hash_expected);
++          $display("TC%01d: Got:      0x%0128x", tc_ctr, digest_data);
++          error_ctr = error_ctr + 1;
++        end
++
++      write_single_word(`SHA512_REG_SHA512_CTRL, ZEROIZE_CMD); //zeroize
++
++      // Regular single block digest after zeroize
++      write_block(block);
++      write_single_word(`SHA512_REG_SHA512_CTRL, INIT_CMD | mode_cmd(mode));
++      #CLK_PERIOD;
++      hsel_i_tb       = 0;
++
++      #(CLK_PERIOD);
++      wait_ready();
++      read_digest();
++
++      write_single_word(`SHA512_REG_SHA512_CTRL, ZEROIZE_CMD); //zeroize
++
++      mask = get_mask(mode);
++
++      if ((digest_data & mask) == (expected & mask))
++        begin
++          $display("TC%01d block after gen hash: OK.", tc_ctr);
++        end
++      else
++        begin
++          $display("TC%01d: ERROR in digest after gen hash", tc_ctr);
++          $display("TC%01d: Expected: 0x%0128x", tc_ctr, expected);
++          $display("TC%01d: Got:      0x%0128x", tc_ctr, digest_data);
++          error_ctr = error_ctr + 1;
++        end
++
++      $display("*** TC%01d - gen hash zeroize test done.", tc_ctr);
++      tc_ctr = tc_ctr + 1;
++    end
++  endtask // gen_hash_zeroize_test
++
+   //----------------------------------------------------------------
+   // sha512_test
+   // The main test functionality.
+@@ -987,6 +1117,9 @@ module sha512_ctrl_32bit_tb
+       reg [511 : 0]  tc11_expected;
+       reg [511 : 0]  tc12_expected;
+ 
++      reg [255 : 0]  gen_hash_nonce;
++      reg [511 : 0]  gen_hash_expected;
++
+       $display("   -- Testbench for sha512 started --");
+ 
+       init_sim();
+@@ -1052,7 +1185,14 @@ module sha512_ctrl_32bit_tb
+       restore_test(8'h0e, MODE_SHA_512_256, double_block_one, double_block_two, tc9_expected, tc10_expected);
+ 
+       restore_test(8'h0f, MODE_SHA_384, double_block_one, double_block_two, tc11_expected, tc12_expected);
+-      
++
++      // PCR gen hash followed by zeroize and a regular digest.
++      gen_hash_nonce = 256'hC3D2E1F08796A5B44B5A69780F1E2D3C76543210FEDCBA9889ABCDEF01234567;
++      gen_hash_expected = 512'hEB5BA269CC8A5D01805DD8B5D9EC65E3F0EDA887898C6D7338FAAE444360AF67DA741C4B9E25B8D7FCE71D27FB2C6B9EDEC282BB4CF50619B5F94FED2880DB65;
++      gen_hash_zeroize_test(8'h10, gen_hash_nonce, gen_hash_expected, MODE_SHA_512, single_block, tc1_expected);
++
++      gen_hash_zeroize_test(8'h11, gen_hash_nonce, gen_hash_expected, MODE_SHA_384, single_block, tc4_expected);
++
+       display_test_result();
+       
+       $display("   -- Testbench for sha512 done. --");

@@ -1,0 +1,130 @@
+diff --git a/src/main/scala/xiangshan/backend/issue/IssueQueue.scala b/src/main/scala/xiangshan/backend/issue/IssueQueue.scala
+index 0cc795d..b34f70b 100644
+--- a/src/main/scala/xiangshan/backend/issue/IssueQueue.scala
++++ b/src/main/scala/xiangshan/backend/issue/IssueQueue.scala
+@@ -102,7 +102,15 @@ class IssueQueue(val fuTypeInt: BigInt, val wakeupCnt: Int, val bypassCnt: Int =
+   val freelistAllocPtr = Reg(Vec(iqSize, UInt(PhyRegIdxWidth.W)))
+   val roqIdx  = Reg(Vec(iqSize, UInt(RoqIdxWidth.W)))
+ 
+-  val instRdy = WireInit(VecInit(List.tabulate(iqSize)(i => src1Rdy(i) && src2Rdy(i) && src3Rdy(i)&& valid(i))))
++  val expRedirect = io.redirect.valid && io.redirect.bits.isException
++  val brRedirect = io.redirect.valid && !io.redirect.bits.isException
++  val redirectBrMask = UIntToOH(io.redirect.bits.brTag)
++  // Exclude flushed entries from this cycle's selection before clearing their valid bits.
++  val redirectFlush = VecInit(List.tabulate(iqSize)(i =>
++    expRedirect || (brRedirect && (redirectBrMask & brMask(i)).orR)))
++
++  val instRdy = WireInit(VecInit(List.tabulate(iqSize)(i =>
++    src1Rdy(i) && src2Rdy(i) && src3Rdy(i) && valid(i) && !redirectFlush(i))))
+ 
+   
+   //tag enqueue
+@@ -274,16 +282,11 @@ class IssueQueue(val fuTypeInt: BigInt, val wakeupCnt: Int, val bypassCnt: Int =
+   //---------------------------------------------------------
+   // Redirect Logic
+   //---------------------------------------------------------
+-  val expRedirect = io.redirect.valid && io.redirect.bits.isException
+-  val brRedirect = io.redirect.valid && !io.redirect.bits.isException
+-
+-  List.tabulate(iqSize)( i =>
+-    when(brRedirect && (UIntToOH(io.redirect.bits.brTag) & brMask(i)).orR && valid(i) ){
+-        validReg(i) := false.B
+-    } .elsewhen(expRedirect) {
+-        validReg(i) := false.B
++  for (i <- 0 until iqSize) {
++    when(redirectFlush(i)) {
++      validReg(i) := false.B
+     }
+-  )
++  }
+   //---------------------------------------------------------
+   // Dequeue Logic
+   //---------------------------------------------------------
+@@ -295,8 +298,7 @@ class IssueQueue(val fuTypeInt: BigInt, val wakeupCnt: Int, val bypassCnt: Int =
+   val dequeueSelect = Wire(UInt(iqIdxWidth.W))
+   dequeueSelect := selInstIdx
+ 
+-  val brRedirectMaskMatch = (UIntToOH(io.redirect.bits.brTag) & brMask(dequeueSelect)).orR
+-  val IQreadyGo = selInstRdy && !expRedirect && (!brRedirect || !brRedirectMaskMatch)
++  val IQreadyGo = selInstRdy && !redirectFlush(dequeueSelect)
+ 
+   io.deq.valid := IQreadyGo
+ 
+@@ -336,9 +338,8 @@ class IssueQueue(val fuTypeInt: BigInt, val wakeupCnt: Int, val bypassCnt: Int =
+     validFire(dequeueSelect) := true.B
+   }
+ 
+-  val selRegflush = expRedirect || (brRedirect && brRedirectMaskMatch)
+-  selInstRdy := Mux(selRegflush,false.B,CCU_3.io.out.instRdy)
+-  selInstIdx := Mux(selRegflush,0.U,CCU_3.io.out.iqIdx)
++  selInstRdy := CCU_3.io.out.instRdy
++  selInstIdx := CCU_3.io.out.iqIdx
+   // SelectedUop (bypass / speculative)
+   if(useBypass) {
+     def DelayPipe[T <: Data](a: T, delay: Int = 0) = {
+diff --git a/src/test/scala/xiangshan/backend/issue/IssueQueueRedirectTest.scala b/src/test/scala/xiangshan/backend/issue/IssueQueueRedirectTest.scala
+new file mode 100644
+index 0000000..0226a0a
+--- /dev/null
++++ b/src/test/scala/xiangshan/backend/issue/IssueQueueRedirectTest.scala
+@@ -0,0 +1,60 @@
++package xiangshan.backend.issue
++
++import chisel3.iotesters.{Driver, PeekPokeTester}
++import org.scalatest.FlatSpec
++
++class IssueQueueRedirectTester(dut: IssueQueue) extends PeekPokeTester(dut) {
++  poke(dut.io.enqCtrl.valid, 0)
++  poke(dut.io.enqData.valid, 1)
++  poke(dut.io.enqData.bits.src1, 0)
++  poke(dut.io.enqData.bits.src2, 0)
++  poke(dut.io.enqData.bits.src3, 0)
++  poke(dut.io.redirect.valid, 0)
++  poke(dut.io.redirect.bits.isException, 0)
++  poke(dut.io.redirect.bits.brTag, 0)
++  poke(dut.io.deq.ready, 1)
++  poke(dut.io.bypassUops(0).valid, 0)
++  poke(dut.io.bypassData(0).valid, 0)
++
++  def enqueue(mask: Int, dest: Int, roq: Int): Unit = {
++    poke(dut.io.enqCtrl.bits.brMask, mask)
++    poke(dut.io.enqCtrl.bits.pdest, dest)
++    poke(dut.io.enqCtrl.bits.roqIdx, roq)
++    poke(dut.io.enqCtrl.bits.ctrl.src1Type, 1)
++    poke(dut.io.enqCtrl.bits.ctrl.src2Type, 1)
++    poke(dut.io.enqCtrl.bits.ctrl.src3Type, 1)
++    poke(dut.io.enqCtrl.valid, 1)
++    expect(dut.io.enqCtrl.ready, 1)
++    step(1)
++  }
++
++  enqueue(mask = 1, dest = 10, roq = 1)
++  enqueue(mask = 0, dest = 20, roq = 2)
++
++  // The selected older entry is killed. Selection must move to the survivor.
++  poke(dut.io.enqCtrl.valid, 0)
++  expect(dut.io.deq.valid, 1)
++  expect(dut.io.deq.bits.uop.pdest, 10)
++  poke(dut.io.redirect.valid, 1)
++  expect(dut.io.deq.valid, 0)
++  expect(dut.io.selectedUop.valid, 1)
++  expect(dut.io.selectedUop.bits.pdest, 20)
++  step(1)
++
++  poke(dut.io.redirect.valid, 0)
++  expect(dut.io.deq.valid, 1)
++  expect(dut.io.deq.bits.uop.pdest, 20)
++  step(1)
++  expect(dut.io.deq.valid, 0)
++}
++
++class IssueQueueRedirectTest extends FlatSpec {
++  behavior of "IssueQueue"
++
++  it should "exclude branch-flushed entries from selection and dequeue" in {
++    assert(Driver.execute(Array("--backend-name", "firrtl"),
++      () => new IssueQueue(fuTypeInt = BigInt(0), wakeupCnt = 0, bypassCnt = 1)) {
++      dut => new IssueQueueRedirectTester(dut)
++    })
++  }
++}

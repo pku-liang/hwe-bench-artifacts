@@ -1,0 +1,130 @@
+diff --git a/hw/ip/adc_ctrl/dv/env/adc_ctrl_scoreboard.sv b/hw/ip/adc_ctrl/dv/env/adc_ctrl_scoreboard.sv
+index 7a42323c3..6cc9ec343 100644
+--- a/hw/ip/adc_ctrl/dv/env/adc_ctrl_scoreboard.sv
++++ b/hw/ip/adc_ctrl/dv/env/adc_ctrl_scoreboard.sv
+@@ -516,6 +516,9 @@ class adc_ctrl_scoreboard extends cip_base_scoreboard #(
+   // first raised and thus reflect the filter state from that point.
+ 
+   virtual function void process_debounce();
++    // Interrupt enables as programmed in the DUT - unlike cfg.adc_intr_ctl, this follows DUT resets
++    bit [ADC_CTRL_NUM_FILTERS:0] adc_intr_ctl = cfg.ral.adc_intr_ctl.get_mirrored_value();
++
+     // Select debounce mode
+     if (cfg.testmode inside {AdcCtrlTestmodeNormal, AdcCtrlTestmodeLowpower}) begin
+       if (!m_lp_mode) process_np_debounce();  // Normal power
+@@ -525,8 +528,8 @@ class adc_ctrl_scoreboard extends cip_base_scoreboard #(
+     // Implement One Shot Mode
+     // One hot interrupt is one bit above the last filter's interrupt
+     if (cfg.testmode inside {AdcCtrlTestmodeOneShot}) begin
+-      m_expected_adc_intr_status[ADC_CTRL_NUM_FILTERS] = cfg.adc_intr_ctl[ADC_CTRL_NUM_FILTERS];
+-      m_expected_intr_state |= cfg.adc_intr_ctl[ADC_CTRL_NUM_FILTERS];
++      m_expected_adc_intr_status[ADC_CTRL_NUM_FILTERS] = adc_intr_ctl[ADC_CTRL_NUM_FILTERS];
++      m_expected_intr_state |= adc_intr_ctl[ADC_CTRL_NUM_FILTERS];
+     end
+ 
+     // Delayfor edge detection
+@@ -538,6 +541,9 @@ class adc_ctrl_scoreboard extends cip_base_scoreboard #(
+ 
+   // Process normal power debounce
+   virtual function void process_np_debounce();
++    // Interrupt enables as programmed in the DUT - unlike cfg.adc_intr_ctl, this follows DUT resets
++    bit [ADC_CTRL_NUM_FILTERS:0] adc_intr_ctl = cfg.ral.adc_intr_ctl.get_mirrored_value();
++
+     if (m_match != 0 && !m_adc_fsm_reset) begin
+       if ((m_match == m_match_prev) || (m_match_prev == 0)) begin
+         // If one or more filters are hit and either none was hit in the previous evaluation
+@@ -552,8 +558,8 @@ class adc_ctrl_scoreboard extends cip_base_scoreboard #(
+             // Capture matches
+             m_debounced = 1;
+             m_expected_filter_status |= m_match;
+-            m_expected_adc_intr_status |= m_match & cfg.adc_intr_ctl;
+-            m_expected_intr_state |= (|(m_match & cfg.adc_intr_ctl));
++            m_expected_adc_intr_status |= m_match & adc_intr_ctl;
++            m_expected_intr_state |= (|(m_match & adc_intr_ctl));
+ 
+             // Update interrupt ADC values
+             foreach (m_adc_latest_values[channel]) begin
+diff --git a/hw/ip/adc_ctrl/dv/env/seq_lib/adc_ctrl_clock_gating_vseq.sv b/hw/ip/adc_ctrl/dv/env/seq_lib/adc_ctrl_clock_gating_vseq.sv
+index 5da1ace59..c8e4d3ba9 100644
+--- a/hw/ip/adc_ctrl/dv/env/seq_lib/adc_ctrl_clock_gating_vseq.sv
++++ b/hw/ip/adc_ctrl/dv/env/seq_lib/adc_ctrl_clock_gating_vseq.sv
+@@ -39,11 +39,10 @@ class adc_ctrl_clock_gating_vseq extends adc_ctrl_filters_polled_vseq;
+         testmode, testmode inside {AdcCtrlTestmodeNormal, AdcCtrlTestmodeLowpower};)
+     // Enable interrupts and wakeup
+     `DV_CHECK_STD_RANDOMIZE_FATAL(adc_intr_ctl)
+-    `DV_CHECK_STD_RANDOMIZE_FATAL(adc_wakeup_ctl)
+-
+-    // Disable interrupts for now
+-    // TODO: properly model Interrupt Clock domain crossing
+-    adc_intr_ctl = 0;
++    // Without any wakeup the fast clock stays off until the ADC_CTRL is turned off, so the
++    // same filter can match several times while the fast clock is off.
++    `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(adc_wakeup_ctl,
++                                       adc_wakeup_ctl dist {0 :/ 1, [1 : $] :/ 3};)
+ 
+     cfg.testmode = testmode;
+     cfg.adc_intr_ctl = adc_intr_ctl;
+diff --git a/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv b/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv
+index f573585a2..7303dc528 100644
+--- a/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv
++++ b/hw/ip/adc_ctrl/rtl/adc_ctrl_intr.sv
+@@ -25,18 +25,49 @@ module adc_ctrl_intr import adc_ctrl_reg_pkg::*; (
+ );
+ 
+   // synchronize status into appropriate interrupts
+-  logic [NumAdcFilter-1:0] filter_match_event;
+-  for (genvar i = 0; i < NumAdcFilter; i++) begin : gen_filter_status_sync
+-    prim_pulse_sync u_sync (
+-      .clk_src_i(clk_aon_i),
+-      .rst_src_ni(rst_aon_ni),
+-      .src_pulse_i(aon_filter_match_i[i]),
+-      .clk_dst_i(clk_i),
+-      .rst_dst_ni(rst_ni),
+-      .dst_pulse_o(filter_match_event[i])
+-    );
++  //
++  // clk_i may be gated while the always-on logic keeps running, so a filter can match several
++  // times before the clk_i domain observes it. A toggle based pulse synchronizer would cancel an
++  // even number of such matches. Instead, the matches are held in the always-on domain and handed
++  // over with a req/ack handshake, which only completes once the clk_i domain has consumed them.
++  //
++  // aon_match_req_q holds the matches being handed over and only changes when no handshake is
++  // outstanding or when the outstanding one completes, so it is stable whenever it is sampled in
++  // the clk_i domain. Matches arriving in the meantime are collected in aon_match_pend_q.
++  logic [NumAdcFilter-1:0] aon_match_pend_q, aon_match_req_q, aon_match;
++  logic aon_match_ld, aon_match_ack;
++
++  assign aon_match = aon_match_pend_q | aon_filter_match_i;
++  assign aon_match_ld = ~|aon_match_req_q | aon_match_ack;
++
++  always_ff @(posedge clk_aon_i or negedge rst_aon_ni) begin
++    if (!rst_aon_ni) begin
++      aon_match_pend_q <= '0;
++      aon_match_req_q  <= '0;
++    end else if (aon_match_ld) begin
++      aon_match_pend_q <= '0;
++      aon_match_req_q  <= aon_match;
++    end else begin
++      aon_match_pend_q <= aon_match;
++    end
+   end
+ 
++  logic match_req;
++  prim_sync_reqack u_match_sync (
++    .clk_src_i(clk_aon_i),
++    .rst_src_ni(rst_aon_ni),
++    .clk_dst_i(clk_i),
++    .rst_dst_ni(rst_ni),
++    .req_chk_i(1'b1),
++    .src_req_i(|aon_match_req_q),
++    .src_ack_o(aon_match_ack),
++    .dst_req_o(match_req),
++    .dst_ack_i(match_req)
++  );
++
++  logic [NumAdcFilter-1:0] filter_match_event;
++  assign filter_match_event = match_req ? aon_match_req_q : '0;
++
+   //To write into interrupt status register
+   logic [1+NumAdcFilter-1:0] intr_events;
+   assign intr_events = {cfg_oneshot_done_i, filter_match_event} & cfg_intr_en_i;

@@ -1,0 +1,521 @@
+diff --git a/src/main/scala/xiangshan/cache/dcache/loadpipe/LoadPipe.scala b/src/main/scala/xiangshan/cache/dcache/loadpipe/LoadPipe.scala
+index cd33a9978..e948f64ea 100644
+--- a/src/main/scala/xiangshan/cache/dcache/loadpipe/LoadPipe.scala
++++ b/src/main/scala/xiangshan/cache/dcache/loadpipe/LoadPipe.scala
+@@ -367,10 +367,6 @@ class LoadPipe(id: Int)(implicit p: Parameters) extends DCacheModule with HasPer
+   val s2_can_send_miss_req = RegEnable(s1_will_send_miss_req, s1_fire)
+   val s2_can_send_miss_req_dup = RegEnable(s1_will_send_miss_req, s1_fire)
+ 
+-  val s2_miss_req_valid     = s2_valid && s2_can_send_miss_req
+-  val s2_miss_req_valid_dup = s2_valid_dup && s2_can_send_miss_req_dup
+-  val s2_miss_req_fire      = s2_miss_req_valid_dup && io.miss_req.ready
+-
+   // lsu side tag match
+   val s2_hit_dup_lsu = RegNext(s1_tag_match_dup_lsu)
+ 
+@@ -383,6 +379,13 @@ class LoadPipe(id: Int)(implicit p: Parameters) extends DCacheModule with HasPer
+   val s2_new_hit_coh = RegEnable(s1_new_hit_coh, s1_fire)
+   val s2_grow_perm_btot = s2_shrink_perm === TLPermissions.BtoT && !s2_has_permission && s2_hit_dup_lsu
+ 
++  // BtoT occupy fail, a BtoT req must not enter miss queue when there are nWays - 1 BtoT reqs at the same set
++  val s2_btot_occupy_fail = io.occupy_fail && s2_grow_perm_btot
++
++  val s2_miss_req_valid     = s2_valid && s2_can_send_miss_req && !s2_btot_occupy_fail
++  val s2_miss_req_valid_dup = s2_valid_dup && s2_can_send_miss_req_dup && !s2_btot_occupy_fail
++  val s2_miss_req_fire      = s2_miss_req_valid_dup && io.miss_req.ready
++
+   // when req got nacked, upper levels should replay this request
+   // nacked or not
+   val s2_nack_hit = RegEnable(s1_nack, s1_fire)
+@@ -392,8 +395,6 @@ class LoadPipe(id: Int)(implicit p: Parameters) extends DCacheModule with HasPer
+   val s2_nack_wbq_conflict = s2_miss_req_valid_dup && io.wbq_block_miss_req
+   // Bank conflict on data arrays
+   val s2_nack_data = RegEnable(!io.banked_data_read.ready, s1_fire)
+-  // BtoT occupy fail
+-  val s2_btot_occupy_fail = io.occupy_fail && s2_grow_perm_btot
+   val s2_nack = s2_nack_hit || s2_nack_no_mshr || s2_nack_data || s2_nack_wbq_conflict || s2_btot_occupy_fail
+   // s2 miss merged
+   val s2_miss_merged = s2_miss_req_fire && !io.miss_req.bits.cancel && !io.wbq_block_miss_req && io.miss_resp.merged
+@@ -427,7 +428,7 @@ class LoadPipe(id: Int)(implicit p: Parameters) extends DCacheModule with HasPer
+   io.pseudo_error.ready := false.B
+ 
+   // send load miss to miss queue
+-  io.miss_req.valid := s2_miss_req_valid && !s2_btot_occupy_fail
++  io.miss_req.valid := s2_miss_req_valid
+   io.miss_req.bits := DontCare
+   io.miss_req.bits.source := s2_instrtype
+   io.miss_req.bits.pf_source := RegNext(RegNext(io.lsu.pf_source))  // TODO: clock gate
+@@ -460,7 +461,9 @@ class LoadPipe(id: Int)(implicit p: Parameters) extends DCacheModule with HasPer
+   val real_miss = !s2_real_way_en.orR
+ 
+   resp.bits.real_miss := real_miss
+-  resp.bits.miss := real_miss
++  // BtoT grow (prefetch_w hits a B line) has tag match, but it still needs to enter miss queue,
++  // so it should be replayed in the same way as a real miss when it fails to enter miss queue
++  resp.bits.miss := real_miss || s2_grow_perm_btot
+   resp.bits.data := s2_resp_data
+   io.lsu.s2_first_hit := s2_req.isFirstIssue && s2_hit
+   // load pipe need replay when there is a bank conflict or wpu predict fail
+diff --git a/src/main/scala/xiangshan/cache/dcache/mainpipe/MissQueue.scala b/src/main/scala/xiangshan/cache/dcache/mainpipe/MissQueue.scala
+index 8d05e16eb..cd4f53bf4 100644
+--- a/src/main/scala/xiangshan/cache/dcache/mainpipe/MissQueue.scala
++++ b/src/main/scala/xiangshan/cache/dcache/mainpipe/MissQueue.scala
+@@ -1233,11 +1233,18 @@ class MissQueue(edge: TLEdgeOut, reqNum: Int)(implicit p: Parameters) extends DC
+   }.reduce(_|_)
+ 
+   // LoadPipe occupy check
++  // occupy_set is sent in LoadPipe s1, while occupy_fail is used in LoadPipe s2 (1 cycle later).
++  // A BtoT req accepted in this cycle will be in miss_req_pipe_reg when LoadPipe s2 sends its miss req,
++  // so it should also be taken into account
++  val btot_req_accepted = io.req.fire && !io.req.bits.cancel && !io.wbq_block_miss_req && io.req.bits.isBtoT
+   for (i <- 0 until LoadPipelineWidth) {
+     val occupy_set_hits = entries.map(
+       e => e.io.req_isBtoT && e.io.req_vaddr.valid && addr_to_dcache_set(e.io.req_vaddr.bits) === io.occupy_set(i)
+-    ) ++ Seq(miss_req_pipe_reg.evict_set_match(io.occupy_set(i)))
+-    val occupy_ways = occupy_set_hits.zip(btot_occupy_ways).map {
++    ) ++ Seq(
++      miss_req_pipe_reg.evict_set_match(io.occupy_set(i)),
++      btot_req_accepted && addr_to_dcache_set(io.req.bits.vaddr) === io.occupy_set(i)
++    )
++    val occupy_ways = occupy_set_hits.zip(btot_occupy_ways ++ Seq(io.req.bits.occupy_way)).map {
+       case (hit, way) => Fill(nWays, hit) & way
+     }.reduce(_|_)
+     io.occupy_fail(i) := GatedValidRegNext(PopCount(occupy_ways) > (nWays-2).U)
+diff --git a/src/test/scala/cache/prefetchw/PrefetchWBtoTOccupyTest.scala b/src/test/scala/cache/prefetchw/PrefetchWBtoTOccupyTest.scala
+new file mode 100644
+index 000000000..113ab916e
+--- /dev/null
++++ b/src/test/scala/cache/prefetchw/PrefetchWBtoTOccupyTest.scala
+@@ -0,0 +1,432 @@
++package cache.prefetchw
++
++import chisel3._
++import chisel3.util._
++import chiseltest._
++import freechips.rocketchip.diplomacy._
++import freechips.rocketchip.tilelink._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility._
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++import xiangshan.cache._
++
++class PrefetchWBtoTInjectReq(implicit p: Parameters) extends DCacheBundle {
++  val addr = UInt(PAddrBits.W)
++  val way = UInt(nWays.W)
++}
++
++/**
++  * LoadPipes and MissQueue connected in the same way as in DCache.
++  * MissReq port 0 (main pipe port in DCache) is used to inject store BtoT reqs.
++  * Every set of the cache is seen with the same tags and coherence states by load pipes.
++  * L2 never responds, so that all miss queue entries stay outstanding.
++  */
++class PrefetchWBtoTHarness()(implicit p: Parameters) extends LazyModule with HasDCacheParameters {
++  val clientNode = TLClientNode(Seq(TLMasterPortParameters.v1(
++    Seq(TLMasterParameters.v1(
++      name = "dcache",
++      sourceId = IdRange(0, nEntries + 1),
++      supportsProbe = TransferSizes(cfg.blockBytes)
++    ))
++  )))
++  val managerNode = TLManagerNode(Seq(TLSlavePortParameters.v1(
++    managers = Seq(TLSlaveParameters.v1(
++      address = Seq(AddressSet(0, (BigInt(1) << PAddrBits) - 1)),
++      regionType = RegionType.CACHED,
++      supportsAcquireT = TransferSizes(cfg.blockBytes),
++      supportsAcquireB = TransferSizes(cfg.blockBytes)
++    )),
++    beatBytes = l1BusDataWidth / 8,
++    endSinkId = 16
++  )))
++  managerNode := clientNode
++
++  lazy val module = new Impl
++
++  class Impl extends LazyModuleImp(this) {
++    val (bus, edge) = clientNode.out.head
++    val (l2, _) = managerNode.in.head
++
++    val nLdu = LoadPipelineWidth
++    val reqNum = 1 + nLdu
++
++    val io = IO(new Bundle {
++      val lsu = Vec(nLdu, Flipped(new DCacheLoadIO))
++      val tag = Input(Vec(nWays, UInt(tagBits.W)))
++      val state = Input(Vec(nWays, UInt(ClientStates.width.W)))
++      val inject = Flipped(DecoupledIO(new PrefetchWBtoTInjectReq))
++      val miss_req_valid = Output(Vec(nLdu, Bool()))
++      val acquire = ValidIO(new Bundle {
++        val addr = UInt(PAddrBits.W)
++        val param = UInt(TLPermissions.aWidth.W)
++      })
++    })
++
++    val ldu = Seq.tabulate(nLdu)(i => Module(new LoadPipe(i)))
++    val missQueue = Module(new MissQueue(edge, reqNum))
++    val missReqArb = Module(new TreeArbiter(new MissReq, reqNum))
++    val missReadyGen = Module(new MissReadyGen(reqNum))
++
++    ldu.zipWithIndex.foreach { case (l, i) =>
++      l.io.lsu <> io.lsu(i)
++      l.io.load128Req := false.B
++      l.io.nack := false.B
++      l.io.dwpu.req(0).ready := true.B
++      l.io.dwpu.resp(0).valid := false.B
++      l.io.dwpu.resp(0).bits := 0.U.asTypeOf(l.io.dwpu.resp(0).bits)
++      l.io.meta_read.ready := true.B
++      l.io.tag_read.ready := true.B
++      l.io.meta_resp.zip(io.state).foreach { case (m, s) => m.coh.state := s }
++      l.io.extra_meta_resp := 0.U.asTypeOf(l.io.extra_meta_resp)
++      l.io.tag_resp := VecInit(io.tag.map(t => if (EnableTagEcc) cacheParams.tagCode.encode(t) else t))
++      l.io.vtag_update.valid := false.B
++      l.io.vtag_update.bits := 0.U.asTypeOf(l.io.vtag_update.bits)
++      l.io.banked_data_read.ready := true.B
++      l.io.banked_data_resp := 0.U.asTypeOf(l.io.banked_data_resp)
++      l.io.read_error_delayed := 0.U.asTypeOf(l.io.read_error_delayed)
++      l.io.access_flag_write.ready := true.B
++      l.io.prefetch_flag_write.ready := true.B
++      l.io.bank_conflict_slow := false.B
++      l.io.miss_resp := missQueue.io.resp
++      l.io.wbq_block_miss_req := false.B
++      l.io.replace_way.way := 0.U
++      l.io.disable_ld_fast_wakeup := false.B
++      l.io.pseudo_error.valid := false.B
++      l.io.pseudo_error.bits := 0.U.asTypeOf(l.io.pseudo_error.bits)
++      l.io.bloom_filter_query.resp.valid := false.B
++      l.io.bloom_filter_query.resp.bits := 0.U.asTypeOf(l.io.bloom_filter_query.resp.bits)
++      l.io.counter_filter_query.resp := false.B
++      missQueue.io.occupy_set(i) := l.io.occupy_set
++      l.io.occupy_fail := missQueue.io.occupy_fail(i)
++      io.miss_req_valid(i) := l.io.miss_req.valid
++    }
++
++    // store BtoT req, as main pipe does
++    val inject = Wire(DecoupledIO(new MissReq))
++    inject.valid := io.inject.valid
++    inject.bits := 0.U.asTypeOf(new MissReq)
++    inject.bits.source := STORE_SOURCE.U
++    inject.bits.cmd := MemoryOpConstants.M_XWR
++    inject.bits.addr := io.inject.bits.addr
++    inject.bits.vaddr := io.inject.bits.addr
++    inject.bits.req_coh.state := ClientStates.Branch
++    inject.bits.isBtoT := true.B
++    inject.bits.occupy_way := io.inject.bits.way
++    io.inject.ready := inject.ready
++
++    missReqArb.io.in(0) <> inject
++    missReadyGen.io.in(0) <> inject
++    for (i <- 0 until nLdu) {
++      missReqArb.io.in(i + 1) <> ldu(i).io.miss_req
++      missReadyGen.io.in(i + 1) <> ldu(i).io.miss_req
++    }
++    missReqArb.io.out <> missQueue.io.req
++    missReadyGen.io.queryMQ <> missQueue.io.queryMQ
++
++    missQueue.io.hartId := 0.U
++    missQueue.io.cmo_req.valid := false.B
++    missQueue.io.cmo_req.bits := 0.U.asTypeOf(missQueue.io.cmo_req.bits)
++    missQueue.io.cmo_resp.ready := true.B
++    missQueue.io.l2_hint.valid := false.B
++    missQueue.io.l2_hint.bits := 0.U.asTypeOf(missQueue.io.l2_hint.bits)
++    missQueue.io.main_pipe_req.ready := false.B
++    missQueue.io.main_pipe_resp.valid := false.B
++    missQueue.io.main_pipe_resp.bits := 0.U.asTypeOf(missQueue.io.main_pipe_resp.bits)
++    missQueue.io.mainpipe_info := 0.U.asTypeOf(missQueue.io.mainpipe_info)
++    missQueue.io.probe_addr := 0.U
++    missQueue.io.replace_addr.valid := false.B
++    missQueue.io.replace_addr.bits := 0.U
++    missQueue.io.evict_set := 0.U(log2Up(nSets).W)
++    missQueue.io.wbq_block_miss_req := false.B
++    missQueue.io.forward.foreach { f =>
++      f.valid := false.B
++      f.mshrid := 0.U
++      f.paddr := 0.U
++    }
++    missQueue.io.l2_pf_store_only := false.B
++    missQueue.io.lqEmpty := false.B
++    missQueue.io.wfi.wfiReq := false.B
++    missQueue.io.debugTopDown.robHeadVaddr.valid := false.B
++    missQueue.io.debugTopDown.robHeadVaddr.bits := 0.U
++    missQueue.io.debugTopDown.robHeadOtherReplay := false.B
++
++    bus.a <> missQueue.io.mem_acquire
++    missQueue.io.mem_grant <> bus.d
++    bus.e <> missQueue.io.mem_finish
++    bus.b.ready := true.B
++    bus.c.valid := false.B
++    bus.c.bits := 0.U.asTypeOf(bus.c.bits)
++
++    l2.a.ready := true.B
++    l2.b.valid := false.B
++    l2.b.bits := 0.U.asTypeOf(l2.b.bits)
++    l2.c.ready := true.B
++    l2.d.valid := false.B
++    l2.d.bits := 0.U.asTypeOf(l2.d.bits)
++    l2.e.ready := true.B
++
++    io.acquire.valid := l2.a.fire
++    io.acquire.bits.addr := l2.a.bits.address
++    io.acquire.bits.param := l2.a.bits.param
++  }
++}
++
++class PrefetchWBtoTGeometry(implicit val p: Parameters) extends HasDCacheParameters
++
++class PrefetchWBtoTOccupyTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "LoadPipe prefetch_w BtoT"
++
++  val defaultConfig = new DefaultConfig
++  implicit val config: Parameters = defaultConfig.alterPartial({
++    case XSCoreParamsKey => defaultConfig(XSTileKey).head
++    case MonitorsEnabled => false
++    case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = false, fpgaPlatform = false)
++    case PerfCounterOptionsKey => PerfCounterOptions(false, false, XSPerfLevel.VERBOSE, 0)
++  })
++  Constantin.init(false)
++  implicit val valName: ValName = ValName("PrefetchWBtoTHarness")
++
++  val geo = new PrefetchWBtoTGeometry
++  val nWays = geo.nWays
++  val maxBtoT = nWays - 1
++  val loadWidth = geo.LoadPipelineWidth
++
++  val setX = 5
++  val setY = 6
++  // Line (set, way): every way of every set holds a line in Branch state.
++  // Line address only differs above the set index, so the tag of a way is the same for all sets.
++  def lineAddr(set: Int, way: Int): BigInt =
++    (BigInt(way + 1) << geo.DCacheAboveIndexOffset) | (BigInt(set) << geo.DCacheSetOffset)
++  def wayTag(way: Int): BigInt = lineAddr(0, way) >> geo.pgUntagBits
++  Seq(setX, setY).foreach(set => require((lineAddr(set, 0) >> geo.pgUntagBits) == wayTag(0)))
++
++  val BtoT = TLPermissions.BtoT.litValue.toInt
++
++  case class LoadReq(addr: BigInt, write: Boolean = true)
++
++  class Driver(c: PrefetchWBtoTHarness#Impl) {
++    // reqs in s1 / s2 of each load pipe
++    private val s1 = Array.fill[Option[LoadReq]](loadWidth)(None)
++    private val s2 = Array.fill[Option[LoadReq]](loadWidth)(None)
++    val acquires = scala.collection.mutable.ArrayBuffer[(BigInt, Int)]()
++    // load pipe responses in s2
++    case class Result(ldu: Int, req: LoadReq, miss: Boolean, replay: Boolean, mqNack: Boolean,
++                      handled: Boolean, missReqValid: Boolean)
++    val results = scala.collection.mutable.ArrayBuffer[Result]()
++
++    def init(): Unit = {
++      for (w <- 0 until nWays) {
++        c.io.tag(w).poke(wayTag(w).U)
++        c.io.state(w).poke(ClientStates.Branch)
++      }
++      c.io.inject.valid.poke(false.B)
++      for (i <- 0 until loadWidth) {
++        val lsu = c.io.lsu(i)
++        lsu.req.valid.poke(false.B)
++        lsu.req.bits.cmd.poke(0.U)
++        lsu.req.bits.vaddr.poke(0.U)
++        lsu.req.bits.vaddr_dup.poke(0.U)
++        lsu.req.bits.data.poke(0.U)
++        lsu.req.bits.mask.poke(0.U)
++        lsu.req.bits.id.poke(0.U)
++        lsu.req.bits.instrtype.poke(0.U)
++        lsu.req.bits.isFirstIssue.poke(false.B)
++        lsu.req.bits.replayCarry.valid.poke(false.B)
++        lsu.req.bits.replayCarry.real_way_en.poke(0.U)
++        lsu.req.bits.lqIdx.flag.poke(false.B)
++        lsu.req.bits.lqIdx.value.poke(0.U)
++        lsu.req.bits.debug_robIdx.poke(0.U)
++        lsu.resp.ready.poke(true.B)
++        lsu.s1_kill_data_read.poke(false.B)
++        lsu.s1_kill.poke(false.B)
++        lsu.s2_kill.poke(false.B)
++        lsu.s0_pc.poke(0.U)
++        lsu.s1_pc.poke(0.U)
++        lsu.s2_pc.poke(0.U)
++        lsu.replacementUpdated.poke(false.B)
++        lsu.is128Req.poke(false.B)
++        lsu.pf_source.poke(0.U)
++        lsu.s1_paddr_dup_lsu.poke(0.U)
++        lsu.s1_paddr_dup_dcache.poke(0.U)
++      }
++    }
++
++    // one cycle: issue `s0` reqs to load pipes and an optional injected store BtoT
++    def step(s0: Map[Int, LoadReq] = Map(), inject: Option[(BigInt, Int)] = None): Unit = {
++      for (i <- 0 until loadWidth) {
++        val lsu = c.io.lsu(i)
++        s0.get(i) match {
++          case Some(r) =>
++            lsu.req.valid.poke(true.B)
++            lsu.req.bits.cmd.poke(if (r.write) MemoryOpConstants.M_PFW else MemoryOpConstants.M_XRD)
++            lsu.req.bits.vaddr.poke(r.addr.U)
++            lsu.req.bits.vaddr_dup.poke(r.addr.U)
++            lsu.req.bits.instrtype.poke((if (r.write) geo.DCACHE_PREFETCH_SOURCE else geo.LOAD_SOURCE).U)
++            lsu.req.bits.isFirstIssue.poke(true.B)
++          case None =>
++            lsu.req.valid.poke(false.B)
++        }
++        s1(i).foreach { r =>
++          lsu.s1_paddr_dup_lsu.poke(r.addr.U)
++          lsu.s1_paddr_dup_dcache.poke(r.addr.U)
++        }
++      }
++      inject match {
++        case Some((addr, way)) =>
++          c.io.inject.valid.poke(true.B)
++          c.io.inject.bits.addr.poke(addr.U)
++          c.io.inject.bits.way.poke((1 << way).U)
++        case None =>
++          c.io.inject.valid.poke(false.B)
++      }
++      if (inject.nonEmpty) {
++        assert(c.io.inject.ready.peek().litToBoolean, "injected BtoT req should be accepted")
++      }
++      for (i <- 0 until loadWidth) {
++        s2(i).foreach { r =>
++          val lsu = c.io.lsu(i)
++          assert(lsu.resp.valid.peek().litToBoolean)
++          results += Result(i, r,
++            miss = lsu.resp.bits.miss.peek().litToBoolean,
++            replay = lsu.resp.bits.replay.peek().litToBoolean,
++            mqNack = lsu.s2_mq_nack.peek().litToBoolean,
++            handled = lsu.resp.bits.handled.peek().litToBoolean,
++            missReqValid = c.io.miss_req_valid(i).peek().litToBoolean
++          )
++        }
++      }
++      if (c.io.acquire.valid.peek().litToBoolean) {
++        acquires += ((c.io.acquire.bits.addr.peek().litValue, c.io.acquire.bits.param.peek().litValue.toInt))
++      }
++      c.clock.step()
++      for (i <- 0 until loadWidth) {
++        s2(i) = s1(i)
++        s1(i) = s0.get(i)
++      }
++    }
++
++    def idle(n: Int): Unit = for (_ <- 0 until n) step()
++
++    def btotAcquires(set: Int): Seq[BigInt] =
++      acquires.toSeq.filter { case (addr, param) =>
++        param == BtoT && ((addr >> geo.DCacheSetOffset) & (geo.nSets - 1)) == set
++      }.map(_._1)
++
++    def result(ldu: Int, addr: BigInt): Result = {
++      val rs = results.filter(r => r.ldu == ldu && r.req.addr == addr)
++      assert(rs.nonEmpty, f"no resp for ldu $ldu addr $addr%x")
++      rs.last
++    }
++
++    def expectAccepted(ldu: Int, addr: BigInt): Unit = {
++      val r = result(ldu, addr)
++      assert(r.missReqValid && r.handled && !r.mqNack && !r.replay, s"BtoT should be accepted: $r")
++    }
++
++    def expectReplayed(ldu: Int, addr: BigInt): Unit = {
++      val r = result(ldu, addr)
++      assert(!r.handled && r.mqNack && r.replay && r.miss, s"BtoT should be nacked and replayed: $r")
++    }
++  }
++
++  def withDriver(f: Driver => Unit): Unit = {
++    test(LazyModule(new PrefetchWBtoTHarness()).module) { c =>
++      val d = new Driver(c)
++      d.init()
++      d.idle(2)
++      f(d)
++    }
++  }
++
++  it should "nack prefetch_w when BtoTs of the same set are issued back to back by load pipe" in {
++    withDriver { d =>
++      val lines = (0 until nWays).map(w => lineAddr(setX, w))
++      lines.foreach(a => d.step(s0 = Map(0 -> LoadReq(a))))
++      d.idle(8)
++      lines.take(maxBtoT).foreach(a => d.expectAccepted(0, a))
++      d.expectReplayed(0, lines.last)
++      assert(d.btotAcquires(setX) == lines.take(maxBtoT), s"acquires: ${d.acquires}")
++    }
++  }
++
++  it should "nack prefetch_w when a BtoT is accepted by miss queue while prefetch_w is in s1" in {
++    withDriver { d =>
++      d.step(inject = Some((lineAddr(setX, 0), 0)))
++      d.step(inject = Some((lineAddr(setX, 1), 1)))
++      d.idle(4)
++      // prefetch_w: s0
++      d.step(s0 = Map(0 -> LoadReq(lineAddr(setX, 3))))
++      // prefetch_w: s1, the 3rd BtoT enters miss queue
++      d.step(inject = Some((lineAddr(setX, 2), 2)))
++      d.idle(8)
++      d.expectReplayed(0, lineAddr(setX, 3))
++      assert(d.btotAcquires(setX).toSet == (0 until maxBtoT).map(w => lineAddr(setX, w)).toSet, s"acquires: ${d.acquires}")
++    }
++  }
++
++  it should "nack prefetch_w when a BtoT is accepted by miss queue while prefetch_w is in s0" in {
++    withDriver { d =>
++      d.step(inject = Some((lineAddr(setX, 0), 0)))
++      d.step(inject = Some((lineAddr(setX, 1), 1)))
++      d.idle(4)
++      d.step(s0 = Map(0 -> LoadReq(lineAddr(setX, 3))), inject = Some((lineAddr(setX, 2), 2)))
++      d.idle(8)
++      d.expectReplayed(0, lineAddr(setX, 3))
++      assert(d.btotAcquires(setX).length == maxBtoT, s"acquires: ${d.acquires}")
++    }
++  }
++
++  it should "nack prefetch_w when the other load pipe fills the same set" in {
++    withDriver { d =>
++      d.step(inject = Some((lineAddr(setX, 0), 0)))
++      d.step(inject = Some((lineAddr(setX, 1), 1)))
++      d.idle(4)
++      // both reach s2 at the same time, only ldu0 can enter miss queue
++      d.step(s0 = Map(0 -> LoadReq(lineAddr(setX, 2)), 1 -> LoadReq(lineAddr(setX, 3))))
++      // replay of ldu1 is in s1 when the BtoT from ldu0 is accepted by miss queue
++      d.step(s0 = Map(1 -> LoadReq(lineAddr(setX, 3))))
++      d.idle(8)
++      d.expectAccepted(0, lineAddr(setX, 2))
++      val results = d.results.filter(r => r.ldu == 1 && r.req.addr == lineAddr(setX, 3))
++      assert(results.length == 2)
++      results.foreach(r => assert(!r.handled && r.mqNack && r.replay, s"BtoT should be nacked and replayed: $r"))
++      assert(d.btotAcquires(setX).length == maxBtoT, s"acquires: ${d.acquires}")
++    }
++  }
++
++  it should "accept prefetch_w when the set has less than nWays - 1 BtoTs" in {
++    withDriver { d =>
++      (0 until maxBtoT - 1).foreach(w => d.step(inject = Some((lineAddr(setX, w), w))))
++      d.idle(1)
++      d.step(s0 = Map(0 -> LoadReq(lineAddr(setX, maxBtoT - 1))))
++      d.idle(8)
++      d.expectAccepted(0, lineAddr(setX, maxBtoT - 1))
++      assert(d.btotAcquires(setX).length == maxBtoT, s"acquires: ${d.acquires}")
++    }
++  }
++
++  it should "only limit BtoTs of the request's own set" in {
++    withDriver { d =>
++      (0 until maxBtoT).foreach(w => d.step(inject = Some((lineAddr(setX, w), w))))
++      d.step(s0 = Map(0 -> LoadReq(lineAddr(setY, maxBtoT))))
++      d.step(s0 = Map(0 -> LoadReq(lineAddr(setX, maxBtoT))))
++      d.idle(8)
++      d.expectAccepted(0, lineAddr(setY, maxBtoT))
++      d.expectReplayed(0, lineAddr(setX, maxBtoT))
++      assert(d.btotAcquires(setX).length == maxBtoT, s"acquires: ${d.acquires}")
++      assert(d.btotAcquires(setY) == Seq(lineAddr(setY, maxBtoT)), s"acquires: ${d.acquires}")
++    }
++  }
++
++  it should "not change load hit on B line" in {
++    withDriver { d =>
++      (0 until maxBtoT).foreach(w => d.step(inject = Some((lineAddr(setX, w), w))))
++      d.step(s0 = Map(0 -> LoadReq(lineAddr(setX, maxBtoT), write = false)))
++      d.idle(8)
++      val r = d.result(0, lineAddr(setX, maxBtoT))
++      assert(!r.miss && !r.replay && !r.mqNack && !r.missReqValid, s"load should hit: $r")
++    }
++  }
++}

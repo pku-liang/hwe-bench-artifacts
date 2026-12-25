@@ -1,0 +1,118 @@
+diff --git a/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala b/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
+index 0564ae95a..b2cafd94d 100644
+--- a/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
++++ b/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
+@@ -186,13 +186,16 @@ class TLBFA(
+ 
+   val sfence = io.sfence
+   val sfence_valid = sfence.valid && !sfence.bits.hg && !sfence.bits.hv
++  val bitmapEnable = (if (HasBitmapCheck) true.B else false.B) &&
++    io.csr.mbmc.BME === 1.U && io.csr.mbmc.CMODE === 0.U
+   val sfence_vpn = sfence.bits.addr(VAddrBits - 1, offLen)
+   val sfenceHit = entries.map(_.hit(sfence_vpn, sfence.bits.id, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt))
+   val sfenceHit_noasid = entries.map(_.hit(sfence_vpn, sfence.bits.id, ignoreAsid = true, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt))
+-  // Sfence will flush all sectors of an entry when hit
++  // Address-matched sfence flushes all sectors of an entry.
+   when (sfence_valid) {
+-    when (sfence.bits.rs1 || io.csr.priv.virt) { // virtual address *.rs1 <- (rs1===0.U)
+-      // Note: when virt=1, always flush all addr. See hfence.vvma comment.
++    // In bitmap mode an entry may record only one 4 KB sector of a larger mapping.
++    // Flush by ASID without address matching, as we do when virt=1 (see hfence.vvma comment).
++    when (sfence.bits.rs1 || io.csr.priv.virt || bitmapEnable) {
+       when (sfence.bits.rs2) { // asid, but i do not want to support asid, *.rs2 <- (rs2===0.U)
+         // all addr and all asid
+         v.zipWithIndex.map{ case(a, i) => a := a && !((io.csr.priv.virt === false.B && entries(i).s2xlate === noS2xlate) ||
+diff --git a/src/test/scala/xiangshan/cache/mmu/TLBFAFlushTest.scala b/src/test/scala/xiangshan/cache/mmu/TLBFAFlushTest.scala
+new file mode 100644
+index 000000000..b6b5b9b8b
+--- /dev/null
++++ b/src/test/scala/xiangshan/cache/mmu/TLBFAFlushTest.scala
+@@ -0,0 +1,88 @@
++package xiangshan.cache.mmu
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.{LogUtilsOptions, LogUtilsOptionsKey, PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++
++class TLBFAFlushTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "TLBFA sfence.vma"
++
++  it should "invalidate the matching ASID when bitmap mode stores only one 4 KB sector" in {
++    val base = new DefaultConfig
++    implicit val config: Parameters = base.alterPartial {
++      case XSCoreParamsKey => base(XSTileKey).head.copy(HasBitmapCheck = true)
++      case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = false, fpgaPlatform = false)
++      case PerfCounterOptionsKey => PerfCounterOptions(enablePerfPrint = false, enablePerfDB = false,
++        perfLevel = XSPerfLevel.NORMAL, perfDBHartID = 0)
++    }
++
++    test(new TLBFA("sfence_test", ports = 1, nDups = 1, nSets = 1, nWays = 2,
++      normalPage = true, superPage = true)) { dut =>
++      val cachedVpn = 0x120
++      val flushVpn = cachedVpn + 1
++      val cachedAsid = 3
++
++      def clear(data: Data): Unit = data match {
++        case aggregate: Aggregate => aggregate.getElements.foreach(clear)
++        case bool: Bool => bool.poke(false.B)
++        case uint: UInt => uint.poke(0.U)
++        case sint: SInt => sint.poke(0.S)
++        case other => throw new IllegalArgumentException(s"Cannot clear ${other.getClass}")
++      }
++
++      clear(dut.io.csr)
++      clear(dut.io.sfence)
++      clear(dut.io.w.bits)
++      dut.io.w.valid.poke(false.B)
++      dut.io.r.req(0).valid.poke(false.B)
++      dut.io.r.req(0).bits.vpn.poke(cachedVpn.U)
++      dut.io.r.req(0).bits.s2xlate.poke(0.U)
++      dut.io.csr.satp.asid.poke(cachedAsid.U)
++
++      dut.io.w.bits.wayIdx.poke(0.U)
++      dut.io.w.bits.data.s2xlate.poke(0.U)
++      dut.io.w.bits.data.s1.entry.tag.poke((cachedVpn >> 3).U)
++      dut.io.w.bits.data.s1.entry.asid.poke(cachedAsid.U)
++      dut.io.w.bits.data.s1.entry.level.get.poke(0.U)
++      dut.io.w.bits.data.s1.entry.v.poke(true.B)
++      dut.io.w.bits.data.s1.entry.perm.get.r.poke(true.B)
++      dut.io.w.bits.data.s1.valididx(cachedVpn & 7).poke(true.B)
++      dut.io.w.bits.data.s1.pteidx(cachedVpn & 7).poke(true.B)
++      dut.io.w.valid.poke(true.B)
++      dut.clock.step()
++      dut.io.w.valid.poke(false.B)
++
++      def expectLookupHit(hit: Boolean): Unit = {
++        dut.io.r.req(0).valid.poke(true.B)
++        dut.clock.step()
++        dut.io.r.resp(0).valid.expect(true.B)
++        dut.io.r.resp(0).bits.hit.expect(hit.B)
++        dut.io.r.req(0).valid.poke(false.B)
++      }
++
++      def sfence(asid: Int, bme: Int, cmode: Int): Unit = {
++        dut.io.csr.mbmc.BME.poke(bme.U)
++        dut.io.csr.mbmc.CMODE.poke(cmode.U)
++        dut.io.sfence.bits.addr.poke((flushVpn << 12).U)
++        dut.io.sfence.bits.id.poke(asid.U)
++        dut.io.sfence.valid.poke(true.B)
++        dut.clock.step()
++        dut.io.sfence.valid.poke(false.B)
++      }
++
++      expectLookupHit(true)
++      sfence(asid = cachedAsid + 1, bme = 1, cmode = 0)
++      expectLookupHit(true)
++      sfence(asid = cachedAsid, bme = 0, cmode = 0)
++      expectLookupHit(true)
++      sfence(asid = cachedAsid, bme = 1, cmode = 1)
++      expectLookupHit(true)
++      sfence(asid = cachedAsid, bme = 1, cmode = 0)
++      expectLookupHit(false)
++    }
++  }
++}

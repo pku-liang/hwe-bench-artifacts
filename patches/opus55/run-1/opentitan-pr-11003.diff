@@ -1,0 +1,906 @@
+diff --git a/hw/ip/entropy_src/data/entropy_src.hjson b/hw/ip/entropy_src/data/entropy_src.hjson
+index 7d58b2151..ff835842a 100644
+--- a/hw/ip/entropy_src/data/entropy_src.hjson
++++ b/hw/ip/entropy_src/data/entropy_src.hjson
+@@ -1119,11 +1119,37 @@
+                 can read data from the health check packer FIFO, then do optional health
+                 checks or optional conditioning, then insert the results back into the flow.
+                 Also, the !!FW_OV_CONTROL.FW_OV_MODE bit must be set.
++                If the inserted entropy is to be conditioned by the SHA3 block (i.e., the
++                conditioner is not bypassed), the insertion must be framed by setting and
++                clearing !!FW_OV_SHA3_START.FW_OV_INSERT_START.
+                 '''
+           resval: "0x5"
+         },
+       ]
+     },
++    { name: "FW_OV_SHA3_START",
++      desc: "Firmware override sha3 block start control register",
++      swaccess: "rw",
++      hwaccess: "hro",
++      tags: [// Exclude from writes to these field because they cause side affects.
++             "excl:CsrAllTests:CsrExclAll"]
++      fields: [
++        { bits: "3:0",
++          name: "FW_OV_INSERT_START",
++          mubi: true,
++          desc: '''
++                Setting this field to kMuBi4True will instruct the ENTROPY_SRC main state machine
++                to start the SHA3 process and be ready to accept entropy data. This field should
++                be set prior to writing the !!FW_OV_WR_DATA register. Once all data has been written,
++                this field should be set to kMuBi4False. Once that happened, the SHA3 block will finish
++                processing and push the result into the ESFINAL FIFO.
++                This field is only used when both !!FW_OV_CONTROL.FW_OV_MODE and
++                !!FW_OV_CONTROL.FW_OV_ENTROPY_INSERT are set and the conditioner is not bypassed.
++                '''
++          resval: false
++        },
++      ]
++    },
+     { name: "FW_OV_RD_DATA",
+       desc: "Firmware override Observe FIFO read register",
+       swaccess: "ro",
+@@ -1147,7 +1173,9 @@
+         { bits: "31:0",
+           desc: '''A write to  this register will insert entropy back into the entropy source
+                 module flow. Both !!FW_OV_CONTROL.FW_OV_MODE and !!FW_OV_CONTROL.FW_OV_ENTROPY_INSERT bits need to be set
+-                to enable the insertion.
++                to enable the insertion. When the inserted entropy is routed through the conditioner,
++                the data is only absorbed by the SHA3 block while !!FW_OV_SHA3_START.FW_OV_INSERT_START
++                is set; data written outside of that window is discarded.
+                 '''
+         }
+       ]
+@@ -1258,6 +1286,14 @@
+                 Writing a zero resets this status bit.
+                 '''
+         }
++        { bits: "7",
++          name: "FW_OV_SHA3_START_FIELD_ALERT",
++          desc: '''
++                This bit is set when the FW_OV_INSERT_START field in the !!FW_OV_SHA3_START register is set to
++                a value other than 0x5 or 0xA.
++                Writing a zero resets this status bit.
++                '''
++        }
+         { bits: "8",
+           name: "FW_OV_MODE_FIELD_ALERT",
+           desc: '''
+diff --git a/hw/ip/entropy_src/doc/_index.md b/hw/ip/entropy_src/doc/_index.md
+index 0a1ebbd22..be2650021 100644
+--- a/hw/ip/entropy_src/doc/_index.md
++++ b/hw/ip/entropy_src/doc/_index.md
+@@ -139,6 +139,13 @@ Optionally, firmware can do the conditioning function, assuming the the hardware
+ Once firmware has processed the entropy, it will write the entropy back into the pre-conditioner FIFO.
+ The firmware override control bits will be set such that the new entropy will resume normal flow operation.
+ 
++When the inserted entropy is conditioned by the SHA3 block (i.e., the conditioner is not bypassed), firmware controls the timing of the conditioning operation.
++In this case, the main state machine does not follow the health test timing of the normal flow, but keeps the SHA3 block idle until firmware starts the transfer by setting {{< regref "FW_OV_SHA3_START.FW_OV_INSERT_START" >}} to `kMuBi4True`.
++Firmware then writes the message to be conditioned into the {{< regref "FW_OV_WR_DATA" >}} register.
++Once the complete message has been written, firmware sets {{< regref "FW_OV_SHA3_START.FW_OV_INSERT_START" >}} to `kMuBi4False`, upon which the SHA3 block processes the message and the conditioned result is pushed into the final entropy FIFO.
++The main state machine then returns to the idle state and waits for the next transfer to be started by firmware.
++Entropy written into {{< regref "FW_OV_WR_DATA" >}} outside of such a transfer is discarded.
++
+ Vendor-specific tests are supported through an external health test interface (xht).
+ This is the same interface that is used for the internal health tests.
+ Below is a description of this interface:
+diff --git a/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv b/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
+index c25ac964d..05dc8c4b9 100644
+--- a/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
++++ b/hw/ip/entropy_src/dv/env/entropy_src_scoreboard.sv
+@@ -831,6 +831,8 @@ class entropy_src_scoreboard extends cip_base_scoreboard#(
+       end
+       "fw_ov_control": begin
+       end
++      "fw_ov_sha3_start": begin
++      end
+       "fw_ov_rd_data": begin
+       end
+       "fw_ov_wr_data": begin
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 8ed80782c..4ecb79568 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -81,6 +81,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic       fw_ov_entropy_insert;
+   logic       fw_ov_entropy_insert_pfe;
+   logic       fw_ov_entropy_insert_pfa;
++  logic       fw_ov_mode_entropy_insert;
++  logic       fw_ov_sha3_start_pfe;
++  logic       fw_ov_sha3_start_pfa;
+   logic [ObserveFifoWidth-1:0] fw_ov_wr_data;
+   logic       fw_ov_fifo_rd_pulse;
+   logic       fw_ov_fifo_wr_pulse;
+@@ -586,9 +589,29 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .mubi_o(mubi_fw_ov_entropy_insert_fanout)
+   );
+ 
++  // SEC_CM: CONFIG.MUBI
++  mubi4_t mubi_fw_ov_sha3_start;
++  mubi4_t [1:0] mubi_fw_ov_sha3_start_fanout;
++  assign mubi_fw_ov_sha3_start = mubi4_t'(reg2hw.fw_ov_sha3_start.q);
++  assign fw_ov_sha3_start_pfe = mubi4_test_true_strict(mubi_fw_ov_sha3_start_fanout[0]);
++  assign fw_ov_sha3_start_pfa = mubi4_test_invalid(mubi_fw_ov_sha3_start_fanout[1]);
++  assign hw2reg.recov_alert_sts.fw_ov_sha3_start_field_alert.de = fw_ov_sha3_start_pfa;
++  assign hw2reg.recov_alert_sts.fw_ov_sha3_start_field_alert.d  = fw_ov_sha3_start_pfa;
++
++  prim_mubi4_sync #(
++    .NumCopies(2),
++    .AsyncOn(0)
++  ) u_prim_mubi4_sync_fw_ov_sha3_start (
++    .clk_i,
++    .rst_ni,
++    .mubi_i(mubi_fw_ov_sha3_start),
++    .mubi_o(mubi_fw_ov_sha3_start_fanout)
++  );
++
+   // firmware override controls
+   assign fw_ov_mode = efuse_es_sw_ov_en && fw_ov_mode_pfe;
+   assign fw_ov_entropy_insert = fw_ov_entropy_insert_pfe;
++  assign fw_ov_mode_entropy_insert = fw_ov_mode && fw_ov_entropy_insert;
+   assign fw_ov_fifo_rd_pulse = reg2hw.fw_ov_rd_data.re;
+   assign hw2reg.fw_ov_rd_data.d = sfifo_observe_rdata;
+   assign fw_ov_fifo_wr_pulse = reg2hw.fw_ov_wr_data.qe;
+@@ -1926,6 +1949,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+          rng_bit_enable_pfa ||
+          fw_ov_mode_pfa ||
+          fw_ov_entropy_insert_pfa ||
++         fw_ov_sha3_start_pfa ||
+          es_route_pfa ||
+          es_type_pfa ||
+          es_main_sm_alert ||
+@@ -2296,6 +2320,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .clk_i                (clk_i),
+     .rst_ni               (rst_ni),
+     .enable_i             (es_enable_q_fo[26]),
++    .fw_ov_ent_insert_i   (fw_ov_mode_entropy_insert),
++    .fw_ov_sha3_start_i   (fw_ov_sha3_start_pfe),
+     .ht_done_pulse_i      (ht_done_pulse_q),
+     .ht_fail_pulse_i      (ht_failed_q),
+     .alert_thresh_fail_i  (alert_threshold_fail),
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+index 7090966fa..cce109601 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+@@ -13,6 +13,8 @@ module entropy_src_main_sm #(
+   input logic                   rst_ni,
+ 
+   input logic                   enable_i,
++  input logic                   fw_ov_ent_insert_i,
++  input logic                   fw_ov_sha3_start_i,
+   input logic                   ht_done_pulse_i,
+   input logic                   ht_fail_pulse_i,
+   input logic                   alert_thresh_fail_i,
+@@ -38,20 +40,20 @@ module entropy_src_main_sm #(
+ );
+ 
+ // Encoding generated with:
+-// $ ./util/design/sparse-fsm-encode.py -d 3 -m 19 -n 9 \
+-//      -s 1097041703 --language=sv
++// $ ./util/design/sparse-fsm-encode.py -d 3 -m 21 -n 9 \
++//      -s 1897551609 --language=sv
+ //
+ // Hamming distance histogram:
+ //
+ //  0: --
+ //  1: --
+ //  2: --
+-//  3: |||||||||||||| (19.88%)
+-//  4: |||||||||||||||||||| (27.49%)
+-//  5: |||||||||||||||||| (25.73%)
+-//  6: |||||||||||| (17.54%)
+-//  7: ||||| (7.02%)
+-//  8: | (2.34%)
++//  3: ||||||||||||| (20.00%)
++//  4: |||||||||||||||||||| (29.52%)
++//  5: |||||||||||||||| (24.76%)
++//  6: |||||||||| (16.19%)
++//  7: ||||| (7.62%)
++//  8: | (1.90%)
+ //  9: --
+ //
+ // Minimum Hamming distance: 3
+@@ -61,25 +63,27 @@ module entropy_src_main_sm #(
+ //
+ 
+   typedef enum logic [StateWidth-1:0] {
+-    Idle              = 9'b001011110, // idle
+-    BootHTRunning     = 9'b010101111, // boot mode, wait for health test done pulse
+-    BootPostHTChk     = 9'b011001101, // boot mode, wait for post health test packer not empty state
+-    BootPhaseDone     = 9'b101011000, // boot mode, stay here until master enable is off
+-    StartupHTStart    = 9'b000111011, // startup mode, pulse the sha3 start input
+-    StartupPhase1     = 9'b010111000, // startup mode, look for first test pass/fail
+-    StartupPass1      = 9'b000010101, // startup mode, look for first test pass/fail, done if pass
+-    StartupFail1      = 9'b001100100, // startup mode, look for second fail, alert if fail
+-    ContHTStart       = 9'b111010011, // continuous test mode, pulse the sha3 start input
+-    ContHTRunning     = 9'b100101000, // continuous test mode, wait for health test done pulse
+-    Sha3MsgDone       = 9'b000100001, // sha3 mode, all input messages added, ready to process
+-    Sha3Prep          = 9'b011100010, // sha3 mode, request csrng arb to reduce power
+-    Sha3Process       = 9'b101001111, // sha3 mode, pulse the sha3 process input
+-    Sha3Valid         = 9'b110111110, // sha3 mode, wait for sha3 valid indication
+-    Sha3Done          = 9'b011010000, // sha3 mode, capture sha3 result, pulse done input
+-    Sha3Quiesce       = 9'b110010100, // sha3 mode, goto alert state or continuous check mode
+-    AlertState        = 9'b110100011, // if some alert condition occurs, pulse an alert indication
+-    AlertHang         = 9'b100010010, // after pulsing alert signal, hang here until sw handles
+-    Error             = 9'b100100110  // illegal state reached and hang
++    Idle              = 9'b001110110, // idle
++    BootHTRunning     = 9'b000110011, // boot mode, wait for health test done pulse
++    BootPostHTChk     = 9'b010011111, // boot mode, wait for post health test packer not empty state
++    BootPhaseDone     = 9'b011011000, // boot mode, stay here until master enable is off
++    StartupHTStart    = 9'b101010101, // startup mode, pulse the sha3 start input
++    StartupPhase1     = 9'b100000011, // startup mode, look for first test pass/fail
++    StartupPass1      = 9'b011001101, // startup mode, look for first test pass/fail, done if pass
++    StartupFail1      = 9'b110100101, // startup mode, look for second fail, alert if fail
++    ContHTStart       = 9'b110111001, // continuous test mode, pulse the sha3 start input
++    ContHTRunning     = 9'b011000010, // continuous test mode, wait for health test done pulse
++    FWInsertStart     = 9'b110110110, // fw ov mode, wait for fw to start the sha3 block
++    FWInsertMsg       = 9'b110001010, // fw ov mode, insert fw message into sha3 block
++    Sha3MsgDone       = 9'b101110000, // sha3 mode, all input messages added, ready to process
++    Sha3Prep          = 9'b111110011, // sha3 mode, request csrng arb to reduce power
++    Sha3Process       = 9'b000101100, // sha3 mode, pulse the sha3 process input
++    Sha3Valid         = 9'b001101001, // sha3 mode, wait for sha3 valid indication
++    Sha3Done          = 9'b100111111, // sha3 mode, capture sha3 result, pulse done input
++    Sha3Quiesce       = 9'b000000101, // sha3 mode, goto alert state, continuous check mode or idle
++    AlertState        = 9'b010110000, // if some alert condition occurs, pulse an alert indication
++    AlertHang         = 9'b011101110, // after pulsing alert signal, hang here until sw handles
++    Error             = 9'b111000001  // illegal state reached and hang
+   } state_e;
+ 
+   state_e state_d, state_q;
+@@ -122,6 +126,9 @@ module entropy_src_main_sm #(
+         if (enable_i) begin
+           if (bypass_mode_i) begin
+             state_d = BootHTRunning;
++          end else if (fw_ov_ent_insert_i) begin
++            // fw ov insert mode, conditioning is timed by fw, not the health tests
++            state_d = FWInsertStart;
+           end else begin
+             state_d = StartupHTStart;
+           end
+@@ -229,6 +236,22 @@ module entropy_src_main_sm #(
+           state_d = Sha3MsgDone;
+         end
+       end
++      FWInsertStart: begin
++        // keep sha3 idle until fw starts the transfer
++        if (!enable_i) begin
++          state_d = Idle;
++        end else if (fw_ov_sha3_start_i) begin
++          sha3_start_o = 1'b1;
++          state_d = FWInsertMsg;
++        end
++      end
++      FWInsertMsg: begin
++        // fw is supplying the message, process it once fw clears the start
++        // (on a disable, the started sha3 operation still has to be closed out)
++        if (!fw_ov_sha3_start_i || !enable_i) begin
++          state_d = Sha3MsgDone;
++        end
++      end
+       Sha3MsgDone: begin
+         state_d = Sha3Prep;
+       end
+@@ -264,7 +287,8 @@ module entropy_src_main_sm #(
+         end
+       end
+       Sha3Quiesce: begin
+-        if (!enable_i) begin
++        // in fw ov insert mode the transfer is complete, wait for fw to start the next one
++        if (!enable_i || fw_ov_ent_insert_i) begin
+           state_d = Idle;
+         end else if (alert_thresh_fail_i) begin
+           state_d = AlertState;
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv b/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv
+index 51a4925a1..210b601e4 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv
+@@ -242,6 +242,10 @@ package entropy_src_reg_pkg;
+     } fw_ov_entropy_insert;
+   } entropy_src_reg2hw_fw_ov_control_reg_t;
+ 
++  typedef struct packed {
++    logic [3:0]  q;
++  } entropy_src_reg2hw_fw_ov_sha3_start_reg_t;
++
+   typedef struct packed {
+     logic [31:0] q;
+     logic        re;
+@@ -579,6 +583,10 @@ package entropy_src_reg_pkg;
+       logic        d;
+       logic        de;
+     } rng_bit_enable_field_alert;
++    struct packed {
++      logic        d;
++      logic        de;
++    } fw_ov_sha3_start_field_alert;
+     struct packed {
+       logic        d;
+       logic        de;
+@@ -650,27 +658,28 @@ package entropy_src_reg_pkg;
+ 
+   // Register -> HW type
+   typedef struct packed {
+-    entropy_src_reg2hw_intr_state_reg_t intr_state; // [540:537]
+-    entropy_src_reg2hw_intr_enable_reg_t intr_enable; // [536:533]
+-    entropy_src_reg2hw_intr_test_reg_t intr_test; // [532:525]
+-    entropy_src_reg2hw_alert_test_reg_t alert_test; // [524:521]
+-    entropy_src_reg2hw_sw_regupd_reg_t sw_regupd; // [520:520]
+-    entropy_src_reg2hw_module_enable_reg_t module_enable; // [519:516]
+-    entropy_src_reg2hw_conf_reg_t conf; // [515:498]
+-    entropy_src_reg2hw_entropy_control_reg_t entropy_control; // [497:490]
+-    entropy_src_reg2hw_entropy_data_reg_t entropy_data; // [489:457]
+-    entropy_src_reg2hw_health_test_windows_reg_t health_test_windows; // [456:425]
+-    entropy_src_reg2hw_repcnt_thresholds_reg_t repcnt_thresholds; // [424:391]
+-    entropy_src_reg2hw_repcnts_thresholds_reg_t repcnts_thresholds; // [390:357]
+-    entropy_src_reg2hw_adaptp_hi_thresholds_reg_t adaptp_hi_thresholds; // [356:323]
+-    entropy_src_reg2hw_adaptp_lo_thresholds_reg_t adaptp_lo_thresholds; // [322:289]
+-    entropy_src_reg2hw_bucket_thresholds_reg_t bucket_thresholds; // [288:255]
+-    entropy_src_reg2hw_markov_hi_thresholds_reg_t markov_hi_thresholds; // [254:221]
+-    entropy_src_reg2hw_markov_lo_thresholds_reg_t markov_lo_thresholds; // [220:187]
+-    entropy_src_reg2hw_extht_hi_thresholds_reg_t extht_hi_thresholds; // [186:153]
+-    entropy_src_reg2hw_extht_lo_thresholds_reg_t extht_lo_thresholds; // [152:119]
+-    entropy_src_reg2hw_alert_threshold_reg_t alert_threshold; // [118:87]
+-    entropy_src_reg2hw_fw_ov_control_reg_t fw_ov_control; // [86:79]
++    entropy_src_reg2hw_intr_state_reg_t intr_state; // [544:541]
++    entropy_src_reg2hw_intr_enable_reg_t intr_enable; // [540:537]
++    entropy_src_reg2hw_intr_test_reg_t intr_test; // [536:529]
++    entropy_src_reg2hw_alert_test_reg_t alert_test; // [528:525]
++    entropy_src_reg2hw_sw_regupd_reg_t sw_regupd; // [524:524]
++    entropy_src_reg2hw_module_enable_reg_t module_enable; // [523:520]
++    entropy_src_reg2hw_conf_reg_t conf; // [519:502]
++    entropy_src_reg2hw_entropy_control_reg_t entropy_control; // [501:494]
++    entropy_src_reg2hw_entropy_data_reg_t entropy_data; // [493:461]
++    entropy_src_reg2hw_health_test_windows_reg_t health_test_windows; // [460:429]
++    entropy_src_reg2hw_repcnt_thresholds_reg_t repcnt_thresholds; // [428:395]
++    entropy_src_reg2hw_repcnts_thresholds_reg_t repcnts_thresholds; // [394:361]
++    entropy_src_reg2hw_adaptp_hi_thresholds_reg_t adaptp_hi_thresholds; // [360:327]
++    entropy_src_reg2hw_adaptp_lo_thresholds_reg_t adaptp_lo_thresholds; // [326:293]
++    entropy_src_reg2hw_bucket_thresholds_reg_t bucket_thresholds; // [292:259]
++    entropy_src_reg2hw_markov_hi_thresholds_reg_t markov_hi_thresholds; // [258:225]
++    entropy_src_reg2hw_markov_lo_thresholds_reg_t markov_lo_thresholds; // [224:191]
++    entropy_src_reg2hw_extht_hi_thresholds_reg_t extht_hi_thresholds; // [190:157]
++    entropy_src_reg2hw_extht_lo_thresholds_reg_t extht_lo_thresholds; // [156:123]
++    entropy_src_reg2hw_alert_threshold_reg_t alert_threshold; // [122:91]
++    entropy_src_reg2hw_fw_ov_control_reg_t fw_ov_control; // [90:83]
++    entropy_src_reg2hw_fw_ov_sha3_start_reg_t fw_ov_sha3_start; // [82:79]
+     entropy_src_reg2hw_fw_ov_rd_data_reg_t fw_ov_rd_data; // [78:46]
+     entropy_src_reg2hw_fw_ov_wr_data_reg_t fw_ov_wr_data; // [45:13]
+     entropy_src_reg2hw_observe_fifo_thresh_reg_t observe_fifo_thresh; // [12:6]
+@@ -679,42 +688,42 @@ package entropy_src_reg_pkg;
+ 
+   // HW -> register type
+   typedef struct packed {
+-    entropy_src_hw2reg_intr_state_reg_t intr_state; // [1052:1045]
+-    entropy_src_hw2reg_regwen_reg_t regwen; // [1044:1043]
+-    entropy_src_hw2reg_entropy_data_reg_t entropy_data; // [1042:1011]
+-    entropy_src_hw2reg_repcnt_thresholds_reg_t repcnt_thresholds; // [1010:979]
+-    entropy_src_hw2reg_repcnts_thresholds_reg_t repcnts_thresholds; // [978:947]
+-    entropy_src_hw2reg_adaptp_hi_thresholds_reg_t adaptp_hi_thresholds; // [946:915]
+-    entropy_src_hw2reg_adaptp_lo_thresholds_reg_t adaptp_lo_thresholds; // [914:883]
+-    entropy_src_hw2reg_bucket_thresholds_reg_t bucket_thresholds; // [882:851]
+-    entropy_src_hw2reg_markov_hi_thresholds_reg_t markov_hi_thresholds; // [850:819]
+-    entropy_src_hw2reg_markov_lo_thresholds_reg_t markov_lo_thresholds; // [818:787]
+-    entropy_src_hw2reg_extht_hi_thresholds_reg_t extht_hi_thresholds; // [786:755]
+-    entropy_src_hw2reg_extht_lo_thresholds_reg_t extht_lo_thresholds; // [754:723]
+-    entropy_src_hw2reg_repcnt_hi_watermarks_reg_t repcnt_hi_watermarks; // [722:691]
+-    entropy_src_hw2reg_repcnts_hi_watermarks_reg_t repcnts_hi_watermarks; // [690:659]
+-    entropy_src_hw2reg_adaptp_hi_watermarks_reg_t adaptp_hi_watermarks; // [658:627]
+-    entropy_src_hw2reg_adaptp_lo_watermarks_reg_t adaptp_lo_watermarks; // [626:595]
+-    entropy_src_hw2reg_extht_hi_watermarks_reg_t extht_hi_watermarks; // [594:563]
+-    entropy_src_hw2reg_extht_lo_watermarks_reg_t extht_lo_watermarks; // [562:531]
+-    entropy_src_hw2reg_bucket_hi_watermarks_reg_t bucket_hi_watermarks; // [530:499]
+-    entropy_src_hw2reg_markov_hi_watermarks_reg_t markov_hi_watermarks; // [498:467]
+-    entropy_src_hw2reg_markov_lo_watermarks_reg_t markov_lo_watermarks; // [466:435]
+-    entropy_src_hw2reg_repcnt_total_fails_reg_t repcnt_total_fails; // [434:403]
+-    entropy_src_hw2reg_repcnts_total_fails_reg_t repcnts_total_fails; // [402:371]
+-    entropy_src_hw2reg_adaptp_hi_total_fails_reg_t adaptp_hi_total_fails; // [370:339]
+-    entropy_src_hw2reg_adaptp_lo_total_fails_reg_t adaptp_lo_total_fails; // [338:307]
+-    entropy_src_hw2reg_bucket_total_fails_reg_t bucket_total_fails; // [306:275]
+-    entropy_src_hw2reg_markov_hi_total_fails_reg_t markov_hi_total_fails; // [274:243]
+-    entropy_src_hw2reg_markov_lo_total_fails_reg_t markov_lo_total_fails; // [242:211]
+-    entropy_src_hw2reg_extht_hi_total_fails_reg_t extht_hi_total_fails; // [210:179]
+-    entropy_src_hw2reg_extht_lo_total_fails_reg_t extht_lo_total_fails; // [178:147]
+-    entropy_src_hw2reg_alert_summary_fail_counts_reg_t alert_summary_fail_counts; // [146:131]
+-    entropy_src_hw2reg_alert_fail_counts_reg_t alert_fail_counts; // [130:103]
+-    entropy_src_hw2reg_extht_fail_counts_reg_t extht_fail_counts; // [102:95]
+-    entropy_src_hw2reg_fw_ov_rd_data_reg_t fw_ov_rd_data; // [94:63]
+-    entropy_src_hw2reg_debug_status_reg_t debug_status; // [62:42]
+-    entropy_src_hw2reg_recov_alert_sts_reg_t recov_alert_sts; // [41:18]
++    entropy_src_hw2reg_intr_state_reg_t intr_state; // [1054:1047]
++    entropy_src_hw2reg_regwen_reg_t regwen; // [1046:1045]
++    entropy_src_hw2reg_entropy_data_reg_t entropy_data; // [1044:1013]
++    entropy_src_hw2reg_repcnt_thresholds_reg_t repcnt_thresholds; // [1012:981]
++    entropy_src_hw2reg_repcnts_thresholds_reg_t repcnts_thresholds; // [980:949]
++    entropy_src_hw2reg_adaptp_hi_thresholds_reg_t adaptp_hi_thresholds; // [948:917]
++    entropy_src_hw2reg_adaptp_lo_thresholds_reg_t adaptp_lo_thresholds; // [916:885]
++    entropy_src_hw2reg_bucket_thresholds_reg_t bucket_thresholds; // [884:853]
++    entropy_src_hw2reg_markov_hi_thresholds_reg_t markov_hi_thresholds; // [852:821]
++    entropy_src_hw2reg_markov_lo_thresholds_reg_t markov_lo_thresholds; // [820:789]
++    entropy_src_hw2reg_extht_hi_thresholds_reg_t extht_hi_thresholds; // [788:757]
++    entropy_src_hw2reg_extht_lo_thresholds_reg_t extht_lo_thresholds; // [756:725]
++    entropy_src_hw2reg_repcnt_hi_watermarks_reg_t repcnt_hi_watermarks; // [724:693]
++    entropy_src_hw2reg_repcnts_hi_watermarks_reg_t repcnts_hi_watermarks; // [692:661]
++    entropy_src_hw2reg_adaptp_hi_watermarks_reg_t adaptp_hi_watermarks; // [660:629]
++    entropy_src_hw2reg_adaptp_lo_watermarks_reg_t adaptp_lo_watermarks; // [628:597]
++    entropy_src_hw2reg_extht_hi_watermarks_reg_t extht_hi_watermarks; // [596:565]
++    entropy_src_hw2reg_extht_lo_watermarks_reg_t extht_lo_watermarks; // [564:533]
++    entropy_src_hw2reg_bucket_hi_watermarks_reg_t bucket_hi_watermarks; // [532:501]
++    entropy_src_hw2reg_markov_hi_watermarks_reg_t markov_hi_watermarks; // [500:469]
++    entropy_src_hw2reg_markov_lo_watermarks_reg_t markov_lo_watermarks; // [468:437]
++    entropy_src_hw2reg_repcnt_total_fails_reg_t repcnt_total_fails; // [436:405]
++    entropy_src_hw2reg_repcnts_total_fails_reg_t repcnts_total_fails; // [404:373]
++    entropy_src_hw2reg_adaptp_hi_total_fails_reg_t adaptp_hi_total_fails; // [372:341]
++    entropy_src_hw2reg_adaptp_lo_total_fails_reg_t adaptp_lo_total_fails; // [340:309]
++    entropy_src_hw2reg_bucket_total_fails_reg_t bucket_total_fails; // [308:277]
++    entropy_src_hw2reg_markov_hi_total_fails_reg_t markov_hi_total_fails; // [276:245]
++    entropy_src_hw2reg_markov_lo_total_fails_reg_t markov_lo_total_fails; // [244:213]
++    entropy_src_hw2reg_extht_hi_total_fails_reg_t extht_hi_total_fails; // [212:181]
++    entropy_src_hw2reg_extht_lo_total_fails_reg_t extht_lo_total_fails; // [180:149]
++    entropy_src_hw2reg_alert_summary_fail_counts_reg_t alert_summary_fail_counts; // [148:133]
++    entropy_src_hw2reg_alert_fail_counts_reg_t alert_fail_counts; // [132:105]
++    entropy_src_hw2reg_extht_fail_counts_reg_t extht_fail_counts; // [104:97]
++    entropy_src_hw2reg_fw_ov_rd_data_reg_t fw_ov_rd_data; // [96:65]
++    entropy_src_hw2reg_debug_status_reg_t debug_status; // [64:44]
++    entropy_src_hw2reg_recov_alert_sts_reg_t recov_alert_sts; // [43:18]
+     entropy_src_hw2reg_err_code_reg_t err_code; // [17:0]
+   } entropy_src_hw2reg_t;
+ 
+@@ -764,13 +773,14 @@ package entropy_src_reg_pkg;
+   parameter logic [BlockAw-1:0] ENTROPY_SRC_ALERT_FAIL_COUNTS_OFFSET = 8'h a8;
+   parameter logic [BlockAw-1:0] ENTROPY_SRC_EXTHT_FAIL_COUNTS_OFFSET = 8'h ac;
+   parameter logic [BlockAw-1:0] ENTROPY_SRC_FW_OV_CONTROL_OFFSET = 8'h b0;
+-  parameter logic [BlockAw-1:0] ENTROPY_SRC_FW_OV_RD_DATA_OFFSET = 8'h b4;
+-  parameter logic [BlockAw-1:0] ENTROPY_SRC_FW_OV_WR_DATA_OFFSET = 8'h b8;
+-  parameter logic [BlockAw-1:0] ENTROPY_SRC_OBSERVE_FIFO_THRESH_OFFSET = 8'h bc;
+-  parameter logic [BlockAw-1:0] ENTROPY_SRC_DEBUG_STATUS_OFFSET = 8'h c0;
+-  parameter logic [BlockAw-1:0] ENTROPY_SRC_RECOV_ALERT_STS_OFFSET = 8'h c4;
+-  parameter logic [BlockAw-1:0] ENTROPY_SRC_ERR_CODE_OFFSET = 8'h c8;
+-  parameter logic [BlockAw-1:0] ENTROPY_SRC_ERR_CODE_TEST_OFFSET = 8'h cc;
++  parameter logic [BlockAw-1:0] ENTROPY_SRC_FW_OV_SHA3_START_OFFSET = 8'h b4;
++  parameter logic [BlockAw-1:0] ENTROPY_SRC_FW_OV_RD_DATA_OFFSET = 8'h b8;
++  parameter logic [BlockAw-1:0] ENTROPY_SRC_FW_OV_WR_DATA_OFFSET = 8'h bc;
++  parameter logic [BlockAw-1:0] ENTROPY_SRC_OBSERVE_FIFO_THRESH_OFFSET = 8'h c0;
++  parameter logic [BlockAw-1:0] ENTROPY_SRC_DEBUG_STATUS_OFFSET = 8'h c4;
++  parameter logic [BlockAw-1:0] ENTROPY_SRC_RECOV_ALERT_STS_OFFSET = 8'h c8;
++  parameter logic [BlockAw-1:0] ENTROPY_SRC_ERR_CODE_OFFSET = 8'h cc;
++  parameter logic [BlockAw-1:0] ENTROPY_SRC_ERR_CODE_TEST_OFFSET = 8'h d0;
+ 
+   // Reset values for hwext registers and their fields
+   parameter logic [3:0] ENTROPY_SRC_INTR_TEST_RESVAL = 4'h 0;
+@@ -887,6 +897,7 @@ package entropy_src_reg_pkg;
+     ENTROPY_SRC_ALERT_FAIL_COUNTS,
+     ENTROPY_SRC_EXTHT_FAIL_COUNTS,
+     ENTROPY_SRC_FW_OV_CONTROL,
++    ENTROPY_SRC_FW_OV_SHA3_START,
+     ENTROPY_SRC_FW_OV_RD_DATA,
+     ENTROPY_SRC_FW_OV_WR_DATA,
+     ENTROPY_SRC_OBSERVE_FIFO_THRESH,
+@@ -897,7 +908,7 @@ package entropy_src_reg_pkg;
+   } entropy_src_id_e;
+ 
+   // Register width information to check illegal writes
+-  parameter logic [3:0] ENTROPY_SRC_PERMIT [52] = '{
++  parameter logic [3:0] ENTROPY_SRC_PERMIT [53] = '{
+     4'b 0001, // index[ 0] ENTROPY_SRC_INTR_STATE
+     4'b 0001, // index[ 1] ENTROPY_SRC_INTR_ENABLE
+     4'b 0001, // index[ 2] ENTROPY_SRC_INTR_TEST
+@@ -943,13 +954,14 @@ package entropy_src_reg_pkg;
+     4'b 1111, // index[42] ENTROPY_SRC_ALERT_FAIL_COUNTS
+     4'b 0001, // index[43] ENTROPY_SRC_EXTHT_FAIL_COUNTS
+     4'b 0001, // index[44] ENTROPY_SRC_FW_OV_CONTROL
+-    4'b 1111, // index[45] ENTROPY_SRC_FW_OV_RD_DATA
+-    4'b 1111, // index[46] ENTROPY_SRC_FW_OV_WR_DATA
+-    4'b 0001, // index[47] ENTROPY_SRC_OBSERVE_FIFO_THRESH
+-    4'b 1111, // index[48] ENTROPY_SRC_DEBUG_STATUS
+-    4'b 0011, // index[49] ENTROPY_SRC_RECOV_ALERT_STS
+-    4'b 1111, // index[50] ENTROPY_SRC_ERR_CODE
+-    4'b 0001  // index[51] ENTROPY_SRC_ERR_CODE_TEST
++    4'b 0001, // index[45] ENTROPY_SRC_FW_OV_SHA3_START
++    4'b 1111, // index[46] ENTROPY_SRC_FW_OV_RD_DATA
++    4'b 1111, // index[47] ENTROPY_SRC_FW_OV_WR_DATA
++    4'b 0001, // index[48] ENTROPY_SRC_OBSERVE_FIFO_THRESH
++    4'b 1111, // index[49] ENTROPY_SRC_DEBUG_STATUS
++    4'b 0011, // index[50] ENTROPY_SRC_RECOV_ALERT_STS
++    4'b 1111, // index[51] ENTROPY_SRC_ERR_CODE
++    4'b 0001  // index[52] ENTROPY_SRC_ERR_CODE_TEST
+   };
+ 
+ endpackage
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_reg_top.sv b/hw/ip/entropy_src/rtl/entropy_src_reg_top.sv
+index d0cb6e1d8..998ce413c 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_reg_top.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_reg_top.sv
+@@ -292,6 +292,9 @@ module entropy_src_reg_top (
+   logic [3:0] fw_ov_control_fw_ov_mode_wd;
+   logic [3:0] fw_ov_control_fw_ov_entropy_insert_qs;
+   logic [3:0] fw_ov_control_fw_ov_entropy_insert_wd;
++  logic fw_ov_sha3_start_we;
++  logic [3:0] fw_ov_sha3_start_qs;
++  logic [3:0] fw_ov_sha3_start_wd;
+   logic fw_ov_rd_data_re;
+   logic [31:0] fw_ov_rd_data_qs;
+   logic fw_ov_wr_data_we;
+@@ -320,6 +323,8 @@ module entropy_src_reg_top (
+   logic recov_alert_sts_threshold_scope_field_alert_wd;
+   logic recov_alert_sts_rng_bit_enable_field_alert_qs;
+   logic recov_alert_sts_rng_bit_enable_field_alert_wd;
++  logic recov_alert_sts_fw_ov_sha3_start_field_alert_qs;
++  logic recov_alert_sts_fw_ov_sha3_start_field_alert_wd;
+   logic recov_alert_sts_fw_ov_mode_field_alert_qs;
+   logic recov_alert_sts_fw_ov_mode_field_alert_wd;
+   logic recov_alert_sts_fw_ov_entropy_insert_field_alert_qs;
+@@ -1928,6 +1933,32 @@ module entropy_src_reg_top (
+   );
+ 
+ 
++  // R[fw_ov_sha3_start]: V(False)
++  prim_subreg #(
++    .DW      (4),
++    .SwAccess(prim_subreg_pkg::SwAccessRW),
++    .RESVAL  (4'h5)
++  ) u_fw_ov_sha3_start (
++    .clk_i   (clk_i),
++    .rst_ni  (rst_ni),
++
++    // from register interface
++    .we     (fw_ov_sha3_start_we),
++    .wd     (fw_ov_sha3_start_wd),
++
++    // from internal hardware
++    .de     (1'b0),
++    .d      ('0),
++
++    // to internal hardware
++    .qe     (),
++    .q      (reg2hw.fw_ov_sha3_start.q),
++
++    // to register interface (read)
++    .qs     (fw_ov_sha3_start_qs)
++  );
++
++
+   // R[fw_ov_rd_data]: V(True)
+   prim_subreg_ext #(
+     .DW    (32)
+@@ -2238,6 +2269,31 @@ module entropy_src_reg_top (
+     .qs     (recov_alert_sts_rng_bit_enable_field_alert_qs)
+   );
+ 
++  //   F[fw_ov_sha3_start_field_alert]: 7:7
++  prim_subreg #(
++    .DW      (1),
++    .SwAccess(prim_subreg_pkg::SwAccessW0C),
++    .RESVAL  (1'h0)
++  ) u_recov_alert_sts_fw_ov_sha3_start_field_alert (
++    .clk_i   (clk_i),
++    .rst_ni  (rst_ni),
++
++    // from register interface
++    .we     (recov_alert_sts_we),
++    .wd     (recov_alert_sts_fw_ov_sha3_start_field_alert_wd),
++
++    // from internal hardware
++    .de     (hw2reg.recov_alert_sts.fw_ov_sha3_start_field_alert.de),
++    .d      (hw2reg.recov_alert_sts.fw_ov_sha3_start_field_alert.d),
++
++    // to internal hardware
++    .qe     (),
++    .q      (),
++
++    // to register interface (read)
++    .qs     (recov_alert_sts_fw_ov_sha3_start_field_alert_qs)
++  );
++
+   //   F[fw_ov_mode_field_alert]: 8:8
+   prim_subreg #(
+     .DW      (1),
+@@ -2668,7 +2724,7 @@ module entropy_src_reg_top (
+ 
+ 
+ 
+-  logic [51:0] addr_hit;
++  logic [52:0] addr_hit;
+   always_comb begin
+     addr_hit = '0;
+     addr_hit[ 0] = (reg_addr == ENTROPY_SRC_INTR_STATE_OFFSET);
+@@ -2716,13 +2772,14 @@ module entropy_src_reg_top (
+     addr_hit[42] = (reg_addr == ENTROPY_SRC_ALERT_FAIL_COUNTS_OFFSET);
+     addr_hit[43] = (reg_addr == ENTROPY_SRC_EXTHT_FAIL_COUNTS_OFFSET);
+     addr_hit[44] = (reg_addr == ENTROPY_SRC_FW_OV_CONTROL_OFFSET);
+-    addr_hit[45] = (reg_addr == ENTROPY_SRC_FW_OV_RD_DATA_OFFSET);
+-    addr_hit[46] = (reg_addr == ENTROPY_SRC_FW_OV_WR_DATA_OFFSET);
+-    addr_hit[47] = (reg_addr == ENTROPY_SRC_OBSERVE_FIFO_THRESH_OFFSET);
+-    addr_hit[48] = (reg_addr == ENTROPY_SRC_DEBUG_STATUS_OFFSET);
+-    addr_hit[49] = (reg_addr == ENTROPY_SRC_RECOV_ALERT_STS_OFFSET);
+-    addr_hit[50] = (reg_addr == ENTROPY_SRC_ERR_CODE_OFFSET);
+-    addr_hit[51] = (reg_addr == ENTROPY_SRC_ERR_CODE_TEST_OFFSET);
++    addr_hit[45] = (reg_addr == ENTROPY_SRC_FW_OV_SHA3_START_OFFSET);
++    addr_hit[46] = (reg_addr == ENTROPY_SRC_FW_OV_RD_DATA_OFFSET);
++    addr_hit[47] = (reg_addr == ENTROPY_SRC_FW_OV_WR_DATA_OFFSET);
++    addr_hit[48] = (reg_addr == ENTROPY_SRC_OBSERVE_FIFO_THRESH_OFFSET);
++    addr_hit[49] = (reg_addr == ENTROPY_SRC_DEBUG_STATUS_OFFSET);
++    addr_hit[50] = (reg_addr == ENTROPY_SRC_RECOV_ALERT_STS_OFFSET);
++    addr_hit[51] = (reg_addr == ENTROPY_SRC_ERR_CODE_OFFSET);
++    addr_hit[52] = (reg_addr == ENTROPY_SRC_ERR_CODE_TEST_OFFSET);
+   end
+ 
+   assign addrmiss = (reg_re || reg_we) ? ~|addr_hit : 1'b0 ;
+@@ -2781,7 +2838,8 @@ module entropy_src_reg_top (
+                (addr_hit[48] & (|(ENTROPY_SRC_PERMIT[48] & ~reg_be))) |
+                (addr_hit[49] & (|(ENTROPY_SRC_PERMIT[49] & ~reg_be))) |
+                (addr_hit[50] & (|(ENTROPY_SRC_PERMIT[50] & ~reg_be))) |
+-               (addr_hit[51] & (|(ENTROPY_SRC_PERMIT[51] & ~reg_be)))));
++               (addr_hit[51] & (|(ENTROPY_SRC_PERMIT[51] & ~reg_be))) |
++               (addr_hit[52] & (|(ENTROPY_SRC_PERMIT[52] & ~reg_be)))));
+   end
+   assign intr_state_we = addr_hit[0] & reg_we & !reg_error;
+ 
+@@ -2931,15 +2989,18 @@ module entropy_src_reg_top (
+   assign fw_ov_control_fw_ov_mode_wd = reg_wdata[3:0];
+ 
+   assign fw_ov_control_fw_ov_entropy_insert_wd = reg_wdata[7:4];
+-  assign fw_ov_rd_data_re = addr_hit[45] & reg_re & !reg_error;
+-  assign fw_ov_wr_data_we = addr_hit[46] & reg_we & !reg_error;
++  assign fw_ov_sha3_start_we = addr_hit[45] & reg_we & !reg_error;
++
++  assign fw_ov_sha3_start_wd = reg_wdata[3:0];
++  assign fw_ov_rd_data_re = addr_hit[46] & reg_re & !reg_error;
++  assign fw_ov_wr_data_we = addr_hit[47] & reg_we & !reg_error;
+ 
+   assign fw_ov_wr_data_wd = reg_wdata[31:0];
+-  assign observe_fifo_thresh_we = addr_hit[47] & reg_we & !reg_error;
++  assign observe_fifo_thresh_we = addr_hit[48] & reg_we & !reg_error;
+ 
+   assign observe_fifo_thresh_wd = reg_wdata[6:0];
+-  assign debug_status_re = addr_hit[48] & reg_re & !reg_error;
+-  assign recov_alert_sts_we = addr_hit[49] & reg_we & !reg_error;
++  assign debug_status_re = addr_hit[49] & reg_re & !reg_error;
++  assign recov_alert_sts_we = addr_hit[50] & reg_we & !reg_error;
+ 
+   assign recov_alert_sts_fips_enable_field_alert_wd = reg_wdata[0];
+ 
+@@ -2951,6 +3012,8 @@ module entropy_src_reg_top (
+ 
+   assign recov_alert_sts_rng_bit_enable_field_alert_wd = reg_wdata[5];
+ 
++  assign recov_alert_sts_fw_ov_sha3_start_field_alert_wd = reg_wdata[7];
++
+   assign recov_alert_sts_fw_ov_mode_field_alert_wd = reg_wdata[8];
+ 
+   assign recov_alert_sts_fw_ov_entropy_insert_field_alert_wd = reg_wdata[9];
+@@ -2964,7 +3027,7 @@ module entropy_src_reg_top (
+   assign recov_alert_sts_es_bus_cmp_alert_wd = reg_wdata[13];
+ 
+   assign recov_alert_sts_es_thresh_cfg_alert_wd = reg_wdata[14];
+-  assign err_code_test_we = addr_hit[51] & reg_we & !reg_error;
++  assign err_code_test_we = addr_hit[52] & reg_we & !reg_error;
+ 
+   assign err_code_test_wd = reg_wdata[4:0];
+ 
+@@ -3198,18 +3261,22 @@ module entropy_src_reg_top (
+       end
+ 
+       addr_hit[45]: begin
+-        reg_rdata_next[31:0] = fw_ov_rd_data_qs;
++        reg_rdata_next[3:0] = fw_ov_sha3_start_qs;
+       end
+ 
+       addr_hit[46]: begin
+-        reg_rdata_next[31:0] = '0;
++        reg_rdata_next[31:0] = fw_ov_rd_data_qs;
+       end
+ 
+       addr_hit[47]: begin
+-        reg_rdata_next[6:0] = observe_fifo_thresh_qs;
++        reg_rdata_next[31:0] = '0;
+       end
+ 
+       addr_hit[48]: begin
++        reg_rdata_next[6:0] = observe_fifo_thresh_qs;
++      end
++
++      addr_hit[49]: begin
+         reg_rdata_next[2:0] = debug_status_entropy_fifo_depth_qs;
+         reg_rdata_next[5:3] = debug_status_sha3_fsm_qs;
+         reg_rdata_next[6] = debug_status_sha3_block_pr_qs;
+@@ -3221,12 +3288,13 @@ module entropy_src_reg_top (
+         reg_rdata_next[28:20] = debug_status_main_sm_state_qs;
+       end
+ 
+-      addr_hit[49]: begin
++      addr_hit[50]: begin
+         reg_rdata_next[0] = recov_alert_sts_fips_enable_field_alert_qs;
+         reg_rdata_next[1] = recov_alert_sts_entropy_data_reg_en_field_alert_qs;
+         reg_rdata_next[2] = recov_alert_sts_module_enable_field_alert_qs;
+         reg_rdata_next[3] = recov_alert_sts_threshold_scope_field_alert_qs;
+         reg_rdata_next[5] = recov_alert_sts_rng_bit_enable_field_alert_qs;
++        reg_rdata_next[7] = recov_alert_sts_fw_ov_sha3_start_field_alert_qs;
+         reg_rdata_next[8] = recov_alert_sts_fw_ov_mode_field_alert_qs;
+         reg_rdata_next[9] = recov_alert_sts_fw_ov_entropy_insert_field_alert_qs;
+         reg_rdata_next[10] = recov_alert_sts_es_route_field_alert_qs;
+@@ -3236,7 +3304,7 @@ module entropy_src_reg_top (
+         reg_rdata_next[14] = recov_alert_sts_es_thresh_cfg_alert_qs;
+       end
+ 
+-      addr_hit[50]: begin
++      addr_hit[51]: begin
+         reg_rdata_next[0] = err_code_sfifo_esrng_err_qs;
+         reg_rdata_next[1] = err_code_sfifo_observe_err_qs;
+         reg_rdata_next[2] = err_code_sfifo_esfinal_err_qs;
+@@ -3248,7 +3316,7 @@ module entropy_src_reg_top (
+         reg_rdata_next[30] = err_code_fifo_state_err_qs;
+       end
+ 
+-      addr_hit[51]: begin
++      addr_hit[52]: begin
+         reg_rdata_next[4:0] = err_code_test_qs;
+       end
+ 
+diff --git a/sw/device/lib/dif/dif_entropy_src.c b/sw/device/lib/dif/dif_entropy_src.c
+index 3604f9065..534dae7f3 100644
+--- a/sw/device/lib/dif/dif_entropy_src.c
++++ b/sw/device/lib/dif/dif_entropy_src.c
+@@ -223,6 +223,34 @@ dif_result_t dif_entropy_src_fifo_write(const dif_entropy_src_t *entropy_src,
+   return kDifOk;
+ }
+ 
++/**
++ * Sets the firmware override SHA3 start control, which frames the entropy
++ * inserted by firmware for the conditioner.
++ */
++static dif_result_t fw_ov_sha3_start_set(const dif_entropy_src_t *entropy_src,
++                                         bool start) {
++  if (entropy_src == NULL) {
++    return kDifBadArg;
++  }
++
++  uint32_t reg = bitfield_field32_write(
++      0, ENTROPY_SRC_FW_OV_SHA3_START_FW_OV_INSERT_START_FIELD,
++      start ? kMultiBitBool4True : kMultiBitBool4False);
++  mmio_region_write32(entropy_src->base_addr,
++                      ENTROPY_SRC_FW_OV_SHA3_START_REG_OFFSET, reg);
++  return kDifOk;
++}
++
++dif_result_t dif_entropy_src_conditioner_start(
++    const dif_entropy_src_t *entropy_src) {
++  return fw_ov_sha3_start_set(entropy_src, true);
++}
++
++dif_result_t dif_entropy_src_conditioner_stop(
++    const dif_entropy_src_t *entropy_src) {
++  return fw_ov_sha3_start_set(entropy_src, false);
++}
++
+ dif_result_t dif_entropy_src_disable(const dif_entropy_src_t *entropy_src) {
+   if (entropy_src == NULL) {
+     return kDifBadArg;
+diff --git a/sw/device/lib/dif/dif_entropy_src.h b/sw/device/lib/dif/dif_entropy_src.h
+index 5cb5b79ec..db07f12c9 100644
+--- a/sw/device/lib/dif/dif_entropy_src.h
++++ b/sw/device/lib/dif/dif_entropy_src.h
+@@ -437,6 +437,36 @@ OT_WARN_UNUSED_RESULT
+ dif_result_t dif_entropy_src_fifo_write(const dif_entropy_src_t *entropy_src,
+                                         const uint32_t *buf, size_t len);
+ 
++/**
++ * Starts the conditioner operation for firmware inserted entropy.
++ *
++ * When the entropy source is configured with firmware override and insert mode
++ * enabled, and the conditioner is not bypassed, the conditioner only absorbs
++ * the entropy written via `dif_entropy_src_fifo_write()` after this function
++ * has been called. Call `dif_entropy_src_conditioner_stop()` once all entropy
++ * has been written.
++ *
++ * @param entropy An entropy source handle.
++ * @return The result of the operation.
++ */
++OT_WARN_UNUSED_RESULT
++dif_result_t dif_entropy_src_conditioner_start(
++    const dif_entropy_src_t *entropy_src);
++
++/**
++ * Stops the conditioner operation for firmware inserted entropy.
++ *
++ * The conditioner processes the entropy written since the call to
++ * `dif_entropy_src_conditioner_start()` and pushes the result into the entropy
++ * source output buffer.
++ *
++ * @param entropy An entropy source handle.
++ * @return The result of the operation.
++ */
++OT_WARN_UNUSED_RESULT
++dif_result_t dif_entropy_src_conditioner_stop(
++    const dif_entropy_src_t *entropy_src);
++
+ /**
+  * Disables the entropy module
+  *
+diff --git a/sw/device/lib/dif/dif_entropy_src_unittest.cc b/sw/device/lib/dif/dif_entropy_src_unittest.cc
+index 1fd29472c..04f32a06e 100644
+--- a/sw/device/lib/dif/dif_entropy_src_unittest.cc
++++ b/sw/device/lib/dif/dif_entropy_src_unittest.cc
+@@ -190,5 +190,30 @@ TEST_F(ReadTest, ReadOk) {
+   EXPECT_EQ(got_word, expected_word);
+ }
+ 
++class ConditionerTest : public DifEntropySrcTest {};
++
++TEST_F(ConditionerTest, NullArgs) {
++  EXPECT_EQ(dif_entropy_src_conditioner_start(nullptr), kDifBadArg);
++  EXPECT_EQ(dif_entropy_src_conditioner_stop(nullptr), kDifBadArg);
++}
++
++TEST_F(ConditionerTest, Start) {
++  EXPECT_WRITE32(ENTROPY_SRC_FW_OV_SHA3_START_REG_OFFSET,
++                 {
++                     {ENTROPY_SRC_FW_OV_SHA3_START_FW_OV_INSERT_START_OFFSET,
++                      kMultiBitBool4True},
++                 });
++  EXPECT_EQ(dif_entropy_src_conditioner_start(&entropy_src_), kDifOk);
++}
++
++TEST_F(ConditionerTest, Stop) {
++  EXPECT_WRITE32(ENTROPY_SRC_FW_OV_SHA3_START_REG_OFFSET,
++                 {
++                     {ENTROPY_SRC_FW_OV_SHA3_START_FW_OV_INSERT_START_OFFSET,
++                      kMultiBitBool4False},
++                 });
++  EXPECT_EQ(dif_entropy_src_conditioner_stop(&entropy_src_), kDifOk);
++}
++
+ }  // namespace
+ }  // namespace dif_entropy_src_unittest
+diff --git a/sw/device/tests/entropy_src_fw_ovr_test.c b/sw/device/tests/entropy_src_fw_ovr_test.c
+index 1f22d3227..8985217ce 100644
+--- a/sw/device/tests/entropy_src_fw_ovr_test.c
++++ b/sw/device/tests/entropy_src_fw_ovr_test.c
+@@ -86,8 +86,9 @@ static void entropy_with_fw_override_enable(dif_entropy_src_t *entropy_src) {
+  *
+  * This tests disconnects the observation buffer from the entropy src
+  * pre-conditioner block to read the raw entropy data after the hardware
+- * health tests. It then feeds the data back into the conditioner block until
+- * there is data available in the output FIFO.
++ * health tests. It then feeds the data back into the conditioner block, framed
++ * by starting and stopping the conditioner, and waits for the conditioned seed
++ * to be available in the output FIFO.
+  *
+  * @param entropy An Entropy handle.
+  */
+@@ -96,21 +97,22 @@ void test_firmware_override(dif_entropy_src_t *entropy) {
+   entropy_with_fw_override_enable(entropy);
+   entropy_data_flush(entropy);
+ 
+-  // Read data from the obeservation and write it back into the pre conditioner
+-  // until there is data available in the output buffer.
++  // Read data from the obeservation buffer and write it back into the
++  // conditioner.
+   uint32_t buf[kEntropyFifoBufferSize] = {0};
+-  uint32_t word_count = 0;
+-  do {
+-    CHECK_DIF_OK(
+-        dif_entropy_src_fifo_read(entropy, buf, kEntropyFifoBufferSize));
+-    for (size_t i = 0; i < kEntropyFifoBufferSize; ++i) {
+-      CHECK(buf[i] != 0);
+-    }
+-    CHECK_DIF_OK(
+-        dif_entropy_src_fifo_write(entropy, buf, kEntropyFifoBufferSize));
+-    word_count += kEntropyFifoBufferSize;
+-  } while (dif_entropy_src_avail(entropy) == kDifUnavailable);
+-  LOG_INFO("Processed %d words via FIFO_OVR buffer.", word_count);
++  CHECK_DIF_OK(dif_entropy_src_fifo_read(entropy, buf, kEntropyFifoBufferSize));
++  for (size_t i = 0; i < kEntropyFifoBufferSize; ++i) {
++    CHECK(buf[i] != 0);
++  }
++  CHECK_DIF_OK(dif_entropy_src_conditioner_start(entropy));
++  CHECK_DIF_OK(
++      dif_entropy_src_fifo_write(entropy, buf, kEntropyFifoBufferSize));
++  CHECK_DIF_OK(dif_entropy_src_conditioner_stop(entropy));
++
++  // Wait for the conditioner to deposit the seed in the output buffer.
++  while (dif_entropy_src_avail(entropy) == kDifUnavailable) {
++  }
++  LOG_INFO("Processed %d words via FIFO_OVR buffer.", kEntropyFifoBufferSize);
+   entropy_data_flush(entropy);
+ }
+ 

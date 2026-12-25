@@ -1,0 +1,270 @@
+diff --git a/src/main/scala/xiangshan/mem/pipeline/NewLoadUnit.scala b/src/main/scala/xiangshan/mem/pipeline/NewLoadUnit.scala
+index 29b733474..704b2f366 100644
+--- a/src/main/scala/xiangshan/mem/pipeline/NewLoadUnit.scala
++++ b/src/main/scala/xiangshan/mem/pipeline/NewLoadUnit.scala
+@@ -294,7 +294,8 @@ class LoadUnitS0(param: ExeUnitParams)(
+   val _align = ParallelPriorityMux(needAlignCheckValids, alignCheckResults._1)
+   val _crossWordInsideBank = ParallelPriorityMux(needAlignCheckValids, alignCheckResults._2)
+   val _crossBank = ParallelPriorityMux(needAlignCheckValids, alignCheckResults._3)
+-  val align = noAlignCheck || _align
++  // The tail has an aligned bank address but retains the original request's alignment status.
++  val align = Mux(unalignTail.valid, unalignTail.bits.align.get, noAlignCheck || _align)
+   val crossWordInsideBank = needAlignCheck && _crossWordInsideBank
+   val crossBank = needAlignCheck && _crossBank
+   val readWholeBank = unalignTail.valid || crossWordInsideBank
+@@ -914,12 +915,14 @@ class LoadUnitS2(param: ExeUnitParams)(
+   // load access fault
+   val afUnaccessable = uop.exceptionVec(loadAccessFault) || pmpUnaccessable
+   val afVectorUncache = accessType.isVector() && isUncache
++  // Misaligned scalar accesses to non-idempotent MMIO must not be emulated.
++  val afScalarMMIOMisaligned = !in.align.get && accessType.isScalar() && isMMIO
+   val afTagError = io.dcacheResp.bits.tag_error && tlbHit && io.csrCtrl.cache_error_enable
+   val afForwardDenied = Wire(Bool())
+   val afBypassDenied = Wire(Bool())
+-  val af = afUnaccessable || afVectorUncache || afTagError || afForwardDenied || afBypassDenied
++  val af = afUnaccessable || afVectorUncache || afScalarMMIOMisaligned || afTagError || afForwardDenied || afBypassDenied
+   // load address misaligned
+-  val am = !in.align.get && accessType.isScalar() && isUncache && !pmpUnaccessable
++  val am = !in.align.get && accessType.isScalar() && isNC && !pmpUnaccessable
+   // hardware error
+   val hweForwardCorrupt = Wire(Bool())
+   val hweBypassCorrupt = Wire(Bool())
+@@ -2127,4 +2130,4 @@ object NewLoadUnitMain extends App {
+   )
+ 
+   println("done")
+-}
+\ No newline at end of file
++}
+diff --git a/src/test/scala/xiangshan/mem/LoadUnitMisalignTest.scala b/src/test/scala/xiangshan/mem/LoadUnitMisalignTest.scala
+new file mode 100644
+index 000000000..22ebe300d
+--- /dev/null
++++ b/src/test/scala/xiangshan/mem/LoadUnitMisalignTest.scala
+@@ -0,0 +1,226 @@
++// Copyright (c) 2024-2026 Beijing Institute of Open Source Chip (BOSC)
++// Copyright (c) 2020-2026 Institute of Computing Technology, Chinese Academy of Sciences
++// Copyright (c) 2020-2021 Peng Cheng Laboratory
++//
++// XiangShan is licensed under Mulan PSL v2.
++// You can use this software according to the terms and conditions of the Mulan PSL v2.
++// You may obtain a copy of Mulan PSL v2 at:
++//          https://license.coscl.org.cn/MulanPSL2
++//
++// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
++// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
++// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
++//
++// See the Mulan PSL v2 for more details.
++
++package xiangshan.mem
++
++import chisel3._
++import chisel3.util._
++import chisel3.simulator.scalatest.ChiselSim
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.TLConfig
++import utility._
++import xiangshan._
++import xiangshan.ExceptionNO._
++import xiangshan.cache.mmu.Pbmt
++
++// Use the real S0/S1 tail feedback and S2 exception logic with successful cache/TLB responses.
++class LoadUnitMisalignTestWrapper(implicit p: Parameters) extends XSModule with HasMemBlockParameters {
++  val param = ldaParams.head
++  param.bindBackendParam(backendParams)
++  param.bindIssueBlockParam(intSchdParams.issueBlockParams.find(_.allExuParams.contains(param)).get)
++  val s0 = Module(new LoadUnitS0(param))
++  val s1 = Module(new LoadUnitS1(param))
++  val s2 = Module(new LoadUnitS2(param))
++
++  val io = IO(new Bundle {
++    val requestValid = Input(Bool())
++    val requestReady = Output(Bool())
++    val vaddr = Input(UInt(XLEN.W))
++    val size = Input(UInt(2.W))
++    val headPbmt = Input(Pbmt())
++    val tailPbmt = Input(Pbmt())
++    val headPmaMMIO = Input(Bool())
++    val tailPmaMMIO = Input(Bool())
++    val pmpDenied = Input(Bool())
++    val tlbMiss = Input(Bool())
++    val response = ValidIO(new Bundle {
++      val vaddr = UInt(VAddrBits.W)
++      val align = Bool()
++      val tail = Bool()
++      val accessFault = Bool()
++      val addrMisaligned = Bool()
++      val uncache = Bool()
++    })
++  })
++
++  s1 <> s0
++  s2 <> s1
++  s0.io.unalignTail <> s1.io.unalignTail
++  s2.io_pipeOut.get.ready := true.B
++
++  def disableRequest[T <: Data](port: DecoupledIO[T]): Unit = {
++    port.valid := false.B
++    port.bits := 0.U.asTypeOf(port.bits)
++  }
++
++  disableRequest(s0.io.replay)
++  disableRequest(s0.io.fastReplay)
++  disableRequest(s0.io.prefetchReq)
++  disableRequest(s0.io.vecldin)
++  s0.io.ldin.valid := io.requestValid
++  s0.io.ldin.bits := 0.U.asTypeOf(s0.io.ldin.bits)
++  s0.io.ldin.bits.src(0) := io.vaddr
++  s0.io.ldin.bits.fuOpType := MuxLookup(io.size, LSUOpType.ld)(Seq(
++    0.U -> LSUOpType.lb,
++    1.U -> LSUOpType.lh,
++    2.U -> LSUOpType.lw
++  ))
++  s0.io.tlbReq.ready := true.B
++  s0.io.dcacheReq.ready := true.B
++  io.requestReady := s0.io.ldin.ready
++
++  val s1In = s1.io_pipeIn.get.bits
++  val s1Tail = LoadEntrance.isUnalignTail(s1In.entrance)
++  s1.io.redirect := 0.U.asTypeOf(s1.io.redirect)
++  s1.io.kill := false.B
++  s1.io.tlbResp.valid := true.B
++  s1.io.tlbResp.bits := 0.U.asTypeOf(s1.io.tlbResp.bits)
++  s1.io.tlbResp.bits.miss := io.tlbMiss
++  s1.io.tlbResp.bits.fullva := s1In.fullva
++  s1.io.tlbResp.bits.paddr.foreach(_ := s1In.vaddr)
++  s1.io.tlbResp.bits.pbmt.foreach(_ := Mux(s1Tail, io.tailPbmt, io.headPbmt))
++  s1.io.sqForwardResp := 0.U.asTypeOf(s1.io.sqForwardResp)
++  s1.io.uncacheBypassResp := 0.U.asTypeOf(s1.io.uncacheBypassResp)
++  s1.io.staNukeQueryReq := 0.U.asTypeOf(s1.io.staNukeQueryReq)
++  s1.io.csrTrigger := 0.U.asTypeOf(s1.io.csrTrigger)
++
++  val s2Tail = LoadEntrance.isUnalignTail(s2.io_pipeIn.get.bits.entrance)
++  s2.io.redirect := 0.U.asTypeOf(s2.io.redirect)
++  s2.io.kill := false.B
++  s2.io.pmp := 0.U.asTypeOf(s2.io.pmp)
++  s2.io.pmp.mmio := Mux(s2Tail, io.tailPmaMMIO, io.headPmaMMIO)
++  s2.io.pmp.ld := io.pmpDenied
++  s2.io.tlbHint := 0.U.asTypeOf(s2.io.tlbHint)
++  s2.io.dcacheResp.valid := true.B
++  s2.io.dcacheResp.bits := 0.U.asTypeOf(s2.io.dcacheResp.bits)
++  s2.io.dcacheBankConflict := false.B
++  s2.io.dcacheMSHRNack := false.B
++  s2.io.sqForwardResp := 0.U.asTypeOf(s2.io.sqForwardResp)
++  s2.io.sbufferForwardResp := 0.U.asTypeOf(s2.io.sbufferForwardResp)
++  s2.io.uncacheForwardResp := 0.U.asTypeOf(s2.io.uncacheForwardResp)
++  s2.io.mshrForwardResp := 0.U.asTypeOf(s2.io.mshrForwardResp)
++  s2.io.tldForwardResp := 0.U.asTypeOf(s2.io.tldForwardResp)
++  s2.io.uncacheBypassResp := 0.U.asTypeOf(s2.io.uncacheBypassResp)
++  s2.io.staNukeQueryReq := 0.U.asTypeOf(s2.io.staNukeQueryReq)
++  s2.io.rarNukeQueryReq.ready := true.B
++  s2.io.rawNukeQueryReq.ready := true.B
++  s2.io.csrCtrl := 0.U.asTypeOf(s2.io.csrCtrl)
++
++  val response = s2.io_pipeOut.get
++  io.response.valid := response.valid
++  io.response.bits.vaddr := response.bits.vaddr
++  io.response.bits.align := response.bits.align.get
++  io.response.bits.tail := LoadEntrance.isUnalignTail(response.bits.entrance)
++  io.response.bits.accessFault := response.bits.uop.exceptionVec(loadAccessFault)
++  io.response.bits.addrMisaligned := response.bits.uop.exceptionVec(loadAddrMisaligned)
++  io.response.bits.uncache := response.bits.cause.get(LoadReplayCauses.C_UNCACHE)
++}
++
++class LoadUnitMisalignTest extends AnyFlatSpec with ChiselSim {
++  private val baseConfig = new TLConfig
++  private implicit val config: Parameters = baseConfig.alterPartial {
++    case XSCoreParamsKey => baseConfig(XSTileKey).head
++    case DebugOptionsKey => baseConfig(DebugOptionsKey).copy(FPGAPlatform = true, EnablePerfDebug = false)
++    case LogUtilsOptionsKey => LogUtilsOptions(
++      enableDebug = false, enablePerf = false, fpgaPlatform = true, enableXMR = false
++    )
++    case PerfCounterOptionsKey => PerfCounterOptions(
++      enablePerfPrint = false, enablePerfDB = false, perfLevel = XSPerfLevel.VERBOSE, perfDBHartID = 0
++    )
++  }
++
++  private case class Region(pbmt: Int, pmaMMIO: Boolean, mmio: Boolean, nc: Boolean)
++  private val cached = Region(0, false, false, false)
++  private val pmaMMIO = Region(0, true, true, false)
++  private val nc = Region(1, false, false, true)
++  private val pbmtIO = Region(2, false, true, false)
++  private val regions = Seq(cached, pmaMMIO, nc, pbmtIO,
++    Region(1, true, false, true), Region(2, true, true, false))
++
++  behavior of "LoadUnit scalar alignment and exceptions"
++
++  it should "preserve split-tail alignment and distinguish MMIO from NC faults" in {
++    simulate(new LoadUnitMisalignTestWrapper) { dut =>
++      dut.io.requestValid.poke(false.B)
++      dut.io.vaddr.poke(0.U)
++      dut.io.size.poke(0.U)
++      dut.io.headPbmt.poke(0.U)
++      dut.io.tailPbmt.poke(0.U)
++      dut.io.headPmaMMIO.poke(false.B)
++      dut.io.tailPmaMMIO.poke(false.B)
++      dut.io.pmpDenied.poke(false.B)
++      dut.io.tlbMiss.poke(false.B)
++      dut.reset.poke(true.B)
++      dut.clock.step(2)
++      dut.reset.poke(false.B)
++
++      def check(address: Int, size: Int, head: Region, tail: Region,
++                denied: Boolean = false, tlbMiss: Boolean = false): Unit = {
++        val aligned = address % (1 << size) == 0
++        val split = (address & 15) + (1 << size) > 16
++        dut.io.vaddr.poke(address.U)
++        dut.io.size.poke(size.U)
++        dut.io.headPbmt.poke(head.pbmt.U)
++        dut.io.tailPbmt.poke(tail.pbmt.U)
++        dut.io.headPmaMMIO.poke(head.pmaMMIO.B)
++        dut.io.tailPmaMMIO.poke(tail.pmaMMIO.B)
++        dut.io.pmpDenied.poke(denied.B)
++        dut.io.tlbMiss.poke(tlbMiss.B)
++        dut.io.requestValid.poke(true.B)
++        dut.io.requestReady.expect(true.B)
++        dut.clock.step()
++        dut.io.requestValid.poke(false.B)
++
++        var responses = 0
++        for (_ <- 0 until 6) {
++          if (dut.io.response.valid.peek().litToBoolean) {
++            val isTail = responses == 1
++            val region = if (isTail) tail else head
++            val accessFault = !tlbMiss && (denied || !aligned && region.mmio)
++            val addrMisaligned = !tlbMiss && !denied && !aligned && region.nc
++            withClue(s"address=$address size=$size tail=$isTail region=$region: ") {
++              dut.io.response.bits.vaddr.expect((if (isTail) (address & ~15) + 16 else address).U)
++              dut.io.response.bits.tail.expect(isTail.B)
++              dut.io.response.bits.align.expect((aligned && !isTail).B)
++              dut.io.response.bits.accessFault.expect(accessFault.B)
++              dut.io.response.bits.addrMisaligned.expect(addrMisaligned.B)
++              dut.io.response.bits.uncache.expect(
++                (!tlbMiss && !accessFault && !addrMisaligned && (region.mmio || region.nc)).B
++              )
++            }
++            responses += 1
++          }
++          dut.clock.step()
++        }
++        assert(responses == (if (split) 2 else 1), s"address=$address size=$size responses=$responses")
++      }
++
++      // All scalar sizes and bank offsets include aligned, in-bank, cross-word and split accesses.
++      for (region <- regions; size <- 0 until 4; offset <- 0 until 16) {
++        check(0x1000 + offset, size, region, region)
++      }
++      // Only the tail is uncacheable, including a split across a page boundary.
++      for (region <- Seq(pmaMMIO, nc, pbmtIO); address <- Seq(0x100f, 0x1fff)) {
++        check(address, 3, cached, region)
++      }
++      // PMP denial takes precedence over NC misalignment; a TLB miss defers classification.
++      for (region <- regions) {
++        check(0x100f, 3, region, region, denied = true)
++        check(0x100f, 3, region, region, tlbMiss = true)
++      }
++    }
++  }
++}

@@ -1,0 +1,491 @@
+diff --git a/dv/verilator/pmp_csr/README.md b/dv/verilator/pmp_csr/README.md
+new file mode 100644
+index 00000000..c2c7679c
+--- /dev/null
++++ b/dv/verilator/pmp_csr/README.md
+@@ -0,0 +1,17 @@
++PMP CSR instruction-fetch regression
++====================================
++
++Run from the repository root:
++
++```sh
++fusesoc --cores-root=. run --target=sim lowrisc:ibex:ibex_pmp_csr_test
++```
++
++The test executes PMP CSR writes immediately followed by an instruction that writes a marker
++register. It checks that blocking writes suppress the marker and raise an instruction access
++fault with `mepc` and `mtval` equal to the next PC. It also checks CSR readback and ignored writes
++to locked entries, including the lower bound of a locked TOR entry. Both fast and delayed memory
++responses are exercised, and the test requires a simultaneous CSR write and IF/ID capture.
++
++Repeat with `--WritebackStage=1`, `--ICache=1`, or `--PMPGranularity=1` / `--PMPGranularity=2`
++to check the other pipeline, fetch-buffer, and address-masking configurations.
+diff --git a/dv/verilator/pmp_csr/ibex_pmp_csr_test.core b/dv/verilator/pmp_csr/ibex_pmp_csr_test.core
+new file mode 100644
+index 00000000..83db6cc1
+--- /dev/null
++++ b/dv/verilator/pmp_csr/ibex_pmp_csr_test.core
+@@ -0,0 +1,47 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++
++name: "lowrisc:ibex:ibex_pmp_csr_test"
++description: "PMP CSR writes take effect for the next instruction"
++
++filesets:
++  files_sim:
++    depend:
++      - lowrisc:ibex:ibex_core
++    files:
++      - pmp_csr_test.sv: {file_type: systemVerilogSource}
++      - pmp_csr_test.cc: {file_type: cppSource}
++
++parameters:
++  WritebackStage:
++    datatype: int
++    paramtype: vlogparam
++    default: 0
++  ICache:
++    datatype: int
++    paramtype: vlogparam
++    default: 0
++  PMPGranularity:
++    datatype: int
++    paramtype: vlogparam
++    default: 0
++
++targets:
++  sim:
++    default_tool: verilator
++    toplevel: pmp_csr_test
++    filesets:
++      - files_sim
++    parameters:
++      - WritebackStage
++      - ICache
++      - PMPGranularity
++    tools:
++      verilator:
++        mode: cc
++        verilator_options:
++          - '-Wall'
++          - '-Wno-fatal'
++          - '-CFLAGS "-std=c++14"'
+diff --git a/dv/verilator/pmp_csr/pmp_csr_test.cc b/dv/verilator/pmp_csr/pmp_csr_test.cc
+new file mode 100644
+index 00000000..877dfbb7
+--- /dev/null
++++ b/dv/verilator/pmp_csr/pmp_csr_test.cc
+@@ -0,0 +1,181 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <deque>
++#include <utility>
++#include <vector>
++
++#include "Vpmp_csr_test.h"
++#include "verilated.h"
++
++static vluint64_t sim_time;
++double sc_time_stamp() { return static_cast<double>(sim_time); }
++
++namespace {
++constexpr uint32_t kTarget = 0x188;
++constexpr uint32_t kTrap = 0x400;
++constexpr uint32_t kNop = 0x00000013;
++constexpr uint32_t kLoop = 0x0000006f;
++constexpr uint32_t kPmpcfg0 = 0x3a0;
++constexpr uint32_t kPmpaddr0 = 0x3b0;
++constexpr uint32_t kPmpaddr1 = 0x3b1;
++constexpr uint32_t kMseccfg = 0x747;
++constexpr uint32_t kTargetNapot = 0x61;  // 16 bytes at 0x180.
++constexpr uint32_t kOtherNapot = 0x81;   // 16 bytes at 0x200.
++
++uint32_t Addi(unsigned rd, unsigned rs1, uint32_t imm) {
++  return ((imm & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13;
++}
++
++uint32_t Csr(unsigned csr, unsigned op, unsigned rd, unsigned rs1) {
++  return (csr << 20) | (rs1 << 15) | (op << 12) | (rd << 7) | 0x73;
++}
++
++struct Test {
++  const char *name;
++  std::vector<std::pair<uint32_t, uint32_t>> setup;
++  uint32_t csr;
++  uint32_t value;
++  unsigned op;
++  uint32_t old_value;
++  bool fault;
++  uint32_t target = kTarget;
++};
++
++// Encode short programs directly so the regression needs no cross compiler or ISS.
++class Program {
++ public:
++  explicit Program(const Test &test) {
++    words_.fill(kNop);
++    Load(1, kTrap);
++    Emit(Csr(0x305, 1, 0, 1));  // mtvec
++    Load(1, 1);
++    Emit(Csr(0x7c0, 1, 0, 1));  // Enable the cache when implemented.
++    for (const auto &entry : test.setup) {
++      Load(1, entry.second);
++      Emit(Csr(entry.first, 1, 0, 1));
++    }
++    Load(1, test.value);
++    const unsigned rs1 = test.op == 2 && test.value == 0 ? 0 : 1;
++    words_.at(test.target / 4 - 1) = Csr(test.csr, test.op, 30, rs1);
++    // This observable register write must be suppressed if the updated PMP blocks the fetch.
++    words_.at(test.target / 4) = Addi(31, 0, 1);
++    words_.at(test.target / 4 + 1) = kLoop;
++    words_.at(kTrap / 4) = kLoop;
++  }
++
++  uint32_t Read(uint32_t address) const {
++    return address / 4 < words_.size() ? words_[address / 4] : kLoop;
++  }
++
++ private:
++  void Emit(uint32_t instruction) {
++    words_.at(pc_ / 4) = instruction;
++    pc_ += 4;
++  }
++  void Load(unsigned rd, uint32_t value) {
++    const uint32_t upper = (value + 0x800) & 0xfffff000;
++    if (upper != 0) Emit(upper | (rd << 7) | 0x37);
++    Emit(Addi(rd, upper == 0 ? 0 : rd, value));
++  }
++  std::array<uint32_t, 1024> words_;
++  uint32_t pc_ = 0x80;
++};
++
++bool Run(const Test &test, unsigned latency, bool *saw_overlap) {
++  Vpmp_csr_test dut;
++  Program program(test);
++  struct Response { unsigned cycle; uint32_t address; };
++  std::deque<Response> responses;
++  dut.rst_ni = 0;
++  dut.instr_gnt_i = 0;
++  dut.instr_rvalid_i = 0;
++  dut.instr_rdata_i = kNop;
++  dut.target_pc_i = test.target;
++  for (unsigned cycle = 0; cycle < 2000; ++cycle) {
++    ++sim_time;
++    dut.clk_i = 0;
++    dut.rst_ni = cycle >= 5;
++    dut.instr_rvalid_i = !responses.empty() && responses.front().cycle == cycle;
++    if (dut.instr_rvalid_i) {
++      dut.instr_rdata_i = program.Read(responses.front().address);
++      responses.pop_front();
++    }
++    dut.eval();
++    dut.instr_gnt_i = dut.instr_req_o;
++    dut.eval();
++    if (dut.rst_ni && dut.instr_req_o && dut.instr_gnt_i) {
++      responses.push_back({cycle + latency, dut.instr_addr_o});
++    }
++    ++sim_time;
++    dut.clk_i = 1;
++    dut.eval();
++    *saw_overlap |= dut.overlap_o;
++    if (dut.mepc_o != 0 || (!test.fault && dut.marker_o != 0)) {
++      const bool pass = dut.csr_old_o == test.old_value &&
++          (test.fault ? dut.marker_o == 0 && dut.mepc_o == test.target &&
++                            dut.mtval_o == test.target && dut.mcause_o == 1
++                      : dut.marker_o == 1 && dut.mepc_o == 0);
++      if (!pass) {
++        std::printf("FAIL %s (latency %u): marker=%u mepc=0x%x mtval=0x%x cause=%u "
++                    "old CSR=0x%x (expected 0x%x)\n", test.name, latency, dut.marker_o,
++                    dut.mepc_o, dut.mtval_o, dut.mcause_o, dut.csr_old_o, test.old_value);
++      }
++      dut.final();
++      return pass;
++    }
++  }
++  std::printf("FAIL %s (latency %u): timeout\n", test.name, latency);
++  dut.final();
++  return false;
++}
++}  // namespace
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  const std::vector<Test> tests = {
++      {"pmpcfg write", {{kPmpaddr0, kTargetNapot}}, kPmpcfg0, 0x98, 1, 0, true},
++      {"pmpcfg set lock", {{kPmpaddr0, kTargetNapot}, {kPmpcfg0, 0x18}},
++       kPmpcfg0, 0x80, 2, 0x18, true},
++      {"pmpcfg clear execute", {{kMseccfg, 4}, {kPmpaddr0, kTargetNapot}, {kPmpcfg0, 0x9c}},
++       kPmpcfg0, 4, 3, 0x9c, true},
++      {"pmpaddr write", {{kMseccfg, 4}, {kPmpaddr0, kOtherNapot}, {kPmpcfg0, 0x98}},
++       kPmpaddr0, kTargetNapot, 1, kOtherNapot, true},
++      {"pmpaddr set", {{kMseccfg, 4}, {kPmpaddr0, 1}, {kPmpcfg0, 0x98}},
++       kPmpaddr0, 0x60, 2, 1, true},
++      {"pmpaddr clear", {{kMseccfg, 4}, {kPmpaddr0, 0xe1}, {kPmpcfg0, 0x98}},
++       kPmpaddr0, 0x80, 3, 0xe1, true},
++      {"TOR upper bound", {{kMseccfg, 4}, {kPmpaddr0, 0x10}, {kPmpcfg0, 0x88}},
++       kPmpaddr0, 0x80, 1, 0x10, true},
++      {"TOR lower bound", {{kMseccfg, 4}, {kPmpaddr0, 0x80}, {kPmpaddr1, 0xc0},
++                            {kPmpcfg0, 0x8800}}, kPmpaddr0, 0x60, 1, 0x80, true},
++      {"TOR to NAPOT", {{kMseccfg, 4}, {kPmpaddr0, 0x63}, {kPmpcfg0, 0x8c}},
++       kPmpcfg0, 0x98, 1, 0x8c, true, 0x194},
++      {"mseccfg MMWP", {{kPmpaddr0, 0x101}, {kPmpcfg0, 0x9c}}, kMseccfg, 2, 1, 0, true},
++      {"mseccfg MML", {{kPmpaddr0, 0x101}, {kPmpcfg0, 0x9c}}, kMseccfg, 1, 1, 0, true},
++      {"locked pmpcfg ignored", {{kPmpaddr0, kTargetNapot}, {kPmpcfg0, 0x9c}},
++       kPmpcfg0, 4, 3, 0x9c, false},
++      {"locked pmpaddr ignored", {{kPmpaddr0, kOtherNapot}, {kPmpcfg0, 0x98}},
++       kPmpaddr0, kTargetNapot, 1, kOtherNapot, false},
++      {"locked TOR lower bound ignored", {{kPmpaddr0, 0x80}, {kPmpaddr1, 0xc0},
++                                        {kPmpcfg0, 0x8800}},
++       kPmpaddr0, 0x60, 1, 0x80, false},
++      {"pmpcfg read", {{kPmpaddr0, kTargetNapot}, {kPmpcfg0, 0x9c}},
++       kPmpcfg0, 0, 2, 0x9c, false},
++  };
++  bool pass = true;
++  bool saw_overlap = false;
++  for (unsigned latency : {1u, 3u}) {
++    for (const auto &test : tests) pass &= Run(test, latency, &saw_overlap);
++  }
++  if (!saw_overlap) {
++    std::puts("FAIL: no simultaneous PMP CSR write and next-instruction capture");
++    pass = false;
++  }
++  if (pass) std::printf("PASS: %zu PMP CSR cases with two memory latencies\n", tests.size());
++  return pass ? 0 : 1;
++}
+diff --git a/dv/verilator/pmp_csr/pmp_csr_test.sv b/dv/verilator/pmp_csr/pmp_csr_test.sv
+new file mode 100644
+index 00000000..3db9161d
+--- /dev/null
++++ b/dv/verilator/pmp_csr/pmp_csr_test.sv
+@@ -0,0 +1,130 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module pmp_csr_test import ibex_pkg::*; #(
++  parameter bit          WritebackStage = 1'b0,
++  parameter bit          ICache = 1'b0,
++  parameter int unsigned PMPGranularity = 0
++) (
++  input  logic        clk_i,
++  input  logic        rst_ni,
++  output logic        instr_req_o,
++  output logic [31:0] instr_addr_o,
++  input  logic        instr_gnt_i,
++  input  logic        instr_rvalid_i,
++  input  logic [31:0] instr_rdata_i,
++  input  logic [31:0] target_pc_i,
++  output logic [31:0] marker_o,
++  output logic [31:0] csr_old_o,
++  output logic [31:0] mepc_o,
++  output logic [31:0] mtval_o,
++  output logic [4:0]  mcause_o,
++  output logic        overlap_o
++);
++  logic [4:0] rf_raddr_a, rf_raddr_b, rf_waddr;
++  logic [31:0] rf_wdata;
++  logic rf_we;
++  logic [31:0] registers [32];
++  logic [IC_NUM_WAYS-1:0] ic_tag_req, ic_data_req;
++  logic ic_tag_write, ic_data_write;
++  logic [IC_INDEX_W-1:0] ic_tag_addr, ic_data_addr;
++  logic [IC_TAG_SIZE-1:0] ic_tag_wdata, ic_tag_rdata [IC_NUM_WAYS];
++  logic [IC_LINE_SIZE-1:0] ic_data_wdata, ic_data_rdata [IC_NUM_WAYS];
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      for (int i = 0; i < 32; i++) begin
++        registers[i] <= '0;
++      end
++      overlap_o <= 1'b0;
++    end else begin
++      if (rf_we && rf_waddr != 0) begin
++        registers[rf_waddr] <= rf_wdata;
++      end
++      // Ensure that the fast-memory tests exercise simultaneous CSR write and IF/ID capture.
++      if (core_i.csr_op_en && core_i.pc_id == target_pc_i - 32'd4 &&
++          core_i.if_stage_i.if_id_pipe_reg_we && core_i.pc_if == target_pc_i) begin
++        overlap_o <= 1'b1;
++      end
++    end
++  end
++
++  assign marker_o = registers[31];
++  assign csr_old_o = registers[30];
++  assign mepc_o = core_i.csr_mepc;
++  assign mtval_o = core_i.crash_dump_mtval;
++  assign mcause_o = core_i.cs_registers_i.mcause_q.lower_cause;
++
++  for (genvar way = 0; way < IC_NUM_WAYS; way++) begin : g_icache_ram
++    logic [IC_TAG_SIZE-1:0] tags [IC_NUM_LINES];
++    logic [IC_LINE_SIZE-1:0] data [IC_NUM_LINES];
++    always_ff @(posedge clk_i) begin
++      if (ic_tag_req[way]) begin
++        if (ic_tag_write) begin
++          tags[ic_tag_addr] <= ic_tag_wdata;
++        end else begin
++          ic_tag_rdata[way] <= tags[ic_tag_addr];
++        end
++      end
++      if (ic_data_req[way]) begin
++        if (ic_data_write) begin
++          data[ic_data_addr] <= ic_data_wdata;
++        end else begin
++          ic_data_rdata[way] <= data[ic_data_addr];
++        end
++      end
++    end
++  end
++
++  /* verilator lint_off PINMISSING */
++  ibex_core #(
++    .PMPEnable(1'b1),
++    .PMPNumRegions(4),
++    .PMPGranularity(PMPGranularity),
++    .WritebackStage(WritebackStage),
++    .ICache(ICache),
++    .ResetAll(1'b1)
++  ) core_i (
++    .clk_i,
++    .rst_ni,
++    .hart_id_i(32'b0),
++    .boot_addr_i(32'b0),
++    .instr_req_o,
++    .instr_addr_o,
++    .instr_gnt_i,
++    .instr_rvalid_i,
++    .instr_rdata_i,
++    .instr_err_i(1'b0),
++    .data_gnt_i(1'b0),
++    .data_rvalid_i(1'b0),
++    .data_rdata_i(32'b0),
++    .data_err_i(1'b0),
++    .rf_raddr_a_o(rf_raddr_a),
++    .rf_raddr_b_o(rf_raddr_b),
++    .rf_waddr_wb_o(rf_waddr),
++    .rf_we_wb_o(rf_we),
++    .rf_wdata_wb_ecc_o(rf_wdata),
++    .rf_rdata_a_ecc_i(registers[rf_raddr_a]),
++    .rf_rdata_b_ecc_i(registers[rf_raddr_b]),
++    .ic_tag_req_o(ic_tag_req),
++    .ic_tag_write_o(ic_tag_write),
++    .ic_tag_addr_o(ic_tag_addr),
++    .ic_tag_wdata_o(ic_tag_wdata),
++    .ic_tag_rdata_i(ic_tag_rdata),
++    .ic_data_req_o(ic_data_req),
++    .ic_data_write_o(ic_data_write),
++    .ic_data_addr_o(ic_data_addr),
++    .ic_data_wdata_o(ic_data_wdata),
++    .ic_data_rdata_i(ic_data_rdata),
++    .ic_scr_key_valid_i(1'b1),
++    .irq_software_i(1'b0),
++    .irq_timer_i(1'b0),
++    .irq_external_i(1'b0),
++    .irq_fast_i(15'b0),
++    .irq_nm_i(1'b0),
++    .debug_req_i(1'b0),
++    .fetch_enable_i(FetchEnableOn)
++  );
++  /* verilator lint_on PINMISSING */
++endmodule
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 15329807..e7cb457c 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -65,7 +65,7 @@ module ibex_cs_registers #(
+   output logic [31:0]          csr_mepc_o,
+   output logic [31:0]          csr_mtval_o,
+ 
+-  // PMP
++  // PMP permission checks, including CSR writes in the current cycle
+   output ibex_pkg::pmp_cfg_t     csr_pmp_cfg_o  [PMPNumRegions],
+   output logic [33:0]            csr_pmp_addr_o [PMPNumRegions],
+   output ibex_pkg::pmp_mseccfg_t csr_pmp_mseccfg_o,
+@@ -1037,6 +1037,7 @@ module ibex_cs_registers #(
+     logic [PMPNumRegions-1:0]    pmp_cfg_locked;
+     pmp_cfg_t                    pmp_cfg_wdata   [PMPNumRegions];
+     logic [PMPAddrWidth-1:0]     pmp_addr        [PMPNumRegions];
++    logic [PMPAddrWidth-1:0]     pmp_addr_next   [PMPNumRegions];
+     logic [PMPNumRegions-1:0]    pmp_cfg_we;
+     logic [PMPNumRegions-1:0]    pmp_cfg_err;
+     logic [PMPNumRegions-1:0]    pmp_addr_we;
+@@ -1055,6 +1056,7 @@ module ibex_cs_registers #(
+         if (PMPGranularity == 0) begin : g_pmp_g0
+           // If G == 0, read data is unmodified
+           assign pmp_addr_rdata[i] = pmp_addr[i];
++          assign csr_pmp_addr_o[i] = {pmp_addr_next[i], 2'b00};
+ 
+         end else if (PMPGranularity == 1) begin : g_pmp_g1
+           // If G == 1, bit [G-1] reads as zero in TOR or OFF mode
+@@ -1064,6 +1066,13 @@ module ibex_cs_registers #(
+               pmp_addr_rdata[i][PMPGranularity-1:0] = '0;
+             end
+           end
++          always_comb begin
++            csr_pmp_addr_o[i] = {pmp_addr_next[i], 2'b00};
++            if ((csr_pmp_cfg_o[i].mode == PMP_MODE_OFF) ||
++                (csr_pmp_cfg_o[i].mode == PMP_MODE_TOR)) begin
++              csr_pmp_addr_o[i][PMPGranularity+1:2] = '0;
++            end
++          end
+ 
+         end else begin : g_pmp_g2
+           // For G >= 2, bits are masked to one or zero depending on the mode
+@@ -1076,6 +1085,13 @@ module ibex_cs_registers #(
+               pmp_addr_rdata[i][PMPGranularity-1:0] = '0;
+             end
+           end
++          always_comb begin
++            csr_pmp_addr_o[i] = {pmp_addr_next[i], {PMPGranularity - 1{1'b1}}, 2'b00};
++            if ((csr_pmp_cfg_o[i].mode == PMP_MODE_OFF) ||
++                (csr_pmp_cfg_o[i].mode == PMP_MODE_TOR)) begin
++              csr_pmp_addr_o[i][PMPGranularity+1:2] = '0;
++            end
++          end
+         end
+ 
+       end else begin : g_other_regions
+@@ -1157,8 +1173,12 @@ module ibex_cs_registers #(
+ 
+       `ASSERT_INIT(PMPAddrRstLowBitsZero_A, pmp_addr_rst[i][33-PMPAddrWidth:0] == '0)
+ 
+-      assign csr_pmp_cfg_o[i]  = pmp_cfg[i];
+-      assign csr_pmp_addr_o[i] = {pmp_addr_rdata[i], 2'b00};
++      // The next instruction can enter ID on the same edge that commits this CSR write. Forward
++      // accepted writes to PMP so its fetch is checked with the updated permissions. CSR readback
++      // and lock checks still use the stored values. Address expansion above uses the forwarded
++      // configuration as a mode change can also change the effective address.
++      assign csr_pmp_cfg_o[i] = pmp_cfg_we[i] ? pmp_cfg_wdata[i] : pmp_cfg[i];
++      assign pmp_addr_next[i] = pmp_addr_we[i] ? csr_wdata_int[31-:PMPAddrWidth] : pmp_addr[i];
+     end
+ 
+     assign pmp_mseccfg_we = csr_we_int & (csr_addr == CSR_MSECCFG);
+@@ -1190,6 +1210,7 @@ module ibex_cs_registers #(
+ 
+     assign pmp_csr_err = (|pmp_cfg_err) | (|pmp_addr_err) | pmp_mseccfg_err;
+     assign pmp_mseccfg = pmp_mseccfg_q;
++    assign csr_pmp_mseccfg_o = pmp_mseccfg_we ? pmp_mseccfg_d : pmp_mseccfg_q;
+ 
+   end else begin : g_no_pmp_tieoffs
+     // Generate tieoffs when PMP is not configured
+@@ -1203,10 +1224,9 @@ module ibex_cs_registers #(
+     end
+     assign pmp_csr_err = 1'b0;
+     assign pmp_mseccfg = '0;
++    assign csr_pmp_mseccfg_o = '0;
+   end
+ 
+-  assign csr_pmp_mseccfg_o = pmp_mseccfg;
+-
+   //////////////////////////
+   //  Performance monitor //
+   //////////////////////////

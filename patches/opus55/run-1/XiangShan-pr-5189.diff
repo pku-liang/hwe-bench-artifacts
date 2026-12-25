@@ -1,0 +1,223 @@
+diff --git a/src/main/scala/xiangshan/cache/mmu/TLB.scala b/src/main/scala/xiangshan/cache/mmu/TLB.scala
+index 452e2d1a8..a793f13bd 100644
+--- a/src/main/scala/xiangshan/cache/mmu/TLB.scala
++++ b/src/main/scala/xiangshan/cache/mmu/TLB.scala
+@@ -345,9 +345,11 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
+       // When load 1 trigger a guest page fault, we should use offset of fullva when generate gpaddr
+       // and when load 2 trigger a guest page fault, we should just use offset of vaddr(all zero).
+       // Also, when onlyS2, if crosspage, gpaddr = vaddr(start address of a new page), else gpaddr = fullva(original vaddr)
++      // Note that when onlyS2, gpaddr should be exactly the same as req_out(i).vaddr (50 bits in Sv48x4), so the sign-extended
++      // vaddr above must not be used here, otherwise the high bits of gpaddr will be wrongly set when vaddr(49) is 1.
+       // By the way, frontend handles the cross page instruction fetch by itself, so TLB doesn't need to do anything extra.
+       // Also, the fullva of iTLB is not used and always zero. crossPageVaddr should never use fullva in iTLB.
+-      val crossPageVaddr = Mux(isitlb || req_out(i).fullva(12) =/= vaddr(12), vaddr, req_out(i).fullva)
++      val crossPageVaddr = Mux(isitlb || req_out(i).fullva(12) =/= req_out(i).vaddr(12), req_out(i).vaddr, req_out(i).fullva)
+       val gpaddr_offset = Mux(isLeaf(d), get_off(crossPageVaddr), Cat(getVpnn(get_pn(crossPageVaddr), vpn_idx), 0.U(log2Up(XLEN/8).W)))
+       val gpaddr = Cat(gvpn(d), gpaddr_offset)
+       resp(i).bits.paddr(d) := Mux(enable, paddr, vaddr)
+diff --git a/src/test/scala/xiangshan/cache/mmu/TLBOnlyStage2GpaddrTest.scala b/src/test/scala/xiangshan/cache/mmu/TLBOnlyStage2GpaddrTest.scala
+new file mode 100644
+index 000000000..3d66a84ae
+--- /dev/null
++++ b/src/test/scala/xiangshan/cache/mmu/TLBOnlyStage2GpaddrTest.scala
+@@ -0,0 +1,200 @@
++package xiangshan.cache.mmu
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import org.scalatest.matchers.should.Matchers
++import top.DefaultConfig
++import utility.{LogUtilsOptions, LogUtilsOptionsKey, PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++
++/** When only G-stage translation is active (vsatp.MODE = Bare), the guest physical address reported along with a
++  * guest page fault must be identical to the original request address, which is up to 50 bits wide in Sv48x4.
++  */
++class TLBOnlyStage2GpaddrTest extends AnyFlatSpec with ChiselScalatestTester with Matchers {
++  behavior of "L1 TLB onlyStage2 gpaddr"
++
++  private val defaultConfig = new DefaultConfig
++  implicit private val p: Parameters = defaultConfig.alter((site, here, up) => {
++    case XSCoreParamsKey => up(XSTileKey).head
++    case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = false, fpgaPlatform = false)
++    case PerfCounterOptionsKey => PerfCounterOptions(
++      enablePerfPrint = false, enablePerfDB = false, perfLevel = XSPerfLevel.VERBOSE, perfDBHartID = 0
++    )
++  })
++  private val coreParams = p(XSCoreParamsKey)
++
++  private val onlyStage2 = 2
++  private val Sv48x4 = 9
++  private val ModeS = 1
++  private val offLen = 12
++
++  private def pokeZero(data: Data): Unit = data match {
++    case a: Aggregate => a.getElements.foreach(pokeZero)
++    case b: Bool => b.poke(false.B)
++    case u: UInt => u.poke(0.U)
++    case s: SInt => s.poke(0.S)
++    case _ =>
++  }
++
++  private def hex(x: BigInt): String = "0x" + x.toString(16)
++
++  // e.g. addr("3_ffff_ffff_f000")
++  private def addr(s: String): BigInt = BigInt(s.replace("_", ""), 16)
++
++  private def hasHighBits(x: BigInt): Boolean = x.testBit(48) || x.testBit(49)
++
++  // virt = 1, vsatp.MODE = Bare, hgatp.MODE = Sv48x4 => every request is onlyStage2
++  private def setupOnlyStage2(c: TLB, q: TLBParameters): Unit = {
++    pokeZero(c.io.csr)
++    c.io.csr.hgatp.mode.poke(Sv48x4.U)
++    c.io.csr.priv.virt.poke(true.B)
++    c.io.csr.priv.imode.poke(ModeS.U)
++    c.io.csr.priv.dmode.poke(ModeS.U)
++    pokeZero(c.io.sfence)
++    pokeZero(c.io.redirect)
++    c.io.hartId.poke(0.U)
++    c.io.flushPipe.foreach(_.poke(false.B))
++    c.io.ptw.req.foreach(_.ready.poke(true.B))
++    pokeZero(c.io.ptw.resp.bits)
++    c.io.ptw.resp.valid.poke(false.B)
++    c.io.requestor.foreach { r =>
++      pokeZero(r.req.bits)
++      r.req.valid.poke(false.B)
++      r.req_kill.poke(false.B)
++      r.resp.ready.poke(true.B)
++    }
++    // csr and sfence are delayed by fenceDelay cycles inside the TLB
++    c.clock.step(q.fenceDelay + 2)
++  }
++
++  private def pokeReq(c: TLB, port: Int, vaddr: BigInt, fullva: BigInt, cmd: UInt): Unit = {
++    val req = c.io.requestor(port).req
++    pokeZero(req.bits)
++    req.bits.vaddr.poke(vaddr.U)
++    req.bits.fullva.poke(fullva.U)
++    req.bits.cmd.poke(cmd)
++    req.valid.poke(true.B)
++  }
++
++  // A G-stage 4KB leaf whose access raises a guest page fault
++  private def pokeOnlyStage2GpfResp(c: TLB, vpn: BigInt): Unit = {
++    val resp = c.io.ptw.resp
++    pokeZero(resp.bits)
++    resp.bits.s2xlate.poke(onlyStage2.U)
++    resp.bits.s2.entry.tag.poke(vpn.U)
++    resp.bits.s2.entry.level.get.poke(0.U)
++    resp.bits.s2.gpf.poke(true.B)
++    resp.valid.poke(true.B)
++  }
++
++  private def expectGpfResp(c: TLB, port: Int, nDups: Int, isFetch: Boolean, expected: BigInt, clue: String): Unit = {
++    val resp = c.io.requestor(port).resp
++    resp.valid.expect(true.B)
++    resp.bits.miss.expect(false.B)
++    for (d <- 0 until nDups) {
++      val gpf = if (isFetch) resp.bits.excp(d).gpf.instr else resp.bits.excp(d).gpf.ld
++      gpf.expect(true.B)
++      val gpaddr = resp.bits.gpaddr(d).peek().litValue
++      withClue(s"$clue, dup $d: gpaddr ${hex(gpaddr)}, expected ${hex(expected)}:") {
++        gpaddr shouldBe expected
++      }
++    }
++  }
++
++  /** Non-blocking port: miss -> ptw req -> ptw resp (replay hits by bypass) -> replay again (hits TLB storage) */
++  private def checkNonBlock(c: TLB, port: Int, nDups: Int, vaddr: BigInt, fullva: BigInt, cmd: UInt,
++                            expected: BigInt): Unit = {
++    val isFetch = cmd.litValue == TlbCmd.exec.litValue
++    val vpn = vaddr >> offLen
++    val req = c.io.requestor(port).req
++    val clue = s"vaddr ${hex(vaddr)} fullva ${hex(fullva)}"
++
++    pokeReq(c, port, vaddr, fullva, cmd)
++    c.clock.step()
++    req.valid.poke(false.B)
++    c.io.requestor(port).resp.valid.expect(true.B)
++    c.io.requestor(port).resp.bits.miss.expect(true.B)
++    c.io.ptw.req(port).valid.expect(true.B)
++    c.io.ptw.req(port).bits.vpn.expect(vpn.U)
++    c.io.ptw.req(port).bits.s2xlate.expect(onlyStage2.U)
++    c.clock.step()
++
++    pokeOnlyStage2GpfResp(c, vpn)
++    req.valid.poke(true.B)
++    c.clock.step()
++    c.io.ptw.resp.valid.poke(false.B)
++    req.valid.poke(false.B)
++    expectGpfResp(c, port, nDups, isFetch, expected, s"$clue (ptw resp bypass)")
++    c.clock.step()
++
++    req.valid.poke(true.B)
++    c.clock.step()
++    req.valid.poke(false.B)
++    expectGpfResp(c, port, nDups, isFetch, expected, s"$clue (tlb storage hit)")
++    c.clock.step()
++  }
++
++  /** Blocking port: miss -> ptw req -> resp is returned in the same cycle as the ptw resp */
++  private def checkBlock(c: TLB, port: Int, vaddr: BigInt): Unit = {
++    val vpn = vaddr >> offLen
++    pokeReq(c, port, vaddr, 0, TlbCmd.exec)
++    c.io.requestor(port).req.ready.expect(true.B)
++    c.clock.step()
++    c.io.requestor(port).req.valid.poke(false.B)
++    c.io.requestor(port).resp.valid.expect(false.B)
++    c.io.ptw.req(port).valid.expect(true.B)
++    c.io.ptw.req(port).bits.vpn.expect(vpn.U)
++    c.clock.step()
++
++    pokeOnlyStage2GpfResp(c, vpn)
++    expectGpfResp(c, port, 1, isFetch = true, vaddr, s"vaddr ${hex(vaddr)} (blocking port)")
++    c.clock.step()
++    c.io.ptw.resp.valid.poke(false.B)
++    c.clock.step()
++  }
++
++  // Sv48x4 guest physical addresses use bits [49:0]; bits 48 and 49 are beyond Sv48 and PAddrBits
++  private val fetchAddrs = Seq(
++    addr("0_0000_8000_1234"),
++    addr("0_8000_1234_5678"), // bit 47
++    addr("1_0000_abcd_e2c0"), // bit 48
++    addr("2_0000_0bad_c0de"), // bit 49
++    addr("3_ffff_ffff_fff8"), // bit 48 & 49
++  )
++  require(fetchAddrs.count(hasHighBits) == 3)
++
++  it should "return the original vaddr as gpaddr for instruction fetches" in {
++    // a small TLB is enough here, and much faster to simulate
++    val q = coreParams.itlbParameters.copy(NWays = 8)
++    val ports = coreParams.itlbPortNum
++    test(new TLB(ports, 1, Seq.fill(ports - 1)(false) :+ true, q)) { c =>
++      setupOnlyStage2(c, q)
++      fetchAddrs.foreach(va => checkNonBlock(c, 0, 1, va, 0, TlbCmd.exec, va))
++      // blocking port, used by IFU when resending MMIO fetches. Use other pages to miss in TLB again.
++      fetchAddrs.map(_ ^ addr("4_0000")).foreach(va => checkBlock(c, ports - 1, va))
++    }
++  }
++
++  it should "return the original vaddr as gpaddr for loads" in {
++    val q = coreParams.ldtlbParameters.copy(NWays = 8)
++    val nDups = 2
++    test(new TLBNonBlock(1, nDups, q)) { c =>
++      setupOnlyStage2(c, q)
++      // not cross page: gpaddr is the original (unsplit) address
++      val inPage = Seq(addr("1_0000_aaaa_1008"), addr("2_0000_bbbb_2010"), addr("3_0000_cccc_3ff0"))
++      require(inPage.forall(hasHighBits))
++      for (va <- inPage) {
++        val fullva = va + 3
++        checkNonBlock(c, 0, nDups, va, fullva, TlbCmd.read, fullva)
++      }
++      // the second half of a misaligned access that crosses a page: gpaddr is the start of the new page
++      val crossPage = Seq(addr("1_0000_dddd_5000"), addr("2_0000_eeee_6000"), addr("3_ffff_ffff_7000"))
++      require(crossPage.forall(hasHighBits))
++      for (va <- crossPage) {
++        checkNonBlock(c, 0, nDups, va, va - 3, TlbCmd.read, va)
++      }
++    }
++  }
++}

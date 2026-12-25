@@ -1,0 +1,216 @@
+diff --git a/src/main/scala/rocket/CSR.scala b/src/main/scala/rocket/CSR.scala
+index 953852518..a175ee5ff 100644
+--- a/src/main/scala/rocket/CSR.scala
++++ b/src/main/scala/rocket/CSR.scala
+@@ -287,6 +287,7 @@ class CSRFileIO(hasBeu: Boolean)(implicit p: Parameters) extends CoreBundle
+   val tval = Input(UInt(vaddrBitsExtended.W))
+   val htval = Input(UInt(((maxSVAddrBits + 1) min xLen).W))
+   val gva = Input(Bool())
++  val guest_page_fault = Input(Bool())
+   val time = Output(UInt(xLen.W))
+   val fcsr_rm = Output(Bits(FPConstants.RM_SZ.W))
+   val fcsr_flags = Flipped(Valid(Bits(FPConstants.FLAGS_SZ.W)))
+@@ -504,6 +505,9 @@ class CSRFile(
+   val reg_mcause = RegInit(0.U(xLen.W))
+   val reg_mtval = Reg(UInt(vaddrBitsExtended.W))
+   val reg_mtval2 = Reg(UInt(((maxSVAddrBits + 1) min xLen).W))
++  val mtinst_pseudo = if (xLen == 64) 0x3000.U(xLen.W) else 0x2000.U(xLen.W)
++  val reg_mtinst = RegInit(0.U(xLen.W))
++  val reg_htinst = RegInit(0.U(xLen.W))
+   val reg_mscratch = Reg(Bits(xLen.W))
+   val mtvecWidth = paddrBits min xLen
+   val reg_mtvec = mtvecInit match {
+@@ -798,7 +802,7 @@ class CSRFile(
+   val reg_rocc = roccCSRs.zip(io.roccCSRs).map(t => generateCustomCSR(t._1, t._2))
+ 
+   if (usingHypervisor) {
+-    read_mapping += CSRs.mtinst -> 0.U
++    read_mapping += CSRs.mtinst -> reg_mtinst
+     read_mapping += CSRs.mtval2 -> reg_mtval2
+ 
+     val read_hstatus = io.hstatus.asUInt.extract(xLen-1,0)
+@@ -814,7 +818,7 @@ class CSRFile(
+     read_mapping += CSRs.hgeie -> 0.U
+     read_mapping += CSRs.hgeip -> 0.U
+     read_mapping += CSRs.htval -> reg_htval
+-    read_mapping += CSRs.htinst -> 0.U
++    read_mapping += CSRs.htinst -> reg_htinst
+     read_mapping += CSRs.henvcfg -> reg_henvcfg.asUInt
+     if (xLen == 32)
+       read_mapping += CSRs.henvcfgh -> (reg_henvcfg.asUInt >> 32)
+@@ -1061,6 +1065,7 @@ class CSRFile(
+       reg_scause := cause
+       reg_stval := tval
+       reg_htval := io.htval
++      reg_htinst := Mux(io.guest_page_fault, mtinst_pseudo, 0.U)
+       reg_mstatus.spie := reg_mstatus.sie
+       reg_mstatus.spp := reg_mstatus.prv
+       reg_mstatus.sie := false.B
+@@ -1073,6 +1078,7 @@ class CSRFile(
+       reg_mcause := cause
+       reg_mtval := tval
+       reg_mtval2 := io.htval
++      reg_mtinst := Mux(io.guest_page_fault, mtinst_pseudo, 0.U)
+       reg_mstatus.mpie := reg_mstatus.mie
+       reg_mstatus.mpp := trimPrivilege(reg_mstatus.prv)
+       reg_mstatus.mie := false.B
+@@ -1397,6 +1403,8 @@ class CSRFile(
+       when (decoded_addr(CSRs.hcounteren)) { reg_hcounteren := wdata }
+       when (decoded_addr(CSRs.htval))      { reg_htval := wdata }
+       when (decoded_addr(CSRs.mtval2))     { reg_mtval2 := wdata }
++      when (decoded_addr(CSRs.mtinst))     { reg_mtinst := Mux(wdata === mtinst_pseudo, wdata, 0.U) }
++      when (decoded_addr(CSRs.htinst))     { reg_htinst := Mux(wdata === mtinst_pseudo, wdata, 0.U) }
+ 
+       when (decoded_addr(CSRs.vsstatus)) {
+         val new_vsstatus = wdata.asTypeOf(new MStatus())
+diff --git a/src/main/scala/rocket/Frontend.scala b/src/main/scala/rocket/Frontend.scala
+index 031ae65fd..ef7087a5a 100644
+--- a/src/main/scala/rocket/Frontend.scala
++++ b/src/main/scala/rocket/Frontend.scala
+@@ -29,6 +29,7 @@ class FrontendExceptions extends Bundle {
+   val gf = new Bundle {
+     val inst = Bool()
+   }
++  val gf_implicit = Bool()
+   val ae = new Bundle {
+     val inst = Bool()
+   }
+@@ -189,7 +190,10 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   fq.io.enq.bits.replay := (icache.io.resp.bits.replay || icache.io.s2_kill && !icache.io.resp.valid && !s2_xcpt) || (s2_kill_speculative_tlb_refill && s2_tlb_resp.miss)
+   fq.io.enq.bits.btb := s2_btb_resp_bits
+   fq.io.enq.bits.btb.taken := s2_btb_taken
+-  fq.io.enq.bits.xcpt := s2_tlb_resp
++  fq.io.enq.bits.xcpt.pf.inst := s2_tlb_resp.pf.inst
++  fq.io.enq.bits.xcpt.gf.inst := s2_tlb_resp.gf.inst
++  fq.io.enq.bits.xcpt.gf_implicit := s2_tlb_resp.gf_implicit
++  fq.io.enq.bits.xcpt.ae.inst := s2_tlb_resp.ae.inst
+   assert(!(s2_speculative && io.ptw.customCSRs.asInstanceOf[RocketCustomCSRs].disableSpeculativeICacheRefill && !icache.io.s2_kill))
+   when (icache.io.resp.valid && icache.io.resp.bits.ae) { fq.io.enq.bits.xcpt.ae.inst := true.B }
+ 
+diff --git a/src/main/scala/rocket/HellaCache.scala b/src/main/scala/rocket/HellaCache.scala
+index f0d7bdf8d..c80248d32 100644
+--- a/src/main/scala/rocket/HellaCache.scala
++++ b/src/main/scala/rocket/HellaCache.scala
+@@ -151,6 +151,7 @@ class HellaCacheExceptions extends Bundle {
+   val ma = new AlignmentExceptions
+   val pf = new AlignmentExceptions
+   val gf = new AlignmentExceptions
++  val gf_implicit = Bool()
+   val ae = new AlignmentExceptions
+ }
+ 
+diff --git a/src/main/scala/rocket/RocketCore.scala b/src/main/scala/rocket/RocketCore.scala
+index 00d231a82..83cdb718b 100644
+--- a/src/main/scala/rocket/RocketCore.scala
++++ b/src/main/scala/rocket/RocketCore.scala
+@@ -231,6 +231,7 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
+   val ex_reg_rvc             = Reg(Bool())
+   val ex_reg_btb_resp        = Reg(new BTBResp)
+   val ex_reg_xcpt            = Reg(Bool())
++  val ex_reg_gf_implicit     = Reg(Bool())
+   val ex_reg_flush_pipe      = Reg(Bool())
+   val ex_reg_load_use        = Reg(Bool())
+   val ex_reg_cause           = Reg(UInt())
+@@ -247,6 +248,7 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
+   val mem_reg_rvc             = Reg(Bool())
+   val mem_reg_btb_resp        = Reg(new BTBResp)
+   val mem_reg_xcpt            = Reg(Bool())
++  val mem_reg_gf_implicit     = Reg(Bool())
+   val mem_reg_replay          = Reg(Bool())
+   val mem_reg_flush_pipe      = Reg(Bool())
+   val mem_reg_cause           = Reg(UInt())
+@@ -266,6 +268,7 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
+   val mem_reg_wphit          = Reg(Vec(nBreakpoints, Bool()))
+ 
+   val wb_reg_valid           = Reg(Bool())
++  val wb_reg_gf_implicit     = Reg(Bool())
+   val wb_reg_xcpt            = Reg(Bool())
+   val wb_reg_replay          = Reg(Bool())
+   val wb_reg_flush_pipe      = Reg(Bool())
+@@ -444,6 +447,9 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
+   ex_reg_valid := !ctrl_killd
+   ex_reg_replay := !take_pc && ibuf.io.inst(0).valid && ibuf.io.inst(0).bits.replay
+   ex_reg_xcpt := !ctrl_killd && id_xcpt
++  ex_reg_gf_implicit := !ctrl_killd &&
++    ((id_xcpt0.gf.inst && id_xcpt0.gf_implicit) ||
++      (id_xcpt1.gf.inst && id_xcpt1.gf_implicit))
+   ex_reg_xcpt_interrupt := !take_pc && ibuf.io.inst(0).valid && csr.io.interrupt
+ 
+   when (!ctrl_killd) {
+@@ -548,6 +554,7 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
+   mem_reg_valid := !ctrl_killx
+   mem_reg_replay := !take_pc_mem_wb && replay_ex
+   mem_reg_xcpt := !ctrl_killx && ex_xcpt
++  mem_reg_gf_implicit := !ctrl_killx && ex_reg_gf_implicit
+   mem_reg_xcpt_interrupt := !take_pc_mem_wb && ex_reg_xcpt_interrupt
+ 
+   // on pipeline flushes, cause mem_npc to hold the sequential npc, which
+@@ -614,6 +621,7 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
+   // writeback stage
+   wb_reg_valid := !ctrl_killm
+   wb_reg_replay := replay_mem && !take_pc_wb
++  wb_reg_gf_implicit := !ctrl_killm && mem_reg_gf_implicit
+   wb_reg_xcpt := mem_xcpt && !take_pc_wb
+   wb_reg_flush_pipe := !ctrl_killm && mem_reg_flush_pipe
+   when (mem_pc_valid) {
+@@ -748,6 +756,7 @@ class Rocket(tile: RocketTile)(implicit p: Parameters) extends CoreModule()(p)
+ 
+     (htval_dmem | htval_imem) >> hypervisorExtraAddrBits
+   }
++  csr.io.guest_page_fault := io.dmem.s2_xcpt.gf_implicit || wb_reg_gf_implicit
+   io.ptw.ptbr := csr.io.ptbr
+   io.ptw.hgatp := csr.io.hgatp
+   io.ptw.vsatp := csr.io.vsatp
+diff --git a/src/main/scala/rocket/TLB.scala b/src/main/scala/rocket/TLB.scala
+index 27ef9f008..fe8dffbcb 100644
+--- a/src/main/scala/rocket/TLB.scala
++++ b/src/main/scala/rocket/TLB.scala
+@@ -83,6 +83,7 @@ class TLBResp(implicit p: Parameters) extends CoreBundle()(p) {
+   val pf = new TLBExceptions
+   /** guest page fault exception */
+   val gf = new TLBExceptions
++  val gf_implicit = Bool()
+   /** access exception */
+   val ae = new TLBExceptions
+   /** misaligned access exception */
+@@ -112,6 +113,7 @@ class TLBEntryData(implicit p: Parameters) extends CoreBundle()(p) {
+   val pf = Bool()
+   /** guest page fault */
+   val gf = Bool()
++  val gf_implicit = Bool()
+   /** supervisor write */
+   val sw = Bool()
+   /** supervisor execute */
+@@ -452,6 +454,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
+     newEntry.ae_stage2 := io.ptw.resp.bits.ae_final && io.ptw.resp.bits.gpa_is_pte && r_stage2_en
+     newEntry.pf := io.ptw.resp.bits.pf
+     newEntry.gf := io.ptw.resp.bits.gf
++    newEntry.gf_implicit := io.ptw.resp.bits.gf && r_vstage1_en && r_stage2_en
+     newEntry.hr := io.ptw.resp.bits.hr
+     newEntry.hw := io.ptw.resp.bits.hw
+     newEntry.hx := io.ptw.resp.bits.hx
+@@ -593,9 +596,16 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
+   val pf_ld_array = Mux(cmd_read, ((~Mux(cmd_readx, x_array, r_array) & ~ptw_ae_array) | ptw_pf_array) & ~ptw_gf_array, 0.U)
+   val pf_st_array = Mux(cmd_write_perms, ((~w_array & ~ptw_ae_array) | ptw_pf_array) & ~ptw_gf_array, 0.U)
+   val pf_inst_array = ((~x_array & ~ptw_ae_array) | ptw_pf_array) & ~ptw_gf_array
++  val ptw_gf_implicit_array = Cat(false.B, entries.map(_.gf_implicit).asUInt)
+   val gf_ld_array = Mux(priv_v && cmd_read, (~Mux(cmd_readx, hx_array, hr_array) | ptw_gf_array) & ~ptw_ae_array, 0.U)
+   val gf_st_array = Mux(priv_v && cmd_write_perms, (~hw_array | ptw_gf_array) & ~ptw_ae_array, 0.U)
+   val gf_inst_array = Mux(priv_v, (~hx_array | ptw_gf_array) & ~ptw_ae_array, 0.U)
++  val gf_implicit_ld_array = Mux(priv_v && cmd_read, ptw_gf_implicit_array & ~ptw_ae_array, 0.U)
++  val gf_implicit_st_array = Mux(priv_v && cmd_write_perms, ptw_gf_implicit_array & ~ptw_ae_array, 0.U)
++  val gf_implicit_inst_array = Mux(priv_v, ptw_gf_implicit_array & ~ptw_ae_array, 0.U)
++  val gf_implicit = (Mux(cmd_read, gf_implicit_ld_array, 0.U) |
++    Mux(cmd_write_perms, gf_implicit_st_array, 0.U) |
++    Mux(instruction, gf_implicit_inst_array, 0.U))
+ 
+   val gpa_hits = {
+     val need_gpa_mask = if (instruction) gf_inst_array else gf_ld_array | gf_st_array
+@@ -633,6 +643,7 @@ class TLB(instruction: Boolean, lgMaxSize: Int, cfg: TLBConfig)(implicit edge: T
+   io.resp.gf.ld := (bad_gpa && cmd_read) || (gf_ld_array & hits).orR
+   io.resp.gf.st := (bad_gpa && cmd_write_perms) || (gf_st_array & hits).orR
+   io.resp.gf.inst := bad_gpa || (gf_inst_array & hits).orR
++  io.resp.gf_implicit := (gf_implicit & hits).orR
+   // access exception
+   io.resp.ae.ld := (ae_ld_array & hits).orR
+   io.resp.ae.st := (ae_st_array & hits).orR

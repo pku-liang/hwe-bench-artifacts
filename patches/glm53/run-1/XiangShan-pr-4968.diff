@@ -1,0 +1,401 @@
+diff --git a/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala b/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
+index 73acbbf04..9b6f2aa58 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/Abstracts.scala
+@@ -33,6 +33,9 @@ abstract class BasePredictor(implicit p: Parameters) extends BpuModule {
+ abstract class BasePredictorIO(implicit p: Parameters) extends BpuBundle {
+   // control
+   val enable: Bool = Input(Bool())
++  // whether the predictor is ready to accept prediction requests,
++  // e.g. SRAM-backed predictors are not ready until their SRAM reset is done
++  val ready: Bool = Output(Bool())
+   // predict stage control
+   val stageCtrl: StageCtrl = Input(new StageCtrl)
+   // predict request
+diff --git a/src/main/scala/xiangshan/frontend/bpu/Bpu.scala b/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
+index 82a6f166a..85a0c72d9 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/Bpu.scala
+@@ -162,7 +162,10 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
+   s2_ready := s2_fire || !s2_valid
+   s3_ready := s3_fire || !s3_valid
+ 
+-  private val predictorsReady = true.B // FIXME
++  // SRAM-backed predictors are not ready for prediction requests until their
++  // internal SRAM reset is done, so the pipeline stays idle while any of them
++  // is still resetting
++  private val predictorsReady = predictors.map(_.io.ready).reduce(_ && _)
+ 
+   s0_fire := s1_ready && predictorsReady && resetDone
+   s1_fire := s1_valid && s2_ready && io.toFtq.prediction.ready
+diff --git a/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala b/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala
+index 121bf97ee..7d14eb7b0 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/FallThroughPredictor.scala
+@@ -29,6 +29,9 @@ class FallThroughPredictor(implicit p: Parameters) extends BasePredictor
+ 
+   val io: FallThroughPredictorIO = IO(new FallThroughPredictorIO)
+ 
++  // fall-through prediction is purely combinational, always ready
++  io.ready := true.B
++
+   /* *** predict stage 0 *** */
+   private val s0_fire       = io.stageCtrl.s0_fire
+   private val s0_startVAddr = io.startVAddr
+diff --git a/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala b/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
+index fc0650d8f..1b75c16cb 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/abtb/AheadBtb.scala
+@@ -46,6 +46,18 @@ class AheadBtb(implicit p: Parameters) extends BasePredictor with Helpers with B
+ 
+   private val takenCounter = Reg(Vec(NumBanks, Vec(NumSets, Vec(NumWays, new SaturateCounter(TakenCounterWidth)))))
+ 
++  /* *** power-on reset ***
++   * Banks reject read requests until their SRAM reset is done, so the
++   * predictor must stay idle before every bank reports read-ready.
++   * Read-ready of the banks is constantly low while resetting, so once
++   * every bank reports ready, the reset sequence is done.
++   */
++  private val powerOnResetState = RegInit(true.B)
++  when(banks.map(_.io.readReq.ready).reduce(_ && _)) {
++    powerOnResetState := false.B
++  }
++  io.ready := !powerOnResetState
++
+   // TODO: write ctr bypass to read
+   // TODO: train after execution
+ 
+diff --git a/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala b/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala
+index 0fe7ad685..cffd0aa02 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/ittage/Ittage.scala
+@@ -414,6 +414,7 @@ class Ittage(implicit p: Parameters) extends XSModule with HasIttageParameters w
+ 
+   // all should be ready for req
+   io.s1_ready := tables.map(_.io.req.ready).reduce(_ && _)
++  io.ready    := io.s1_ready
+ 
+   // Debug and perf info
+   XSPerfAccumulate("ittage_reset_u", updateResetUsefulCnt)
+diff --git a/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala b/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
+index ab3b011b5..62e613f25 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/mbtb/MainBtb.scala
+@@ -76,16 +76,32 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+       }
+   }
+ 
++  /* *** power-on reset ***
++   * SRAM banks clear one set per cycle after reset deassertion,
++   * and reject read requests until all sets are cleared.
++   * Read-ready of the SRAMs is constantly low while resetting, so once
++   * every bank reports ready, the reset sequence is done.
++   * Before that, MainBtb must not accept prediction reads nor produce
++   * prediction meta, otherwise uninitialized table data would surface.
++   */
++  private val powerOnResetState = RegInit(true.B)
++  when(sramBanks.flatten.flatten.map(_.io.r.req.ready).reduce(_ && _)) {
++    powerOnResetState := false.B
++  }
++  io.ready := !powerOnResetState
++
+   /* predict stage 0
+    * setup SRAM
+    */
+-  private val s0_fire             = io.stageCtrl.s0_fire && io.enable
+-  private val s0_startVAddr       = io.startVAddr
+-  private val s0_thisSetIdx       = getSetIndex(s0_startVAddr)
+-  private val s0_nextSetIdx       = s0_thisSetIdx + 1.U
+-  private val s0_internalBankIdx  = getInternalBankIndex(s0_startVAddr)
+-  private val s0_internalBankMask = UIntToOH(s0_internalBankIdx) & Fill(NumInternalBanks, s0_fire)
+-  private val s0_alignBankIdx     = getAlignBankIndex(s0_startVAddr)
++  private val s0_fire            = io.stageCtrl.s0_fire && io.enable
++  private val s0_startVAddr      = io.startVAddr
++  private val s0_thisSetIdx      = getSetIndex(s0_startVAddr)
++  private val s0_nextSetIdx      = s0_thisSetIdx + 1.U
++  private val s0_internalBankIdx = getInternalBankIndex(s0_startVAddr)
++  // do not accept prediction reads while the SRAM banks are still resetting
++  private val s0_internalBankMask =
++    UIntToOH(s0_internalBankIdx) & Fill(NumInternalBanks, s0_fire && !powerOnResetState)
++  private val s0_alignBankIdx = getAlignBankIndex(s0_startVAddr)
+   private val s0_setIdxVec: Vec[UInt] =
+     VecInit.tabulate(NumAlignBanks)(bankIdx => Mux(bankIdx.U < s0_alignBankIdx, s0_nextSetIdx, s0_thisSetIdx))
+   require(s0_thisSetIdx.getWidth == SetIdxLen, s"Set index width mismatch: ${s0_thisSetIdx.getWidth} != $SetIdxLen")
+@@ -119,8 +135,10 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+   private val s1_startVAddr       = RegEnable(s0_startVAddr, s0_fire)
+   private val s1_internalBankIdx  = RegEnable(s0_internalBankIdx, s0_fire)
+   private val s1_internalBankMask = RegEnable(s0_internalBankMask, s0_fire)
+-  private val s1_tag              = getTag(s1_startVAddr)
+-  private val s1_alignBankIdx     = getAlignBankIndex(s1_startVAddr)
++  // whether the prediction read of the in-flight request was served by ready SRAMs
++  private val s1_sramResetDone = RegEnable(!powerOnResetState, false.B, s0_fire)
++  private val s1_tag           = getTag(s1_startVAddr)
++  private val s1_alignBankIdx  = getAlignBankIndex(s1_startVAddr)
+   private val s1_posHighestBits: Vec[UInt] =
+     VecInit(for {
+       bankIdx <- 0 until NumAlignBanks
+@@ -146,6 +164,7 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+    * resolve multi-hit
+    */
+   private val s2_fire          = io.stageCtrl.s2_fire && io.enable
++  private val s2_sramResetDone = RegEnable(s1_sramResetDone, false.B, s1_fire)
+   private val s2_startVAddr    = RegEnable(s1_startVAddr, s1_fire)
+   private val s2_rawBtbEntries = RegEnable(s1_rawBtbEntries, s1_fire)
+   private val s2_tag           = RegEnable(s1_tag, s1_fire)
+@@ -182,7 +201,8 @@ class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParam
+   io.result.targets    := s2_targets
+   io.result.attributes := s2_rawBtbEntries.map(_.attribute)
+ 
+-  io.meta.valid              := s2_fire
++  // do not produce prediction meta for requests whose reads were not served by ready SRAMs
++  io.meta.valid              := s2_fire && s2_sramResetDone
+   io.meta.hitMask            := s2_hitMask
+   io.meta.positions          := s2_positions
+   io.meta.stronglyBiasedMask := DontCare // FIXME: add bias logic
+diff --git a/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala b/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala
+index 3f124e064..514702657 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/ras/Ras.scala
+@@ -50,6 +50,9 @@ class Ras(implicit p: Parameters) extends BasePredictor with HasRasParameters wi
+ 
+   val io: RasIO = IO(new RasIO)
+ 
++  // the stack is made of registers reset to zero, always ready
++  io.ready := true.B
++
+   def alignMask: UInt = ((~0.U(VAddrBits.W)) << FetchBlockAlignWidth).asUInt
+ 
+   private val stack = Module(new RasStack(StackSize, SpecQueueSize)).io
+diff --git a/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala b/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala
+index de2554770..6030e6415 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/sc/Sc.scala
+@@ -26,4 +26,6 @@ import xiangshan.frontend.bpu.BasePredictor
+  */
+ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with Helpers {
+   val io: ScIO = IO(new ScIO)
++
++  io.ready := true.B
+ }
+diff --git a/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala b/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
+index f9d135909..0d85a3786 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/tage/Tage.scala
+@@ -71,6 +71,20 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+     }
+   }
+ 
++  /* *** power-on reset ***
++   * Base table SRAMs clear one set per cycle after reset deassertion,
++   * and reject read requests until all sets are cleared.
++   * Read-ready of the SRAMs is constantly low while resetting, so once
++   * every bank reports ready, the reset sequence is done.
++   * Before that, TAGE must not accept prediction reads nor produce
++   * prediction meta, otherwise uninitialized table data would surface.
++   */
++  private val powerOnResetState = RegInit(true.B)
++  when(baseTableSramBanks.flatten.map(_.io.r.req.ready).reduce(_ && _)) {
++    powerOnResetState := false.B
++  }
++  io.ready := !powerOnResetState
++
+   /* predict stage 0
+    * setup SRAM
+    */
+@@ -79,8 +93,10 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   private val s0_baseSetIdx     = getBaseSetIndex(s0_startVAddr)
+   private val s0_nextBaseSetIdx = s0_baseSetIdx + 1.U
+   // FIXME: halfAlign
+-  private val s0_baseTableInternalBankIdx  = getBaseTableInternalBankIndex(s0_startVAddr)
+-  private val s0_baseTableInternalBankMask = UIntToOH(s0_baseTableInternalBankIdx, BaseTableInternalBanks)
++  private val s0_baseTableInternalBankIdx = getBaseTableInternalBankIndex(s0_startVAddr)
++  // do not accept prediction reads while the base table SRAMs are still resetting
++  private val s0_baseTableInternalBankMask =
++    UIntToOH(s0_baseTableInternalBankIdx, BaseTableInternalBanks) & Fill(BaseTableInternalBanks, !powerOnResetState)
+ 
+   baseTableSramBanks foreach { alignmentBank =>
+     alignmentBank zip s0_baseTableInternalBankMask.asBools foreach {
+@@ -97,6 +113,8 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   private val s1_fire                      = io.stageCtrl.s1_fire && io.enable
+   private val s1_startVAddr                = RegEnable(s0_startVAddr, s0_fire)
+   private val s1_baseTableInternalBankMask = RegEnable(s0_baseTableInternalBankMask, s0_fire)
++  // whether the prediction read of the in-flight request was served by ready SRAMs
++  private val s1_sramResetDone = RegEnable(!powerOnResetState, false.B, s0_fire)
+   private val s1_rawBaseTableCtrs: Vec[SaturateCounter] =
+     VecInit(baseTableSramBanks.flatMap((alignmentBank: Seq[SRAMTemplate[SaturateCounter]]) =>
+       Mux1H(s1_baseTableInternalBankMask, alignmentBank.map(_.io.r.resp.data))
+@@ -107,6 +125,7 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+    * calculate prediction
+    */
+   private val s2_fire             = io.stageCtrl.s2_fire && io.enable
++  private val s2_sramResetDone    = RegEnable(s1_sramResetDone, false.B, s1_fire)
+   private val s2_rawBaseTableCtrs = RegEnable(s1_rawBaseTableCtrs, s1_fire)
+   // positions should be directly from SRAM, without tag comparison
+   private val s2_mbtbPositions  = io.mbtbResult.positions
+@@ -126,6 +145,7 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+    * do basically nothing, clean reg out
+    */
+   private val s3_fire             = io.stageCtrl.s3_fire && io.enable
++  private val s3_sramResetDone    = RegEnable(s2_sramResetDone, false.B, s2_fire)
+   private val s3_target           = RegEnable(s2_target, s2_fire)
+   private val s3_taken            = RegEnable(s2_taken, s2_fire)
+   private val s3_takenPosition    = RegEnable(s2_takenPosition, s2_fire)
+@@ -137,7 +157,8 @@ class Tage(implicit p: Parameters) extends BasePredictor with HasTageParameters
+   io.prediction.cfiPosition := s3_takenPosition
+   io.prediction.attribute   := s3_takenAttribute
+ 
+-  io.meta.valid               := s3_fire
++  // do not produce prediction meta for requests whose reads were not served by ready SRAMs
++  io.meta.valid               := s3_fire && s3_sramResetDone
+   io.meta.baseTableCtrs       := s3_rawBaseTableCtrs
+   io.meta.debug_taken         := s3_taken
+   io.meta.debug_takenPosition := s3_takenPosition
+diff --git a/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala b/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala
+index b4ea9b291..f3a62ec8b 100644
+--- a/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala
++++ b/src/main/scala/xiangshan/frontend/bpu/ubtb/MicroBtb.scala
+@@ -32,6 +32,9 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
+ 
+   val io: MicroBtbIO = IO(new MicroBtbIO)
+ 
++  // entries are registers reset to zero, always ready
++  io.ready := true.B
++
+   /* *** submodules *** */
+   private val entries = RegInit(VecInit(Seq.fill(NumEntries)(0.U.asTypeOf(new MicroBtbEntry))))
+ 
+diff --git a/src/test/scala/xiangshan/frontend/bpu/TagePowerOnResetSpec.scala b/src/test/scala/xiangshan/frontend/bpu/TagePowerOnResetSpec.scala
+new file mode 100644
+index 000000000..5dac10f1f
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/bpu/TagePowerOnResetSpec.scala
+@@ -0,0 +1,129 @@
++// Copyright (c) 2024-2025 Beijing Institute of Open Source Chip (BOSC)
++// Copyright (c) 2020-2025 Institute of Computing Technology, Chinese Academy of Sciences
++// Copyright (c) 2020-2021 Peng Cheng Laboratory
++//
++// XiangShan is licensed under Mulan PSL v2.
++// You can use this software according to the terms and conditions of the Mulan PSL v2.
++// You may obtain a copy of Mulan PSL v2 at:
++//          https://license.coscl.org.cn/MulanPSL2/
++//
++// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
++// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
++// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
++//
++// See the Mulan PSL v2 for more details.
++
++package xiangshan.frontend.bpu
++
++import chisel3._
++import chiseltest._
++import chiseltest.VerilatorBackendAnnotation
++import chiseltest.simulator.VerilatorFlags
++import circt.stage.ChiselStage
++import firrtl2.options.TargetDirAnnotation
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.LogUtilsOptions
++import utility.LogUtilsOptionsKey
++import utility.PerfCounterOptions
++import utility.PerfCounterOptionsKey
++import utility.XSPerfLevel
++import xiangshan.DebugOptionsKey
++import xiangshan.DFTOptions
++import xiangshan.DFTOptionsKey
++import xiangshan.XSCoreParamsKey
++import xiangshan.XSTileKey
++import xiangshan.frontend.bpu.tage.HasTageParameters
++import xiangshan.frontend.bpu.tage.Tage
++
++class TagePowerOnResetSpec extends AnyFlatSpec with ChiselScalatestTester {
++  val defaultConfig = new DefaultConfig
++  implicit val p: Parameters = defaultConfig.alter((site, here, up) => {
++    case XSCoreParamsKey => defaultConfig(XSTileKey).head
++    case DFTOptionsKey => DFTOptions(EnableMbist = false, EnableSramCtl = false)
++    case LogUtilsOptionsKey => LogUtilsOptions(
++      here(DebugOptionsKey).EnableDebug,
++      here(DebugOptionsKey).EnablePerfDebug,
++      here(DebugOptionsKey).FPGAPlatform
++    )
++    case PerfCounterOptionsKey => PerfCounterOptions(
++      here(DebugOptionsKey).EnablePerfDebug && !here(DebugOptionsKey).FPGAPlatform,
++      false,
++      XSPerfLevel.CRITICAL,
++      0
++    )
++  })
++
++  private class SpecTageParameters(implicit val p: Parameters) extends HasTageParameters
++  val maxResetCycles = new SpecTageParameters().BaseTableSramSets * 2 + 100
++
++  behavior of "Tage SRAM power-on reset"
++
++  it should "not accept prediction reads nor produce meta before base table SRAM reset is done" in {
++    test(
++      new Tage
++    ).withAnnotations(Seq(
++      VerilatorBackendAnnotation,
++      VerilatorFlags(Seq()),
++      TargetDirAnnotation("./build")
++    )) { dut =>
++      // drive a prediction request through the pipeline, exactly like the BPU
++      // global pipeline does: s0_fire at cycle T, s1_fire at T+1, s2_fire at
++      // T+2 and s3_fire at T+3
++      def fireRequest(): Boolean = {
++        dut.io.stageCtrl.s0_fire.poke(true.B)
++        dut.clock.step()
++        dut.io.stageCtrl.s0_fire.poke(false.B)
++        dut.io.stageCtrl.s1_fire.poke(true.B)
++        dut.clock.step()
++        dut.io.stageCtrl.s1_fire.poke(false.B)
++        dut.io.stageCtrl.s2_fire.poke(true.B)
++        dut.clock.step()
++        dut.io.stageCtrl.s2_fire.poke(false.B)
++        dut.io.stageCtrl.s3_fire.poke(true.B)
++        val metaValid = dut.io.meta.valid.peek().litToBoolean
++        dut.clock.step()
++        dut.io.stageCtrl.s3_fire.poke(false.B)
++        metaValid
++      }
++
++      dut.io.enable.poke(true.B)
++      dut.io.startVAddr.addr.poke(0x2000000L.U)
++      dut.io.stageCtrl.s0_fire.poke(false.B)
++      dut.io.stageCtrl.s1_fire.poke(false.B)
++      dut.io.stageCtrl.s2_fire.poke(false.B)
++      dut.io.stageCtrl.s3_fire.poke(false.B)
++      dut.io.train.valid.poke(false.B)
++      dut.io.mbtbResult.positions.foreach(_.poke(0.U))
++      dut.io.mbtbResult.hitMask.foreach(_.poke(false.B))
++      dut.io.mbtbResult.targets.foreach(_.addr.poke(0.U))
++      dut.io.mbtbResult.attributes.foreach(a => { a.branchType.poke(0.U); a.rasAction.poke(0.U) })
++
++      // right after reset, the base table SRAMs are still resetting
++      assert(!dut.io.ready.peek().litToBoolean, "Tage should not be ready right after reset")
++
++      // the frontend issues prediction requests before the SRAMs report ready:
++      // such requests must not produce prediction meta
++      val metaValidDuringReset = fireRequest()
++      assert(
++        !metaValidDuringReset,
++        "Tage must not produce prediction meta before its SRAM reset is done"
++      )
++
++      // the SRAM reset takes BaseTableSramSets cycles, wait for it to finish
++      var waited = 0
++      while (!dut.io.ready.peek().litToBoolean && waited < maxResetCycles) {
++        dut.clock.step()
++        waited += 1
++      }
++      assert(dut.io.ready.peek().litToBoolean, "Tage should become ready after its SRAM reset is done")
++
++      // once ready, prediction requests must produce prediction meta again
++      val metaValidAfterReset = fireRequest()
++      assert(metaValidAfterReset, "Tage should produce prediction meta once its SRAM reset is done")
++      // the base table was cleared during reset, so all counters must read zero
++      dut.io.meta.baseTableCtrs.foreach(_.value.expect(0.U))
++    }
++  }
++}

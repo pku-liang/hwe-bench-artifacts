@@ -1,0 +1,154 @@
+diff --git a/sw/device/silicon_creator/lib/cert/cert.c b/sw/device/silicon_creator/lib/cert/cert.c
+index e9ab0e503d..727ad97a43 100644
+--- a/sw/device/silicon_creator/lib/cert/cert.c
++++ b/sw/device/silicon_creator/lib/cert/cert.c
+@@ -56,35 +56,63 @@ rom_error_t cert_x509_asn1_check_serial_number(
+   size_t asn1_integer_length =
+       cert_bytes[kCertX509Asn1SerialNumberByteOffset + 1];
+ 
+-  // Validate tag and length values.
++  // Validate tag value.
+   // Tag should be 0x2 (the ASN.1 tag for an INTEGER).
+   HARDENED_CHECK_EQ(asn1_tag, kAsn1TagNumberInteger);
+-  // Length should be 20 or 21 bytes (depending on if the MSb of the measurement
+-  // is 1 since the value is unsigned), as specified in IETF RFC 5280, and
+-  // hardcoded in the certificate HJSON specifications.
+-  HARDENED_CHECK_GE(asn1_integer_length, kCertX509Asn1SerialNumberSizeInBytes);
++
++  // Validate length values.
++  // Length should be between 19 and 21 inclusive.  21 means a leading-zero
++  // byte was added (DER padded the unsigned integer whose MSB was set).
++  // 19 means at least one leading-zero byte was stripped (DER compact
++  // encoding).  20 is the nominal value with no leading zeros.
++  HARDENED_CHECK_GE(asn1_integer_length,
++                    kCertX509Asn1SerialNumberSizeInBytes - 1);
+   HARDENED_CHECK_LE(asn1_integer_length,
+                     kCertX509Asn1SerialNumberSizeInBytes + 1);
+ 
+-  // Check the serial number in the certificate matches what was expected.
+-  size_t sn_bytes_offset = kCertX509Asn1SerialNumberByteOffset + 2;
+-  if (launder32(asn1_integer_length) ==
+-      kCertX509Asn1SerialNumberSizeInBytes + 1) {
+-    HARDENED_CHECK_EQ(asn1_integer_length,
+-                      kCertX509Asn1SerialNumberSizeInBytes + 1);
+-    sn_bytes_offset++;
+-  }
+-  uint32_t curr_sn_word = 0;
+-  for (size_t i = 0; i < kCertX509Asn1SerialNumberSizeIn32BitWords; ++i) {
+-    curr_sn_word = 0;
+-    for (size_t j = 0; j < sizeof(uint32_t); ++j) {
+-      curr_sn_word |=
+-          (uint32_t)cert_bytes[sn_bytes_offset + (i * sizeof(uint32_t)) + j]
+-          << (8 * j);
++  // Compare bytes against the expected serial number.
++  // When DER stores fewer bytes than expected, leading-zero bytes were stripped
++  // and we must insert them back for comparison.  When DER stores more bytes
++  // (21), a leading-zero pad byte was explicitly added and we skip it.
++  size_t sn_value_offset = kCertX509Asn1SerialNumberByteOffset + 2;
++  if (asn1_integer_length == kCertX509Asn1SerialNumberSizeInBytes) {
++    // Nominal case: DER stored exactly 20 bytes.  Direct per-byte compare.
++    for (size_t i = 0; i < kCertX509Asn1SerialNumberSizeInBytes; ++i) {
++      uint8_t cert_byte = cert_bytes[sn_value_offset + i];
++      uint8_t expected_byte =
++          (expected_sn_words[i / 4] >> (8 * (3 - (i % 4)))) & 0xff;
++      if (cert_byte != expected_byte) {
++        HARDENED_CHECK_NE(cert_byte, expected_byte);
++        return kErrorOk;
++      }
+     }
+-    if (launder32(curr_sn_word) != expected_sn_words[i]) {
+-      HARDENED_CHECK_NE(curr_sn_word, expected_sn_words[i]);
+-      return kErrorOk;
++  } else if (asn1_integer_length == kCertX509Asn1SerialNumberSizeInBytes - 1) {
++    // DER stored 19 bytes due to one or more leading-zero bytes being
++    // stripped.  Verify the expected value's first byte is zero and
++    // compare the remaining 19 bytes, shifting the index accordingly.
++    uint8_t expected_byte_0 = (expected_sn_words[0] >> 24) & 0xff;
++    HARDENED_CHECK_EQ(expected_byte_0, 0);
++    for (size_t i = 1; i < kCertX509Asn1SerialNumberSizeInBytes; ++i) {
++      uint8_t cert_byte = cert_bytes[sn_value_offset + (i - 1)];
++      uint8_t expected_byte =
++          (expected_sn_words[i / 4] >> (8 * (3 - (i % 4)))) & 0xff;
++      if (cert_byte != expected_byte) {
++        HARDENED_CHECK_NE(cert_byte, expected_byte);
++        return kErrorOk;
++      }
++    }
++  } else {
++    // DER stored 21 bytes: one extra leading-zero byte added for MSB-set
++    // unsigned integers.  Skip that initial padding byte and compare the
++    // following 20 bytes against expected.
++    for (size_t i = 0; i < kCertX509Asn1SerialNumberSizeInBytes; ++i) {
++      uint8_t cert_byte = cert_bytes[sn_value_offset + 1 + i];
++      uint8_t expected_byte =
++          (expected_sn_words[i / 4] >> (8 * (3 - (i % 4)))) & 0xff;
++      if (cert_byte != expected_byte) {
++        HARDENED_CHECK_NE(cert_byte, expected_byte);
++        return kErrorOk;
++      }
+     }
+   }
+ 
+diff --git a/sw/device/silicon_creator/lib/cert/cert_unittest.cc b/sw/device/silicon_creator/lib/cert/cert_unittest.cc
+index 20e72f1945..b11373194e 100644
+--- a/sw/device/silicon_creator/lib/cert/cert_unittest.cc
++++ b/sw/device/silicon_creator/lib/cert/cert_unittest.cc
+@@ -212,5 +212,58 @@ TEST_F(CertTest, CertValid) {
+   EXPECT_EQ(matches, kHardenedBoolTrue);
+ }
+ 
++/**
++ * Here we test that a certificate whose serial number was encoded with a
++ * leading-zero byte stripped (DER length = 19) is still treated as valid.
++ * The stored value must match the expected value after prepending the
++ * stripped leading-zero byte for comparison.
++ */
++TEST_F(CertTest, CertValidWithStrippedLeadingZeroByte) {
++  hardened_bool_t matches = kHardenedBoolFalse;
++
++  // Build a mock certificate with a 19-byte serial-number INTEGER.
++  // The expected serial number has its first byte set to 0x00 so that the
++  // DER would normally strip it, leaving a 19-byte encoding.
++  // First word:  0x00b70ac9 = bytes 0-3: 00 b7 0a c9
++  // Second word: 0x74193c67 = bytes 4-7
++  // Third word:  0x49ca1b80 = bytes 8-11
++  // Fourth word: 0x77e3b46e = bytes 12-15
++  // Fifth word:  0xcd20ea3b = bytes 16-19
++  uint32_t expected_sn_with_leading_zero[5] = {
++      0x00b70ac9, 0x74193c67, 0x49ca1b80, 0x77e3b46e, 0xcd20ea3b};
++
++  // Corresponding cert bytes: the serial data starts at offset 15.
++  // DER encoding = { tag=0x02, length=0x13 (19 bytes),
++  //                  value = expected[1..19] }.
++  uint8_t stripped_serial_cert[kDiceCertSizeInBytes] = {0};
++  // Copy the base ASN.1 structure from valid_dice_cert_words_.
++  for (size_t i = 0; i < kDiceCertSizeInBytes / sizeof(uint32_t); ++i) {
++    if (i < 4) {
++      // Overwrite the first 4 words with our own structure.
++      continue;
++    }
++    *(uint32_t *)(stripped_serial_cert + i * sizeof(uint32_t)) =
++        valid_dice_cert_words_[i];
++  }
++  // Set the serial number field: tag=0x02 (INTEGER), length=0x13 (19 bytes).
++  stripped_serial_cert[kCertX509Asn1SerialNumberByteOffset] = 0x02;
++  stripped_serial_cert[kCertX509Asn1SerialNumberByteOffset + 1] = 0x13;
++  // Fill the value bytes with expected[1..19] (leading byte stripped).
++  for (size_t i = 0; i < 19; ++i) {
++    uint8_t val = (expected_sn_with_leading_zero[i / 4] >>
++                   (8 * (3 - (i % 4)))) &
++                  0xff;
++    stripped_serial_cert[kCertX509Asn1SerialNumberByteOffset + 2 + i] = val;
++  }
++  ExpectFlashInfoPageRead(&kFlashCtrlInfoPageUdsCertificate,
++                          /*offset=*/0, kCertX509Asn1FirstWordsWithSerialNumber,
++                          (uint32_t *)stripped_serial_cert, kErrorOk);
++  EXPECT_EQ(cert_x509_asn1_check_serial_number(
++                &kFlashCtrlInfoPageUdsCertificate, expected_sn_with_leading_zero,
++                &matches),
++            kErrorOk);
++  EXPECT_EQ(matches, kHardenedBoolTrue);
++}
++
+ }  // namespace
+ }  // namespace cert_unittest

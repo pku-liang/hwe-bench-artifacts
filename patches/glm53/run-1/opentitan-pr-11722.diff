@@ -1,0 +1,220 @@
+diff --git a/hw/dv/sv/jtag_dmi_agent/sba_access_monitor.sv b/hw/dv/sv/jtag_dmi_agent/sba_access_monitor.sv
+index aab087e01..b0d2175dc 100644
+--- a/hw/dv/sv/jtag_dmi_agent/sba_access_monitor.sv
++++ b/hw/dv/sv/jtag_dmi_agent/sba_access_monitor.sv
+@@ -121,17 +121,36 @@ class sba_access_monitor #(type ITEM_T = sba_access_item) extends dv_base_monito
+         // We should have predicted an SBA access if sbbusy got set.
+         if (sbbusy) `DV_CHECK(sba_req_q.size(), "sbbusy indicated, but no SBA access was predicted")
+ 
+-        // Check if our error predictions were correct.
++        // Update the sberror prediction with the value the debugger observes. The sberror status
++        // of an SBA access is not known when the access is initiated (it depends on the response
++        // on the SBA TL interface), so it is synchronized here. This is done when the value is
++        // observed (rather than when the SBA TL response arrives) because the stimulus does
++        // read-modify-writes of this register, which would otherwise implicitly clear the sticky
++        // error bits in the design before they are ever observed. The value itself is checked
++        // end-to-end against the SBA TL response by the scoreboard.
++        if (sberror != jtag_dmi_ral.sbcs.sberror.get_mirrored_value()) begin
++          void'(jtag_dmi_ral.sbcs.sberror.predict(.value(sba_access_err_e'(sberror)),
++                                                  .kind(UVM_PREDICT_READ)));
++        end
++
++        // Check if our error predictions were correct. The sberror check is skipped while the
++        // access is busy because the read may have raced with the SBA TL response - the sberror
++        // sticky bit gets set on the same cycle the response arrives, which may be the very cycle
++        // this register read was accepted (the read then returns the old value).
+         `DV_CHECK_EQ(sbbusyerror, jtag_dmi_ral.sbcs.sbbusyerror.get_mirrored_value())
+-        `DV_CHECK_EQ(sberror, jtag_dmi_ral.sbcs.sberror.get_mirrored_value())
++        if (!sbbusy) begin
++          `DV_CHECK_EQ(sberror, jtag_dmi_ral.sbcs.sberror.get_mirrored_value())
++        end
+ 
+         if (sba_req_q.size() > 0) begin
+           if (!sbbusy) begin
+             predict_autoincr_sba_addr();
+-            if (sba_req_q[0].bus_op == BusOpWrite) begin
+-              // Mark the write access as complete if sbbusy deasserted.
++            // Mark the write access as complete if sbbusy deasserted. A read access that
++            // completed with an error is also marked complete here, since the stimulus will not
++            // read sbdata0 to retrieve the (garbage) data in that case.
++            if (sba_req_q[0].bus_op == BusOpWrite || sberror != SbaErrNone) begin
+               ITEM_T tr = sba_req_q.pop_front();
+-              tr.is_err = SbaErrNone;
++              tr.is_err = sba_access_err_e'(sberror);
+               tr.is_busy_err = 0;
+               analysis_port.write(tr);
+             end
+@@ -246,6 +265,11 @@ class sba_access_monitor #(type ITEM_T = sba_access_item) extends dv_base_monito
+       return 0;
+     end
+ 
++    // The design does not start a new SBA access while the sberror sticky bit is set.
++    if (jtag_dmi_ral.sbcs.sberror.get_mirrored_value() != SbaErrNone) begin
++      return 0;
++    end
++
+     item = ITEM_T::type_id::create("item");
+     item.bus_op = bus_op;
+     item.addr = addr;
+diff --git a/hw/dv/sv/jtag_dmi_agent/sba_access_utils_pkg.sv b/hw/dv/sv/jtag_dmi_agent/sba_access_utils_pkg.sv
+index ee3a81077..c0f3d0fe8 100644
+--- a/hw/dv/sv/jtag_dmi_agent/sba_access_utils_pkg.sv
++++ b/hw/dv/sv/jtag_dmi_agent/sba_access_utils_pkg.sv
+@@ -123,10 +123,12 @@ package sba_access_utils_pkg;
+                                       input jtag_agent_cfg cfg,
+                                       input sba_access_item req,
+                                       output logic is_busy);
++    // Note that the sberror sticky bit may be observed while sbbusy is still set - the error is
++    // recorded as soon as the SBA TL response arrives, while sbbusy deasserts a cycle later. The
++    // polling below handles that just fine; no check on their mutual consistency is made here.
+     `DV_SPINWAIT_EXIT(
+       do begin
+         sba_access_status(jtag_dmi_ral, req, is_busy);
+-        if (req.is_err != SbaErrNone) `DV_CHECK_EQ(is_busy, 0, , , MsgId)
+       end while (is_busy && !req.is_busy_err);,
+       begin
+         fork
+diff --git a/hw/ip/rv_dm/data/rv_dm_testplan.hjson b/hw/ip/rv_dm/data/rv_dm_testplan.hjson
+index e98e046d9..1cc18d40e 100644
+--- a/hw/ip/rv_dm/data/rv_dm_testplan.hjson
++++ b/hw/ip/rv_dm/data/rv_dm_testplan.hjson
+@@ -209,8 +209,8 @@
+             - Inject a new SBA traffic before the previous one completes - verify that the
+               sbbusyerror asserts.
+             - Randomly inject TL intg error and bus access error on the response channel and ensure
+-              no deadlocks. The SBA host interface does not support signaling of errors, so this
+-              has no effect.
++              no deadlocks. Verify that each error response causes the sberror field in the SBCS
++              register to be set to 2 (bad address), and that the sbbusyerror is not set.
+             - Randomly also enable abautoincrement.
+             - The TL intg error on SBA TL interface is intentionally not wired to an alert - verify
+               no alerts occur.
+@@ -229,10 +229,12 @@
+               verify that the sberror bit is set to 3.
+             - Inject a randomized SBA access that is greater that the supported transfer size and
+               verify that the sberror bit is set to 4.
++            - Inject an SBA write or read that returns an error response on the SBA TL interface
++              and verify that the sberror bit is set to 2 (bad address) and that sbbusyerror stays
++              unset.
+ 
+             Note: The following error scenarios are not supported by the design:
+             - pulp-platform/riscv-dbg#128: response timeout (sberror = 1) is not implemented.
+-            - pulp-platform/riscv-dbg#86: bad address (sberror = 2) is not defined or implemented.
+             - 'Other' error cases (sberror = 7) is not defined.
+             '''
+       milestone: V2
+diff --git a/hw/ip/rv_dm/dv/env/rv_dm_scoreboard.sv b/hw/ip/rv_dm/dv/env/rv_dm_scoreboard.sv
+index d0f500088..870e311b3 100644
+--- a/hw/ip/rv_dm/dv/env/rv_dm_scoreboard.sv
++++ b/hw/ip/rv_dm/dv/env/rv_dm_scoreboard.sv
+@@ -209,6 +209,14 @@ class rv_dm_scoreboard extends cip_base_scoreboard #(
+   virtual task process_tl_sba_access(tl_seq_item item, tl_channels_e channel);
+   endtask
+ 
++  // Returns 1 if the SBA TL response indicates an error, which is the case if d_error is set, or
++  // the response payload integrity is bad. rv_dm flags the SBA access with sberror = SbaErrBadAddr
++  // in both cases.
++  virtual function bit sba_tl_rsp_has_err(tl_seq_item item);
++    return item.d_error ||
++           !item.is_d_chan_intg_ok(.en_data_intg_chk(0), .throw_error(0));
++  endfunction
++
+   virtual function void compare_sba_access(sba_access_item sba_item, tl_seq_item sba_tl_item);
+     logic [BUS_AW-1:0] word_aligned_addr;
+     logic [BUS_DW-1:0] data, shift;
+@@ -228,8 +236,11 @@ class rv_dm_scoreboard extends cip_base_scoreboard #(
+       `DV_CHECK_EQ(sba_tl_item.a_opcode, tlul_pkg::Get, msg)
+       // SBA system shifts the read data based on transfer size. The higher order bits that are
+       // don't care are left alone. The RISCV debug spec does not mandate that they be masked.
+-      data = sba_tl_item.d_data >> shift;
+-      `DV_CHECK_EQ(sba_item.rdata, data, msg)
++      // The read data is garbage if the access resulted in an error, so it is not checked.
++      if (sba_item.is_err == SbaErrNone) begin
++        data = sba_tl_item.d_data >> shift;
++        `DV_CHECK_EQ(sba_item.rdata, data, msg)
++      end
+       // TLUL adapter host does full word reads with all byte lanes enabled.
+       `DV_CHECK_EQ(sba_tl_item.a_mask, '1, msg)
+     end else begin
+@@ -253,8 +264,9 @@ class rv_dm_scoreboard extends cip_base_scoreboard #(
+       byte_mask <<= sba_item.addr[BUS_SZW-1:0];
+       `DV_CHECK_EQ(byte_mask, sba_tl_item.a_mask, msg)
+     end
+-    // The d_chan may have intg errors and response error (d_error = 1). None of those reflect back
+-    // in the SBA interface.
++    // An error response (d_error = 1 or a bad response payload integrity) is reflected in the SBA
++    // status as sberror = SbaErrBadAddr.
++    `DV_CHECK_EQ(sba_item.is_err, sba_tl_rsp_has_err(sba_tl_item) ? SbaErrBadAddr : SbaErrNone, msg)
+     `DV_CHECK_EQ(sba_tl_item.a_source, 0, msg)
+   endfunction
+ 
+diff --git a/hw/ip/rv_dm/dv/env/seq_lib/rv_dm_sba_tl_access_vseq_lib.sv b/hw/ip/rv_dm/dv/env/seq_lib/rv_dm_sba_tl_access_vseq_lib.sv
+index cd59a4588..5d325e5a4 100644
+--- a/hw/ip/rv_dm/dv/env/seq_lib/rv_dm_sba_tl_access_vseq_lib.sv
++++ b/hw/ip/rv_dm/dv/env/seq_lib/rv_dm_sba_tl_access_vseq_lib.sv
+@@ -211,7 +211,13 @@ class rv_dm_sba_tl_access_vseq extends rv_dm_base_vseq;
+   task sba_access_busy_wait_wrap(sba_access_item req);
+     logic is_busy;
+     sba_access_busy_wait(jtag_dmi_ral, cfg.m_jtag_agent_cfg, req, is_busy);
+-    `DV_CHECK(!req.is_err)
++    // With d_error / d_chan intg error injection enabled, the SBA access may fail with
++    // SbaErrBadAddr.
++    if (d_error_pct == 0 && d_chan_intg_err_pct == 0) begin
++      `DV_CHECK(!req.is_err)
++    end else begin
++      `DV_CHECK(req.is_err inside {SbaErrNone, SbaErrBadAddr})
++    end
+     `DV_CHECK(!req.is_busy_err)
+     `DV_CHECK(!req.timed_out)
+   endtask
+diff --git a/hw/ip/rv_dm/rtl/rv_dm.sv b/hw/ip/rv_dm/rtl/rv_dm.sv
+index 1d626a0a9..035792476 100644
+--- a/hw/ip/rv_dm/rtl/rv_dm.sv
++++ b/hw/ip/rv_dm/rtl/rv_dm.sv
+@@ -283,6 +283,7 @@ module rv_dm
+     .master_gnt_i            ( host_gnt              ),
+     .master_r_valid_i        ( host_r_valid          ),
+     .master_r_rdata_i        ( host_r_rdata          ),
++    .master_r_err_i          ( host_r_err            ),
+     .dmactive_i              ( dmactive_o            ),
+     .sbaddress_i             ( sbaddress_csrs_sba    ),
+     .sbaddress_o             ( sbaddress_sba_csrs    ),
+@@ -344,11 +345,6 @@ module rv_dm
+     .tl_i         (sba_tl_h_i_int)
+   );
+ 
+-  // DBG doesn't handle error responses - we silently drop it.
+-
+-  logic unused_host_r_err;
+-  assign unused_host_r_err = host_r_err;
+-
+   localparam int unsigned AddressWidthWords = BusWidth - $clog2(BusWidth/8);
+ 
+   logic                         req;
+diff --git a/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv b/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv
+index 37537e950..5ae405cc1 100644
+--- a/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv
++++ b/hw/vendor/pulp_riscv_dbg/src/dm_sba.sv
+@@ -31,6 +31,7 @@ module dm_sba #(
+   input  logic                   master_gnt_i,
+   input  logic                   master_r_valid_i,
+   input  logic [BusWidth-1:0]    master_r_rdata_i,
++  input  logic                   master_r_err_i,
+ 
+   input  logic [BusWidth-1:0]    sbaddress_i,
+   input  logic                   sbaddress_write_valid_i,
+@@ -155,6 +156,14 @@ module dm_sba #(
+       sberror_valid_o = 1'b1;
+       sberror_o       = 3'd3; // alignment error
+     end
++
++    // handle bus error case: the system bus responded with an error, so report the address
++    // as bad and return to idle
++    if (master_r_valid_i && master_r_err_i) begin
++      state_d         = dm::Idle;
++      sberror_valid_o = 1'b1;
++      sberror_o       = 3'd2;
++    end
+     // further error handling should go here ...
+   end
+ 

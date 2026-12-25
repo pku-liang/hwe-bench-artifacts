@@ -1,0 +1,140 @@
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/CSREvents/TrapEntryMEvent.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/CSREvents/TrapEntryMEvent.scala
+index a6667d275..4c7d5a13b 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/CSREvents/TrapEntryMEvent.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/CSREvents/TrapEntryMEvent.scala
+@@ -58,7 +58,9 @@ class TrapEntryMEventModule(implicit val p: Parameters) extends Module with CSRE
+   private val memIsVirt   = dMode.isVirtual
+ 
+   private val isFetchExcp    = isException && ExceptionNO.getFetchFault.map(_.U === highPrioTrapNO).reduce(_ || _)
+-  private val isMemExcp      = isException && (ExceptionNO.getLoadFault ++ ExceptionNO.getStoreFault).map(_.U === highPrioTrapNO).reduce(_ || _)
++  // Load/store bus errors report hardwareError and carry a faulting data virtual address.
++  private val isMemExcp      = isException &&
++    (ExceptionNO.getLoadFault ++ ExceptionNO.getStoreFault :+ ExceptionNO.hardwareError).map(_.U === highPrioTrapNO).reduce(_ || _)
+   private val isBpExcp       = isException && ExceptionNO.EX_BP.U === highPrioTrapNO
+   private val isFetchBkpt = isBpExcp && in.isFetchBkpt
+   private val isMemBkpt = isBpExcp && !in.isFetchBkpt
+diff --git a/src/test/scala/xiangshan/backend/fu/TrapEntryMEventTest.scala b/src/test/scala/xiangshan/backend/fu/TrapEntryMEventTest.scala
+new file mode 100644
+index 000000000..915cead27
+--- /dev/null
++++ b/src/test/scala/xiangshan/backend/fu/TrapEntryMEventTest.scala
+@@ -0,0 +1,119 @@
++package xiangshan.backend.fu
++
++import chisel3._
++import chisel3.util.Cat
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import xiangshan.{ExceptionNO, XSCoreParameters, XSCoreParamsKey}
++import xiangshan.backend.fu.NewCSR.CSRBundle
++import xiangshan.backend.fu.NewCSR.CSRDefines.PrivMode
++import xiangshan.backend.fu.NewCSR.CSREvents.TrapEntryMEventModule
++
++class TrapEntryMEventTestModule(implicit p: Parameters) extends Module {
++  val io = IO(new Bundle {
++    val cause = Input(UInt(63.W))
++    val interrupt = Input(Bool())
++    val memVAddr = Input(UInt(64.W))
++    val fetchVirtual = Input(Bool())
++    val memVirtual = Input(Bool())
++    val isHls = Input(Bool())
++    val mtval = Output(UInt(64.W))
++    val mcause = Output(UInt(64.W))
++    val gva = Output(Bool())
++    val mtvalValid = Output(Bool())
++  })
++
++  val trap = Module(new TrapEntryMEventModule)
++  trap.valid := true.B
++  trap.in.elements.values.foreach {
++    case csr: CSRBundle => csr := chiselTypeOf(csr).init
++    case field => field := 0.U.asTypeOf(field)
++  }
++  trap.in.causeNO.ExceptionCode := io.cause
++  trap.in.causeNO.Interrupt := io.interrupt
++  trap.in.memExceptionVAddr := io.memVAddr
++  trap.in.iMode.PRVM := PrivMode.S
++  trap.in.iMode.V := io.fetchVirtual
++  trap.in.dMode.PRVM := PrivMode.S
++  trap.in.dMode.V := io.memVirtual
++  trap.in.privState := trap.in.iMode
++  trap.in.isHls := io.isHls
++  trap.in.trapPc := "h80000000".U
++
++  io.mtval := trap.out.mtval.bits.ALL.asUInt
++  io.mcause := Cat(trap.out.mcause.bits.Interrupt.asUInt, trap.out.mcause.bits.ExceptionCode.asUInt)
++  io.gva := trap.out.mstatus.bits.GVA.asBool
++  io.mtvalValid := trap.out.mtval.valid
++}
++
++class TrapEntryMEventTest extends AnyFlatSpec with ChiselScalatestTester {
++  private val config = (new DefaultConfig).alterPartial {
++    case XSCoreParamsKey => XSCoreParameters()
++  }
++
++  behavior of "TrapEntryMEvent"
++
++  it should "preserve the data address and guest context of load/store hardware errors" in {
++    test(new TrapEntryMEventTestModule()(config)) { dut =>
++      dut.io.cause.poke(ExceptionNO.hardwareError.U)
++      dut.io.interrupt.poke(false.B)
++
++      // The same hardwareError cause is used for load and store bus errors.
++      val contexts = Seq(
++        ("ordinary data access", false, false, false, false),
++        ("guest data access", true, true, false, true),
++        ("MPRV/MPV data access", false, true, false, true),
++        ("hypervisor load/store", false, false, true, true)
++      )
++      val addresses = Seq(BigInt(0), BigInt("12345678", 16), BigInt("ffffffc012345678", 16))
++      for ((name, fetchVirtual, memVirtual, isHls, gva) <- contexts; address <- addresses) {
++        withClue(s"$name, address 0x${address.toString(16)}: ") {
++          dut.io.fetchVirtual.poke(fetchVirtual.B)
++          dut.io.memVirtual.poke(memVirtual.B)
++          dut.io.isHls.poke(isHls.B)
++          dut.io.memVAddr.poke(address.U)
++          dut.io.mtvalValid.expect(true.B)
++          dut.io.mtval.expect(address.U)
++          dut.io.mcause.expect(ExceptionNO.hardwareError.U)
++          dut.io.gva.expect(gva.B)
++        }
++      }
++    }
++  }
++
++  it should "retain address selection for other traps and exclude interrupts" in {
++    test(new TrapEntryMEventTestModule()(config)) { dut =>
++      val address = BigInt("ffffffc012345678", 16)
++      dut.io.memVAddr.poke(address.U)
++      dut.io.fetchVirtual.poke(true.B)
++      dut.io.memVirtual.poke(true.B)
++      dut.io.isHls.poke(false.B)
++      dut.io.interrupt.poke(false.B)
++
++      val traps = Seq(
++        (ExceptionNO.loadAccessFault, address, true),
++        (ExceptionNO.storeAccessFault, address, true),
++        (ExceptionNO.loadGuestPageFault, address, true),
++        (ExceptionNO.storeGuestPageFault, address, true),
++        (ExceptionNO.instrAccessFault, BigInt("80000000", 16), true),
++        (ExceptionNO.ecallVS, BigInt(0), false)
++      )
++      for ((cause, tval, gva) <- traps) {
++        withClue(s"cause $cause: ") {
++          dut.io.cause.poke(cause.U)
++          dut.io.mtval.expect(tval.U)
++          dut.io.mcause.expect(cause.U)
++          dut.io.gva.expect(gva.B)
++        }
++      }
++
++      dut.io.cause.poke(ExceptionNO.hardwareError.U)
++      dut.io.interrupt.poke(true.B)
++      dut.io.mtval.expect(0.U)
++      dut.io.mcause.expect(((BigInt(1) << 63) | ExceptionNO.hardwareError).U)
++      dut.io.gva.expect(false.B)
++    }
++  }
++}

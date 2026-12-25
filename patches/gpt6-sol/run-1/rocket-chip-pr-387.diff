@@ -1,0 +1,365 @@
+diff --git a/src/main/scala/regmapper/RegisterCrossing.scala b/src/main/scala/regmapper/RegisterCrossing.scala
+index 575d3a85..96d99435 100644
+--- a/src/main/scala/regmapper/RegisterCrossing.scala
++++ b/src/main/scala/regmapper/RegisterCrossing.scala
+@@ -57,9 +57,8 @@ class RegisterWriteCrossing[T <: Data](gen: T, sync: Int = 3) extends Module {
+   // The crossing must only allow one item inflight at a time
+   val crossing = Module(new AsyncQueue(gen, 1, sync))
+ 
+-  // We can just randomly reset one-side of a single entry AsyncQueue.
+-  // If the enq side is reset, at worst deq.bits is reassigned from mem(0), which stays fixed.
+-  // If the deq side is reset, at worst the master rewrites mem(0) once, deq.bits stays fixed.
++  // Resetting either side flushes the queue and blocks transfers until both
++  // sides have left reset.
+   crossing.io.enq_clock := io.master_clock
+   crossing.io.enq_reset := io.master_reset
+   crossing.io.deq_clock := io.slave_clock
+@@ -107,9 +106,8 @@ class RegisterReadCrossing[T <: Data](gen: T, sync: Int = 3) extends Module {
+   // The crossing must only allow one item inflight at a time
+   val crossing = Module(new AsyncQueue(gen, 1, sync))
+ 
+-  // We can just randomly reset one-side of a single entry AsyncQueue.
+-  // If the enq side is reset, at worst deq.bits is reassigned from mem(0), which stays fixed.
+-  // If the deq side is reset, at worst the slave rewrites mem(0) once, deq.bits stays fixed.
++  // Resetting either side flushes the queue and blocks transfers until both
++  // sides have left reset.
+   crossing.io.enq_clock := io.slave_clock
+   crossing.io.enq_reset := io.slave_reset
+   crossing.io.deq_clock := io.master_clock
+diff --git a/src/main/scala/uncore/tilelink2/Bundles.scala b/src/main/scala/uncore/tilelink2/Bundles.scala
+index 32deff95..d2ff1557 100644
+--- a/src/main/scala/uncore/tilelink2/Bundles.scala
++++ b/src/main/scala/uncore/tilelink2/Bundles.scala
+@@ -5,7 +5,7 @@ package uncore.tilelink2
+ import Chisel._
+ import chisel3.util.{Irrevocable, IrrevocableIO, ReadyValidIO}
+ import diplomacy._
+-import util.{AsyncQueueSource, AsyncQueueSink, GenericParameterizedBundle}
++import util.{AsyncQueueSource, AsyncQueueSink, AsyncQueueReset, GenericParameterizedBundle}
+ 
+ abstract class TLBundleBase(params: TLBundleParameters) extends GenericParameterizedBundle(params)
+ 
+@@ -226,14 +226,20 @@ final class AsyncBundle[T <: Data](val depth: Int, gen: T) extends Bundle
+   val ridx = UInt(width = log2Up(depth)+1).flip
+   val widx = UInt(width = log2Up(depth)+1)
+   val mem  = Vec(depth, gen)
++  // Each half sends its own reset so the other half can reset its pointers.
++  val source_reset = Bool()
++  val sink_reset = Bool().flip
+   override def cloneType: this.type = new AsyncBundle(depth, gen).asInstanceOf[this.type]
+ }
+ 
+ object FromAsyncBundle
+ {
+-  def apply[T <: Data](x: AsyncBundle[T], sync: Int = 3): IrrevocableIO[T] = {
++  def apply[T <: Data](x: AsyncBundle[T], local_clock: Clock, local_reset: Bool, sync: Int = 3): IrrevocableIO[T] = {
+     val sink = Module(new AsyncQueueSink(x.mem(0), x.depth, sync))
++    sink.clock := local_clock
++    sink.reset := AsyncQueueReset(local_clock, local_reset || x.source_reset)
+     x.ridx := sink.io.ridx
++    x.sink_reset := local_reset
+     sink.io.widx := x.widx
+     sink.io.mem  := x.mem
+     val out = Wire(Irrevocable(x.mem(0)))
+@@ -246,15 +252,18 @@ object FromAsyncBundle
+ 
+ object ToAsyncBundle
+ {
+-  def apply[T <: Data](x: ReadyValidIO[T], depth: Int = 8, sync: Int = 3): AsyncBundle[T] = {
++  def apply[T <: Data](x: ReadyValidIO[T], local_clock: Clock, local_reset: Bool, depth: Int = 8, sync: Int = 3): AsyncBundle[T] = {
+     val source = Module(new AsyncQueueSource(x.bits, depth, sync))
++    val out = Wire(new AsyncBundle(depth, x.bits))
++    source.clock := local_clock
++    source.reset := AsyncQueueReset(local_clock, local_reset || out.sink_reset)
+     source.io.enq.valid := x.valid
+     source.io.enq.bits := x.bits
+     x.ready := source.io.enq.ready
+-    val out = Wire(new AsyncBundle(depth, x.bits))
+     source.io.ridx := out.ridx
+     out.mem := source.io.mem
+     out.widx := source.io.widx
++    out.source_reset := local_reset
+     out
+   }
+ }
+diff --git a/src/main/scala/uncore/tilelink2/Crossing.scala b/src/main/scala/uncore/tilelink2/Crossing.scala
+index 394fbcb1..4c9da054 100644
+--- a/src/main/scala/uncore/tilelink2/Crossing.scala
++++ b/src/main/scala/uncore/tilelink2/Crossing.scala
+@@ -21,20 +21,23 @@ class TLAsyncCrossingSource(sync: Int = 3) extends LazyModule
+       val bce = edgeIn.manager.anySupportAcquire && edgeIn.client.anySupportProbe
+       val depth = edgeOut.manager.depth
+ 
+-      out.a <> ToAsyncBundle(in.a, depth, sync)
+-      in.d <> FromAsyncBundle(out.d, sync)
++      out.a <> ToAsyncBundle(in.a, clock, reset, depth, sync)
++      in.d <> FromAsyncBundle(out.d, clock, reset, sync)
+ 
+       if (bce) {
+-        in.b <> FromAsyncBundle(out.b, sync)
+-        out.c <> ToAsyncBundle(in.c, depth, sync)
+-        out.e <> ToAsyncBundle(in.e, depth, sync)
++        in.b <> FromAsyncBundle(out.b, clock, reset, sync)
++        out.c <> ToAsyncBundle(in.c, clock, reset, depth, sync)
++        out.e <> ToAsyncBundle(in.e, clock, reset, depth, sync)
+       } else {
+         in.b.valid := Bool(false)
+         in.c.ready := Bool(true)
+         in.e.ready := Bool(true)
+         out.b.ridx := UInt(0)
++        out.b.sink_reset := reset
+         out.c.widx := UInt(0)
++        out.c.source_reset := reset
+         out.e.widx := UInt(0)
++        out.e.source_reset := reset
+       }
+     }
+   }
+@@ -53,17 +56,20 @@ class TLAsyncCrossingSink(depth: Int = 8, sync: Int = 3) extends LazyModule
+     ((io.in zip io.out) zip (node.edgesIn zip node.edgesOut)) foreach { case ((in, out), (edgeIn, edgeOut)) =>
+       val bce = edgeOut.manager.anySupportAcquire && edgeOut.client.anySupportProbe
+ 
+-      out.a <> FromAsyncBundle(in.a, sync)
+-      in.d <> ToAsyncBundle(out.d, depth, sync)
++      out.a <> FromAsyncBundle(in.a, clock, reset, sync)
++      in.d <> ToAsyncBundle(out.d, clock, reset, depth, sync)
+ 
+       if (bce) {
+-        in.b <> ToAsyncBundle(out.b, depth, sync)
+-        out.c <> FromAsyncBundle(in.c, sync)
+-        out.e <> FromAsyncBundle(in.e, sync)
++        in.b <> ToAsyncBundle(out.b, clock, reset, depth, sync)
++        out.c <> FromAsyncBundle(in.c, clock, reset, sync)
++        out.e <> FromAsyncBundle(in.e, clock, reset, sync)
+       } else {
+         in.b.widx := UInt(0)
++        in.b.source_reset := reset
+         in.c.ridx := UInt(0)
++        in.c.sink_reset := reset
+         in.e.ridx := UInt(0)
++        in.e.sink_reset := reset
+         out.b.ready := Bool(true)
+         out.c.valid := Bool(false)
+         out.e.valid := Bool(false)
+@@ -150,16 +156,22 @@ class TLRAMCrossing extends LazyModule {
+     val clocks = Module(new util.Pow2ClockDivider(2))
+     ram.module.clock := clocks.io.clock_out
+ 
++    // Hold only the sink side in reset after the source starts issuing requests.
++    val reset_hold = Reg(init = UInt(0, width = 5))
++    when (reset_hold =/= UInt(16)) { reset_hold := reset_hold + UInt(1) }
++    val sink_reset = AsyncQueueReset(clocks.io.clock_out, reset || (reset_hold =/= UInt(16)))
++    ram.module.reset := sink_reset
++
+     // ... and safely cross TL2 into it
+     cross.module.io.in_clock := clock
+     cross.module.io.in_reset := reset
+     cross.module.io.out_clock := clocks.io.clock_out
+-    cross.module.io.out_reset := reset
++    cross.module.io.out_reset := sink_reset
+ 
+     // Push the Monitor into the right clock domain
+     monitor.foreach { m =>
+       m.module.clock := clocks.io.clock_out
+-      m.module.reset := reset
++      m.module.reset := sink_reset
+     }
+   }
+ }
+diff --git a/src/main/scala/uncore/tilelink2/Isolation.scala b/src/main/scala/uncore/tilelink2/Isolation.scala
+index 3e9d0757..0bce77af 100644
+--- a/src/main/scala/uncore/tilelink2/Isolation.scala
++++ b/src/main/scala/uncore/tilelink2/Isolation.scala
+@@ -23,30 +23,47 @@ class TLIsolation(fOut: (Bool, UInt) => UInt, fIn: (Bool, UInt) => UInt) extends
+ 
+     ((io.in zip io.out) zip (node.edgesIn zip node.edgesOut)) foreach { case ((in, out), (edgeIn, edgeOut)) =>
+ 
++      // Reset must propagate even when the data and pointer paths are isolated.
+       out.a.mem  := ISOo(in .a.mem)
+       out.a.widx := ISOo(in .a.widx)
++      out.a.source_reset := in.a.source_reset
+       in .a.ridx := ISOi(out.a.ridx)
++      in .a.sink_reset := out.a.sink_reset
+       out.d.ridx := ISOo(in .d.ridx)
++      out.d.sink_reset := in.d.sink_reset
+       in .d.widx := ISOi(out.d.widx)
++      in .d.source_reset := out.d.source_reset
+       in .d.mem  := ISOi(out.d.mem)
+ 
+       if (edgeOut.manager.base.anySupportAcquire && edgeOut.client.base.anySupportProbe) {
+         in .b.widx := ISOi(out.b.widx)
++        in .b.source_reset := out.b.source_reset
+         in .c.ridx := ISOi(out.c.ridx)
++        in .c.sink_reset := out.c.sink_reset
+         in .e.ridx := ISOi(out.e.ridx)
++        in .e.sink_reset := out.e.sink_reset
+         out.b.ridx := ISOo(in .b.ridx)
++        out.b.sink_reset := in.b.sink_reset
+         out.c.widx := ISOo(in .c.widx)
++        out.c.source_reset := in.c.source_reset
+         out.e.widx := ISOo(in .e.widx)
++        out.e.source_reset := in.e.source_reset
+         in .b.mem  := ISOi(out.b.mem)
+         out.c.mem  := ISOo(in .c.mem)
+         out.e.mem  := ISOo(in .e.mem)
+       } else {
+         in .b.widx := UInt(0)
++        in .b.source_reset := out.b.source_reset
+         in .c.ridx := UInt(0)
++        in .c.sink_reset := out.c.sink_reset
+         in .e.ridx := UInt(0)
++        in .e.sink_reset := out.e.sink_reset
+         out.b.ridx := UInt(0)
++        out.b.sink_reset := in.b.sink_reset
+         out.c.widx := UInt(0)
++        out.c.source_reset := in.c.source_reset
+         out.e.widx := UInt(0)
++        out.e.source_reset := in.e.source_reset
+       }
+     }
+   }
+diff --git a/src/main/scala/unittest/Configs.scala b/src/main/scala/unittest/Configs.scala
+index ac4ecfb0..d03b8626 100644
+--- a/src/main/scala/unittest/Configs.scala
++++ b/src/main/scala/unittest/Configs.scala
+@@ -36,6 +36,7 @@ class WithTLSimpleUnitTests extends Config(
+   (pname, site, here) => pname match {
+     case UnitTests => (p: Parameters) => {
+       Seq(
++        Module(new util.AsyncQueueHalfResetTest),
+         Module(new uncore.tilelink2.TLRAMSimpleTest(1)),
+         Module(new uncore.tilelink2.TLRAMSimpleTest(4)),
+         Module(new uncore.tilelink2.TLRAMSimpleTest(16)),
+diff --git a/src/main/scala/util/AsyncQueue.scala b/src/main/scala/util/AsyncQueue.scala
+index 9eef5a14..8af0b1da 100644
+--- a/src/main/scala/util/AsyncQueue.scala
++++ b/src/main/scala/util/AsyncQueue.scala
+@@ -27,6 +27,16 @@ object AsyncGrayCounter {
+   }
+ }
+ 
++object AsyncQueueReset {
++  // Assert reset immediately when either domain resets, but release it only
++  // after two clocks in the domain using it.
++  def apply(clock: Clock, reset: Bool): Bool = {
++    val first = AsyncResetReg(Bool(true), clock, reset)
++    val second = AsyncResetReg(first, clock, reset)
++    !second
++  }
++}
++
+ class AsyncQueueSource[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+   val bits = log2Ceil(depth)
+   val io = new Bundle {
+@@ -93,9 +103,10 @@ class AsyncQueue[T <: Data](gen: T, depth: Int = 8, sync: Int = 3) extends Cross
+   val sink   = Module(new AsyncQueueSink  (gen, depth, sync))
+ 
+   source.clock := io.enq_clock
+-  source.reset := io.enq_reset
++  val crossing_reset = io.enq_reset || io.deq_reset
++  source.reset := AsyncQueueReset(io.enq_clock, crossing_reset)
+   sink.clock := io.deq_clock
+-  sink.reset := io.deq_reset
++  sink.reset := AsyncQueueReset(io.deq_clock, crossing_reset)
+ 
+   source.io.enq <> io.enq
+   io.deq <> sink.io.deq
+diff --git a/src/main/scala/util/AsyncQueueTest.scala b/src/main/scala/util/AsyncQueueTest.scala
+new file mode 100644
+index 00000000..9a861e41
+--- /dev/null
++++ b/src/main/scala/util/AsyncQueueTest.scala
+@@ -0,0 +1,93 @@
++// See LICENSE for license details.
++
++package util
++
++import Chisel._
++import unittest.UnitTest
++
++class AsyncQueueHalfResetTest extends UnitTest(timeout = 200) {
++  val sIdle :: sHoldSink :: sSendFirst :: sWaitFirst :: sGuardFirst ::
++    sSendPending :: sWaitPending :: sHoldSource :: sGuardEmpty ::
++    sSendRecovered :: sWaitRecovered :: sGuardRecovered :: sDone :: Nil = Enum(UInt(), 13)
++  val state = Reg(init = sIdle)
++  val cycles = Reg(init = UInt(0, width = 4))
++
++  val queue = Module(new AsyncQueue(UInt(width = 8), depth = 2, sync = 2))
++  queue.io.enq_clock := clock
++  queue.io.deq_clock := clock
++  queue.io.enq_reset := reset || (state === sHoldSource)
++  queue.io.deq_reset := reset || (state === sHoldSink)
++  queue.io.enq.valid := state === sHoldSink || state === sSendFirst ||
++    state === sSendPending || state === sSendRecovered
++  queue.io.enq.bits := Mux(state === sSendPending, UInt(0xa5),
++    Mux(state === sSendRecovered, UInt(0x3c), UInt(0x5a)))
++  queue.io.deq.ready := state === sWaitFirst || state === sGuardFirst ||
++    state === sHoldSource || state === sGuardEmpty ||
++    state === sWaitRecovered || state === sGuardRecovered
++
++  io.finished := state === sDone
++
++  when (state === sIdle && io.start) {
++    cycles := UInt(0)
++    state := sHoldSink
++  }
++
++  // The first request is present while only the sink is in reset.
++  when (state === sHoldSink) {
++    assert(!queue.io.enq.ready, "AsyncQueue accepted data while sink was reset")
++    assert(!queue.io.deq.valid, "AsyncQueue produced data while sink was reset")
++    cycles := cycles + UInt(1)
++    when (cycles === UInt(7)) { state := sSendFirst }
++  }
++
++  when (state === sSendFirst && queue.io.enq.fire()) {
++    state := sWaitFirst
++  }
++  when (state === sWaitFirst && queue.io.deq.fire()) {
++    assert(queue.io.deq.bits === UInt(0x5a), "AsyncQueue changed the first value")
++    cycles := UInt(0)
++    state := sGuardFirst
++  }
++  when (state === sGuardFirst) {
++    assert(!queue.io.deq.valid, "AsyncQueue repeated the first value")
++    cycles := cycles + UInt(1)
++    when (cycles === UInt(7)) { state := sSendPending }
++  }
++
++  // Leave a second value unread, then reset only the source.
++  when (state === sSendPending && queue.io.enq.fire()) {
++    state := sWaitPending
++  }
++  when (state === sWaitPending && queue.io.deq.valid) {
++    cycles := UInt(0)
++    state := sHoldSource
++  }
++  when (state === sHoldSource) {
++    assert(!queue.io.enq.ready, "AsyncQueue accepted data while source was reset")
++    assert(!queue.io.deq.valid, "AsyncQueue delivered stale data while source was reset")
++    cycles := cycles + UInt(1)
++    when (cycles === UInt(7)) {
++      cycles := UInt(0)
++      state := sGuardEmpty
++    }
++  }
++  when (state === sGuardEmpty) {
++    assert(!queue.io.deq.valid, "AsyncQueue replayed data after source reset")
++    cycles := cycles + UInt(1)
++    when (cycles === UInt(7)) { state := sSendRecovered }
++  }
++
++  when (state === sSendRecovered && queue.io.enq.fire()) {
++    state := sWaitRecovered
++  }
++  when (state === sWaitRecovered && queue.io.deq.fire()) {
++    assert(queue.io.deq.bits === UInt(0x3c), "AsyncQueue changed the recovered value")
++    cycles := UInt(0)
++    state := sGuardRecovered
++  }
++  when (state === sGuardRecovered) {
++    assert(!queue.io.deq.valid, "AsyncQueue repeated the recovered value")
++    cycles := cycles + UInt(1)
++    when (cycles === UInt(7)) { state := sDone }
++  }
++}

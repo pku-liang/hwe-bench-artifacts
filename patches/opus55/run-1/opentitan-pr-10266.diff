@@ -1,0 +1,370 @@
+diff --git a/hw/ip/entropy_src/data/entropy_src.hjson b/hw/ip/entropy_src/data/entropy_src.hjson
+index d3a6797d1..f541cb2cd 100644
+--- a/hw/ip/entropy_src/data/entropy_src.hjson
++++ b/hw/ip/entropy_src/data/entropy_src.hjson
+@@ -162,6 +162,9 @@
+           mubi: true,
+           desc: '''
+                 Setting this field to kMuBi4True will enable the ENTROPY_SRC module.
++                The health test statistics registers (watermarks and failure counts) are
++                cleared when the module is enabled. When the module is disabled they keep
++                their values, so they can be read after the module has been disabled.
+                 '''
+           resval: false,
+         },
+diff --git a/hw/ip/entropy_src/doc/_index.md b/hw/ip/entropy_src/doc/_index.md
+index 486e83488..397573bb6 100644
+--- a/hw/ip/entropy_src/doc/_index.md
++++ b/hw/ip/entropy_src/doc/_index.md
+@@ -53,6 +53,9 @@ The thresholds for these tests should be chosen to achieve a low false-positive
+ The combined choice of threshold and window size then determine the false-negative rate (&beta;), or the probability of missing statistical defects at any particular magnitude.
+ 
+ When the IP is disabled by clearing the `ENABLE` bit in {{< regref "CONF" >}}, all heath checks are disabled and all counters internal to the health checks are reset.
++The health test statistics registers (the watermark, total failure and alert failure count registers) are not reset when the IP is disabled.
++They stop updating and keep the values accumulated during the previous run, so that they can be read by firmware after the IP has been disabled.
++These registers are cleared when the IP is enabled again, or when the `HEALTH_TEST_CLR` field in {{< regref "CONF" >}} is set.
+ 
+ In order to compensate for the fact our tests (like *all* realistic statistical tests) have finite resolution for detecting defects, we conservatively use 2048 bits of PTRNG noise source to construct each 384 bit conditioned entropy sample.
+ When passed through the conditioning block, the resultant entropy stream will be full entropy unless the PTRNG noise source has encountered some statistical defect serious enough to reduce the raw min-entropy to a level below 0.375 bits of entropy per output bit.
+diff --git a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_base_vseq.sv b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_base_vseq.sv
+index a02c2ef7b..ad9ac793c 100644
+--- a/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_base_vseq.sv
++++ b/hw/ip/entropy_src/dv/env/seq_lib/entropy_src_base_vseq.sv
+@@ -40,8 +40,9 @@ class entropy_src_base_vseq extends cip_base_vseq #(
+   //
+   // Since there is a delay between when data is received at the RNG interface and when
+   // the health check completes, checking these registers during the usual test body can lead
+-  // to spurious scoreboarding errors.   We let the scoreboard check these all at the end of
+-  // the test instead.
++  // to spurious scoreboarding errors.   The DUT retains these values when it is disabled
++  // (they are only cleared when it is enabled again), so we only check them while the DUT is
++  // disabled, such as at the end of the test.
+   //
+   task check_ht_diagnostics();
+     int val;
+@@ -81,11 +82,12 @@ class entropy_src_base_vseq extends cip_base_vseq #(
+       `uvm_info(`gfn, $sformatf("Found %01d seeds", seeds_found), UVM_HIGH)
+     end while (seeds_found > 0);
+ 
+-    `uvm_info(`gfn, "Checking diagnostics", UVM_MEDIUM)
+-    check_ht_diagnostics();
+     `uvm_info(`gfn, "Disabling DUT", UVM_MEDIUM)
+     ral.conf.enable.set(prim_mubi_pkg::MuBi4False);
+     csr_update(.csr(ral.conf));
++    // The health test diagnostics are retained after disabling, and are now stable
++    `uvm_info(`gfn, "Checking diagnostics", UVM_MEDIUM)
++    check_ht_diagnostics();
+     `uvm_info(`gfn, "Clearing Alerts", UVM_MEDIUM)
+     ral.conf.enable.set(prim_mubi_pkg::MuBi4False);
+     ral.recov_alert_sts.es_main_sm_alert.set(1'b0);
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_cntr_reg.sv b/hw/ip/entropy_src/rtl/entropy_src_cntr_reg.sv
+index 98fe35df7..600796492 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_cntr_reg.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_cntr_reg.sv
+@@ -31,8 +31,9 @@ module entropy_src_cntr_reg #(
+     end
+ 
+   // counter will not wrap when full value is reached
+-  assign event_cntr_d = (!active_i || clear_i) ? '0 :
+-                        (event_i && (~event_cntr_q != '0)) ? event_cntr_q+1 :
++  // the counter holds its value while not active, it is only reset by clear_i
++  assign event_cntr_d = clear_i ? '0 :
++                        (active_i && event_i && (~event_cntr_q != '0)) ? event_cntr_q+1 :
+                         event_cntr_q;
+ 
+   assign  value_o = event_cntr_q;
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 35490bb42..9f82fa1b0 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -156,6 +156,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                     health_test_clr;
+   logic                     health_test_clr_pfe;
+   logic                     health_test_clr_pfa;
++  logic                     ht_stats_clr;
+   logic                     health_test_done_pulse;
+   logic [RngBusWidth-1:0]   health_test_esbus;
+   logic                     health_test_esbus_vld;
+@@ -789,6 +790,12 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+   assign health_test_clr = health_test_clr_pfe;
+ 
++  // The health test statistics registers (watermarks, total fails and alert fail counts)
++  // keep their values when the module is disabled, so that they can be read out once a run
++  // has completed. They are cleared when a new run starts (i.e. on the cycle before the
++  // module becomes enabled), or by an explicit health test clear.
++  assign ht_stats_clr = health_test_clr || (es_enable_early && !es_enable);
++
+   assign health_test_fips_window = reg2hw.health_test_windows.fips_window.q;
+   assign health_test_bypass_window = reg2hw.health_test_windows.bypass_window.q;
+ 
+@@ -1256,7 +1263,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_repcnt_fips (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (repcnt_active),
+     .event_i             (!es_bypass_mode),
+     .value_i             (repcnt_event_cnt),
+@@ -1269,7 +1276,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_repcnt_bypass (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (repcnt_active),
+     .event_i             (es_bypass_mode),
+     .value_i             (repcnt_event_cnt),
+@@ -1281,7 +1288,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_cntr_reg_repcnt (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (repcnt_active),
+     .event_i             (repcnt_fail_pulse),
+     .value_o             (repcnt_total_fails)
+@@ -1318,7 +1325,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_repcnts_fips (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (repcnts_active),
+     .event_i             (!es_bypass_mode),
+     .value_i             (repcnts_event_cnt),
+@@ -1331,7 +1338,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_repcnts_bypass (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (repcnts_active),
+     .event_i             (es_bypass_mode),
+     .value_i             (repcnts_event_cnt),
+@@ -1343,7 +1350,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_cntr_reg_repcnts (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (repcnts_active),
+     .event_i             (repcnts_fail_pulse),
+     .value_o             (repcnts_total_fails)
+@@ -1384,7 +1391,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_adaptp_hi_fips (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (adaptp_active),
+     .event_i             (health_test_done_pulse && !es_bypass_mode),
+     .value_i             (adaptp_event_cnt),
+@@ -1397,7 +1404,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_adaptp_hi_bypass (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (adaptp_active),
+     .event_i             (health_test_done_pulse && es_bypass_mode),
+     .value_i             (adaptp_event_cnt),
+@@ -1409,7 +1416,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_cntr_reg_adaptp_hi (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (adaptp_active),
+     .event_i             (adaptp_hi_fail_pulse),
+     .value_o             (adaptp_hi_total_fails)
+@@ -1427,7 +1434,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_adaptp_lo_fips (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (adaptp_active),
+     .event_i             (health_test_done_pulse && !es_bypass_mode),
+     .value_i             (adaptp_event_cnt),
+@@ -1440,7 +1447,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_adaptp_lo_bypass (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (adaptp_active),
+     .event_i             (health_test_done_pulse && es_bypass_mode),
+     .value_i             (adaptp_event_cnt),
+@@ -1452,7 +1459,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_cntr_reg_adaptp_lo (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (adaptp_active),
+     .event_i             (adaptp_lo_fail_pulse),
+     .value_o             (adaptp_lo_total_fails)
+@@ -1491,7 +1498,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_bucket_fips (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (bucket_active),
+     .event_i             (health_test_done_pulse && !es_bypass_mode),
+     .value_i             (bucket_event_cnt),
+@@ -1504,7 +1511,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_bucket_bypass (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (bucket_active),
+     .event_i             (health_test_done_pulse && es_bypass_mode),
+     .value_i             (bucket_event_cnt),
+@@ -1516,7 +1523,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_cntr_reg_bucket (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (bucket_active),
+     .event_i             (bucket_fail_pulse),
+     .value_o             (bucket_total_fails)
+@@ -1558,7 +1565,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_markov_hi_fips (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (markov_active),
+     .event_i             (health_test_done_pulse && !es_bypass_mode),
+     .value_i             (markov_hi_event_cnt),
+@@ -1571,7 +1578,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_markov_hi_bypass (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (markov_active),
+     .event_i             (health_test_done_pulse && es_bypass_mode),
+     .value_i             (markov_hi_event_cnt),
+@@ -1583,7 +1590,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_cntr_reg_markov_hi (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (markov_active),
+     .event_i             (markov_hi_fail_pulse),
+     .value_o             (markov_hi_total_fails)
+@@ -1600,7 +1607,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_markov_lo_fips (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (markov_active),
+     .event_i             (health_test_done_pulse && !es_bypass_mode),
+     .value_i             (markov_lo_event_cnt),
+@@ -1613,7 +1620,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_markov_lo_bypass (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (markov_active),
+     .event_i             (health_test_done_pulse && es_bypass_mode),
+     .value_i             (markov_lo_event_cnt),
+@@ -1625,7 +1632,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_cntr_reg_markov_lo (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (markov_active),
+     .event_i             (markov_lo_fail_pulse),
+     .value_o             (markov_lo_total_fails)
+@@ -1661,7 +1668,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_extht_hi_fips (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (extht_active),
+     .event_i             (health_test_done_pulse && !es_bypass_mode),
+     .value_i             (extht_event_cnt),
+@@ -1674,7 +1681,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_extht_hi_bypass (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (extht_active),
+     .event_i             (health_test_done_pulse && es_bypass_mode),
+     .value_i             (extht_event_cnt),
+@@ -1686,7 +1693,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_cntr_reg_extht_hi (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (extht_active),
+     .event_i             (extht_hi_fail_pulse),
+     .value_o             (extht_hi_total_fails)
+@@ -1704,7 +1711,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_extht_lo_fips (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (extht_active),
+     .event_i             (health_test_done_pulse && !es_bypass_mode),
+     .value_i             (extht_event_cnt),
+@@ -1717,7 +1724,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_watermark_reg_extht_lo_bypass (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (extht_active),
+     .event_i             (health_test_done_pulse && es_bypass_mode),
+     .value_i             (extht_event_cnt),
+@@ -1729,7 +1736,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   ) u_entropy_src_cntr_reg_extht_lo (
+     .clk_i               (clk_i),
+     .rst_ni              (rst_ni),
+-    .clear_i             (health_test_clr),
++    .clear_i             (ht_stats_clr),
+     .active_i            (extht_active),
+     .event_i             (extht_lo_fail_pulse),
+     .value_o             (extht_lo_total_fails)
+@@ -1744,7 +1751,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   // summary and alert registers
+   //--------------------------------------------
+ 
+-  assign alert_cntrs_clr = health_test_clr || rst_alert_cntr;
++  // the main state machine may still pass through its alert counter reset state while
++  // shutting down, so only honor that reset while enabled
++  assign alert_cntrs_clr = ht_stats_clr || (es_enable && rst_alert_cntr);
+ 
+   entropy_src_cntr_reg #(
+     .RegWidth(HalfRegWidth)
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_watermark_reg.sv b/hw/ip/entropy_src/rtl/entropy_src_watermark_reg.sv
+index 54b14f0a7..1c05784be 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_watermark_reg.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_watermark_reg.sv
+@@ -34,8 +34,9 @@ module entropy_src_watermark_reg #(
+       event_cntr_q       <= event_cntr_d;
+     end
+ 
+-  assign event_cntr_d = (!active_i || clear_i) ? reg_reset :
+-                        event_i ? event_cntr_change :
++  // the watermark holds its value while not active, it is only reset by clear_i
++  assign event_cntr_d = clear_i ? reg_reset :
++                        (active_i && event_i) ? event_cntr_change :
+                         event_cntr_q;
+ 
+   // Set mode of this counter to be either a high or low watermark

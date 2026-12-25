@@ -1,0 +1,186 @@
+diff --git a/src/main/scala/xiangshan/backend/exu/WbArbiter.scala b/src/main/scala/xiangshan/backend/exu/WbArbiter.scala
+index 7a13f755..cfec4ce9 100644
+--- a/src/main/scala/xiangshan/backend/exu/WbArbiter.scala
++++ b/src/main/scala/xiangshan/backend/exu/WbArbiter.scala
+@@ -359,6 +359,11 @@ class Wb2Ctrl(configs: Seq[ExuConfig])(implicit p: Parameters) extends LazyModul
+       if (config.hasFastUopOut) {
+         out.valid := RegNext(in.fire && !in.bits.uop.robIdx.needFlush(io.redirect))
+         out.bits.uop := RegNext(in.bits.uop)
++      } else if (config == LdExeUnitCfg) {
++        // Wait for the delayed data-cache ECC/error stage before reporting completion to the ROB.
++        val valid = RegNext(in.fire && !in.bits.uop.robIdx.needFlush(io.redirect), false.B)
++        out.bits := RegEnable(in.bits, in.fire)
++        out.valid := valid && !out.bits.uop.robIdx.needFlush(io.redirect)
+       }
+     }
+ 
+diff --git a/src/test/scala/backend/exu/Wb2CtrlSpec.scala b/src/test/scala/backend/exu/Wb2CtrlSpec.scala
+new file mode 100644
+index 00000000..0d57c548
+--- /dev/null
++++ b/src/test/scala/backend/exu/Wb2CtrlSpec.scala
+@@ -0,0 +1,164 @@
++/***************************************************************************************
++* Copyright (c) 2020-2021 Institute of Computing Technology, Chinese Academy of Sciences
++* Copyright (c) 2020-2021 Peng Cheng Laboratory
++*
++* XiangShan is licensed under Mulan PSL v2.
++* You can use this software according to the terms and conditions of the Mulan PSL v2.
++* You may obtain a copy of Mulan PSL v2 at:
++*          http://license.coscl.org.cn/MulanPSL2
++*
++* THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
++* EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
++* MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
++*
++* See the Mulan PSL v2 for more details.
++***************************************************************************************/
++
++package xiangshan.backend.exu
++
++import chipsalliance.rocketchip.config.Parameters
++import chisel3._
++import chisel3.util._
++import chiseltest._
++import freechips.rocketchip.diplomacy.LazyModule
++import org.scalatest.flatspec.AnyFlatSpec
++import top.BaseConfig
++import xiangshan._
++
++class Wb2CtrlTestHarness(configs: Seq[ExuConfig])(implicit p: Parameters) extends Module {
++  val io = IO(new Bundle {
++    val redirect = Flipped(Valid(new Redirect))
++    val in = Vec(configs.length, Input(Decoupled(new ExuOutput)))
++    val out = Vec(configs.length, Valid(new ExuOutput))
++  })
++  val wb = Module(LazyModule(new Wb2Ctrl(configs)).module)
++  wb.io.redirect := io.redirect
++  wb.io.in := io.in
++  io.out := wb.io.out
++}
++
++class Wb2CtrlSpec extends AnyFlatSpec with ChiselScalatestTester {
++  implicit val parameters: Parameters = new BaseConfig(1).alterPartial {
++    case XSCoreParamsKey => XSCoreParameters()
++  }
++
++  private def clear(data: Data): Unit = data match {
++    case b: Bool => b.poke(false.B)
++    case u: UInt => u.poke(0.U)
++    case s: SInt => s.poke(0.S)
++    case v: Vec[_] => v.foreach(clear)
++    case r: Record => r.elements.values.foreach(clear)
++  }
++
++  private def initialize(dut: Wb2CtrlTestHarness): Unit = {
++    clear(dut.io.in)
++    clear(dut.io.redirect)
++    dut.reset.poke(true.B)
++    dut.clock.step()
++    dut.reset.poke(false.B)
++    dut.clock.step()
++    dut.io.in.foreach(_.ready.poke(true.B))
++  }
++
++  behavior of "Wb2Ctrl"
++
++  it should "delay every load fire and its payload by one cycle, including error-free loads" in {
++    test(new Wb2CtrlTestHarness(Seq(LdExeUnitCfg, LdExeUnitCfg, StdExeUnitCfg, FmacExeUnitCfg))) { dut =>
++      initialize(dut)
++      for (i <- dut.io.in.indices) {
++        dut.io.in(i).valid.poke(true.B)
++        dut.io.in(i).bits.uop.robIdx.value.poke((10 + i).U)
++        dut.io.in(i).bits.data.poke((100 + i).U)
++      }
++      dut.io.in(1).bits.uop.ctrl.fpWen.poke(true.B)
++      dut.io.out(0).valid.expect(false.B)
++      dut.io.out(1).valid.expect(false.B)
++      dut.io.out(2).valid.expect(true.B)
++      dut.io.out(2).bits.data.expect(102.U)
++      dut.io.out(3).valid.expect(false.B)
++
++      dut.clock.step()
++      // The next load must not replace the previous load's payload.
++      dut.io.in(0).bits.uop.robIdx.value.poke(20.U)
++      dut.io.in(0).bits.data.poke(200.U)
++      dut.io.in(0).bits.uop.cf.exceptionVec(ExceptionNO.loadAccessFault).poke(true.B)
++      dut.io.in.drop(1).foreach(_.valid.poke(false.B))
++      dut.io.in(3).bits.data.poke(203.U) // Fast-uop data arrives one cycle after its uop.
++      for (i <- 0 until 2) {
++        dut.io.out(i).valid.expect(true.B)
++        dut.io.out(i).bits.uop.robIdx.value.expect((10 + i).U)
++        dut.io.out(i).bits.data.expect((100 + i).U)
++        dut.io.out(i).bits.uop.cf.exceptionVec(ExceptionNO.loadAccessFault).expect(false.B)
++      }
++      dut.io.out(1).bits.uop.ctrl.fpWen.expect(true.B)
++      dut.io.out(2).valid.expect(false.B)
++      dut.io.out(3).valid.expect(true.B)
++      dut.io.out(3).bits.uop.robIdx.value.expect(13.U)
++      dut.io.out(3).bits.data.expect(203.U)
++
++      dut.clock.step()
++      dut.io.in(0).valid.poke(false.B)
++      dut.io.in(0).bits.data.poke(300.U)
++      dut.io.out(0).valid.expect(true.B)
++      dut.io.out(0).bits.uop.robIdx.value.expect(20.U)
++      dut.io.out(0).bits.data.expect(200.U)
++      dut.io.out(0).bits.uop.cf.exceptionVec(ExceptionNO.loadAccessFault).expect(true.B)
++      dut.io.out.drop(1).foreach(_.valid.expect(false.B))
++      dut.clock.step()
++      dut.io.out(0).valid.expect(false.B)
++
++      // Neither valid nor ready alone may produce a completion.
++      dut.io.in(0).valid.poke(true.B)
++      dut.io.in(0).ready.poke(false.B)
++      dut.clock.step(2)
++      dut.io.out(0).valid.expect(false.B)
++      dut.io.in(0).valid.poke(false.B)
++      dut.io.in(0).ready.poke(true.B)
++      dut.clock.step()
++      dut.io.out(0).valid.expect(false.B)
++      dut.io.in(0).valid.poke(true.B)
++      dut.io.out(0).valid.expect(false.B)
++      dut.clock.step()
++      dut.io.in(0).valid.poke(false.B)
++      dut.io.out(0).valid.expect(true.B)
++      dut.io.out(0).bits.data.expect(300.U)
++      dut.clock.step()
++      dut.io.out(0).valid.expect(false.B)
++    }
++  }
++
++  it should "discard flushed loads at acceptance and during the delayed writeback cycle" in {
++    test(new Wb2CtrlTestHarness(Seq(LdExeUnitCfg))) { dut =>
++      initialize(dut)
++      val lastRobIdx = parameters(XSCoreParamsKey).RobSize - 1
++      // load index/flag, redirect index/flag, flush itself, survives
++      val cases = Seq(
++        (11, false, 10, false, false, false),
++        (10, false, 10, false, true, false),
++        (10, false, 10, false, false, true),
++        (9, false, 10, false, false, true),
++        (0, true, lastRobIdx, false, false, false),
++        (lastRobIdx, false, 0, true, false, true)
++      )
++      for (redirectAtInput <- Seq(true, false);
++           (loadIdx, loadFlag, redirectIdx, redirectFlag, flushItself, survives) <- cases) {
++        dut.io.in(0).valid.poke(true.B)
++        dut.io.in(0).bits.uop.robIdx.value.poke(loadIdx.U)
++        dut.io.in(0).bits.uop.robIdx.flag.poke(loadFlag.B)
++        dut.io.redirect.bits.robIdx.value.poke(redirectIdx.U)
++        dut.io.redirect.bits.robIdx.flag.poke(redirectFlag.B)
++        dut.io.redirect.bits.level.poke(if (flushItself) RedirectLevel.flush else RedirectLevel.flushAfter)
++        dut.io.redirect.valid.poke(redirectAtInput.B)
++        dut.io.out(0).valid.expect(false.B)
++
++        dut.clock.step()
++        dut.io.in(0).valid.poke(false.B)
++        dut.io.redirect.valid.poke((!redirectAtInput).B)
++        dut.io.out(0).valid.expect(survives.B)
++        dut.clock.step()
++        dut.io.redirect.valid.poke(false.B)
++        dut.io.out(0).valid.expect(false.B)
++      }
++    }
++  }
++}

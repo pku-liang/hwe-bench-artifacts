@@ -1,0 +1,286 @@
+diff --git a/hw/ip/kmac/data/kmac.hjson b/hw/ip/kmac/data/kmac.hjson
+index 89acde9f8..03d6d25ef 100644
+--- a/hw/ip/kmac/data/kmac.hjson
++++ b/hw/ip/kmac/data/kmac.hjson
+@@ -690,6 +690,11 @@
+ 
+           If 0, the entropy module waits the EDN response always. If EDN does
+           not respond in this configuration, the software shall reset the IP.
++
++          The timer is loaded when the entropy module sends the request to
++          EDN. Writing a non-zero value while waiting for the EDN response
++          only takes effect with the next request. Writing 0 disables the
++          timer for the outstanding request as well.
+           '''
+           tags: [// Writing this timer may cause EDN wait timeout, which triggers a SVA error
+                  // We will do that in functional tests
+diff --git a/hw/ip/kmac/data/kmac_testplan.hjson b/hw/ip/kmac/data/kmac_testplan.hjson
+index f1c92a807..af2fba935 100644
+--- a/hw/ip/kmac/data/kmac_testplan.hjson
++++ b/hw/ip/kmac/data/kmac_testplan.hjson
+@@ -203,6 +203,24 @@
+       stage: V2
+       tests: ["{name}_edn_timeout_error"]
+     }
++    {
++      name: edn_wait_timer_update
++      desc: ''' Test kmac does not time out an EDN request that was sent with the EDN wait timer
++            disabled, if `entropy_period.wait_timer` is set to a non-zero value while the request
++            is outstanding.
++            **Stimulus**:
++            - Configure kmac in EDN mode with `entropy_period.wait_timer` set to 0, and delay the
++              EDN responses.
++            - Write a non-zero value to `entropy_period.wait_timer` while kmac waits for EDN.
++            - Issue a new EDN request with `cmd.entropy_req` after the outstanding one completes.
++            **Check**:
++            - Check the outstanding EDN request completes without `ErrWaitTimerExpired` error.
++            - Check the new EDN request times out with `ErrWaitTimerExpired` error, by checking
++              `err_code` and `interrupt`.
++            '''
++      stage: V2
++      tests: ["{name}_edn_wait_timer_update"]
++    }
+     {
+       name: entropy_mode_error
+       desc: ''' Test kmac responses correctly when entropy mode is configured incorrectly.
+diff --git a/hw/ip/kmac/dv/env/kmac_env.core b/hw/ip/kmac/dv/env/kmac_env.core
+index eaec507da..0f74efc50 100644
+--- a/hw/ip/kmac/dv/env/kmac_env.core
++++ b/hw/ip/kmac/dv/env/kmac_env.core
+@@ -43,6 +43,7 @@ filesets:
+       - seq_lib/kmac_error_vseq.sv: {is_include_file: true}
+       - seq_lib/kmac_key_error_vseq.sv: {is_include_file: true}
+       - seq_lib/kmac_edn_timeout_error_vseq.sv: {is_include_file: true}
++      - seq_lib/kmac_edn_wait_timer_update_vseq.sv: {is_include_file: true}
+       - seq_lib/kmac_entropy_mode_error_vseq.sv: {is_include_file: true}
+       - seq_lib/kmac_entropy_ready_error_vseq.sv: {is_include_file: true}
+       - seq_lib/kmac_lc_escalation_vseq.sv: {is_include_file: true}
+diff --git a/hw/ip/kmac/dv/env/seq_lib/kmac_edn_wait_timer_update_vseq.sv b/hw/ip/kmac/dv/env/seq_lib/kmac_edn_wait_timer_update_vseq.sv
+new file mode 100644
+index 000000000..41a7017d6
+--- /dev/null
++++ b/hw/ip/kmac/dv/env/seq_lib/kmac_edn_wait_timer_update_vseq.sv
+@@ -0,0 +1,147 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Enable the EDN wait timer by writing `entropy_period.wait_timer` while an EDN request that was
++// sent with the timer disabled is outstanding.
++// This sequence will check:
++// - The outstanding EDN request does not trigger ErrWaitTimerExpired error and completes once
++//   EDN responds.
++// - The new wait timer value applies to the next EDN request, which times out with
++//   ErrWaitTimerExpired error.
++class kmac_edn_wait_timer_update_vseq extends kmac_base_vseq;
++
++  `uvm_object_utils(kmac_edn_wait_timer_update_vseq)
++  `uvm_object_new
++
++  // Minimum EDN response latency in KMAC clock cycles. It is much longer than the new wait timer
++  // value, so the request is still outstanding when the wait timer is updated, and the next
++  // request times out.
++  rand int unsigned edn_delay;
++
++  // Non-zero wait timer value written while the EDN request is outstanding.
++  rand bit [TL_DW-KmacWaitTimer-1:0] new_wait_timer;
++
++  // Number of acknowledged EDN requests.
++  int unsigned num_edn_acks;
++
++  // ERR_CODE keeps the last reported error.
++  bit [TL_DW-1:0] exp_err_code;
++
++  constraint num_trans_c {
++    num_trans inside {[1:5]};
++  }
++
++  constraint kmac_err_type_c {
++    kmac_err_type == kmac_pkg::ErrNone;
++  }
++
++  // Send the EDN requests with the wait timer disabled.
++  constraint entropy_c {
++    entropy_ready == 1;
++    entropy_timer_en == 0;
++    hash_threshold == 0;
++    hash_cnt_clr == 0;
++    entropy_req == 0;
++  }
++
++  constraint new_wait_timer_c {
++    prescaler_val inside {[0:3]};
++    new_wait_timer inside {[1:16]};
++  }
++
++  constraint edn_delay_c {
++    edn_delay inside {[200:500]};
++  }
++
++  virtual task pre_start();
++    do_kmac_init = 0;
++    super.pre_start();
++    static_entropy_mode = EntropyModeEdn;
++    // The scoreboard does not model the EDN wait timer.
++    cfg.en_scb = 0;
++    if (cfg.enable_masking) disable_asserts();
++  endtask
++
++  // The EDN request that times out is dropped before EDN responds.
++  virtual function void disable_asserts();
++    $assertoff(0,
++      "tb.dut.gen_entropy.u_prim_sync_reqack_data.u_prim_sync_reqack.SyncReqAckAckNeedsReq");
++    $assertoff(0, "tb.edn_if[0].ReqHighUntilAck_A");
++    $assertoff(0, "tb.edn_if[0].AckAssertedOnlyWhenReqAsserted_A");
++  endfunction
++
++  virtual task body();
++    int unsigned num_iters = num_trans;
++
++    if (!cfg.enable_masking) begin
++      `uvm_info(`gfn, "Masking is disabled, KMAC does not request entropy from EDN", UVM_LOW)
++      return;
++    end
++
++    fork
++      forever begin
++        @(posedge cfg.m_edn_pull_agent_cfgs[0].vif.ack);
++        num_edn_acks++;
++      end
++    join_none
++
++    for (int i = 0; i < num_iters; i++) begin
++      int unsigned edn_acks_exp;
++      int unsigned timeout_clks;
++
++      `uvm_info(`gfn, $sformatf("iteration: %0d", i), UVM_LOW)
++      `DV_CHECK_RANDOMIZE_FATAL(this)
++      set_edn_delay();
++
++      // Configure KMAC with the wait timer disabled. Setting `entropy_ready` sends the EDN request
++      // to seed the entropy generator.
++      edn_acks_exp = num_edn_acks + kmac_reg_pkg::NumSeedsEntropyLfsr;
++      kmac_init();
++
++      // Enable the wait timer while waiting for EDN.
++      csr_wr(.ptr(ral.entropy_period),
++             .value((new_wait_timer << KmacWaitTimer) | (prescaler_val << KmacPrescaler)));
++      `DV_CHECK_LT(num_edn_acks, edn_acks_exp, "EDN request is not outstanding")
++
++      // The outstanding request must not time out, not even after the new wait timer value
++      // elapsed.
++      timeout_clks = (prescaler_val + 1) * (new_wait_timer + 2) + 10;
++      cfg.clk_rst_vif.wait_clks(timeout_clks);
++      check_wait_timer_err(.exp_err(0));
++
++      `DV_WAIT(num_edn_acks >= edn_acks_exp, "Timed out waiting for EDN to provide entropy")
++      cfg.clk_rst_vif.wait_clks(10);
++      check_wait_timer_err(.exp_err(0));
++
++      // The next EDN request uses the new wait timer value and times out.
++      csr_wr(.ptr(ral.cmd.entropy_req), .value(1));
++      cfg.clk_rst_vif.wait_clks(timeout_clks);
++      check_wait_timer_err(.exp_err(1));
++
++      // Wait for EDN to respond to the dropped request, then clear the error.
++      cfg.edn_clk_rst_vif.wait_clks(cfg.m_edn_pull_agent_cfgs[0].device_delay_max +
++                                    cfg.m_edn_pull_agent_cfgs[0].ack_lo_delay_max + 10);
++      `DV_WAIT(!cfg.m_edn_pull_agent_cfgs[0].vif.ack)
++      csr_wr(.ptr(ral.intr_state), .value(1 << KmacErr));
++      csr_wr(.ptr(ral.cfg_shadowed.err_processed), .value(1));
++    end
++  endtask
++
++  // Delay the EDN responses by at least `edn_delay` KMAC clock cycles.
++  virtual function void set_edn_delay();
++    int unsigned device_delay = edn_delay * (cfg.edn_clk_freq_mhz / cfg.clk_freq_mhz + 1);
++    cfg.m_edn_pull_agent_cfgs[0].zero_delays = 0;
++    cfg.m_edn_pull_agent_cfgs[0].device_delay_min = device_delay;
++    cfg.m_edn_pull_agent_cfgs[0].device_delay_max = device_delay;
++  endfunction
++
++  // Check whether a new ErrWaitTimerExpired error has been reported.
++  virtual task check_wait_timer_err(bit exp_err);
++    // The error info is the timer value, which is 0 once the timer expired.
++    if (exp_err) exp_err_code = {kmac_pkg::ErrWaitTimerExpired, 24'h0};
++    csr_rd_check(.ptr(ral.intr_state.kmac_err), .compare_value(exp_err));
++    csr_rd_check(.ptr(ral.err_code), .compare_value(exp_err_code));
++  endtask
++
++endclass
+diff --git a/hw/ip/kmac/dv/env/seq_lib/kmac_vseq_list.sv b/hw/ip/kmac/dv/env/seq_lib/kmac_vseq_list.sv
+index 7ecee1caa..d917e5766 100644
+--- a/hw/ip/kmac/dv/env/seq_lib/kmac_vseq_list.sv
++++ b/hw/ip/kmac/dv/env/seq_lib/kmac_vseq_list.sv
+@@ -20,6 +20,7 @@
+ `include "kmac_error_vseq.sv"
+ `include "kmac_key_error_vseq.sv"
+ `include "kmac_edn_timeout_error_vseq.sv"
++`include "kmac_edn_wait_timer_update_vseq.sv"
+ `include "kmac_entropy_mode_error_vseq.sv"
+ `include "kmac_entropy_ready_error_vseq.sv"
+ `include "kmac_lc_escalation_vseq.sv"
+diff --git a/hw/ip/kmac/dv/kmac_base_sim_cfg.hjson b/hw/ip/kmac/dv/kmac_base_sim_cfg.hjson
+index 379357d35..e90fb714a 100644
+--- a/hw/ip/kmac/dv/kmac_base_sim_cfg.hjson
++++ b/hw/ip/kmac/dv/kmac_base_sim_cfg.hjson
+@@ -180,6 +180,11 @@
+       uvm_test_seq: kmac_edn_timeout_error_vseq
+       reseed: 20
+     }
++    {
++      name: "{name}_edn_wait_timer_update"
++      uvm_test_seq: kmac_edn_wait_timer_update_vseq
++      reseed: 10
++    }
+     {
+       name: "{name}_entropy_mode_error"
+       uvm_test_seq: kmac_entropy_mode_error_vseq
+diff --git a/hw/ip/kmac/rtl/kmac_entropy.sv b/hw/ip/kmac/rtl/kmac_entropy.sv
+index c5c307a18..e3fcffe2d 100644
+--- a/hw/ip/kmac/rtl/kmac_entropy.sv
++++ b/hw/ip/kmac/rtl/kmac_entropy.sv
+@@ -183,6 +183,7 @@ module kmac_entropy
+ 
+   localparam int unsigned TimerW = EdnWaitTimerW;
+   logic timer_enable, timer_update, timer_expired, timer_pulse;
++  logic timer_armed, timer_armed_q;
+   logic [TimerW-1:0] timer_limit;
+   logic [TimerW-1:0] timer_value;
+ 
+@@ -245,6 +246,24 @@ module kmac_entropy
+ 
+   assign timer_limit = TimerW'(wait_timer_limit_i);
+ 
++  // The wait timer is armed only if the limit is non-zero when the FSM sends
++  // the request to EDN (timer_update). With a zero limit, the timer is
++  // disabled for the whole request: it expires right away, which must not be
++  // reported even if SW writes a non-zero limit while the request is pending.
++  // A new non-zero limit only takes effect with the next request. Writing a
++  // zero limit disarms the timer.
++  assign timer_armed = timer_armed_q && |timer_limit;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      timer_armed_q <= 1'b 0;
++    end else if (timer_update) begin
++      timer_armed_q <= |timer_limit;
++    end else begin
++      timer_armed_q <= timer_armed;
++    end
++  end
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       timer_expired <= 1'b 0;
+@@ -622,8 +641,8 @@ module kmac_entropy
+         // Wait timer
+         timer_enable = 1'b 1;
+ 
+-        if (timer_expired && |wait_timer_limit_i) begin
+-          // If timer count is non-zero and expired;
++        if (timer_expired && timer_armed) begin
++          // If timer is armed and expired;
+           st_d = StRandErrWaitExpired;
+ 
+         end else if (entropy_ack_i) begin

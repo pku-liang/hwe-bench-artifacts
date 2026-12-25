@@ -1,0 +1,235 @@
+diff --git a/hw/ip/kmac/data/kmac.hjson b/hw/ip/kmac/data/kmac.hjson
+index fae785a0..9213eef4 100644
+--- a/hw/ip/kmac/data/kmac.hjson
++++ b/hw/ip/kmac/data/kmac.hjson
+@@ -483,9 +483,13 @@
+         byte-write: "true"
+         desc: '''Message FIFO.
+ 
+-              Any write to this window will be appended to the FIFO. Only lower
+-              2 bits `[1:0]` of the address matter to writes within the window
+-              in order to handle with sub-word writes.
++              A software write while the software path is selected appends data
++              to the FIFO. Only the lower 2 bits `[1:0]` of the address matter
++              for sub-word writes within the window.
++
++              Software must issue CMD.start before writing this window. A write
++              made without software ownership completes but is discarded, and
++              ERR_CODE records ErrSwPushedMsgFifo.
+               '''
+       }
+     } // W: MSG_FIFO
+diff --git a/hw/ip/kmac/doc/_index.md b/hw/ip/kmac/doc/_index.md
+index 827ba9ad..9495a8ab 100644
+--- a/hw/ip/kmac/doc/_index.md
++++ b/hw/ip/kmac/doc/_index.md
+@@ -262,7 +262,7 @@ The software can XOR the unmasked secret key with entropy.
+ The XORed value is a share and the entropy used is the other share.
+ 
+ After configuring, the software notifies the KMAC/SHA3 engine to accept incoming messages by issuing Start command into !!CMD .
+-If Start command is not issued, the incoming message is discarded.
++If Start command is not issued, an MSG_FIFO write completes but the incoming message is discarded and !!ERR_CODE records `ErrSwPushedMsgFifo`.
+ If KMAC is enabled, the software pushes the `right_encode(output_length)` value at the end of the message.
+ For example, if the desired output length is 256 bit, the software writes `0x00020100` to MSG_FIFO.
+ 
+diff --git a/hw/ip/kmac/dv/tests/kmac_keymgr_msgfifo_tb.sv b/hw/ip/kmac/dv/tests/kmac_keymgr_msgfifo_tb.sv
+new file mode 100644
+index 00000000..a2aa62a6
+--- /dev/null
++++ b/hw/ip/kmac/dv/tests/kmac_keymgr_msgfifo_tb.sv
+@@ -0,0 +1,119 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module kmac_keymgr_msgfifo_tb;
++  import kmac_pkg::*;
++
++  logic clk_i = 1'b0;
++  always #5 clk_i = ~clk_i;
++
++  logic rst_ni;
++  logic [MaxKeyLen-1:0] reg_key_data_i [1];
++  key_len_e reg_key_len_i;
++  logic sw_valid_i;
++  logic [MsgWidth-1:0] sw_data_i, sw_mask_i;
++  logic sw_ready_o;
++  keymgr_pkg::hw_key_req_t keymgr_key_i;
++  keymgr_pkg::kmac_data_req_t keymgr_data_i;
++  keymgr_pkg::kmac_data_rsp_t keymgr_data_o;
++  logic [MaxKeyLen-1:0] key_data_o [1];
++  key_len_e key_len_o;
++  logic kmac_valid_o;
++  logic [MsgWidth-1:0] kmac_data_o, kmac_mask_o;
++  logic kmac_ready_i;
++  logic keccak_state_valid_i;
++  logic [sha3_pkg::StateW-1:0] keccak_state_i [1];
++  logic reg_state_valid_o;
++  logic [sha3_pkg::StateW-1:0] reg_state_o [1];
++  logic keymgr_key_en_i;
++  kmac_cmd_e sw_cmd_i, cmd_o;
++  logic absorbed_i, absorbed_o, error_i;
++  err_t error_o;
++
++  kmac_keymgr dut (.*);
++
++  initial begin
++    #1000;
++    $fatal(1, "KMAC message ownership test timed out");
++  end
++
++  initial begin
++    rst_ni = 1'b0;
++    reg_key_data_i[0] = '0;
++    reg_key_len_i = Key128;
++    sw_valid_i = 1'b0;
++    sw_data_i = 64'h0123456789abcdef;
++    sw_mask_i = '1;
++    keymgr_key_i = '0;
++    keymgr_data_i = '0;
++    kmac_ready_i = 1'b0;
++    keccak_state_valid_i = 1'b0;
++    keccak_state_i[0] = '0;
++    keymgr_key_en_i = 1'b0;
++    sw_cmd_i = CmdNone;
++    absorbed_i = 1'b0;
++    error_i = 1'b0;
++
++    repeat (2) @(posedge clk_i);
++    @(negedge clk_i);
++    rst_ni = 1'b1;
++
++    // A pre-start write completes even when the downstream FIFO is stalled.
++    sw_valid_i = 1'b1;
++    #1;
++    if (sw_ready_o !== 1'b1 || kmac_valid_o !== 1'b0 ||
++        error_o.valid !== 1'b1 || error_o.code !== ErrSwPushedMsgFifo) begin
++      $fatal(1, "Pre-start software write was not acknowledged and rejected");
++    end
++    @(posedge clk_i);
++    @(negedge clk_i);
++    sw_valid_i = 1'b0;
++    #1;
++    if (error_o.valid !== 1'b0) $fatal(1, "Pre-start write error did not clear");
++
++    // The rejected write must leave software free to start a new operation.
++    sw_cmd_i = CmdStart;
++    #1;
++    if (cmd_o !== CmdStart) $fatal(1, "CmdStart was not accepted");
++    @(posedge clk_i);
++    @(negedge clk_i);
++    sw_cmd_i = CmdNone;
++    sw_valid_i = 1'b1;
++    #1;
++    if (sw_ready_o !== 1'b0 || kmac_valid_o !== 1'b1 ||
++        kmac_data_o !== sw_data_i || kmac_mask_o !== sw_mask_i ||
++        error_o.valid !== 1'b0) begin
++      $fatal(1, "Started software path did not honor FIFO backpressure");
++    end
++    kmac_ready_i = 1'b1;
++    #1;
++    if (sw_ready_o !== 1'b1) $fatal(1, "Started software write was not granted");
++    @(posedge clk_i);
++    @(negedge clk_i);
++    sw_valid_i = 1'b0;
++    sw_cmd_i = CmdDone;
++    @(posedge clk_i);
++    @(negedge clk_i);
++    sw_cmd_i = CmdNone;
++
++    // Writes while KeyMgr owns the path also complete without replacing its data.
++    keymgr_key_i.valid = 1'b1;
++    keymgr_data_i.valid = 1'b1;
++    keymgr_data_i.data = 64'hfedcba9876543210;
++    keymgr_data_i.strb = '1;
++    kmac_ready_i = 1'b0;
++    @(posedge clk_i);
++    @(negedge clk_i);
++    sw_valid_i = 1'b1;
++    #1;
++    if (sw_ready_o !== 1'b1 || kmac_valid_o !== 1'b1 ||
++        kmac_data_o !== keymgr_data_i.data || error_o.valid !== 1'b1 ||
++        error_o.code !== ErrSwPushedMsgFifo) begin
++      $fatal(1, "Software write was not rejected while KeyMgr owned MSG_FIFO");
++    end
++
++    $display("KMAC message ownership test passed");
++    $finish;
++  end
++endmodule
+diff --git a/hw/ip/kmac/kmac_keymgr_msgfifo.core b/hw/ip/kmac/kmac_keymgr_msgfifo.core
+new file mode 100644
+index 00000000..bfabd233
+--- /dev/null
++++ b/hw/ip/kmac/kmac_keymgr_msgfifo.core
+@@ -0,0 +1,25 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:kmac_keymgr_msgfifo:0.1"
++description: "KMAC software MSG_FIFO ownership test"
++
++filesets:
++  files_rtl:
++    depend:
++      - lowrisc:prim:assert
++      - lowrisc:ip:keymgr_pkg
++    files:
++      - rtl/sha3_pkg.sv
++      - rtl/kmac_pkg.sv
++      - rtl/kmac_keymgr.sv
++      - dv/tests/kmac_keymgr_msgfifo_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  default:
++    default_tool: vcs
++    filesets:
++      - files_rtl
++    toplevel: kmac_keymgr_msgfifo_tb
+diff --git a/hw/ip/kmac/rtl/kmac_keymgr.sv b/hw/ip/kmac/rtl/kmac_keymgr.sv
+index 9679e132..ee8ce8c0 100644
+--- a/hw/ip/kmac/rtl/kmac_keymgr.sv
++++ b/hw/ip/kmac/rtl/kmac_keymgr.sv
+@@ -292,6 +292,13 @@ module kmac_keymgr
+         st_d = StIdle;
+       end
+     endcase
++
++    // A software write without ownership is acknowledged but never sent to
++    // MSG_FIFO. Report the rejected write through ERR_CODE unless a KeyMgr
++    // error was already selected for this cycle.
++    if (sw_valid_i && mux_sel != SelSw && !error_o.valid) begin
++      error_o = '{valid: 1'b 1, code: ErrSwPushedMsgFifo, info: '0};
++    end
+   end
+ 
+   //////////////
+@@ -311,7 +318,9 @@ module kmac_keymgr
+   // to OutLen. OutLen is pre-defined values. See `EncodeOutLen` parameter above.
+   always_comb begin
+     keymgr_data_ready = 1'b 0;
+-    sw_ready_o = 1'b 0;
++    // Only the selected software path may backpressure a MSG_FIFO write.
++    // Other writes must complete so that software can issue CmdStart later.
++    sw_ready_o = (mux_sel != SelSw);
+ 
+     kmac_valid_o = 1'b 0;
+     kmac_data_o = '0;
+diff --git a/hw/ip/kmac/rtl/kmac_pkg.sv b/hw/ip/kmac/rtl/kmac_pkg.sv
+index ba7dfc70..eca9360e 100644
+--- a/hw/ip/kmac/rtl/kmac_pkg.sv
++++ b/hw/ip/kmac/rtl/kmac_pkg.sv
+@@ -97,7 +97,10 @@ package kmac_pkg;
+ 
+     // ErrKeyNotValid: KeyMgr interface raises an error if the secret key is
+     // not valid when KeyMgr initiates KDF.
+-    ErrKeyNotValid = 8'h 01
++    ErrKeyNotValid = 8'h 01,
++
++    // Software wrote MSG_FIFO before acquiring the message path with CmdStart.
++    ErrSwPushedMsgFifo = 8'h 02
+   } err_code_e;
+ 
+   typedef struct packed {

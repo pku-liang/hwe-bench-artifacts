@@ -1,0 +1,111 @@
+diff --git a/src/main/scala/xiangshan/cache/dcache/DCacheWPU.scala b/src/main/scala/xiangshan/cache/dcache/DCacheWPU.scala
+index a22f54958..83214aba7 100644
+--- a/src/main/scala/xiangshan/cache/dcache/DCacheWPU.scala
++++ b/src/main/scala/xiangshan/cache/dcache/DCacheWPU.scala
+@@ -54,7 +54,8 @@ class DCacheWPU (implicit p:Parameters) extends WPUModule{
+   val io = IO(new WPUIO)
+   
+   // deploy
+-  val predict_regs = RegInit(VecInit(Seq.fill(nSets)(0.U(wayBits.W))))
++  // Store the full one-hot way mask learned from the tag lookup.
++  val predict_regs = RegInit(VecInit(Seq.fill(nSets)(0.U(nWays.W))))
+ 
+   // predict in s0
+   io.req.ready := true.B
+@@ -83,12 +84,13 @@ class DCacheWPU (implicit p:Parameters) extends WPUModule{
+   assert(RegNext(PopCount(io.resp.bits.predict_way_en) <= 1.U), "tag should not match with more than 1 way")
+ 
+   // check and update in s1
++  val s1_idx = RegNext(idx)
+   val real_way_en = VecInit((0 until nWays).map(x =>
+     io.check.bits.s1_tag_resp(x.U) === io.check.bits.s1_real_tag && io.check.bits.s1_meta_resp(x.U).coh.isValid()
+   )).asUInt
+   when(io.check.valid) {
+     when(real_way_en.orR){ // not cache miss
+-      predict_regs(RegNext(idx)) := real_way_en
++      predict_regs(s1_idx) := real_way_en
+     }
+   }
+ 
+diff --git a/src/test/scala/xiangshan/DCacheWPUTest.scala b/src/test/scala/xiangshan/DCacheWPUTest.scala
+new file mode 100644
+index 000000000..145f25c25
+--- /dev/null
++++ b/src/test/scala/xiangshan/DCacheWPUTest.scala
+@@ -0,0 +1,76 @@
++package xiangshan
++
++import chisel3._
++import chiseltest._
++import xiangshan.cache.dcache.DCacheWPU
++
++class DCacheWPUTest extends XSTester {
++  behavior of "DCacheWPU"
++
++  private val wpuConfig = config.alterPartial {
++    case XSCoreParamsKey => config(XSCoreParamsKey).copy(EnableDCacheWPU = true)
++  }
++
++  it should "reuse the learned one-hot prediction for every cache way" in {
++    test(new DCacheWPU(wpuConfig)) { dut =>
++      dut.io.req.valid.poke(false.B)
++      dut.io.req.bits.vaddr.poke(0.U)
++      dut.io.req.bits.replayCarry.valid.poke(false.B)
++      dut.io.req.bits.replayCarry.real_way_en.poke(0.U)
++      dut.io.check.valid.poke(false.B)
++      dut.io.check.bits.s1_real_tag.poke(1.U)
++      for (way <- 0 until dut.nWays) {
++        dut.io.check.bits.s1_tag_resp(way).poke(0.U)
++        dut.io.check.bits.s1_meta_resp(way).coh.state.poke(0.U)
++      }
++      dut.reset.poke(true.B)
++      dut.clock.step(2)
++      dut.reset.poke(false.B)
++
++      val baseAddress = BigInt("80000000", 16)
++      // Exercise the reproduced way-3 failure first, then all remaining ways.
++      val ways = Seq(3) ++ (0 until dut.nWays).filter(_ != 3)
++      for (hitWay <- ways) {
++        val address = baseAddress + hitWay * dut.blockBytes
++        val learnedWay = (BigInt(1) << hitWay).U
++
++        dut.io.req.valid.poke(true.B)
++        dut.io.req.bits.vaddr.poke(address.U)
++        dut.clock.step()
++        dut.io.resp.valid.expect(true.B)
++        dut.io.resp.bits.predict_way_en.expect(0.U)
++
++        // The lookup result belongs to the previous request's set.
++        dut.io.req.valid.poke(false.B)
++        dut.io.req.bits.vaddr.poke((address + dut.nWays * dut.blockBytes).U)
++        dut.io.check.valid.poke(true.B)
++        for (way <- 0 until dut.nWays) {
++          dut.io.check.bits.s1_tag_resp(way).poke(1.U)
++          dut.io.check.bits.s1_meta_resp(way).coh.state.poke((if (way == hitWay) 1 else 0).U)
++        }
++        dut.clock.step()
++        dut.io.s2_real_way_en.expect(learnedWay)
++
++        dut.io.check.valid.poke(false.B)
++        dut.io.req.valid.poke(true.B)
++        dut.io.req.bits.vaddr.poke(address.U)
++        dut.clock.step()
++        dut.io.resp.bits.predict_way_en.expect(learnedWay)
++        dut.io.resp.bits.predict_way.expect(hitWay.U)
++
++        dut.io.req.bits.vaddr.poke((address + dut.blockBytes - 1).U)
++        dut.clock.step()
++        dut.io.resp.bits.predict_way_en.expect(learnedWay)
++        dut.io.resp.bits.predict_way.expect(hitWay.U)
++      }
++
++      // Learning other sets must preserve each set's prediction.
++      for (hitWay <- ways) {
++        dut.io.req.bits.vaddr.poke((baseAddress + hitWay * dut.blockBytes).U)
++        dut.clock.step()
++        dut.io.resp.bits.predict_way_en.expect((BigInt(1) << hitWay).U)
++        dut.io.resp.bits.predict_way.expect(hitWay.U)
++      }
++    }
++  }
++}

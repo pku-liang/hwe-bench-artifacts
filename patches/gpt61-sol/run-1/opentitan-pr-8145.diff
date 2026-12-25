@@ -1,0 +1,193 @@
+diff --git a/sw/device/silicon_creator/lib/meson.build b/sw/device/silicon_creator/lib/meson.build
+index cec69ec81..7f015e426 100644
+--- a/sw/device/silicon_creator/lib/meson.build
++++ b/sw/device/silicon_creator/lib/meson.build
+@@ -77,6 +77,7 @@ sw_silicon_creator_lib_shutdown = declare_dependency(
+     dependencies: [
+       sw_silicon_creator_lib_base_abs_mmio,
+       sw_silicon_creator_lib_driver_alert,
++      sw_silicon_creator_lib_driver_lifecycle,
+     ],
+   ),
+ )
+diff --git a/sw/device/silicon_creator/lib/shutdown.c b/sw/device/silicon_creator/lib/shutdown.c
+index 170aec2c1..8c2e3172a 100644
+--- a/sw/device/silicon_creator/lib/shutdown.c
++++ b/sw/device/silicon_creator/lib/shutdown.c
+@@ -265,8 +265,13 @@ SHUTDOWN_FUNC(noreturn, shutdown_hang(void)) {
+ __attribute__((section(".shutdown")))
+ #endif
+ void shutdown_finalize(rom_error_t reason) {
+-  uint32_t redacted_error = shutdown_redact(
+-      reason, otp_read32(OTP_CTRL_PARAM_ROM_ERROR_REPORTING_OFFSET));
++  // ROM errors must remain fully visible in RMA, regardless of OTP policy.
++  shutdown_error_redact_t severity = kShutdownErrorRedactNone;
++  if (lifecycle_state_get() != kLcStateRma) {
++    severity = (shutdown_error_redact_t)otp_read32(
++        OTP_CTRL_PARAM_ROM_ERROR_REPORTING_OFFSET);
++  }
++  uint32_t redacted_error = shutdown_redact(reason, severity);
+ 
+   // TODO(lowRISC/opentitan#8236): base_printf is in the .text section.
+   base_printf("boot_fault: 0x%08x\n", redacted_error);
+diff --git a/sw/device/silicon_creator/lib/shutdown.h b/sw/device/silicon_creator/lib/shutdown.h
+index d79c30972..1d5927afa 100644
+--- a/sw/device/silicon_creator/lib/shutdown.h
++++ b/sw/device/silicon_creator/lib/shutdown.h
+@@ -53,6 +53,9 @@ uint32_t shutdown_redact(rom_error_t reason, shutdown_error_redact_t severity);
+ /**
+  * Perform a shutdown in the Mask ROM in response to an exceptional condition.
+  *
++ * Reports the full error code in RMA. In other lifecycle states, applies the
++ * ROM_ERROR_REPORTING OTP policy.
++ *
+  * @param reason: A reason for entering the shutdown state.
+  */
+ #ifndef OT_OFF_TARGET_TEST
+diff --git a/sw/device/silicon_creator/lib/shutdown_unittest.cc b/sw/device/silicon_creator/lib/shutdown_unittest.cc
+index 5d94cb00b..97f0f9689 100644
+--- a/sw/device/silicon_creator/lib/shutdown_unittest.cc
++++ b/sw/device/silicon_creator/lib/shutdown_unittest.cc
+@@ -4,11 +4,15 @@
+ 
+ #include "sw/device/silicon_creator/lib/shutdown.h"
+ 
++#include <cstdarg>
++
+ #include "gtest/gtest.h"
+ #include "sw/device/lib/base/mmio.h"
++#include "sw/device/lib/runtime/print.h"
+ #include "sw/device/silicon_creator/lib/base/mock_abs_mmio.h"
+ #include "sw/device/silicon_creator/lib/drivers/lifecycle.h"
+ #include "sw/device/silicon_creator/lib/drivers/mock_alert.h"
++#include "sw/device/silicon_creator/lib/drivers/mock_lifecycle.h"
+ #include "sw/device/silicon_creator/lib/drivers/mock_otp.h"
+ #include "sw/device/silicon_creator/lib/error.h"
+ #include "sw/device/silicon_creator/testing/mask_rom_test.h"
+@@ -27,19 +31,16 @@ namespace shutdown_unittest {
+ using ::testing::ElementsAre;
+ using ::testing::Invoke;
+ using ::testing::Return;
++using ::testing::StrEq;
+ using ::testing::Test;
+ 
+ namespace {
+-extern "C" {
+-// Dummy out base_printf.
+-int base_printf(const char *fmt, ...) { return 0; }
+-}  // extern "C"
+-
+ // TODO(lowRISC/opentitan#7148): Refactor mocks into their own headers.
+ namespace internal {
+ // Create a mock for shutdown functions.
+ class MockShutdown : public ::mask_rom_test::GlobalMock<MockShutdown> {
+  public:
++  MOCK_METHOD(void, Print, (const char *fmt, uint32_t error));
+   MOCK_METHOD(void, shutdown_software_escalate, ());
+   MOCK_METHOD(void, shutdown_keymgr_kill, ());
+   MOCK_METHOD(void, shutdown_flash_kill, ());
+@@ -53,6 +54,15 @@ class MockShutdown : public ::mask_rom_test::GlobalMock<MockShutdown> {
+ using MockShutdown = testing::StrictMock<internal::MockShutdown>;
+ extern "C" {
+ 
++size_t base_printf(const char *fmt, ...) {
++  va_list args;
++  va_start(args, fmt);
++  uint32_t error = va_arg(args, uint32_t);
++  va_end(args);
++  MockShutdown::Instance().Print(fmt, error);
++  return 0;
++}
++
+ void shutdown_software_escalate(void) {
+   return MockShutdown::Instance().shutdown_software_escalate();
+ }
+@@ -346,12 +356,24 @@ class ShutdownTest : public mask_rom_test::MaskRomTest {
+         }));
+   }
+ 
++  void ExpectShutdownFinalize(lifecycle_state_t lc_state,
++                              uint32_t reported_error) {
++    EXPECT_CALL(lifecycle_, State()).WillOnce(Return(lc_state));
++    EXPECT_CALL(shutdown_,
++                Print(StrEq("boot_fault: 0x%08x\n"), reported_error));
++    EXPECT_CALL(shutdown_, shutdown_software_escalate());
++    EXPECT_CALL(shutdown_, shutdown_keymgr_kill());
++    EXPECT_CALL(shutdown_, shutdown_flash_kill());
++    EXPECT_CALL(shutdown_, shutdown_hang());
++  }
++
+   OtpConfiguration otp_config_ = kOtpConfig;
+   // Use NiceMock because we aren't interested in the specifics of OTP reads,
+   // but we want to mock out calls to otp_read32.
+   mask_rom_test::NiceMockOtp otp_;
+   MockShutdown shutdown_;
+   mask_rom_test::MockAlert alert_;
++  mask_rom_test::MockLifecycle lifecycle_;
+ };
+ 
+ TEST_F(ShutdownTest, InitializeProd) {
+@@ -506,10 +528,7 @@ TEST(ShutdownModule, RedactErrors) {
+ 
+ TEST_F(ShutdownTest, ShutdownFinalize) {
+   SetupOtpReads();
+-  EXPECT_CALL(shutdown_, shutdown_software_escalate());
+-  EXPECT_CALL(shutdown_, shutdown_keymgr_kill());
+-  EXPECT_CALL(shutdown_, shutdown_flash_kill());
+-  EXPECT_CALL(shutdown_, shutdown_hang());
++  ExpectShutdownFinalize(kLcStateProd, kErrorUnknown);
+ 
+   // In the RV32 environment, finalize should never return.
+   // In the X86_64 unittest environment, verify that all of the various
+@@ -517,6 +536,51 @@ TEST_F(ShutdownTest, ShutdownFinalize) {
+   shutdown_finalize(kErrorUnknown);
+ }
+ 
++TEST_F(ShutdownTest, ShutdownFinalizeRmaIgnoresOtpRedaction) {
++  SetupOtpReads();
++  const uint32_t policies[] = {
++      kShutdownErrorRedactNone,
++      kShutdownErrorRedactError,
++      kShutdownErrorRedactModule,
++      kShutdownErrorRedactAll,
++      UINT32_MAX,
++  };
++  for (uint32_t policy : policies) {
++    SCOPED_TRACE(policy);
++    otp_config_.rom_error_reporting = policy;
++    ExpectShutdownFinalize(kLcStateRma, 0x02554103);
++    shutdown_finalize(kErrorUartBadBaudRate);
++  }
++}
++
++TEST_F(ShutdownTest, ShutdownFinalizeUsesOtpRedaction) {
++  SetupOtpReads();
++  const lifecycle_state_t states[] = {
++      kLcStateProd,
++      kLcStateProdEnd,
++      kLcStateDev,
++  };
++  const struct {
++    uint32_t policy;
++    uint32_t reported_error;
++  } cases[] = {
++      {kShutdownErrorRedactNone, 0x02554103},
++      {kShutdownErrorRedactError, 0x00554103},
++      {kShutdownErrorRedactModule, 0x00000003},
++      {kShutdownErrorRedactAll, 0xFFFFFFFF},
++      {UINT32_MAX, 0xFFFFFFFF},
++  };
++  for (lifecycle_state_t state : states) {
++    SCOPED_TRACE(state);
++    for (const auto &test_case : cases) {
++      SCOPED_TRACE(test_case.policy);
++      otp_config_.rom_error_reporting = test_case.policy;
++      ExpectShutdownFinalize(state, test_case.reported_error);
++      shutdown_finalize(kErrorUartBadBaudRate);
++    }
++  }
++}
++
+ TEST_F(ShutdownTest, FlashKill) {
+   EXPECT_ABS_WRITE32(TOP_EARLGREY_FLASH_CTRL_CORE_BASE_ADDR +
+                          FLASH_CTRL_FLASH_DISABLE_REG_OFFSET,

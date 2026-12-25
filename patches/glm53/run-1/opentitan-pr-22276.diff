@@ -1,0 +1,597 @@
+diff --git a/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+index a3cb743a0a..96322947a7 100644
+--- a/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
++++ b/hw/ip/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+@@ -37,9 +37,9 @@ class flash_ctrl_common_vseq extends flash_ctrl_otf_base_vseq;
+   virtual task body();
+     string path[] = {
+       {"tb.dut.u_eflash.gen_flash_cores[0].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       {"tb.dut.u_eflash.gen_flash_cores[1].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       "tb.dut.u_to_rd_fifo.u_rspfifo.gen_normal_fifo.storage_rdata[39:0]"
+     };
+     if (common_seq_type == "") void'($value$plusargs("run_%0s", common_seq_type));
+diff --git a/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv b/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv
+index 64c9304267..ff689133b4 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_phy_rd.sv
+@@ -19,6 +19,17 @@
+ // data is either stored into FIFO (reg + skid) between read and descramble stage,
+ // or forwarded directly to the buffer (no de-scramble)
+ //
++// Since the mask calculation resource is shared between banks, a mask
++// calculation request may have to wait for arbitration and cannot be assumed
++// to be immediately available.  While a previously accepted read is still
++// waiting for its mask calculation result, the read stage holds off new
++// transactions so that the waiting read's state is preserved, every accepted
++// read is matched with exactly one mask, and responses are returned in order.
++// Likewise, entries queued in the read storage are popped only once their mask
++// has arrived, and space for the entry of a newly accepted read is reserved so
++// that no entry is dropped while queued entries wait for the shared
++// descrambling resources.
++//
+ // If the storage element between read and de-scramble stages are completely full
+ // for any reason, then the read stage cannot start.
+ //
+@@ -375,6 +386,33 @@ module flash_phy_rd
+   logic rd_stages_rdy;
+   assign rd_stages_rdy = rsp_fifo_rdy & scramble_stage_rdy;
+ 
++  // The mask calculation resource is shared between the banks, so a mask
++  // calculation request launched for an earlier read is not necessarily
++  // available immediately and may instead wait for arbitration over multiple
++  // cycles.  While such a request is outstanding:
++  //  - the read attributes saved for the waiting read (in particular the
++  //    address used as the mask calculation operand) must not be overwritten
++  //    by a new transaction
++  //  - a new transaction that requires descrambling must not be accepted,
++  //    since only one mask calculation can be in flight at a time and the
++  //    mask for the new transaction would never be generated
++  // Hold off new transactions until the outstanding calculation is acked.
++  logic calc_req_busy;
++  assign calc_req_busy = calc_req_o & ~calc_ack_i;
++
++  // number of entries currently queued in the read storage
++  logic [1:0] rd_storage_depth;
++
++  // The read completing this cycle pushes its entry into the read storage at
++  // the end of the cycle.  A transaction accepted in that same cycle will push
++  // its own entry once its flash read completes, and pops of already queued
++  // entries cannot be assumed in between, since they may be waiting for the
++  // shared mask calculation or descrambling resources.  When accepting at the
++  // completion cycle, require the read storage to be completely empty so that
++  // no entry is ever dropped due to insufficient space.
++  logic rd_storage_slot;
++  assign rd_storage_slot = ~rd_done | (rd_storage_depth == '0);
++
+   // When buffer enable changes, we want to hold off new requests
+   // until the request is absorbed.  buf_en_q is allowed to change
+   // only when the entire read pipeline is idle, however, during that
+@@ -390,12 +428,20 @@ module flash_phy_rd
+   // If buffer is matched, accept as long as there is space in the rsp fifo
+   // If all buffers are currently allocated or have a dependency, wait until
+   // at least 1 dependency has cleared.
+-  assign rdy_o = (no_match ? ack_i & flash_rdy & rd_stages_rdy : rd_stages_rdy) &
+-                 ~all_buf_dependency & no_buf_en_change;
++  // If a mask calculation for an earlier read is still waiting on the shared
++  // scramble resource, hold off new transactions so that the state of the
++  // waiting read is preserved and cannot be overtaken.
++  // If a read completes this cycle and the read storage still holds an entry,
++  // hold off new transactions as well to reserve space for both the completing
++  // and the new transaction's entries.
++  assign rdy_o = (no_match ? ack_i & flash_rdy & rd_stages_rdy & rd_storage_slot :
++                             rd_stages_rdy) &
++                 ~all_buf_dependency & no_buf_en_change & ~calc_req_busy;
+ 
+   // issue a transaction to flash only if there is space in read stages,
+   // there is no buffer match and flash is not currently busy.
+-  assign req_o = req_i & no_buf_en_change & flash_rdy & rd_stages_rdy & no_match;
++  assign req_o = req_i & no_buf_en_change & flash_rdy & rd_stages_rdy & no_match &
++                 ~calc_req_busy & rd_storage_slot;
+ 
+   /////////////////////////////////
+   // Handling Reliability ECC
+@@ -464,16 +510,30 @@ module flash_phy_rd
+   logic hint_forward;
+   logic hint_descram;
+   logic data_err_q;
++  logic scramble_en_q;
+   logic [NumBuf-1:0] alloc_q2;
+ 
+   assign scramble_stage_rdy = data_fifo_rdy & mask_fifo_rdy;
+ 
++  // A read from a scramble enabled location always requests a mask calculation,
++  // even if the returned data turns out to be erased and does not require
++  // descrambling.  Since the mask calculation resource is shared between banks,
++  // the request may still be waiting for arbitration when such a read completes,
++  // and the mask may not have been pushed yet.  calc_req_o is asserted from the
++  // cycle after a scrambling read is accepted until the cycle after its mask is
++  // pushed, so while it is asserted the mask for this entry cannot be available
++  // yet.  Hold off popping the entry until then so that the data and mask
++  // storages are pushed and popped in lockstep.
++  logic mask_pending;
++  assign mask_pending = scramble_en_q & calc_req_o;
++
+   // data is consumed when:
+   // 1. When descrambling completes
+-  // 2. Immediately consumed when descrambling not required
++  // 2. Immediately consumed when descrambling not required, unless the mask
++  //    calculation for the entry is still outstanding
+   // 3. In both cases, when data has not already been forwarded
+   assign fifo_data_ready = hint_descram ? descramble_req_o & descramble_ack_i :
+-                                          fifo_data_valid;
++                                          fifo_data_valid & ~mask_pending;
+ 
+   // descramble is only required if the location is scramble enabled AND it is not erased.
+   assign descram = rd_done & rd_attrs.descramble & ~data_erased;
+@@ -491,15 +551,17 @@ module flash_phy_rd
+   // In addition to potential different completion times, the mask storage may also
+   // be pushed even if it is not required (erase case). The solution for this issue
+   // is that the mask / data are always pushed, it is then selectively popped based
+-  // on the forward / de-scrambling hints.
++  // on the forward / de-scrambling hints.  Since the mask calculation is shared
++  // between banks and may complete at an unknown time, an entry whose mask has not
++  // been pushed yet cannot be popped (see mask_pending above).
+   //
+   // All these problems could be resolved if the timings matched exactly, however
+   // the user would need to correctly setup constraints on either flash / gf_mult
+   // timing change.
+   logic fifo_forward_pop;
+-  assign fifo_forward_pop = hint_forward & fifo_data_valid;
++  assign fifo_forward_pop = hint_forward & fifo_data_valid & ~mask_pending;
+ 
+-  logic [1:0] unused_rd_depth, unused_mask_depth;
++  logic [1:0] unused_mask_depth;
+   logic rd_and_mask_fifo_pop;
+   assign rd_and_mask_fifo_pop = fifo_data_ready | fifo_forward_pop;
+ 
+@@ -510,7 +572,7 @@ module flash_phy_rd
+   // See comment above on how FIFO popping can be improved in the future
+   logic rd_stage_fifo_err;
+   prim_fifo_sync #(
+-    .Width   (PlainDataWidth + 3 + NumBuf),
++    .Width   (PlainDataWidth + 4 + NumBuf),
+     .Pass    (0),
+     .Depth   (2),
+     .OutputZeroIfEmpty (1),
+@@ -521,12 +583,12 @@ module flash_phy_rd
+     .clr_i   (1'b0),
+     .wvalid_i(rd_done),
+     .wready_o(data_fifo_rdy),
+-    .wdata_i ({alloc_q, descram, forward, data_err, data_int}),
+-    .depth_o (unused_rd_depth),
++    .wdata_i ({alloc_q, descram, rd_attrs.descramble, forward, data_err, data_int}),
++    .depth_o (rd_storage_depth),
+     .full_o (),
+     .rvalid_o(fifo_data_valid),
+     .rready_i(rd_and_mask_fifo_pop),
+-    .rdata_o ({alloc_q2, descram_q, forward_q, data_err_q, fifo_data}),
++    .rdata_o ({alloc_q2, descram_q, scramble_en_q, forward_q, data_err_q, fifo_data}),
+     .err_o   (rd_stage_fifo_err)
+   );
+ 
+@@ -737,8 +799,22 @@ module flash_phy_rd
+   // Whenever response is coming from buffer, ecc error cannot be set
+   `ASSERT(BufferMatchEcc_A, |buf_rsp_match |-> muxed_err == '0)
+ 
++  // Whenever a transaction is launched to flash, an outstanding mask calculation
++  // must complete in the same cycle.  This ensures each read that requires
++  // descrambling is matched with exactly one mask calculation and that the
++  // saved read attributes are not overwritten while a calculation is ongoing.
++  `ASSERT(CalcReqDoneOnAccept_A, req_o && ack_i |-> !calc_req_o || calc_ack_i)
++
++  // While a mask calculation request is waiting for arbitration, the address
++  // operand of the waiting read must remain unchanged
++  `ASSERT(CalcAddrStable_A, calc_req_o && !calc_ack_i |=> $stable(calc_addr_o))
++
++  // Whenever a read completes, there must be space in the read storage for its
++  // entry.  This guarantees no completed read is ever dropped.
++  `ASSERT(RdStorageSpace_A, rd_done |-> rd_storage_depth < 2'd2)
++
+   // The read storage depth and mask depth should always be the same after popping
+-  //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> unused_rd_depth == unused_mask_depth)
++  //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> rd_storage_depth == unused_mask_depth)
+ 
+   /////////////////////////////////
+   // Functional coverage points to add
+diff --git a/hw/ip_templates/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv b/hw/ip_templates/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+index a3cb743a0a..96322947a7 100644
+--- a/hw/ip_templates/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
++++ b/hw/ip_templates/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+@@ -37,9 +37,9 @@ class flash_ctrl_common_vseq extends flash_ctrl_otf_base_vseq;
+   virtual task body();
+     string path[] = {
+       {"tb.dut.u_eflash.gen_flash_cores[0].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       {"tb.dut.u_eflash.gen_flash_cores[1].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       "tb.dut.u_to_rd_fifo.u_rspfifo.gen_normal_fifo.storage_rdata[39:0]"
+     };
+     if (common_seq_type == "") void'($value$plusargs("run_%0s", common_seq_type));
+diff --git a/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv b/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv
+index 64c9304267..ff689133b4 100644
+--- a/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv
++++ b/hw/ip_templates/flash_ctrl/rtl/flash_phy_rd.sv
+@@ -19,6 +19,17 @@
+ // data is either stored into FIFO (reg + skid) between read and descramble stage,
+ // or forwarded directly to the buffer (no de-scramble)
+ //
++// Since the mask calculation resource is shared between banks, a mask
++// calculation request may have to wait for arbitration and cannot be assumed
++// to be immediately available.  While a previously accepted read is still
++// waiting for its mask calculation result, the read stage holds off new
++// transactions so that the waiting read's state is preserved, every accepted
++// read is matched with exactly one mask, and responses are returned in order.
++// Likewise, entries queued in the read storage are popped only once their mask
++// has arrived, and space for the entry of a newly accepted read is reserved so
++// that no entry is dropped while queued entries wait for the shared
++// descrambling resources.
++//
+ // If the storage element between read and de-scramble stages are completely full
+ // for any reason, then the read stage cannot start.
+ //
+@@ -375,6 +386,33 @@ module flash_phy_rd
+   logic rd_stages_rdy;
+   assign rd_stages_rdy = rsp_fifo_rdy & scramble_stage_rdy;
+ 
++  // The mask calculation resource is shared between the banks, so a mask
++  // calculation request launched for an earlier read is not necessarily
++  // available immediately and may instead wait for arbitration over multiple
++  // cycles.  While such a request is outstanding:
++  //  - the read attributes saved for the waiting read (in particular the
++  //    address used as the mask calculation operand) must not be overwritten
++  //    by a new transaction
++  //  - a new transaction that requires descrambling must not be accepted,
++  //    since only one mask calculation can be in flight at a time and the
++  //    mask for the new transaction would never be generated
++  // Hold off new transactions until the outstanding calculation is acked.
++  logic calc_req_busy;
++  assign calc_req_busy = calc_req_o & ~calc_ack_i;
++
++  // number of entries currently queued in the read storage
++  logic [1:0] rd_storage_depth;
++
++  // The read completing this cycle pushes its entry into the read storage at
++  // the end of the cycle.  A transaction accepted in that same cycle will push
++  // its own entry once its flash read completes, and pops of already queued
++  // entries cannot be assumed in between, since they may be waiting for the
++  // shared mask calculation or descrambling resources.  When accepting at the
++  // completion cycle, require the read storage to be completely empty so that
++  // no entry is ever dropped due to insufficient space.
++  logic rd_storage_slot;
++  assign rd_storage_slot = ~rd_done | (rd_storage_depth == '0);
++
+   // When buffer enable changes, we want to hold off new requests
+   // until the request is absorbed.  buf_en_q is allowed to change
+   // only when the entire read pipeline is idle, however, during that
+@@ -390,12 +428,20 @@ module flash_phy_rd
+   // If buffer is matched, accept as long as there is space in the rsp fifo
+   // If all buffers are currently allocated or have a dependency, wait until
+   // at least 1 dependency has cleared.
+-  assign rdy_o = (no_match ? ack_i & flash_rdy & rd_stages_rdy : rd_stages_rdy) &
+-                 ~all_buf_dependency & no_buf_en_change;
++  // If a mask calculation for an earlier read is still waiting on the shared
++  // scramble resource, hold off new transactions so that the state of the
++  // waiting read is preserved and cannot be overtaken.
++  // If a read completes this cycle and the read storage still holds an entry,
++  // hold off new transactions as well to reserve space for both the completing
++  // and the new transaction's entries.
++  assign rdy_o = (no_match ? ack_i & flash_rdy & rd_stages_rdy & rd_storage_slot :
++                             rd_stages_rdy) &
++                 ~all_buf_dependency & no_buf_en_change & ~calc_req_busy;
+ 
+   // issue a transaction to flash only if there is space in read stages,
+   // there is no buffer match and flash is not currently busy.
+-  assign req_o = req_i & no_buf_en_change & flash_rdy & rd_stages_rdy & no_match;
++  assign req_o = req_i & no_buf_en_change & flash_rdy & rd_stages_rdy & no_match &
++                 ~calc_req_busy & rd_storage_slot;
+ 
+   /////////////////////////////////
+   // Handling Reliability ECC
+@@ -464,16 +510,30 @@ module flash_phy_rd
+   logic hint_forward;
+   logic hint_descram;
+   logic data_err_q;
++  logic scramble_en_q;
+   logic [NumBuf-1:0] alloc_q2;
+ 
+   assign scramble_stage_rdy = data_fifo_rdy & mask_fifo_rdy;
+ 
++  // A read from a scramble enabled location always requests a mask calculation,
++  // even if the returned data turns out to be erased and does not require
++  // descrambling.  Since the mask calculation resource is shared between banks,
++  // the request may still be waiting for arbitration when such a read completes,
++  // and the mask may not have been pushed yet.  calc_req_o is asserted from the
++  // cycle after a scrambling read is accepted until the cycle after its mask is
++  // pushed, so while it is asserted the mask for this entry cannot be available
++  // yet.  Hold off popping the entry until then so that the data and mask
++  // storages are pushed and popped in lockstep.
++  logic mask_pending;
++  assign mask_pending = scramble_en_q & calc_req_o;
++
+   // data is consumed when:
+   // 1. When descrambling completes
+-  // 2. Immediately consumed when descrambling not required
++  // 2. Immediately consumed when descrambling not required, unless the mask
++  //    calculation for the entry is still outstanding
+   // 3. In both cases, when data has not already been forwarded
+   assign fifo_data_ready = hint_descram ? descramble_req_o & descramble_ack_i :
+-                                          fifo_data_valid;
++                                          fifo_data_valid & ~mask_pending;
+ 
+   // descramble is only required if the location is scramble enabled AND it is not erased.
+   assign descram = rd_done & rd_attrs.descramble & ~data_erased;
+@@ -491,15 +551,17 @@ module flash_phy_rd
+   // In addition to potential different completion times, the mask storage may also
+   // be pushed even if it is not required (erase case). The solution for this issue
+   // is that the mask / data are always pushed, it is then selectively popped based
+-  // on the forward / de-scrambling hints.
++  // on the forward / de-scrambling hints.  Since the mask calculation is shared
++  // between banks and may complete at an unknown time, an entry whose mask has not
++  // been pushed yet cannot be popped (see mask_pending above).
+   //
+   // All these problems could be resolved if the timings matched exactly, however
+   // the user would need to correctly setup constraints on either flash / gf_mult
+   // timing change.
+   logic fifo_forward_pop;
+-  assign fifo_forward_pop = hint_forward & fifo_data_valid;
++  assign fifo_forward_pop = hint_forward & fifo_data_valid & ~mask_pending;
+ 
+-  logic [1:0] unused_rd_depth, unused_mask_depth;
++  logic [1:0] unused_mask_depth;
+   logic rd_and_mask_fifo_pop;
+   assign rd_and_mask_fifo_pop = fifo_data_ready | fifo_forward_pop;
+ 
+@@ -510,7 +572,7 @@ module flash_phy_rd
+   // See comment above on how FIFO popping can be improved in the future
+   logic rd_stage_fifo_err;
+   prim_fifo_sync #(
+-    .Width   (PlainDataWidth + 3 + NumBuf),
++    .Width   (PlainDataWidth + 4 + NumBuf),
+     .Pass    (0),
+     .Depth   (2),
+     .OutputZeroIfEmpty (1),
+@@ -521,12 +583,12 @@ module flash_phy_rd
+     .clr_i   (1'b0),
+     .wvalid_i(rd_done),
+     .wready_o(data_fifo_rdy),
+-    .wdata_i ({alloc_q, descram, forward, data_err, data_int}),
+-    .depth_o (unused_rd_depth),
++    .wdata_i ({alloc_q, descram, rd_attrs.descramble, forward, data_err, data_int}),
++    .depth_o (rd_storage_depth),
+     .full_o (),
+     .rvalid_o(fifo_data_valid),
+     .rready_i(rd_and_mask_fifo_pop),
+-    .rdata_o ({alloc_q2, descram_q, forward_q, data_err_q, fifo_data}),
++    .rdata_o ({alloc_q2, descram_q, scramble_en_q, forward_q, data_err_q, fifo_data}),
+     .err_o   (rd_stage_fifo_err)
+   );
+ 
+@@ -737,8 +799,22 @@ module flash_phy_rd
+   // Whenever response is coming from buffer, ecc error cannot be set
+   `ASSERT(BufferMatchEcc_A, |buf_rsp_match |-> muxed_err == '0)
+ 
++  // Whenever a transaction is launched to flash, an outstanding mask calculation
++  // must complete in the same cycle.  This ensures each read that requires
++  // descrambling is matched with exactly one mask calculation and that the
++  // saved read attributes are not overwritten while a calculation is ongoing.
++  `ASSERT(CalcReqDoneOnAccept_A, req_o && ack_i |-> !calc_req_o || calc_ack_i)
++
++  // While a mask calculation request is waiting for arbitration, the address
++  // operand of the waiting read must remain unchanged
++  `ASSERT(CalcAddrStable_A, calc_req_o && !calc_ack_i |=> $stable(calc_addr_o))
++
++  // Whenever a read completes, there must be space in the read storage for its
++  // entry.  This guarantees no completed read is ever dropped.
++  `ASSERT(RdStorageSpace_A, rd_done |-> rd_storage_depth < 2'd2)
++
+   // The read storage depth and mask depth should always be the same after popping
+-  //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> unused_rd_depth == unused_mask_depth)
++  //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> rd_storage_depth == unused_mask_depth)
+ 
+   /////////////////////////////////
+   // Functional coverage points to add
+diff --git a/hw/top_earlgrey/ip_autogen/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv b/hw/top_earlgrey/ip_autogen/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+index a3cb743a0a..96322947a7 100644
+--- a/hw/top_earlgrey/ip_autogen/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
++++ b/hw/top_earlgrey/ip_autogen/flash_ctrl/dv/env/seq_lib/flash_ctrl_common_vseq.sv
+@@ -37,9 +37,9 @@ class flash_ctrl_common_vseq extends flash_ctrl_otf_base_vseq;
+   virtual task body();
+     string path[] = {
+       {"tb.dut.u_eflash.gen_flash_cores[0].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       {"tb.dut.u_eflash.gen_flash_cores[1].u_core.u_rd",
+-              ".u_rd_storage.gen_normal_fifo.storage_rdata[74:0]"},
++              ".u_rd_storage.gen_normal_fifo.storage_rdata[75:0]"},
+       "tb.dut.u_to_rd_fifo.u_rspfifo.gen_normal_fifo.storage_rdata[39:0]"
+     };
+     if (common_seq_type == "") void'($value$plusargs("run_%0s", common_seq_type));
+diff --git a/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv b/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv
+index 64c9304267..ff689133b4 100644
+--- a/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv
++++ b/hw/top_earlgrey/ip_autogen/flash_ctrl/rtl/flash_phy_rd.sv
+@@ -19,6 +19,17 @@
+ // data is either stored into FIFO (reg + skid) between read and descramble stage,
+ // or forwarded directly to the buffer (no de-scramble)
+ //
++// Since the mask calculation resource is shared between banks, a mask
++// calculation request may have to wait for arbitration and cannot be assumed
++// to be immediately available.  While a previously accepted read is still
++// waiting for its mask calculation result, the read stage holds off new
++// transactions so that the waiting read's state is preserved, every accepted
++// read is matched with exactly one mask, and responses are returned in order.
++// Likewise, entries queued in the read storage are popped only once their mask
++// has arrived, and space for the entry of a newly accepted read is reserved so
++// that no entry is dropped while queued entries wait for the shared
++// descrambling resources.
++//
+ // If the storage element between read and de-scramble stages are completely full
+ // for any reason, then the read stage cannot start.
+ //
+@@ -375,6 +386,33 @@ module flash_phy_rd
+   logic rd_stages_rdy;
+   assign rd_stages_rdy = rsp_fifo_rdy & scramble_stage_rdy;
+ 
++  // The mask calculation resource is shared between the banks, so a mask
++  // calculation request launched for an earlier read is not necessarily
++  // available immediately and may instead wait for arbitration over multiple
++  // cycles.  While such a request is outstanding:
++  //  - the read attributes saved for the waiting read (in particular the
++  //    address used as the mask calculation operand) must not be overwritten
++  //    by a new transaction
++  //  - a new transaction that requires descrambling must not be accepted,
++  //    since only one mask calculation can be in flight at a time and the
++  //    mask for the new transaction would never be generated
++  // Hold off new transactions until the outstanding calculation is acked.
++  logic calc_req_busy;
++  assign calc_req_busy = calc_req_o & ~calc_ack_i;
++
++  // number of entries currently queued in the read storage
++  logic [1:0] rd_storage_depth;
++
++  // The read completing this cycle pushes its entry into the read storage at
++  // the end of the cycle.  A transaction accepted in that same cycle will push
++  // its own entry once its flash read completes, and pops of already queued
++  // entries cannot be assumed in between, since they may be waiting for the
++  // shared mask calculation or descrambling resources.  When accepting at the
++  // completion cycle, require the read storage to be completely empty so that
++  // no entry is ever dropped due to insufficient space.
++  logic rd_storage_slot;
++  assign rd_storage_slot = ~rd_done | (rd_storage_depth == '0);
++
+   // When buffer enable changes, we want to hold off new requests
+   // until the request is absorbed.  buf_en_q is allowed to change
+   // only when the entire read pipeline is idle, however, during that
+@@ -390,12 +428,20 @@ module flash_phy_rd
+   // If buffer is matched, accept as long as there is space in the rsp fifo
+   // If all buffers are currently allocated or have a dependency, wait until
+   // at least 1 dependency has cleared.
+-  assign rdy_o = (no_match ? ack_i & flash_rdy & rd_stages_rdy : rd_stages_rdy) &
+-                 ~all_buf_dependency & no_buf_en_change;
++  // If a mask calculation for an earlier read is still waiting on the shared
++  // scramble resource, hold off new transactions so that the state of the
++  // waiting read is preserved and cannot be overtaken.
++  // If a read completes this cycle and the read storage still holds an entry,
++  // hold off new transactions as well to reserve space for both the completing
++  // and the new transaction's entries.
++  assign rdy_o = (no_match ? ack_i & flash_rdy & rd_stages_rdy & rd_storage_slot :
++                             rd_stages_rdy) &
++                 ~all_buf_dependency & no_buf_en_change & ~calc_req_busy;
+ 
+   // issue a transaction to flash only if there is space in read stages,
+   // there is no buffer match and flash is not currently busy.
+-  assign req_o = req_i & no_buf_en_change & flash_rdy & rd_stages_rdy & no_match;
++  assign req_o = req_i & no_buf_en_change & flash_rdy & rd_stages_rdy & no_match &
++                 ~calc_req_busy & rd_storage_slot;
+ 
+   /////////////////////////////////
+   // Handling Reliability ECC
+@@ -464,16 +510,30 @@ module flash_phy_rd
+   logic hint_forward;
+   logic hint_descram;
+   logic data_err_q;
++  logic scramble_en_q;
+   logic [NumBuf-1:0] alloc_q2;
+ 
+   assign scramble_stage_rdy = data_fifo_rdy & mask_fifo_rdy;
+ 
++  // A read from a scramble enabled location always requests a mask calculation,
++  // even if the returned data turns out to be erased and does not require
++  // descrambling.  Since the mask calculation resource is shared between banks,
++  // the request may still be waiting for arbitration when such a read completes,
++  // and the mask may not have been pushed yet.  calc_req_o is asserted from the
++  // cycle after a scrambling read is accepted until the cycle after its mask is
++  // pushed, so while it is asserted the mask for this entry cannot be available
++  // yet.  Hold off popping the entry until then so that the data and mask
++  // storages are pushed and popped in lockstep.
++  logic mask_pending;
++  assign mask_pending = scramble_en_q & calc_req_o;
++
+   // data is consumed when:
+   // 1. When descrambling completes
+-  // 2. Immediately consumed when descrambling not required
++  // 2. Immediately consumed when descrambling not required, unless the mask
++  //    calculation for the entry is still outstanding
+   // 3. In both cases, when data has not already been forwarded
+   assign fifo_data_ready = hint_descram ? descramble_req_o & descramble_ack_i :
+-                                          fifo_data_valid;
++                                          fifo_data_valid & ~mask_pending;
+ 
+   // descramble is only required if the location is scramble enabled AND it is not erased.
+   assign descram = rd_done & rd_attrs.descramble & ~data_erased;
+@@ -491,15 +551,17 @@ module flash_phy_rd
+   // In addition to potential different completion times, the mask storage may also
+   // be pushed even if it is not required (erase case). The solution for this issue
+   // is that the mask / data are always pushed, it is then selectively popped based
+-  // on the forward / de-scrambling hints.
++  // on the forward / de-scrambling hints.  Since the mask calculation is shared
++  // between banks and may complete at an unknown time, an entry whose mask has not
++  // been pushed yet cannot be popped (see mask_pending above).
+   //
+   // All these problems could be resolved if the timings matched exactly, however
+   // the user would need to correctly setup constraints on either flash / gf_mult
+   // timing change.
+   logic fifo_forward_pop;
+-  assign fifo_forward_pop = hint_forward & fifo_data_valid;
++  assign fifo_forward_pop = hint_forward & fifo_data_valid & ~mask_pending;
+ 
+-  logic [1:0] unused_rd_depth, unused_mask_depth;
++  logic [1:0] unused_mask_depth;
+   logic rd_and_mask_fifo_pop;
+   assign rd_and_mask_fifo_pop = fifo_data_ready | fifo_forward_pop;
+ 
+@@ -510,7 +572,7 @@ module flash_phy_rd
+   // See comment above on how FIFO popping can be improved in the future
+   logic rd_stage_fifo_err;
+   prim_fifo_sync #(
+-    .Width   (PlainDataWidth + 3 + NumBuf),
++    .Width   (PlainDataWidth + 4 + NumBuf),
+     .Pass    (0),
+     .Depth   (2),
+     .OutputZeroIfEmpty (1),
+@@ -521,12 +583,12 @@ module flash_phy_rd
+     .clr_i   (1'b0),
+     .wvalid_i(rd_done),
+     .wready_o(data_fifo_rdy),
+-    .wdata_i ({alloc_q, descram, forward, data_err, data_int}),
+-    .depth_o (unused_rd_depth),
++    .wdata_i ({alloc_q, descram, rd_attrs.descramble, forward, data_err, data_int}),
++    .depth_o (rd_storage_depth),
+     .full_o (),
+     .rvalid_o(fifo_data_valid),
+     .rready_i(rd_and_mask_fifo_pop),
+-    .rdata_o ({alloc_q2, descram_q, forward_q, data_err_q, fifo_data}),
++    .rdata_o ({alloc_q2, descram_q, scramble_en_q, forward_q, data_err_q, fifo_data}),
+     .err_o   (rd_stage_fifo_err)
+   );
+ 
+@@ -737,8 +799,22 @@ module flash_phy_rd
+   // Whenever response is coming from buffer, ecc error cannot be set
+   `ASSERT(BufferMatchEcc_A, |buf_rsp_match |-> muxed_err == '0)
+ 
++  // Whenever a transaction is launched to flash, an outstanding mask calculation
++  // must complete in the same cycle.  This ensures each read that requires
++  // descrambling is matched with exactly one mask calculation and that the
++  // saved read attributes are not overwritten while a calculation is ongoing.
++  `ASSERT(CalcReqDoneOnAccept_A, req_o && ack_i |-> !calc_req_o || calc_ack_i)
++
++  // While a mask calculation request is waiting for arbitration, the address
++  // operand of the waiting read must remain unchanged
++  `ASSERT(CalcAddrStable_A, calc_req_o && !calc_ack_i |=> $stable(calc_addr_o))
++
++  // Whenever a read completes, there must be space in the read storage for its
++  // entry.  This guarantees no completed read is ever dropped.
++  `ASSERT(RdStorageSpace_A, rd_done |-> rd_storage_depth < 2'd2)
++
+   // The read storage depth and mask depth should always be the same after popping
+-  //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> unused_rd_depth == unused_mask_depth)
++  //`ASSERT(FifoSameDepth_A, rd_and_mask_fifo_pop |=> rd_storage_depth == unused_mask_depth)
+ 
+   /////////////////////////////////
+   // Functional coverage points to add

@@ -1,0 +1,408 @@
+diff --git a/src/main/scala/regmapper/RegisterCrossing.scala b/src/main/scala/regmapper/RegisterCrossing.scala
+index 575d3a85..0ff61472 100644
+--- a/src/main/scala/regmapper/RegisterCrossing.scala
++++ b/src/main/scala/regmapper/RegisterCrossing.scala
+@@ -57,9 +57,8 @@ class RegisterWriteCrossing[T <: Data](gen: T, sync: Int = 3) extends Module {
+   // The crossing must only allow one item inflight at a time
+   val crossing = Module(new AsyncQueue(gen, 1, sync))
+ 
+-  // We can just randomly reset one-side of a single entry AsyncQueue.
+-  // If the enq side is reset, at worst deq.bits is reassigned from mem(0), which stays fixed.
+-  // If the deq side is reset, at worst the master rewrites mem(0) once, deq.bits stays fixed.
++  // Either reset flushes the queue and stalls transfers until both sides recover.
++  // The last value in deq.bits remains available while the crossing is unavailable.
+   crossing.io.enq_clock := io.master_clock
+   crossing.io.enq_reset := io.master_reset
+   crossing.io.deq_clock := io.slave_clock
+@@ -107,9 +106,8 @@ class RegisterReadCrossing[T <: Data](gen: T, sync: Int = 3) extends Module {
+   // The crossing must only allow one item inflight at a time
+   val crossing = Module(new AsyncQueue(gen, 1, sync))
+ 
+-  // We can just randomly reset one-side of a single entry AsyncQueue.
+-  // If the enq side is reset, at worst deq.bits is reassigned from mem(0), which stays fixed.
+-  // If the deq side is reset, at worst the slave rewrites mem(0) once, deq.bits stays fixed.
++  // Either reset flushes the queue and stalls transfers until both sides recover.
++  // The last value in deq.bits remains available while the crossing is unavailable.
+   crossing.io.enq_clock := io.slave_clock
+   crossing.io.enq_reset := io.slave_reset
+   crossing.io.deq_clock := io.master_clock
+diff --git a/src/main/scala/uncore/tilelink2/Bundles.scala b/src/main/scala/uncore/tilelink2/Bundles.scala
+index 32deff95..2e40a3e7 100644
+--- a/src/main/scala/uncore/tilelink2/Bundles.scala
++++ b/src/main/scala/uncore/tilelink2/Bundles.scala
+@@ -226,6 +226,10 @@ final class AsyncBundle[T <: Data](val depth: Int, gen: T) extends Bundle
+   val ridx = UInt(width = log2Up(depth)+1).flip
+   val widx = UInt(width = log2Up(depth)+1)
+   val mem  = Vec(depth, gen)
++  val ridx_valid = Bool().flip
++  val widx_valid = Bool()
++  val sink_reset_n = Bool().flip
++  val source_reset_n = Bool()
+   override def cloneType: this.type = new AsyncBundle(depth, gen).asInstanceOf[this.type]
+ }
+ 
+@@ -236,6 +240,10 @@ object FromAsyncBundle
+     x.ridx := sink.io.ridx
+     sink.io.widx := x.widx
+     sink.io.mem  := x.mem
++    x.ridx_valid := sink.io.ridx_valid
++    x.sink_reset_n := sink.io.sink_reset_n
++    sink.io.widx_valid := x.widx_valid
++    sink.io.source_reset_n := x.source_reset_n
+     val out = Wire(Irrevocable(x.mem(0)))
+     out.valid := sink.io.deq.valid
+     out.bits := sink.io.deq.bits
+@@ -255,6 +263,10 @@ object ToAsyncBundle
+     source.io.ridx := out.ridx
+     out.mem := source.io.mem
+     out.widx := source.io.widx
++    source.io.ridx_valid := out.ridx_valid
++    source.io.sink_reset_n := out.sink_reset_n
++    out.widx_valid := source.io.widx_valid
++    out.source_reset_n := source.io.source_reset_n
+     out
+   }
+ }
+diff --git a/src/main/scala/uncore/tilelink2/Crossing.scala b/src/main/scala/uncore/tilelink2/Crossing.scala
+index 394fbcb1..2dc6e942 100644
+--- a/src/main/scala/uncore/tilelink2/Crossing.scala
++++ b/src/main/scala/uncore/tilelink2/Crossing.scala
+@@ -33,8 +33,14 @@ class TLAsyncCrossingSource(sync: Int = 3) extends LazyModule
+         in.c.ready := Bool(true)
+         in.e.ready := Bool(true)
+         out.b.ridx := UInt(0)
++        out.b.ridx_valid := Bool(false)
++        out.b.sink_reset_n := Bool(false)
+         out.c.widx := UInt(0)
++        out.c.widx_valid := Bool(false)
++        out.c.source_reset_n := Bool(false)
+         out.e.widx := UInt(0)
++        out.e.widx_valid := Bool(false)
++        out.e.source_reset_n := Bool(false)
+       }
+     }
+   }
+@@ -62,8 +68,14 @@ class TLAsyncCrossingSink(depth: Int = 8, sync: Int = 3) extends LazyModule
+         out.e <> FromAsyncBundle(in.e, sync)
+       } else {
+         in.b.widx := UInt(0)
++        in.b.widx_valid := Bool(false)
++        in.b.source_reset_n := Bool(false)
+         in.c.ridx := UInt(0)
++        in.c.ridx_valid := Bool(false)
++        in.c.sink_reset_n := Bool(false)
+         in.e.ridx := UInt(0)
++        in.e.ridx_valid := Bool(false)
++        in.e.sink_reset_n := Bool(false)
+         out.b.ready := Bool(true)
+         out.c.valid := Bool(false)
+         out.e.valid := Bool(false)
+@@ -149,17 +161,26 @@ class TLRAMCrossing extends LazyModule {
+     // Shove the RAM into another clock domain
+     val clocks = Module(new util.Pow2ClockDivider(2))
+     ram.module.clock := clocks.io.clock_out
++    // Release the extended reset on a RAM clock edge while the fuzzer is active.
++    val startup = Module(new AsyncResetRegVec(6, 0))
++    startup.clock := clocks.io.clock_out
++    startup.io.en := !startup.io.q.andR
++    startup.io.d := startup.io.q + UInt(1)
++    val ramReset = reset || !startup.io.q.andR
++    ram.module.reset := ramReset
+ 
+     // ... and safely cross TL2 into it
+     cross.module.io.in_clock := clock
+     cross.module.io.in_reset := reset
+     cross.module.io.out_clock := clocks.io.clock_out
+-    cross.module.io.out_reset := reset
++    cross.module.io.out_reset := ramReset
++    assert(!ramReset || !cross.module.io.in(0).a.ready,
++      "TileLink async crossing accepted a request while the sink was reset")
+ 
+     // Push the Monitor into the right clock domain
+     monitor.foreach { m =>
+       m.module.clock := clocks.io.clock_out
+-      m.module.reset := reset
++      m.module.reset := ramReset
+     }
+   }
+ }
+diff --git a/src/main/scala/unittest/AsyncQueueTest.scala b/src/main/scala/unittest/AsyncQueueTest.scala
+new file mode 100644
+index 00000000..5cd5befb
+--- /dev/null
++++ b/src/main/scala/unittest/AsyncQueueTest.scala
+@@ -0,0 +1,134 @@
++// See LICENSE for license details.
++
++package unittest
++
++import Chisel._
++import util.{AsyncQueue, AsyncValidSync, Pow2ClockDivider}
++
++class AsyncQueueTestSource extends Module {
++  val io = new Bundle {
++    val enq = Decoupled(UInt(width = 8))
++    val limit = UInt(INPUT, width = 8)
++    val enable = Bool(INPUT)
++    val unavailable = Bool(INPUT)
++    val count = UInt(OUTPUT, width = 8)
++  }
++
++  val count = Reg(init = UInt(0, width = 8))
++  io.enq.valid := io.enable && (count < io.limit)
++  io.enq.bits := count
++  io.count := count
++  when (io.enq.fire()) { count := count + UInt(1) }
++  assert(!io.unavailable || !io.enq.ready,
++    "AsyncQueue accepted an enqueue while one side was reset")
++}
++
++class AsyncQueueTestSink extends Module {
++  val io = new Bundle {
++    val deq = Decoupled(UInt(width = 8)).flip
++    val unavailable = Bool(INPUT)
++    val hold = Bool(INPUT)
++    val flush = Bool(INPUT)
++    val flushedCount = UInt(INPUT, width = 8)
++    val count = UInt(OUTPUT, width = 8)
++  }
++
++  // This scoreboard keeps running across the queue's independent resets.
++  val count = Reg(init = UInt(0, width = 8))
++  io.deq.ready := !io.hold
++  io.count := count
++  when (io.deq.fire()) {
++    assert(io.deq.bits === count, "AsyncQueue lost, reordered, or repeated a value")
++    count := count + UInt(1)
++  }
++  // Account for the one intentionally discarded entry in the pending-data test.
++  when (io.flush) { count := io.flushedCount }
++  assert(!io.unavailable || !io.deq.valid,
++    "AsyncQueue presented a dequeue while one side was reset")
++}
++
++class AsyncQueueResetTest(depth: Int, sync: Int, sourceDivide: Int = 0, sinkDivide: Int = 2)
++    extends UnitTest(timeout = 10000) {
++  val sourceClock = Module(new Pow2ClockDivider(sourceDivide)).io.clock_out
++  val sinkClock = Module(new Pow2ClockDivider(sinkDivide)).io.clock_out
++  val source = Module(new AsyncQueueTestSource)
++  val sink = Module(new AsyncQueueTestSink)
++  source.clock := sourceClock
++  sink.clock := sinkClock
++
++  val queue = Module(new AsyncQueue(UInt(width = 8), depth, sync))
++  queue.io.enq_clock := sourceClock
++  queue.io.deq_clock := sinkClock
++  queue.io.enq <> source.io.enq
++  sink.io.deq <> queue.io.deq
++
++  val s_idle :: s_reset :: s_transfer :: s_settle :: s_fill :: s_flush :: s_recover :: s_done :: Nil = Enum(Bits(), 8)
++  val state = Reg(init = s_idle)
++  val round = Reg(init = UInt(0, width = 2))
++  val cycles = Reg(init = UInt(0, width = 12))
++  val waitCycles = 8 * (sync + 2) * (1 << (sourceDivide max sinkDivide))
++  val batch = 2 * depth + 3 // Leaves a nonzero pointer before the next reset.
++  require (4 * batch + 1 < 256)
++  val normalLimit = MuxLookup(round, UInt(batch, width = 8), Seq(
++    UInt(1) -> UInt(2 * batch, width = 8),
++    UInt(2) -> UInt(3 * batch, width = 8)))
++  val pendingLimit = UInt(3 * batch + 1, width = 8)
++  val limit = Mux((state === s_fill) || (state === s_flush), pendingLimit,
++    Mux(round === UInt(3), UInt(4 * batch + 1, width = 8), normalLimit))
++
++  // Hold the sink in reset with an enqueue pending, then reset the source
++  // and sink in turn after draining. All three batches must arrive once.
++  val sourceReset = reset || (state === s_idle) || (state === s_flush) ||
++    ((state === s_reset) && (round === UInt(1)))
++  val sinkReset = reset || (state === s_idle) || ((state === s_reset) && (round =/= UInt(1)))
++  val sourceUp = Module(new AsyncValidSync(2, "source_reset"))
++  val sinkUp = Module(new AsyncValidSync(2, "sink_reset"))
++  sourceUp.clock := sourceClock
++  sourceUp.reset := sourceReset
++  sourceUp.io.in := Bool(true)
++  sinkUp.clock := sinkClock
++  sinkUp.reset := sinkReset
++  sinkUp.io.in := Bool(true)
++  val enqReset = !sourceUp.io.out
++  val deqReset = !sinkUp.io.out
++  queue.io.enq_reset := enqReset
++  queue.io.deq_reset := deqReset
++  val unavailable = sourceReset || sinkReset || enqReset || deqReset
++  source.io.unavailable := unavailable
++  sink.io.unavailable := unavailable
++  sink.io.hold := state === s_fill
++  sink.io.flush := state === s_flush
++  sink.io.flushedCount := pendingLimit
++  source.io.enable := (state =/= s_idle) && (state =/= s_done)
++  source.io.limit := limit
++
++  cycles := cycles + UInt(1)
++  when (state === s_idle && io.start) {
++    state := s_reset
++    cycles := UInt(0)
++  }
++  when (state === s_reset && cycles === UInt(waitCycles)) {
++    state := s_transfer
++  }
++  when ((state === s_transfer || state === s_recover) &&
++      source.io.count === limit && sink.io.count === limit) {
++    state := s_settle
++    cycles := UInt(0)
++  }
++  when (state === s_settle && cycles === UInt(waitCycles)) {
++    assert(source.io.count === sink.io.count, "AsyncQueue delivered a value more than once")
++    state := Mux(round === UInt(3), s_done, Mux(round === UInt(2), s_fill, s_reset))
++    when (round =/= UInt(3)) { round := round + UInt(1) }
++    cycles := UInt(0)
++  }
++  // Reset the source while a valid dequeue is stalled. The active sink must
++  // immediately stop presenting that entry, then receive fresh data after reset.
++  when (state === s_fill && source.io.count === pendingLimit && queue.io.deq.valid) {
++    state := s_flush
++    cycles := UInt(0)
++  }
++  when (state === s_flush && cycles === UInt(waitCycles)) {
++    state := s_recover
++  }
++  io.finished := state === s_done
++}
+diff --git a/src/main/scala/unittest/Configs.scala b/src/main/scala/unittest/Configs.scala
+index ac4ecfb0..57e8fbf2 100644
+--- a/src/main/scala/unittest/Configs.scala
++++ b/src/main/scala/unittest/Configs.scala
+@@ -41,6 +41,10 @@ class WithTLSimpleUnitTests extends Config(
+         Module(new uncore.tilelink2.TLRAMSimpleTest(16)),
+         Module(new uncore.tilelink2.TLRR0Test),
+         Module(new uncore.tilelink2.TLRR1Test),
++        Module(new AsyncQueueResetTest(1, 2)),
++        Module(new AsyncQueueResetTest(8, 3)),
++        Module(new AsyncQueueResetTest(1, 3, 2, 0)),
++        Module(new AsyncQueueResetTest(8, 2, 2, 0)),
+         Module(new uncore.tilelink2.TLRAMCrossingTest) ) }
+     case _ => throw new CDEMatchError })
+ 
+diff --git a/src/main/scala/util/AsyncQueue.scala b/src/main/scala/util/AsyncQueue.scala
+index 9eef5a14..3ce52772 100644
+--- a/src/main/scala/util/AsyncQueue.scala
++++ b/src/main/scala/util/AsyncQueue.scala
+@@ -4,10 +4,10 @@ package util
+ import Chisel._
+ 
+ object GrayCounter {
+-  def apply(bits: Int, increment: Bool = Bool(true), name: String = "binary"): UInt = {
++  def apply(bits: Int, increment: Bool = Bool(true), name: String = "binary", clear: Bool = Bool(false)): UInt = {
+     val incremented = Wire(UInt(width=bits))
+     val binary = AsyncResetReg(incremented, name)
+-    incremented := binary + increment.asUInt()
++    incremented := Mux(clear, UInt(0), binary + increment.asUInt())
+     incremented ^ (incremented >> UInt(1))
+   }
+ }
+@@ -27,6 +27,16 @@ object AsyncGrayCounter {
+   }
+ }
+ 
++class AsyncValidSync(sync: Int, desc: String) extends Module {
++  require (sync >= 2)
++  val io = new Bundle {
++    val in = Bool(INPUT)
++    val out = Bool(OUTPUT)
++  }
++
++  io.out := AsyncGrayCounter(io.in.asUInt(), sync, desc).toBool
++}
++
+ class AsyncQueueSource[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+   val bits = log2Ceil(depth)
+   val io = new Bundle {
+@@ -36,20 +46,36 @@ class AsyncQueueSource[T <: Data](gen: T, depth: Int, sync: Int) extends Module
+     val ridx = UInt(INPUT,  width = bits+1)
+     val widx = UInt(OUTPUT, width = bits+1)
+     val mem  = Vec(depth, gen).asOutput
++    val ridx_valid = Bool(INPUT)
++    val widx_valid = Bool(OUTPUT)
++    val sink_reset_n = Bool(INPUT)
++    val source_reset_n = Bool(OUTPUT)
+   }
+ 
++  // Either reset invalidates both pointers. Reopen only after both domains
++  // have clocked their counters back to zero and synchronized that fact.
++  val source_valid = Module(new AsyncValidSync(sync, "source_valid"))
++  val sink_valid = Module(new AsyncValidSync(sync, "sink_valid"))
++  source_valid.reset := reset || !io.sink_reset_n
++  sink_valid.reset := reset || !io.sink_reset_n
++  source_valid.io.in := Bool(true)
++  sink_valid.io.in := io.ridx_valid
++  io.widx_valid := source_valid.io.out
++  io.source_reset_n := !reset
++  val sink_ready = sink_valid.io.out
++
+   val mem = Reg(Vec(depth, gen)) //This does NOT need to be asynchronously reset.
+-  val widx = GrayCounter(bits+1, io.enq.fire(), "widx_bin")
++  val widx = GrayCounter(bits+1, io.enq.fire(), "widx_bin", clear = !sink_ready)
+   val ridx = AsyncGrayCounter(io.ridx, sync, "ridx_gray")
+-  val ready = widx =/= (ridx ^ UInt(depth | depth >> 1))
++  val ready = sink_ready && (widx =/= (ridx ^ UInt(depth | depth >> 1)))
+ 
+   val index = if (depth == 1) UInt(0) else io.widx(bits-1, 0) ^ (io.widx(bits, bits) << (bits-1))
+   when (io.enq.fire()) { mem(index) := io.enq.bits }
+   val ready_reg = AsyncResetReg(ready, "ready")
+-  io.enq.ready := ready_reg
++  io.enq.ready := ready_reg && sink_ready
+ 
+   val widx_reg = AsyncResetReg(widx, "widx_gray")
+-  io.widx := widx_reg
++  io.widx := Mux(sink_ready, widx_reg, UInt(0))
+ 
+   io.mem := mem
+ }
+@@ -63,11 +89,25 @@ class AsyncQueueSink[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+     val ridx = UInt(OUTPUT, width = bits+1)
+     val widx = UInt(INPUT,  width = bits+1)
+     val mem  = Vec(depth, gen).asInput
++    val ridx_valid = Bool(OUTPUT)
++    val widx_valid = Bool(INPUT)
++    val sink_reset_n = Bool(OUTPUT)
++    val source_reset_n = Bool(INPUT)
+   }
+ 
+-  val ridx = GrayCounter(bits+1, io.deq.fire(), "ridx_bin")
++  val sink_valid = Module(new AsyncValidSync(sync, "sink_valid"))
++  val source_valid = Module(new AsyncValidSync(sync, "source_valid"))
++  sink_valid.reset := reset || !io.source_reset_n
++  source_valid.reset := reset || !io.source_reset_n
++  sink_valid.io.in := Bool(true)
++  source_valid.io.in := io.widx_valid
++  io.ridx_valid := sink_valid.io.out
++  io.sink_reset_n := !reset
++  val source_ready = source_valid.io.out
++
++  val ridx = GrayCounter(bits+1, io.deq.fire(), "ridx_bin", clear = !source_ready)
+   val widx = AsyncGrayCounter(io.widx, sync, "widx_gray")
+-  val valid = ridx =/= widx
++  val valid = source_ready && (ridx =/= widx)
+ 
+   // The mux is safe because timing analysis ensures ridx has reached the register
+   // On an ASIC, changes to the unread location cannot affect the selected value
+@@ -79,9 +119,10 @@ class AsyncQueueSink[T <: Data](gen: T, depth: Int, sync: Int) extends Module {
+   val data = RegEnable(io.mem(index), valid)
+   io.deq.bits := data
+     
+-  io.deq.valid := AsyncResetReg(valid, "valid_reg")
++  io.deq.valid := AsyncResetReg(valid, "valid_reg") && source_ready
+ 
+-  io.ridx := AsyncResetReg(ridx, "ridx_gray")
++  val ridx_reg = AsyncResetReg(ridx, "ridx_gray")
++  io.ridx := Mux(source_ready, ridx_reg, UInt(0))
+ }
+ 
+ class AsyncQueue[T <: Data](gen: T, depth: Int = 8, sync: Int = 3) extends Crossing[T] {
+@@ -103,4 +144,8 @@ class AsyncQueue[T <: Data](gen: T, depth: Int = 8, sync: Int = 3) extends Cross
+   sink.io.mem := source.io.mem
+   sink.io.widx := source.io.widx
+   source.io.ridx := sink.io.ridx
++  source.io.ridx_valid := sink.io.ridx_valid
++  source.io.sink_reset_n := sink.io.sink_reset_n
++  sink.io.widx_valid := source.io.widx_valid
++  sink.io.source_reset_n := source.io.source_reset_n
+ }

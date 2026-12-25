@@ -1,0 +1,298 @@
+diff --git a/src/main/scala/xiangshan/frontend/icache/ICache.scala b/src/main/scala/xiangshan/frontend/icache/ICache.scala
+index 1c3fd3763..ddf89d315 100644
+--- a/src/main/scala/xiangshan/frontend/icache/ICache.scala
++++ b/src/main/scala/xiangshan/frontend/icache/ICache.scala
+@@ -24,13 +24,13 @@
+ package xiangshan.frontend.icache
+ 
+ import chisel3.util._
++import coupledL2.MemBackTypeMMField
+ import freechips.rocketchip.diplomacy.IdRange
+ import freechips.rocketchip.diplomacy.LazyModule
+ import freechips.rocketchip.tilelink.TLClientNode
+ import freechips.rocketchip.tilelink.TLMasterParameters
+ import freechips.rocketchip.tilelink.TLMasterPortParameters
+ import huancun.AliasField
+-import huancun.PrefetchField
+ import org.chipsalliance.cde.config.Parameters
+ import utility.ReqSourceField
+ 
+@@ -43,10 +43,10 @@ class ICache()(implicit p: Parameters) extends LazyModule with HasICacheParamete
+       sourceId = IdRange(0, NumFetchMshr + NumPrefetchMshr + 1)
+     )),
+     requestFields = Seq(
+-      PrefetchField(), // FIXME: do we really need this? we didn't set it properly in Mshr
+-      ReqSourceField()
++      ReqSourceField(),
++      MemBackTypeMMField()
+     ) ++ Option.when(SetBytes > PageSize)(
+-      AliasField(log2Ceil(SetBytes / PageSize)) // FIXME: do we really need this? we didn't set it properly in Mshr
++      AliasField(log2Ceil(SetBytes / PageSize))
+     ),
+     echoFields = Nil
+   )
+diff --git a/src/main/scala/xiangshan/frontend/icache/ICacheMshr.scala b/src/main/scala/xiangshan/frontend/icache/ICacheMshr.scala
+index 5c08b6c64..e8b394812 100644
+--- a/src/main/scala/xiangshan/frontend/icache/ICacheMshr.scala
++++ b/src/main/scala/xiangshan/frontend/icache/ICacheMshr.scala
+@@ -17,7 +17,9 @@ package xiangshan.frontend.icache
+ 
+ import chisel3._
+ import chisel3.util._
++import coupledL2.MemBackTypeMM
+ import freechips.rocketchip.tilelink.TLEdgeOut
++import huancun.AliasKey
+ import org.chipsalliance.cde.config.Parameters
+ import utility.BoolStopWatch
+ import utility.MemReqSource
+@@ -103,6 +105,8 @@ class ICacheMshr(edge: TLEdgeOut, isFetch: Boolean, ID: Int)(implicit p: Paramet
+   )._2
+   io.acquire.bits.acquire := getBlock
+   io.acquire.bits.acquire.user.lift(ReqSourceKey).foreach(_ := MemReqSource.CPUInst.id.U)
++  io.acquire.bits.acquire.user.lift(MemBackTypeMM).foreach(_ := true.B)
++  io.acquire.bits.acquire.user.lift(AliasKey).foreach(_ := vSetIdx >> (log2Ceil(PageSize) - blockOffBits))
+   io.acquire.bits.vSetIdx := vSetIdx
+ 
+   // get victim way when acquire fire
+diff --git a/src/main/scala/xiangshan/frontend/ifu/Ifu.scala b/src/main/scala/xiangshan/frontend/ifu/Ifu.scala
+index b989be00d..35b363330 100644
+--- a/src/main/scala/xiangshan/frontend/ifu/Ifu.scala
++++ b/src/main/scala/xiangshan/frontend/ifu/Ifu.scala
+@@ -990,8 +990,11 @@ class Ifu(implicit p: Parameters) extends IfuModule
+   toUncache.valid := ((mmioState === MmioFsmState.SendReq) || (mmioState === MmioFsmState.ResendReq)) &&
+     s4_reqIsMmio && s4_valid
+ 
+-  toUncache.bits.addr := Mux(mmioState === MmioFsmState.ResendReq, mmioResendAddr, s4_icacheInfo(0).pAddr(0))
+-  fromUncache.ready   := true.B
++  toUncache.bits.addr          := Mux(mmioState === MmioFsmState.ResendReq, mmioResendAddr, s4_icacheInfo(0).pAddr(0))
++  // PBMT overrides cacheability, but PMA still determines whether the address is backed by main memory.
++  toUncache.bits.memBackTypeMM := !s4_icacheInfo(0).pmpMmio
++  toUncache.bits.memPageTypeNC := s4_icacheInfo(0).itlbPbmt === Pbmt.nc
++  fromUncache.ready            := true.B
+ 
+   // send itlb request in MmioFsmState.SendTlb state
+   io.itlb.req.valid                   := (mmioState === MmioFsmState.SendTlb) && s4_reqIsMmio
+diff --git a/src/main/scala/xiangshan/frontend/instruncache/Bundles.scala b/src/main/scala/xiangshan/frontend/instruncache/Bundles.scala
+index 303916132..6002f876d 100644
+--- a/src/main/scala/xiangshan/frontend/instruncache/Bundles.scala
++++ b/src/main/scala/xiangshan/frontend/instruncache/Bundles.scala
+@@ -20,7 +20,9 @@ import org.chipsalliance.cde.config.Parameters
+ import xiangshan.frontend.PrunedAddr
+ 
+ class InstrUncacheReq(implicit p: Parameters) extends InstrUncacheBundle {
+-  val addr: PrunedAddr = PrunedAddr(PAddrBits)
++  val addr:          PrunedAddr = PrunedAddr(PAddrBits)
++  val memBackTypeMM: Bool       = Bool()
++  val memPageTypeNC: Bool       = Bool()
+ }
+ 
+ class InstrUncacheResp(implicit p: Parameters) extends InstrUncacheBundle {
+diff --git a/src/main/scala/xiangshan/frontend/instruncache/InstrUncache.scala b/src/main/scala/xiangshan/frontend/instruncache/InstrUncache.scala
+index 08daff822..52beccfa2 100644
+--- a/src/main/scala/xiangshan/frontend/instruncache/InstrUncache.scala
++++ b/src/main/scala/xiangshan/frontend/instruncache/InstrUncache.scala
+@@ -15,6 +15,8 @@
+ 
+ package xiangshan.frontend.instruncache
+ 
++import coupledL2.MemBackTypeMMField
++import coupledL2.MemPageTypeNCField
+ import freechips.rocketchip.diplomacy.IdRange
+ import freechips.rocketchip.diplomacy.LazyModule
+ import freechips.rocketchip.tilelink.TLClientNode
+@@ -29,7 +31,8 @@ class InstrUncache(implicit p: Parameters) extends LazyModule with HasInstrUncac
+     clients = Seq(TLMasterParameters.v1(
+       "InstrUncache",
+       sourceId = IdRange(0, nMmioEntry)
+-    ))
++    )),
++    requestFields = Seq(MemBackTypeMMField(), MemPageTypeNCField())
+   )
+   val clientNode: TLClientNode = TLClientNode(Seq(clientParameters))
+ 
+diff --git a/src/main/scala/xiangshan/frontend/instruncache/InstrUncacheEntry.scala b/src/main/scala/xiangshan/frontend/instruncache/InstrUncacheEntry.scala
+index c3724130b..8d529ae90 100644
+--- a/src/main/scala/xiangshan/frontend/instruncache/InstrUncacheEntry.scala
++++ b/src/main/scala/xiangshan/frontend/instruncache/InstrUncacheEntry.scala
+@@ -17,6 +17,8 @@ package xiangshan.frontend.instruncache
+ 
+ import chisel3._
+ import chisel3.util._
++import coupledL2.MemBackTypeMM
++import coupledL2.MemPageTypeNC
+ import freechips.rocketchip.tilelink.TLBundleA
+ import freechips.rocketchip.tilelink.TLBundleD
+ import freechips.rocketchip.tilelink.TLEdgeOut
+@@ -71,6 +73,8 @@ class InstrUncacheEntry(edge: TLEdgeOut)(implicit p: Parameters) extends InstrUn
+     toAddress = Cat(alignedAddr, 0.U(log2Ceil(MmioBusBytes).W)),
+     lgSize = log2Ceil(MmioBusBytes).U
+   )._2
++  io.mmioAcquire.bits.user.lift(MemBackTypeMM).foreach(_ := reqReg.memBackTypeMM)
++  io.mmioAcquire.bits.user.lift(MemPageTypeNC).foreach(_ := reqReg.memPageTypeNC)
+ 
+   // receive tilelink response
+   io.mmioGrant.ready := state === State.RefillResp
+diff --git a/src/test/scala/xiangshan/frontend/FrontendRequestMetadataTest.scala b/src/test/scala/xiangshan/frontend/FrontendRequestMetadataTest.scala
+new file mode 100644
+index 000000000..67ed5ecf3
+--- /dev/null
++++ b/src/test/scala/xiangshan/frontend/FrontendRequestMetadataTest.scala
+@@ -0,0 +1,158 @@
++package xiangshan.frontend
++
++import chisel3._
++import chisel3.experimental.UnlocatableSourceInfo
++import chiseltest._
++import coupledL2.{MemBackTypeMM, MemPageTypeNC}
++import freechips.rocketchip.diplomacy.{AddressSet, LazyModule, TransferSizes}
++import freechips.rocketchip.tilelink._
++import huancun.{AliasField, AliasKey}
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import system.SoCParamsKey
++import top.DefaultConfig
++import utility.{MemReqSource, PerfCounterOptions, PerfCounterOptionsKey, ReqSourceKey, XSPerfLevel}
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++import xiangshan.frontend.icache.{ICache, ICacheMshr}
++import xiangshan.frontend.instruncache.{InstrUncache, InstrUncacheEntry}
++
++class FrontendRequestMetadataTest extends AnyFlatSpec with ChiselScalatestTester {
++  private val defaultConfig = new DefaultConfig
++  private implicit val p: Parameters = defaultConfig.alterPartial {
++    case XSCoreParamsKey => defaultConfig(XSTileKey).head
++    case PerfCounterOptionsKey => PerfCounterOptions(false, false, XSPerfLevel.VERBOSE, 0)
++  }
++
++  private def edge(client: TLMasterPortParameters, beatBytes: Int): TLEdgeOut = new TLEdgeOut(
++    client,
++    TLSlavePortParameters.v1(
++      managers = Seq(TLSlaveParameters.v1(
++        address = Seq(AddressSet(0, (BigInt(1) << p(SoCParamsKey).PAddrBits) - 1)),
++        supportsGet = TransferSizes(1, 64)
++      )),
++      beatBytes = beatBytes,
++      requestKeys = client.requestFields.map(_.key)
++    ),
++    p,
++    UnlocatableSourceInfo
++  )
++
++  behavior of "Frontend TileLink request metadata"
++
++  it should "declare ReqSource, MemBackTypeMM and a two-bit alias for the default ICache" in {
++    val fields = LazyModule(new ICache).clientParameters.requestFields
++    assert(fields.map(_.key).toSet == Set(ReqSourceKey, MemBackTypeMM, AliasKey))
++    assert(fields.collect { case AliasField(width) => width } == Seq(2))
++  }
++
++  it should "size alias metadata according to the ICache geometry" in {
++    for ((sets, aliasWidths) <- Seq(64 -> Seq.empty[Int], 128 -> Seq(1))) {
++      val core = p(XSCoreParamsKey)
++      val config = p.alterPartial {
++        case XSCoreParamsKey => core.copy(frontendParameters = core.frontendParameters.copy(
++          icacheParameters = core.frontendParameters.icacheParameters.copy(nSets = sets)
++        ))
++      }
++      val fields = LazyModule(new ICache()(config)).clientParameters.requestFields
++      assert(fields.collect { case AliasField(width) => width } == aliasWidths)
++    }
++  }
++
++  it should "declare both memory attributes for InstrUncache" in {
++    val fields = LazyModule(new InstrUncache).clientParameters.requestFields
++    assert(fields.map(_.key).toSet == Set(MemBackTypeMM, MemPageTypeNC))
++  }
++
++  it should "retain uncached memory attributes until a stalled TileLink request is accepted" in {
++    val client = LazyModule(new InstrUncache).clientParameters
++    test(new InstrUncacheEntry(edge(client, beatBytes = 8))) { c =>
++      c.io.id.poke(0.U)
++      c.io.flush.poke(false.B)
++      c.io.wfi.wfiReq.poke(false.B)
++      c.io.req.valid.poke(false.B)
++      c.io.resp.ready.poke(true.B)
++      c.io.mmioAcquire.ready.poke(false.B)
++      c.io.mmioGrant.valid.poke(false.B)
++
++      // Main-memory NC, main-memory IO, MMIO, and NC pages backed by MMIO.
++      for ((mainMemory, nonCacheable) <- Seq((true, true), (true, false), (false, false), (false, true))) {
++        val address = BigInt("80000006", 16)
++        c.io.req.ready.expect(true.B)
++        c.io.req.bits.addr.addr.poke((address >> 1).U)
++        c.io.req.bits.memBackTypeMM.poke(mainMemory.B)
++        c.io.req.bits.memPageTypeNC.poke(nonCacheable.B)
++        c.io.req.valid.poke(true.B)
++        c.clock.step()
++        c.io.req.valid.poke(false.B)
++        c.io.req.bits.addr.addr.poke(0.U)
++        c.io.req.bits.memBackTypeMM.poke((!mainMemory).B)
++        c.io.req.bits.memPageTypeNC.poke((!nonCacheable).B)
++
++        for (_ <- 0 until 3) {
++          c.io.mmioAcquire.valid.expect(true.B)
++          c.io.mmioAcquire.bits.opcode.expect(TLMessages.Get)
++          c.io.mmioAcquire.bits.address.expect((address & ~BigInt(7)).U)
++          c.io.mmioAcquire.bits.user(MemBackTypeMM).expect(mainMemory.B)
++          c.io.mmioAcquire.bits.user(MemPageTypeNC).expect(nonCacheable.B)
++          c.clock.step()
++        }
++
++        c.io.mmioAcquire.ready.poke(true.B)
++        c.clock.step()
++        c.io.mmioAcquire.ready.poke(false.B)
++        c.io.mmioGrant.bits.opcode.poke(TLMessages.AccessAckData)
++        c.io.mmioGrant.bits.size.poke(3.U)
++        c.io.mmioGrant.bits.source.poke(0.U)
++        c.io.mmioGrant.bits.data.poke(0.U)
++        c.io.mmioGrant.bits.corrupt.poke(false.B)
++        c.io.mmioGrant.valid.poke(true.B)
++        c.io.mmioGrant.ready.expect(true.B)
++        c.clock.step()
++        c.io.mmioGrant.valid.poke(false.B)
++        c.io.resp.valid.expect(true.B)
++        c.clock.step()
++      }
++    }
++  }
++
++  for (isFetch <- Seq(true, false)) {
++    it should s"mark ${if (isFetch) "fetch" else "prefetch"} refills as main memory and retain their alias" in {
++      val client = LazyModule(new ICache).clientParameters
++      test(new ICacheMshr(edge(client, beatBytes = 32), isFetch, ID = 0)) { c =>
++        c.io.fencei.poke(false.B)
++        c.io.flush.poke(false.B)
++        c.io.wfi.wfiReq.poke(false.B)
++        c.io.req.valid.poke(false.B)
++        c.io.acquire.ready.poke(false.B)
++        c.io.invalid.poke(false.B)
++        c.io.victimWay.poke(0.U)
++        c.io.lookUps.foreach(_.req.valid.poke(false.B))
++
++        for (alias <- 0 until 4) {
++          c.io.req.ready.expect(true.B)
++          c.io.req.bits.blkPAddr.poke((BigInt("80000000", 16) >> 6).U)
++          c.io.req.bits.vSetIdx.poke(((alias << 6) | 0x15).U)
++          c.io.req.valid.poke(true.B)
++          c.clock.step()
++          c.io.req.valid.poke(false.B)
++          c.io.req.bits.vSetIdx.poke(0.U)
++
++          for (_ <- 0 until 3) {
++            c.io.acquire.valid.expect(true.B)
++            c.io.acquire.bits.acquire.user(ReqSourceKey).expect(MemReqSource.CPUInst.id.U)
++            c.io.acquire.bits.acquire.user(MemBackTypeMM).expect(true.B)
++            c.io.acquire.bits.acquire.user(AliasKey).expect(alias.U)
++            c.clock.step()
++          }
++
++          c.io.acquire.ready.poke(true.B)
++          c.clock.step()
++          c.io.acquire.ready.poke(false.B)
++          c.io.invalid.poke(true.B)
++          c.clock.step()
++          c.io.invalid.poke(false.B)
++        }
++      }
++    }
++  }
++}

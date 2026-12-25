@@ -1,0 +1,134 @@
+diff --git a/hw/ip/spi_device/doc/_index.md b/hw/ip/spi_device/doc/_index.md
+index f26e0cd6a..3f431b6a5 100644
+--- a/hw/ip/spi_device/doc/_index.md
++++ b/hw/ip/spi_device/doc/_index.md
+@@ -590,6 +590,9 @@ The passthrough logic filters the command based on the 256 bit of {{<regref "CMD
+ Each bit corresponds to each opcode.
+ For example, if bit 5 of {{<regref "CMD_FILTER_0">}} is set, the passthrough drops **CSb** when it receives `05h` SPI command.
+ 
++In SPI mode 3 ({{< regref "CFG.CPOL" >}}=1, {{< regref "CFG.CPHA" >}}=1), the passthrough drops **CSb** right after the 8th rising edge of **SCK**, as the host system may not send any more **SCK** edges before de-asserting its **CSb**.
++**SCK** to the downstream flash device returns to its idle level (high) when the host system de-asserts **CSb**, so that the next transaction to the downstream flash device starts with the first falling edge of **SCK**.
++
+ The SW does not know whether a SPI transaction is filtered or not.
+ If the SW wants to check, it needs to set the _upload_ field with the opcode in the command information list.
+ Then, the HW uploads the command into the command/ address FIFOs and the payload buffer.
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
+index c714c0b83..4ad33e607 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
+@@ -321,8 +321,7 @@ class spi_device_pass_base_vseq extends spi_device_base_vseq;
+     end else begin
+       // flash mode only supports these 2 values.
+       `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(sck_polarity_phase,
+-          // TODO (#16339), add back 'b11 once this issue is fixed
+-          sck_polarity_phase inside {0};)
++          sck_polarity_phase inside {0, 3};)
+     end
+     cfg.spi_host_agent_cfg.sck_polarity[0] = sck_polarity_phase[0];
+     cfg.spi_host_agent_cfg.sck_phase[0] = sck_polarity_phase[1];
+diff --git a/hw/ip/spi_device/lint/spi_device.waiver b/hw/ip/spi_device/lint/spi_device.waiver
+index 24ffc521b..681e6eaf4 100644
+--- a/hw/ip/spi_device/lint/spi_device.waiver
++++ b/hw/ip/spi_device/lint/spi_device.waiver
+@@ -182,6 +182,10 @@ waive -rules {TERMINAL_STATE} -location {spi_passthrough.sv} \
+ waive -rules {NOT_READ} -location {spi_passthrough.sv} \
+       -regexp {Signal 'opcode.*}
+ 
++waive -rules {CONST_FF} -location {spi_passthrough.sv} \
++      -regexp {Flip-flop 'sck_gate_bypass' is driven by constant zero} \
++      -comment "Intentionally set by CSb de-assertion and cleared at the first SCK edge"
++
+ #### Sign/ unsigned
+ waive -rules {ASSIGN_SIGN NEG_ASSIGN} -location {spi_passthrough.sv} \
+       -regexp {'addr_size_d'} \
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index a83ccc431..337d5dc47 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -1791,6 +1791,8 @@ module spi_device
+ 
+     .cfg_addr_4b_en_i (cfg_addr_4b_en),
+ 
++    .cfg_cpol_i (cpol),
++
+     .cmd_info_i (cmd_info),
+ 
+     .spi_mode_i       (spi_mode),
+diff --git a/hw/ip/spi_device/rtl/spi_passthrough.sv b/hw/ip/spi_device/rtl/spi_passthrough.sv
+index 556bc071a..106304f9d 100644
+--- a/hw/ip/spi_device/rtl/spi_passthrough.sv
++++ b/hw/ip/spi_device/rtl/spi_passthrough.sv
+@@ -23,6 +23,11 @@
+  * that SW has configured. When it blocks, it raises CSb (to high) at the 8th
+  * SPI_CLK edge and holds SPI_CLK to low until the host system releases its CSb.
+  *
++ * If CPOL is 1, SPI_CLK idles high. Then the module returns SPI_CLK to high
++ * when the host system releases its CSb. The next transaction to the
++ * downstream device starts at the idle level, beginning with the first falling
++ * edge of SPI_CLK.
++ *
+  * The module uses a clock gating cell to not propagate the SPI_CLK to the
+  * attached SPI Flash device, mainly in order to not introduce glitches on the
+  * CSb line. If the module does not hold the SPI_CLK, then CSb needs one more
+@@ -98,6 +103,9 @@ module spi_passthrough
+   // Address mode
+   input cfg_addr_4b_en_i,
+ 
++  // Clock polarity. If 1, SCK idles high.
++  input cfg_cpol_i,
++
+   input spi_mode_e spi_mode_i,
+ 
+   // Control: Passthrough block
+@@ -307,6 +315,12 @@ module spi_passthrough
+   // the out clock domain. It helps the design constraints to be simpler. So,
+   // the `csb_deassert` is again latched at the outclk (which is the negedge of
+   // SCK).
++  //
++  // When CPOL is 1, SCK stays high after the 8th posedge if the host system
++  // sends only the opcode. Then no outclk edge comes to latch `csb_deassert`.
++  // So, in this mode `csb_deassert` also de-asserts CSb directly. This makes
++  // CSb to the downstream device rise before the gated SCK returns to its idle
++  // level (high) at the end of the transaction.
+   logic csb_deassert;
+   logic csb_deassert_outclk;
+ 
+@@ -633,13 +647,36 @@ module spi_passthrough
+     .clk_o     (pt_gated_sck)
+   );
+ 
+-  assign passthrough_o.sck    = pt_gated_sck;
++  // SCK gate bypass
++  //
++  // The clock gating cell latches `sck_gate_en` only while SCK is low. When
++  // CPOL is 1, SCK idles high. Once a command is filtered, the cell does not
++  // open again until the first SCK falling edge of the next transaction. So
++  // the gated SCK would stay low while CSb is de-asserted, and the downstream
++  // device would miss the first falling edge of the next transaction.
++  //
++  // `sck_gate_bypass` is set while CSb is de-asserted and cleared at the first
++  // outclk edge (SCK falling edge in mode 0 and 3) of a transaction. While it
++  // is set, the host SCK is sent to the downstream device as it is. Command
++  // filtering is not affected, as the bypass ends long before the 8th beat.
++  //
++  // The bypass does not create a glitch: `sck_gate_bypass` falls only while SCK
++  // is low or while the clock gating cell is open, and the bypass path cannot
++  // pull SCK low while `pt_gated_sck` is high.
++  logic sck_gate_bypass;
++  always_ff @(posedge clk_out_i or negedge rst_ni) begin
++    if (!rst_ni) sck_gate_bypass <= 1'b 1;
++    else         sck_gate_bypass <= 1'b 0;
++  end
++
++  assign passthrough_o.sck    = pt_gated_sck | (host_sck_i & sck_gate_bypass);
+   assign passthrough_o.sck_en = 1'b 1;
+ 
+   // CSb propagation:  csb_deassert signal should be an output of FF or latch to
+   // make CSb glitch-free.
+   assign passthrough_o.csb_en = 1'b 1;
+-  assign passthrough_o.csb    = host_csb_i | csb_deassert_outclk ;
++  assign passthrough_o.csb    = host_csb_i | csb_deassert_outclk
++                              | (cfg_cpol_i & csb_deassert);
+ 
+   // passthrough_en
+   assign passthrough_o.passthrough_en = is_active && !passthrough_block_i;

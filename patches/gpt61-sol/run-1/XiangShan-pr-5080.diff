@@ -1,0 +1,121 @@
+diff --git a/src/main/scala/xiangshan/mem/prefetch/FDP.scala b/src/main/scala/xiangshan/mem/prefetch/FDP.scala
+index 6cad0b035..350a469e6 100644
+--- a/src/main/scala/xiangshan/mem/prefetch/FDP.scala
++++ b/src/main/scala/xiangshan/mem/prefetch/FDP.scala
+@@ -69,7 +69,8 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+   })
+ 
+   val LduStages = 4
+-  val SIZE = (LduStages) * LduCnt
++  // Reserve another batch for enqueues before the oldest allocations are dequeued.
++  val SIZE = (LduStages + 1) * LduCnt
+   class Ptr(implicit p: Parameters) extends CircularQueuePtr[Ptr]( p => SIZE ){}
+   object Ptr {
+     def apply(f: Bool, v: UInt)(implicit p: Parameters): Ptr = {
+@@ -111,7 +112,7 @@ class CounterFilter()(implicit p: Parameters) extends DCacheModule {
+       entries(allocPtr.value) := req
+     }
+ 
+-    assert(!needAlloc(i) || canAlloc(i), s"port${i} can not accept CounterFilter enq request, check if SIZE >= (Ldu stages - 2) * LduCnt")
++    assert(!needAlloc(i) || canAlloc(i), s"port${i} can not accept CounterFilter enq request, check if SIZE >= (Ldu stages + 1) * LduCnt")
+   }
+   val allocNum = PopCount(canAlloc)
+ 
+diff --git a/src/test/scala/xiangshan/mem/prefetch/CounterFilterTest.scala b/src/test/scala/xiangshan/mem/prefetch/CounterFilterTest.scala
+new file mode 100644
+index 000000000..f475c7271
+--- /dev/null
++++ b/src/test/scala/xiangshan/mem/prefetch/CounterFilterTest.scala
+@@ -0,0 +1,92 @@
++package xiangshan.mem.prefetch
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.{PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++
++class CounterFilterTest extends AnyFlatSpec with ChiselScalatestTester {
++  private val defaultConfig = new DefaultConfig
++  private implicit val p: Parameters = defaultConfig.alterPartial {
++    case XSCoreParamsKey => defaultConfig(XSTileKey).head
++    case PerfCounterOptionsKey => PerfCounterOptions(false, false, XSPerfLevel.VERBOSE, 0)
++  }
++
++  private def checkAllocations(masks: Seq[Int]): Unit = {
++    test(new CounterFilter) { dut =>
++      val ports = dut.io.ld_in.length
++      val idxBits = dut.io.ld_in(0).bits.idx.getWidth
++      var nextKey = 0
++      var history = Vector.empty[Seq[Int]]
++
++      def checkQueries(keys: Seq[Int], expected: Boolean): Unit = {
++        keys.grouped(ports).foreach { batch =>
++          dut.io.query.zipWithIndex.foreach { case (query, port) =>
++            val key = batch.lift(port).getOrElse(0)
++            query.req.valid.poke((port < batch.size).B)
++            query.req.bits.idx.poke((key % (1 << idxBits)).U)
++            query.req.bits.way.poke((key >> idxBits).U)
++            query.resp.expect((port < batch.size && expected).B)
++          }
++        }
++      }
++
++      dut.io.ld_in.foreach { load =>
++        load.valid.poke(false.B)
++        load.bits.idx.poke(0.U)
++        load.bits.way.poke(0.U)
++      }
++      dut.io.query.foreach { query =>
++        query.req.valid.poke(false.B)
++        query.req.bits.idx.poke(0.U)
++        query.req.bits.way.poke(0.U)
++      }
++      dut.reset.poke(true.B)
++      dut.clock.step(5)
++      dut.reset.poke(false.B)
++
++      // Drain afterwards to check that entries also expire when there are no new requests.
++      (masks ++ Seq.fill(5)(0)).foreach { mask =>
++        val allocated = dut.io.ld_in.zipWithIndex.flatMap { case (load, port) =>
++          val valid = (mask & (1 << port)) != 0
++          load.valid.poke(valid.B)
++          load.bits.idx.poke((nextKey % (1 << idxBits)).U)
++          load.bits.way.poke((nextKey >> idxBits).U)
++          if (valid) {
++            val key = nextKey
++            nextKey += 1
++            Some(key)
++          } else {
++            None
++          }
++        }
++        checkQueries(allocated, expected = false)
++        dut.clock.step()
++
++        history = allocated +: history
++        checkQueries(history.take(4).flatten, expected = true)
++        checkQueries(history.drop(4).flatten, expected = false)
++        history = history.take(4)
++        checkQueries(Seq(nextKey), expected = false)
++        dut.io.query.foreach { query =>
++          query.req.valid.poke(false.B)
++          query.resp.expect(false.B)
++        }
++      }
++    }
++  }
++
++  behavior of "CounterFilter"
++
++  it should "accept consecutive allocations on all load ports across pointer wraps" in {
++    checkAllocations(Seq.fill(64)((1 << p(XSCoreParamsKey).LoadPipelineWidth) - 1))
++  }
++
++  it should "accept changing load port masks and retire each allocation batch" in {
++    val masks = 0 until (1 << p(XSCoreParamsKey).LoadPipelineWidth)
++    checkAllocations(Seq.fill(8)(masks).flatten)
++  }
++}

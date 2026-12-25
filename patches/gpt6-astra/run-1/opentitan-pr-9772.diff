@@ -1,0 +1,444 @@
+diff --git a/sw/device/silicon_creator/lib/BUILD b/sw/device/silicon_creator/lib/BUILD
+index 105c023ff..909bdd692 100644
+--- a/sw/device/silicon_creator/lib/BUILD
++++ b/sw/device/silicon_creator/lib/BUILD
+@@ -52,6 +52,7 @@ opentitan_functest(
+         ":boot_data",
+         ":test_main",
+         "//hw/top_earlgrey/sw/autogen:top_earlgrey",
++        "//sw/device/silicon_creator/lib/base:sec_mmio",
+         "//sw/device/silicon_creator/lib/drivers:flash_ctrl",
+     ],
+ )
+diff --git a/sw/device/silicon_creator/lib/boot_data.c b/sw/device/silicon_creator/lib/boot_data.c
+index 4e1aa2078..88ad68974 100644
+--- a/sw/device/silicon_creator/lib/boot_data.c
++++ b/sw/device/silicon_creator/lib/boot_data.c
+@@ -21,6 +21,18 @@ static_assert(kBootDataEntriesPerPage ==
+               "Number of boot data entries per page is incorrect");
+ static_assert(sizeof(boot_data_t) % FLASH_CTRL_PARAM_BYTES_PER_WORD == 0,
+               "Size of `boot_data_t` must be a multiple of flash word size.");
++static_assert(offsetof(boot_data_t, is_valid) %
++                      FLASH_CTRL_PARAM_BYTES_PER_WORD ==
++                  0,
++              "`is_valid` must be flash word aligned.");
++static_assert(sizeof(((boot_data_t *)0)->is_valid) ==
++                  FLASH_CTRL_PARAM_BYTES_PER_WORD,
++              "`is_valid` must occupy exactly one flash word.");
++static_assert(offsetof(boot_data_t, is_valid) == sizeof(hmac_digest_t),
++              "`is_valid` must immediately follow `digest`.");
++static_assert(offsetof(boot_data_t, identifier) ==
++                  offsetof(boot_data_t, is_valid) + sizeof(uint64_t),
++              "`identifier` must immediately follow `is_valid`.");
+ static_assert(!(FLASH_CTRL_PARAM_BYTES_PER_PAGE &
+                 (FLASH_CTRL_PARAM_BYTES_PER_PAGE - 1)),
+               "Size of a flash page must be a power of two.");
+@@ -45,7 +57,7 @@ typedef struct boot_data_buffer {
+ /**
+  * Computes the SHA-256 digest of a boot data entry.
+  *
+- * The region covered by this digest starts immediately after the `identifier`
++ * The region covered by this digest starts immediately after the `digest`
+  * field and ends at the end of the entry.
+  *
+  * @param boot_data A boot data entry.
+@@ -105,22 +117,30 @@ static hardened_bool_t boot_data_is_empty(const boot_data_buffer_t *boot_data) {
+ }
+ 
+ /**
+- * Reads the identifier field of the boot data entry at the given page and
+- * index.
++ * Reads the validity marker and identifier of the boot data entry at the given
++ * page and index.
++ *
++ * Returns the identifier only if the validity marker is still erased, or zero
++ * otherwise, so that invalidated entries are skipped during page searches.
+  *
+  * @param page A boot data page.
+  * @param index Index of the entry to read in the given page.
+- * @param[out] identifier Identifier field of the entry.
++ * @param[out] identifier Identifier field of the entry, or zero if invalidated.
+  * @return The result of the operation.
+  */
+ static rom_error_t boot_data_identifier_read(flash_ctrl_info_page_t page,
+                                              size_t index,
+                                              uint32_t *identifier) {
+-  static_assert(offsetof(boot_data_t, identifier) % sizeof(uint32_t) == 0,
+-                "`identifier` must be word aligned.");
+   const uint32_t offset =
+-      index * sizeof(boot_data_t) + offsetof(boot_data_t, identifier);
+-  return flash_ctrl_info_read(page, offset, 1, identifier);
++      index * sizeof(boot_data_t) + offsetof(boot_data_t, is_valid);
++  uint32_t words[3];
++  RETURN_IF_ERROR(flash_ctrl_info_read(page, offset, ARRAYSIZE(words), words));
++  *identifier = kBootDataInvalidatedEntry;
++  if (words[0] == kBootDataEmptyWordValue &&
++      words[1] == kBootDataEmptyWordValue) {
++    *identifier = words[2];
++  }
++  return kErrorOk;
+ }
+ 
+ /**
+@@ -163,8 +183,19 @@ static rom_error_t boot_data_entry_write_impl(flash_ctrl_info_page_t page,
+   if (erase == kHardenedBoolTrue) {
+     RETURN_IF_ERROR(flash_ctrl_info_erase(page, kFlashCtrlEraseTypePage));
+   }
++  // Leave `is_valid` erased for invalidation. Even programming all ones would
++  // consume this flash word when ECC and scrambling are enabled.
++  enum {
++    kDigestNumWords = sizeof(boot_data->digest) / sizeof(uint32_t),
++    kIdentifierOffset = offsetof(boot_data_t, identifier),
++    kIdentifierWordOffset = kIdentifierOffset / sizeof(uint32_t),
++  };
+   RETURN_IF_ERROR(
+-      flash_ctrl_info_write(page, offset, kBootDataNumWords, buf.data));
++      flash_ctrl_info_write(page, offset, kDigestNumWords, buf.data));
++  RETURN_IF_ERROR(
++      flash_ctrl_info_write(page, offset + kIdentifierOffset,
++                            kBootDataNumWords - kIdentifierWordOffset,
++                            &buf.data[kIdentifierWordOffset]));
+   RETURN_IF_ERROR(
+       flash_ctrl_info_read(page, offset, kBootDataNumWords, buf.data));
+   if (memcmp(&buf, boot_data, sizeof(boot_data_t)) != 0) {
+@@ -209,9 +240,9 @@ static rom_error_t boot_data_entry_write(flash_ctrl_info_page_t page,
+  * Invalidates the boot data entry at the given page and index.
+  *
+  * This function handles write permissions for the given page and sets the
+- * `identifier` field of the given entry to `kBootDataInvalidatedIdentifier`
+- * which will cause both the identifier and the digest checks to fail in
+- * subsequent reads.
++ * `is_valid` field of the given entry to `kBootDataInvalidatedEntry`. This
++ * programs a previously erased flash word and causes both the validity marker
++ * and digest checks to fail in subsequent reads.
+  *
+  * This function must be called only after the new entry is successfully
+  * written since writes can potentially be interrupted.
+@@ -222,18 +253,16 @@ static rom_error_t boot_data_entry_write(flash_ctrl_info_page_t page,
+  */
+ static rom_error_t boot_data_entry_invalidate(flash_ctrl_info_page_t page,
+                                               size_t index) {
+-  static_assert(offsetof(boot_data_t, identifier) % sizeof(uint32_t) == 0,
+-                "`identifier` must be word aligned.");
+-
+   const uint32_t offset =
+-      index * sizeof(boot_data_t) + offsetof(boot_data_t, identifier);
+-  const uint32_t val = kBootDataInvalidatedIdentifier;
++      index * sizeof(boot_data_t) + offsetof(boot_data_t, is_valid);
++  const uint32_t val[2] = {kBootDataInvalidatedEntry,
++                           kBootDataInvalidatedEntry};
+   flash_ctrl_info_mp_set(page, (flash_ctrl_mp_t){
+                                    .read = kHardenedBoolFalse,
+                                    .write = kHardenedBoolTrue,
+                                    .erase = kHardenedBoolFalse,
+                                });
+-  rom_error_t error = flash_ctrl_info_write(page, offset, 1, &val);
++  rom_error_t error = flash_ctrl_info_write(page, offset, ARRAYSIZE(val), val);
+   flash_ctrl_info_mp_set(page, (flash_ctrl_mp_t){
+                                    .read = kHardenedBoolFalse,
+                                    .write = kHardenedBoolFalse,
+@@ -402,8 +431,9 @@ static rom_error_t boot_data_active_page_find(
+  * no valid boot data entry in the flash info pages.
+  */
+ boot_data_t kBootDataDefault = (boot_data_t){
+-    .digest = {{0xadeb2cd1, 0x9aacb381, 0x45610eeb, 0x129e5fe4, 0x5b56c4ee,
+-                0x438c2b8c, 0x94d04119, 0x7895f206}},
++    .digest = {{0x0d044e5c, 0x33ceed53, 0x05aa74a4, 0x57b7017f, 0x574a685d,
++                0x6ec8f5f7, 0x594b0141, 0x656bae85}},
++    .is_valid = UINT64_MAX,
+     .identifier = kBootDataIdentifier,
+     // Note: This starts from 5 to have a slightly less trivial value in case we
+     // need to distinguish the default entry.
+@@ -460,6 +490,7 @@ rom_error_t boot_data_read(lifecycle_state_t lc_state, boot_data_t *boot_data) {
+ 
+ rom_error_t boot_data_write(const boot_data_t *boot_data) {
+   boot_data_t new_entry = *boot_data;
++  new_entry.is_valid = UINT64_MAX;
+   new_entry.identifier = kBootDataIdentifier;
+   boot_data_page_info_t active_page;
+   rom_error_t error = boot_data_active_page_find(&active_page);
+diff --git a/sw/device/silicon_creator/lib/boot_data.h b/sw/device/silicon_creator/lib/boot_data.h
+index f080948cf..d9bb26b39 100644
+--- a/sw/device/silicon_creator/lib/boot_data.h
++++ b/sw/device/silicon_creator/lib/boot_data.h
+@@ -25,6 +25,16 @@ typedef struct boot_data {
+    * ends at the end of the entry.
+    */
+   hmac_digest_t digest;
++  /**
++   * Validity marker: UINT64_MAX for valid entries, zero for invalidated
++   * entries.
++   *
++   * This field occupies a separate 64-bit flash word. It is left erased when
++   * writing an entry and programmed only when invalidating it, since ECC and
++   * scrambling require each flash word to be programmed at most once between
++   * erases. This field is covered by `digest`.
++   */
++  uint64_t is_valid;
+   /**
+    * Boot data identifier.
+    */
+@@ -43,14 +53,15 @@ typedef struct boot_data {
+   /**
+    * Padding to make the size of `boot_data_t` a power of two.
+    */
+-  uint32_t padding[5];
++  uint32_t padding[3];
+ } boot_data_t;
+ 
+ OT_ASSERT_MEMBER_OFFSET(boot_data_t, digest, 0);
+-OT_ASSERT_MEMBER_OFFSET(boot_data_t, identifier, 32);
+-OT_ASSERT_MEMBER_OFFSET(boot_data_t, counter, 36);
+-OT_ASSERT_MEMBER_OFFSET(boot_data_t, min_security_version_rom_ext, 40);
+-OT_ASSERT_MEMBER_OFFSET(boot_data_t, padding, 44);
++OT_ASSERT_MEMBER_OFFSET(boot_data_t, is_valid, 32);
++OT_ASSERT_MEMBER_OFFSET(boot_data_t, identifier, 40);
++OT_ASSERT_MEMBER_OFFSET(boot_data_t, counter, 44);
++OT_ASSERT_MEMBER_OFFSET(boot_data_t, min_security_version_rom_ext, 48);
++OT_ASSERT_MEMBER_OFFSET(boot_data_t, padding, 52);
+ OT_ASSERT_SIZE(boot_data_t, 64);
+ 
+ enum {
+@@ -59,11 +70,11 @@ enum {
+    */
+   kBootDataIdentifier = 0x41444f42,
+   /**
+-   * Identifier value for invalidated boot data entries.
++   * Validity marker value for invalidated boot data entries.
+    *
+    * This value is used to invalidate the previous entry after a write.
+    */
+-  kBootDataInvalidatedIdentifier = 0,
++  kBootDataInvalidatedEntry = 0,
+   /**
+    * Value of a word in flash after erase.
+    *
+@@ -99,7 +110,7 @@ enum {
+ };
+ static_assert(kBootDataIdentifier != kBootDataEmptyWordValue,
+               "Invalid `kBootDataIdentifier` value.");
+-static_assert(kBootDataIdentifier != kBootDataInvalidatedIdentifier,
++static_assert(kBootDataIdentifier != kBootDataInvalidatedEntry,
+               "Invalid `kBootDataIdentifier` value.");
+ 
+ /**
+@@ -122,10 +133,10 @@ rom_error_t boot_data_read(lifecycle_state_t lc_state, boot_data_t *boot_data);
+ /**
+  * Writes the given boot data to the flash info partition.
+  *
+- * This function updates the `identifier`, `counter`, and `digest` fields of the
+- * given `boot_data` before writing it to the flash.
++ * This function updates the `is_valid`, `identifier`, `counter`, and `digest`
++ * fields of a copy of the given `boot_data` before writing it to the flash.
+  *
+- * @param boot_data[out] Boot data.
++ * @param boot_data Boot data.
+  * @return The result of the operation.
+  */
+ rom_error_t boot_data_write(const boot_data_t *boot_data);
+diff --git a/sw/device/silicon_creator/lib/boot_data_functest.c b/sw/device/silicon_creator/lib/boot_data_functest.c
+index e2320585f..24dc7494c 100644
+--- a/sw/device/silicon_creator/lib/boot_data_functest.c
++++ b/sw/device/silicon_creator/lib/boot_data_functest.c
+@@ -5,6 +5,7 @@
+ #include "sw/device/lib/base/macros.h"
+ #include "sw/device/lib/runtime/ibex.h"
+ #include "sw/device/lib/testing/check.h"
++#include "sw/device/silicon_creator/lib/base/sec_mmio.h"
+ #include "sw/device/silicon_creator/lib/boot_data.h"
+ #include "sw/device/silicon_creator/lib/drivers/flash_ctrl.h"
+ #include "sw/device/silicon_creator/lib/test_main.h"
+@@ -26,13 +27,38 @@ static const flash_ctrl_info_page_t kPages[2] = {
+  * Boot data entry used in tests.
+  */
+ boot_data_t kTestBootData = (boot_data_t){
+-    .digest = {{0x2f2a8ad9, 0x9076b353, 0x7f6a8f14, 0x2bc04b19, 0x6d9ee1a3,
+-                0x50d73250, 0x3070651e, 0x47fdeb51}},
++    .digest = {{0x00f0046c, 0x34e7a3d5, 0x93b15c2e, 0x77cbd502, 0x3d0530f6,
++                0xa58d38b2, 0x60693f97, 0x67e132d9}},
++    .is_valid = UINT64_MAX,
+     .identifier = kBootDataIdentifier,
+     .counter = 6,
+     .min_security_version_rom_ext = 0,
+ };
+ 
++/**
++ * Enables ECC and scrambling for both boot data pages.
++ *
++ * With these enabled, programming a flash word more than once can cause later
++ * reads to fail, even if the second write only clears bits in the plaintext.
++ */
++static void boot_data_pages_configure(void) {
++  const uint32_t cfg_offsets[] = {
++      FLASH_CTRL_BANK1_INFO0_PAGE_CFG_SHADOWED_0_REG_OFFSET,
++      FLASH_CTRL_BANK1_INFO0_PAGE_CFG_SHADOWED_1_REG_OFFSET,
++  };
++  for (size_t i = 0; i < ARRAYSIZE(cfg_offsets); ++i) {
++    uint32_t addr = TOP_EARLGREY_FLASH_CTRL_CORE_BASE_ADDR + cfg_offsets[i];
++    uint32_t reg = sec_mmio_read32(addr);
++    reg = bitfield_bit32_write(
++        reg, FLASH_CTRL_BANK1_INFO0_PAGE_CFG_SHADOWED_0_ECC_EN_0_BIT, true);
++    reg = bitfield_bit32_write(
++        reg, FLASH_CTRL_BANK1_INFO0_PAGE_CFG_SHADOWED_0_SCRAMBLE_EN_0_BIT,
++        true);
++    sec_mmio_write32_shadowed(addr, reg);
++    sec_mmio_write_increment(1);
++  }
++}
++
+ /**
+  * Sets read, write, and erase permissions for boot data pages.
+  *
+@@ -80,7 +106,20 @@ static void write_boot_data(flash_ctrl_info_page_t page, size_t index,
+   uint32_t buf[kBootDataNumWords];
+   memcpy(buf, boot_data, sizeof(boot_data_t));
+   boot_data_pages_mp_set(kHardenedBoolTrue);
+-  CHECK(flash_ctrl_info_write(page, offset, kBootDataNumWords, buf) == kErrorOk,
++  // Leave valid entries' validity markers unprogrammed, just as the production
++  // writer does. Invalidated fixtures program the marker along with the digest.
++  const size_t marker_offset = offsetof(boot_data_t, is_valid);
++  const size_t identifier_offset = offsetof(boot_data_t, identifier);
++  const size_t first_write_bytes =
++      boot_data->is_valid == UINT64_MAX ? marker_offset : identifier_offset;
++  CHECK(
++      flash_ctrl_info_write(page, offset, first_write_bytes / sizeof(uint32_t),
++                            buf) == kErrorOk,
++      "Flash write failed.");
++  CHECK(flash_ctrl_info_write(
++            page, offset + identifier_offset,
++            (sizeof(boot_data_t) - identifier_offset) / sizeof(uint32_t),
++            &buf[identifier_offset / sizeof(uint32_t)]) == kErrorOk,
+         "Flash write failed.");
+   CHECK(flash_ctrl_info_read(page, offset, kBootDataNumWords, buf) == kErrorOk,
+         "Flash read failed.");
+@@ -111,7 +150,7 @@ static void read_boot_data(flash_ctrl_info_page_t page, size_t index,
+  * Writes the given number of invalidated boot data entries to a page.
+  *
+  * This function invalidates the given boot data entry by setting its
+- * `identifier` to `kBootDataInvalidatedIdentifier` before writing it to the
++ * `is_valid` to `kBootDataInvalidatedEntry` before writing it to the
+  * flash.
+  *
+  * @param page Flash info page.
+@@ -122,7 +161,7 @@ static void fill_with_invalidated_boot_data(flash_ctrl_info_page_t page,
+                                             size_t num_entries,
+                                             const boot_data_t *boot_data) {
+   boot_data_t invalidated = *boot_data;
+-  invalidated.identifier = kBootDataInvalidatedIdentifier;
++  invalidated.is_valid = kBootDataInvalidatedEntry;
+   for (size_t i = 0; i < num_entries; ++i) {
+     write_boot_data(page, i, &invalidated);
+   }
+@@ -146,8 +185,8 @@ static rom_error_t compare_boot_data(const boot_data_t *lhs,
+ /**
+  * Checks whether a boot data entry is valid.
+  *
+- * This function checks the `identifier`, `digest`, and counter fields of a boot
+- * data entry.
++ * This function checks the `is_valid`, `identifier`, `digest`, and `counter`
++ * fields of a boot data entry.
+  *
+  * @param boot_data A boot data entry.
+  * @return The result of the operation.
+@@ -159,7 +198,8 @@ static rom_error_t check_boot_data(const boot_data_t *boot_data,
+     kDigestRegionSize = sizeof(boot_data_t) - sizeof(boot_data->digest),
+   };
+ 
+-  if (boot_data->identifier != kBootDataIdentifier) {
++  if (boot_data->is_valid != UINT64_MAX ||
++      boot_data->identifier != kBootDataIdentifier) {
+     return kErrorUnknown;
+   }
+ 
+@@ -269,6 +309,16 @@ rom_error_t write_empty_test(void) {
+   return kErrorOk;
+ }
+ 
++rom_error_t write_invalidated_input_test(void) {
++  erase_boot_data_pages();
++  boot_data_t boot_data = kTestBootData;
++  boot_data.is_valid = kBootDataInvalidatedEntry;
++  RETURN_IF_ERROR(boot_data_write(&boot_data));
++  RETURN_IF_ERROR(boot_data_read(kLcStateProd, &boot_data));
++  RETURN_IF_ERROR(compare_boot_data(&kTestBootData, &boot_data));
++  return kErrorOk;
++}
++
+ rom_error_t write_page_switch_test(void) {
+   erase_boot_data_pages();
+   boot_data_t boot_data_act;
+@@ -280,17 +330,20 @@ rom_error_t write_page_switch_test(void) {
+   // Write `kBootDataEntriesPerPage` + 1 entries to test the switch from page 0
+   // to page 1.
+   for (size_t i = 0; i < kBootDataEntriesPerPage + 1; ++i) {
++    if (i > 0) {
++      boot_data_exp = boot_data_act;
++      boot_data_exp.is_valid = kBootDataInvalidatedEntry;
++    }
+     RETURN_IF_ERROR(boot_data_write(&kTestBootData));
+-    // Check `identifier`, `digest`, and `counter` fields.
++    // Check `is_valid`, `identifier`, `digest`, and `counter` fields.
+     RETURN_IF_ERROR(boot_data_read(kLcStateProd, &boot_data_act));
+     RETURN_IF_ERROR(check_boot_data(&boot_data_act, ++counter_exp));
+     if (i > 0) {
+-      // Previous entry must be invalidated.
++      // Raw reads of the previous entry must succeed, with only its validity
++      // marker changed. In particular, its identifier and counter are intact.
+       boot_data_t prev_entry;
+       read_boot_data(kFlashCtrlInfoPageBootData0, i - 1, &prev_entry);
+-      if (prev_entry.identifier != kBootDataInvalidatedIdentifier) {
+-        return kErrorUnknown;
+-      }
++      RETURN_IF_ERROR(compare_boot_data(&prev_entry, &boot_data_exp));
+     }
+   }
+   // Last written entry must be at entry 0 in page 1.
+@@ -303,16 +356,16 @@ rom_error_t write_page_switch_test(void) {
+   // Write `kBootDataEntriesPerPage` entries to test the switch from page 1 to
+   // page 0.
+   for (size_t i = 1; i < kBootDataEntriesPerPage + 1; ++i) {
++    boot_data_exp = boot_data_act;
++    boot_data_exp.is_valid = kBootDataInvalidatedEntry;
+     RETURN_IF_ERROR(boot_data_write(&kTestBootData));
+-    // Check `identifier`, `digest`, and `counter` fields.
++    // Check `is_valid`, `identifier`, `digest`, and `counter` fields.
+     RETURN_IF_ERROR(boot_data_read(kLcStateProd, &boot_data_act));
+     RETURN_IF_ERROR(check_boot_data(&boot_data_act, ++counter_exp));
+     // Previous entry must be invalidated.
+     boot_data_t prev_entry;
+     read_boot_data(kFlashCtrlInfoPageBootData1, i - 1, &prev_entry);
+-    if (prev_entry.identifier != kBootDataInvalidatedIdentifier) {
+-      return kErrorUnknown;
+-    }
++    RETURN_IF_ERROR(compare_boot_data(&prev_entry, &boot_data_exp));
+   }
+   // Last written entry must be at entry 0 in page 0.
+   read_boot_data(kFlashCtrlInfoPageBootData0, 0, &boot_data_exp);
+@@ -328,6 +381,7 @@ bool test_main(void) {
+   rom_error_t result = kErrorOk;
+ 
+   flash_ctrl_init();
++  boot_data_pages_configure();
+ 
+   EXECUTE_TEST(result, check_test_data_test);
+   EXECUTE_TEST(result, read_empty_default_allowed_test);
+@@ -337,6 +391,7 @@ bool test_main(void) {
+   EXECUTE_TEST(result, read_full_page_0_test);
+   EXECUTE_TEST(result, read_full_page_1_test);
+   EXECUTE_TEST(result, write_empty_test);
++  EXECUTE_TEST(result, write_invalidated_input_test);
+   EXECUTE_TEST(result, write_page_switch_test);
+ 
+   return result == kErrorOk;
+diff --git a/sw/device/silicon_creator/lib/meson.build b/sw/device/silicon_creator/lib/meson.build
+index 0a2e7c854..d53b417cf 100644
+--- a/sw/device/silicon_creator/lib/meson.build
++++ b/sw/device/silicon_creator/lib/meson.build
+@@ -282,6 +282,7 @@ sw_silicon_creator_lib_boot_data_functest = declare_dependency(
+       'boot_data_functest.c'
+     ],
+     dependencies: [
++      sw_silicon_creator_lib_base_sec_mmio,
+       sw_silicon_creator_lib_driver_flash_ctrl,
+       sw_silicon_creator_lib_boot_data,
+     ],

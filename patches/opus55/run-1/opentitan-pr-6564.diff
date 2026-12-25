@@ -1,0 +1,168 @@
+diff --git a/hw/ip/rom_ctrl/lint/rom_ctrl.waiver b/hw/ip/rom_ctrl/lint/rom_ctrl.waiver
+index aa6a22ed4..ac9b2828e 100644
+--- a/hw/ip/rom_ctrl/lint/rom_ctrl.waiver
++++ b/hw/ip/rom_ctrl/lint/rom_ctrl.waiver
+@@ -2,9 +2,8 @@
+ # Licensed under the Apache License, Version 2.0, see LICENSE for details.
+ # SPDX-License-Identifier: Apache-2.0
+ 
+-# In rom_ctrl_counter, the "output valid" signal must be true from one
+-# cycle after reset. We do this by setting vld_q <= 1'b1 in an
+-# always_ff block.
++# In rom_ctrl_counter, the ROM request signal must be true from one cycle
++# after reset. We do this by setting req_q <= 1'b1 in an always_ff block.
+ waive -rules {CONST_FF} -location {rom_ctrl_counter.sv} \
+-      -regexp {Flip-flop 'vld_q' is driven by constant one} \
++      -regexp {Flip-flop 'req_q' is driven by constant one} \
+       -comment "This is intentional: the signal should be true from one cycle after reset."
+diff --git a/hw/ip/rom_ctrl/rtl/rom_ctrl.sv b/hw/ip/rom_ctrl/rtl/rom_ctrl.sv
+index 97cf84f82..7e8447123 100644
+--- a/hw/ip/rom_ctrl/rtl/rom_ctrl.sv
++++ b/hw/ip/rom_ctrl/rtl/rom_ctrl.sv
+@@ -62,6 +62,7 @@ module rom_ctrl
+   logic                     bus_rom_rvalid;
+ 
+   logic [RomIndexWidth-1:0] checker_rom_index;
++  logic                     checker_rom_req;
+   logic [39:0]              checker_rom_rdata;
+ 
+   // Pack / unpack kmac connection data ========================================
+@@ -154,6 +155,7 @@ module rom_ctrl
+     .bus_rdata_o     (bus_rom_rdata),
+     .bus_rvalid_o    (bus_rom_rvalid),
+     .chk_addr_i      (checker_rom_index),
++    .chk_req_i       (checker_rom_req),
+     .chk_rdata_o     (checker_rom_rdata),
+     .rom_addr_o      (rom_index),
+     .rom_req_o       (rom_req),
+@@ -243,6 +245,7 @@ module rom_ctrl
+     .kmac_digest_i        (kmac_digest),
+     .rom_select_o         (rom_select),
+     .rom_addr_o           (checker_rom_index),
++    .rom_req_o            (checker_rom_req),
+     .rom_data_i           (checker_rom_rdata[31:0]),
+     .alert_o              (checker_alert)
+   );
+diff --git a/hw/ip/rom_ctrl/rtl/rom_ctrl_counter.sv b/hw/ip/rom_ctrl/rtl/rom_ctrl_counter.sv
+index a586c74a7..2283987d7 100644
+--- a/hw/ip/rom_ctrl/rtl/rom_ctrl_counter.sv
++++ b/hw/ip/rom_ctrl/rtl/rom_ctrl_counter.sv
+@@ -17,9 +17,11 @@
+ // done, it will signal done_o. The surrounding (hardened) design should check that done_o never has
+ // a high -> low transition.
+ //
+-// The read_addr_o signal should be connected to the stateful mux that controls access to ROM. This
+-// mux gives access to the rom_ctrl_counter until done_o is asserted. The data_addr_o signal gives
+-// the address of the ROM word that was just read.
++// The read_addr_o and read_req_o signals should be connected to the stateful mux that controls
++// access to ROM. This mux gives access to the rom_ctrl_counter until done_o is asserted. Because the
++// ROM has no reset, read_req_o is low in reset: it first goes high one cycle after reset and goes
++// low again once done_o is asserted. The data_addr_o signal gives the address of the ROM word that
++// was just read.
+ //
+ // The data_* signals are used to handshake with KMAC, although the surrounding FSM will step in
+ // once we've got to the top of memory. The counter uses the output buffer on the ROM instance to
+@@ -42,6 +44,7 @@ module rom_ctrl_counter
+   output                       done_o,
+ 
+   output [vbits(RomDepth)-1:0] read_addr_o,
++  output                       read_req_o,
+   output [vbits(RomDepth)-1:0] data_addr_o,
+ 
+   input                        data_rdy_i,
+@@ -65,7 +68,7 @@ module rom_ctrl_counter
+   localparam bit [AW-1:0] TNTAddr = TNTAddrInt[AW-1:0];
+ 
+   logic          go;
+-  logic          vld_q;
++  logic          req_q, vld_q;
+   logic [AW-1:0] addr_q, addr_d;
+   logic          done_q, done_d;
+   logic          last_nontop_q, last_nontop_d;
+@@ -84,11 +87,16 @@ module rom_ctrl_counter
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
++      req_q <= 1'b0;
+       vld_q <= 1'b0;
+     end else begin
+-      // ROM data is valid from one cycle after reset onwards (once we reach the top of ROM, we
+-      // signal done_o, after which data_vld_o is unused).
+-      vld_q <= 1'b1;
++      // The ROM has no reset, so we mustn't send it requests while we're in reset. Start reading
++      // one cycle after reset. Until we're done, we then send a request every cycle (re-reading the
++      // current word if data_rdy_i is low).
++      req_q <= 1'b1;
++      // ROM data is valid from one cycle after the first request onwards (once we reach the top of
++      // ROM, we signal done_o, after which data_vld_o is unused).
++      vld_q <= req_q;
+     end
+   end
+ 
+@@ -100,6 +108,7 @@ module rom_ctrl_counter
+ 
+   assign done_o             = done_q;
+   assign read_addr_o        = go ? addr_d : addr_q;
++  assign read_req_o         = req_q & ~done_q;
+   assign data_addr_o        = addr_q;
+   assign data_vld_o         = vld_q;
+   assign data_last_nontop_o = last_nontop_q;
+diff --git a/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv b/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
+index c25419325..6b8161f0a 100644
+--- a/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
++++ b/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
+@@ -45,6 +45,7 @@ module rom_ctrl_fsm
+   // To ROM mux
+   output logic                       rom_select_o,
+   output logic [vbits(RomDepth)-1:0] rom_addr_o,
++  output logic                       rom_req_o,
+ 
+   // Raw bits from ROM
+   input logic [31:0]                 rom_data_i,
+@@ -62,6 +63,7 @@ module rom_ctrl_fsm
+   // The counter / address generator
+   logic          counter_done;
+   logic [AW-1:0] counter_read_addr, counter_data_addr;
++  logic          counter_read_req;
+   logic          counter_data_rdy, counter_data_vld;
+   logic          counter_lnt;
+   rom_ctrl_counter #(
+@@ -72,6 +74,7 @@ module rom_ctrl_fsm
+     .rst_ni             (rst_ni),
+     .done_o             (counter_done),
+     .read_addr_o        (counter_read_addr),
++    .read_req_o         (counter_read_req),
+     .data_addr_o        (counter_data_addr),
+     .data_rdy_i         (counter_data_rdy),
+     .data_vld_o         (counter_data_vld),
+@@ -252,6 +255,7 @@ module rom_ctrl_fsm
+   // We keep control of the ROM mux from reset until we're done
+   assign rom_select_o = (state_q != Done);
+   assign rom_addr_o = counter_read_addr;
++  assign rom_req_o = counter_read_req;
+ 
+   // TODO: There are lots more checks that we could do here (things like spotting vld signals that
+   //       occur when we're in an FSM state that doesn't expect them)
+diff --git a/hw/ip/rom_ctrl/rtl/rom_ctrl_mux.sv b/hw/ip/rom_ctrl/rtl/rom_ctrl_mux.sv
+index d477e80a7..564cce1c3 100644
+--- a/hw/ip/rom_ctrl/rtl/rom_ctrl_mux.sv
++++ b/hw/ip/rom_ctrl/rtl/rom_ctrl_mux.sv
+@@ -24,6 +24,7 @@ module rom_ctrl_mux #(
+ 
+   // Interface for ROM checker
+   input logic [AW-1:0]  chk_addr_i,
++  input logic           chk_req_i,
+   output logic [39:0]   chk_rdata_o,
+ 
+   // Interface for ROM
+@@ -59,7 +60,9 @@ module rom_ctrl_mux #(
+ 
+   assign chk_rdata_o = rom_scr_rdata_i;
+ 
++  // The ROM has no reset, so it should only see a request when there's a real read. Note that the
++  // checker is selected from reset, so this relies on chk_req_i being low in reset.
+   assign rom_addr_o = sel_i ? chk_addr_i : bus_addr_i;
+-  assign rom_req_o  = sel_i ? 1'b1       : bus_req_i;
++  assign rom_req_o  = sel_i ? chk_req_i  : bus_req_i;
+ 
+ endmodule

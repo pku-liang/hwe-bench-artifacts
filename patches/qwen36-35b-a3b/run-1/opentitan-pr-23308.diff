@@ -1,0 +1,266 @@
+diff --git a/rules/linker.bzl b/rules/linker.bzl
+index 04242e59cb..2789cb084e 100644
+--- a/rules/linker.bzl
++++ b/rules/linker.bzl
+@@ -4,6 +4,41 @@
+ 
+ """Rules for declaring linker scripts and linker script fragments."""
+ 
++def _parse_rom_ext_flash_region(ctx):
++    """Parse the linker script to find REGION_ALIAS for rom_ext_flux.
++
++    Args:
++        ctx: Rule context.
++
++    Returns:
++        str or None: The region name (e.g., 'eflash', 'rom_ext_virtual'), or None.
++    """
++    # Check the main script file
++    if ctx.file.script:
++        content = ctx.file.script.read()
++        for line in content.splitlines():
++            stripped = line.strip()
++            if '"rom_ext_flash"' in stripped:
++                parts = stripped.split(",")
++                if len(parts) >= 2:
++                    region = parts[1].strip().rstrip(")")
++                    region = region.strip('"').strip("'")
++                    return region
++
++    # Check included files
++    for inc in ctx.files.includes:
++        content = inc.read()
++        for line in content.splitlines():
++            stripped = line.strip()
++            if '"rom_ext_flash"' in stripped:
++                parts = stripped.split(",")
++                if len(parts) >= 2:
++                    region = parts[1].strip().rstrip(")")
++                    region = region.strip('"').strip("'")
++                    return region
++    return None
++
++
+ def _ld_library_impl(ctx):
+     files = [] + ctx.files.includes
+     user_link_flags = []
+@@ -20,6 +55,9 @@ def _ld_library_impl(ctx):
+             "-Wl,-nmagic",
+         ]
+ 
++    # Parse REGION_ALIAS for rom_ext_flux to determine address_translation
++    rom_ext_region = _parse_rom_ext_flux_region(ctx)
++
+     if ctx.file.script:
+         files += ctx.files.script
+         user_link_flags += [
+@@ -39,6 +77,7 @@ def _ld_library_impl(ctx):
+             )],
+             cc_infos = [dep[CcInfo] for dep in ctx.attr.deps],
+         ),
++        RomExtFlashInfo(region = rom_ext_region),
+     ]
+ 
+ ld_library = rule(
+diff --git a/rules/opentitan/cc.bzl b/rules/opentitan/cc.bzl
+index 64d2bde41c..60236e7c8e 100644
+--- a/rules/opentitan/cc.bzl
++++ b/rules/opentitan/cc.bzl
+@@ -10,8 +10,10 @@ load(
+     _OPENTITAN_PLATFORM = "OPENTITAN_PLATFORM",
+     _opentitan_transition = "opentitan_transition",
+ )
++load("@lowrisc_opentitan//rules:const.bzl", "CONST")
+ load("@lowrisc_opentitan//rules:signing.bzl", "sign_binary")
+ load("@lowrisc_opentitan//rules/opentitan:exec_env.bzl", "ExecEnvInfo")
++load("@lowrisc_opentitan//rules/opentitan:providers.bzl", "RomExtFlashInfo")
+ load("@lowrisc_opentitan//rules/opentitan:util.bzl", "get_fallback", "get_override")
+ load(
+     "@lowrisc_opentitan//rules/opentitan:transform.bzl",
+@@ -25,6 +27,42 @@ OPENTITAN_CPU = _OPENTITAN_CPU
+ OPENTITAN_PLATFORM = _OPENTITAN_PLATFORM
+ opentitan_transition = _opentitan_transition
+ 
++def _rom_ext_eflash_related(region):
++    """Determine if a ROM_EXT region is related to eFlash.
++
++    Args:
++        region: The region name from REGION_ALIAS for rom_ext_flux.
++
++    Returns:
++        bool: True if the region corresponds to eFlash (address_translation = false).
++    """
++    return region == "eflash"
++
++
++def _derive_address_translation(ctx):
++    """Derive address_translation from the linker script's rom_ext_flux REGION_ALIAS.
++
++    Args:
++        ctx: The rule context.
++
++    Returns:
++        str or None: The address_translation value as a hex string, or None.
++    """
++    linker_script = ctx.attr.linker_script
++
++    if not linker_script:
++        return None
++
++    if RomExtFlashInfo in linker_script:
++        rom_ext_info = linker_script[RomExtFlashInfo]
++        region = rom_ext_info.region
++        if region:
++            if _rom_ext_eflash_related(region):
++                return hex(CONST.HARDENED_FALSE)
++            else:
++                return hex(CONST.HARDENED_TRUE)
++    return None
++
+ def _expand(ctx, name, items):
+     """Perform location and make_variable expansion on a list of items.
+ 
+@@ -194,18 +232,28 @@ def _build_binary(ctx, exec_env, name, deps, kind):
+     ecdsa_key = get_fallback(ctx, "attr.ecdsa_key", exec_env)
+     rsa_key = get_fallback(ctx, "attr.rsa_key", exec_env)
+     spx_key = get_fallback(ctx, "attr.spx_key", exec_env)
++
++    # Derive address_translation from linker script if not explicitly set
++    address_translation = _derive_address_translation(ctx)
++    # If address_translation is explicitly provided as an attribute, use that instead
++    explicit_at = ctx.attr.address_translation if hasattr(ctx.attr, "address_translation") else None
++    if explicit_at:
++        address_translation = explicit_at
++
+     if (manifest or rsa_key) and kind != "ram":
+         if not (manifest and (rsa_key or ecdsa_key)):
+             fail("Signing requires a manifest and an rsa_key or ecdsa_key, and optionally an spx_key")
+-        signed = sign_binary(
+-            ctx,
+-            opentitantool = exec_env._opentitantool,
+-            bin = binary,
+-            ecdsa_key = ecdsa_key,
+-            rsa_key = rsa_key,
+-            spx_key = spx_key,
+-            manifest = manifest,
+-        )
++        sign_kwargs = {
++            "opentitantool": exec_env._opentitantool,
++            "bin": binary,
++            "ecdsa_key": ecdsa_key,
++            "rsa_key": rsa_key,
++            "spx_key": spx_key,
++            "manifest": manifest,
++        }
++        if address_translation:
++            sign_kwargs["address_translation"] = address_translation
++        signed = sign_binary(ctx, **sign_kwargs)
+     else:
+         signed = {}
+ 
+@@ -291,6 +339,11 @@ common_binary_attrs = {
+         allow_single_file = True,
+         doc = "Manifest used when signing images",
+     ),
++    "address_translation": attr.string(
++        default = None,
++        allow_none = True,
++        doc = "Override the address_translation value in the manifest. When not set, it is derived from the linker script's rom_ext_flux REGION_ALIAS. '0x1d4' for eflash-linked (address_translation=false), '0x739' for virtual-linked (address_translation=true).",
++    ),
+     "copts": attr.string_list(
+         doc = "Add these options to the C++ compilation command.",
+     ),
+diff --git a/rules/opentitan/providers.bzl b/rules/opentitan/providers.bzl
+index e0358cdc05..9694717352 100644
+--- a/rules/opentitan/providers.bzl
++++ b/rules/opentitan/providers.bzl
+@@ -4,6 +4,13 @@
+ 
+ # Providers and helper functions associated with all execution environments.
+ 
++RomExtFlashInfo = provider(
++    doc = "Information about where rom_ext_flash is linked.",
++    fields = {
++        "region": "The region name alias for rom_ext_flash (e.g., 'eflash', 'rom_ext_virtual').",
++    },
++)
++
+ Cw310BinaryInfo = provider(
+     doc = "CW310 Binary Info",
+ )
+diff --git a/rules/signing.bzl b/rules/signing.bzl
+index 5fcb877f25..6567748418 100644
+--- a/rules/signing.bzl
++++ b/rules/signing.bzl
+@@ -609,6 +609,37 @@ offline_signature_attach = rule(
+     toolchains = [LOCALTOOLS_TOOLCHAIN],
+ )
+ 
++def _overwrite_manifest_address_translation(ctx, manifest, script_name, address_translation):
++    """Read a manifest JSON, overwrite address_translation, and write the result.
++
++    Args:
++        ctx: The rule context.
++        manifest: The manifest file.
++        script_name: Name for the output file (without extension).
++        address_translation: The address_translation value to set.
++
++    Returns:
++        file: The modified manifest file.
++    """
++    manifest_content = manifest.read()
++    import json
++    try:
++        manifest_data = json.loads(manifest_content)
++    except ValueError:
++        fail("Failed to parse manifest JSON: {}".format(manifest.path))
++
++    # Only overwrite if not already set (allow explicit setting)
++    if "address_translation" not in manifest_data:
++        manifest_data["address_translation"] = address_translation
++    elif address_translation:
++        # Only overwrite if the caller explicitly provided a non-None value
++        manifest_data["address_translation"] = address_translation
++
++    output = ctx.actions.declare_file("{}_manifest_overwrite.json".format(script_name))
++    ctx.actions.write(output, json.encode_indent(manifest_data))
++    return output
++
++
+ def sign_binary(ctx, opentitantool, **kwargs):
+     """Sign a binary.
+ 
+@@ -622,6 +653,7 @@ def sign_binary(ctx, opentitantool, **kwargs):
+         bin: The input binary.
+         manifest: The manifest header.
+         secver_write: Indicate in the manifest whether or not to write the security version into boot_data.
++        address_translation: Override the manifest's address_translation field.
+         _tool: The signing tool (opentitantool).
+     Returns:
+         A dict of all of the signing artifacts:
+@@ -648,11 +680,24 @@ def sign_binary(ctx, opentitantool, **kwargs):
+     rsa_key = key_from_dict(rsa_attr, "rsa_key")
+     spx_key = key_from_dict(get_override(ctx, "attr.spx_key", kwargs), "spx_key")
+ 
++    # Get address_translation override if provided
++    address_translation = get_override(ctx, "attr.address_translation", kwargs)
++    manifest = get_override(ctx, "file.manifest", kwargs)
++
++    # If address_translation is provided, create a modified manifest
++    if address_translation:
++        manifest = _overwrite_manifest_address_translation(
++            ctx,
++            manifest,
++            "signing_at",
++            address_translation,
++        )
++
+     artifacts = _presigning_artifacts(
+         ctx,
+         opentitantool,
+         get_override(ctx, "file.bin", kwargs),
+-        get_override(ctx, "file.manifest", kwargs),
++        manifest,
+         ecdsa_key,
+         rsa_key,
+         spx_key,

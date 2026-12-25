@@ -1,0 +1,582 @@
+diff --git a/hw/ip/entropy_src/data/entropy_src.hjson b/hw/ip/entropy_src/data/entropy_src.hjson
+index a805cac8e..afe088a47 100644
+--- a/hw/ip/entropy_src/data/entropy_src.hjson
++++ b/hw/ip/entropy_src/data/entropy_src.hjson
+@@ -1205,6 +1205,13 @@
+           name: "MAIN_SM_IDLE",
+           desc: "The entropy_src main state machine is in the idle state."
+         }
++        { bits: "17",
++          name: "MAIN_SM_BOOT_DONE",
++          desc: '''The entropy_src main state machine has completed boot-time mode and is
++                waiting for software to disable the block and configure the post-boot health-test
++                thresholds. This bit remains set until the block is disabled or reset.
++                '''
++        }
+         { bits: "31:24",
+           name: "MAIN_SM_STATE",
+           desc: "This is the state of the entropy_src main state machine."
+diff --git a/hw/ip/entropy_src/doc/_index.md b/hw/ip/entropy_src/doc/_index.md
+index 48f411eee..bd339e0bd 100644
+--- a/hw/ip/entropy_src/doc/_index.md
++++ b/hw/ip/entropy_src/doc/_index.md
+@@ -97,7 +97,7 @@ This revision supports only an external interface for a PTRNG noise source imple
+ 
+ The first step is initialization and enabling.
+ The PTRNG noise source mode is selected when the `ENABLE` field will be set.
+-After the block is enabled and initialized, entropy bits will be collected up indefinitely until disabled.
++In FIPS/CC mode, entropy bits will be collected indefinitely after the block is enabled and initialized, until it is disabled.
+ 
+ 
+ After a reset, the ENTROPY_SRC block will start up in boot-time mode by default.
+@@ -106,7 +106,9 @@ Health testing will still be performed on boot-time mode entropy, but the window
+ When entropy is delivered to the downstream hardware block, a signal will indicate what type of entropy it is - FIPS compliant or not.
+ Boot-time mode can be completely disabled in the {{< regref "CONF" >}} register.
+ 
+-Once the initial boot-time mode phase has completed, the ENTROPY_SRC block will switch to FIPS compliant mode.
++Once the initial boot-time mode phase has completed, the ENTROPY_SRC block stops generating seeds and sets `DEBUG_STATUS.MAIN_SM_BOOT_DONE` (bit 17).
++This bit remains set while the block is enabled and waiting for firmware.
++To start FIPS compliant mode, firmware must disable the block, wait for `DEBUG_STATUS.MAIN_SM_IDLE`, configure the post-boot health-test thresholds, set `CONF.BOOT_BYPASS_DISABLE`, and re-enable the block.
+ In this mode, once the raw entropy has been health checked, it will be passed into a conditioner block.
+ This block will compress the bits such that the entropy bits/physical bits, or min-entropy value, should be improved over the raw data source min-entropy value.
+ The compression operation, by default, will compress every 2048 tested bits into 384 full-entropy bits.
+diff --git a/hw/ip/entropy_src/dv/tb/entropy_src_main_sm_tb.sv b/hw/ip/entropy_src/dv/tb/entropy_src_main_sm_tb.sv
+new file mode 100644
+index 000000000..25fd06887
+--- /dev/null
++++ b/hw/ip/entropy_src/dv/tb/entropy_src_main_sm_tb.sv
+@@ -0,0 +1,221 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module entropy_src_main_sm_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  bit clk_i;
++  bit rst_ni;
++  bit enable;
++  bit ht_done;
++  bit ht_fail;
++  bit alert_thresh_fail;
++  bit final_fifo_full;
++  bit bypass_mode;
++  bit main_stage_rdy;
++  bit bypass_stage_rdy;
++  bit sha3_state_vld;
++  bit halt_ack;
++  bit local_escalate;
++  logic rst_alert_cntr, rst_bypass_mode;
++  logic main_stage_push, bypass_stage_pop;
++  logic sha3_start, sha3_process, sha3_done, halt_req;
++  logic main_sm_alert, main_sm_idle, main_sm_boot_done, main_sm_err;
++  int seed_count;
++  int fips_seed_count;
++  typedef struct packed {
++    logic alert_p;
++  } fsm_alert_t;
++  fsm_alert_t fsm_alert;
++
++  assign fsm_alert.alert_p = main_sm_err;
++  `ASSERT_PRIM_FSM_ERROR_TRIGGER_ALERT(MainSmError_A, dut.u_state_regs, fsm_alert)
++
++  always #5ns clk_i = ~clk_i;
++
++  entropy_src_main_sm dut (
++    .clk_i                (clk_i),
++    .rst_ni               (rst_ni),
++    .enable_i             (enable),
++    .ht_done_pulse_i      (ht_done),
++    .ht_fail_pulse_i      (ht_fail),
++    .alert_thresh_fail_i  (alert_thresh_fail),
++    .sfifo_esfinal_full_i (final_fifo_full),
++    .rst_alert_cntr_o     (rst_alert_cntr),
++    .bypass_mode_i        (bypass_mode),
++    .rst_bypass_mode_o    (rst_bypass_mode),
++    .main_stage_rdy_i     (main_stage_rdy),
++    .bypass_stage_rdy_i   (bypass_stage_rdy),
++    .sha3_state_vld_i     (sha3_state_vld),
++    .main_stage_push_o    (main_stage_push),
++    .bypass_stage_pop_o   (bypass_stage_pop),
++    .sha3_start_o         (sha3_start),
++    .sha3_process_o       (sha3_process),
++    .sha3_done_o          (sha3_done),
++    .cs_aes_halt_req_o    (halt_req),
++    .cs_aes_halt_ack_i    (halt_ack),
++    .local_escalate_i     (local_escalate),
++    .main_sm_alert_o      (main_sm_alert),
++    .main_sm_idle_o       (main_sm_idle),
++    .main_sm_boot_done_o  (main_sm_boot_done),
++    .main_sm_state_o      (),
++    .main_sm_err_o        (main_sm_err)
++  );
++
++  always @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      seed_count <= 0;
++      fips_seed_count <= 0;
++    end else if (main_stage_push) begin
++      seed_count <= seed_count + 1;
++      if (!bypass_mode) fips_seed_count <= fips_seed_count + 1;
++    end
++  end
++
++  task automatic tick();
++    @(posedge clk_i);
++    #1ns;
++  endtask
++
++  task automatic reset_dut();
++    rst_ni = 1'b0;
++    enable = 1'b0;
++    ht_done = 1'b0;
++    ht_fail = 1'b0;
++    alert_thresh_fail = 1'b0;
++    final_fifo_full = 1'b0;
++    bypass_mode = 1'b1;
++    main_stage_rdy = 1'b0;
++    bypass_stage_rdy = 1'b0;
++    sha3_state_vld = 1'b0;
++    halt_ack = 1'b0;
++    local_escalate = 1'b0;
++    tick();
++    rst_ni = 1'b1;
++    tick();
++    assert (main_sm_idle && !main_sm_boot_done && !main_stage_push)
++      else $fatal(1, "Reset must clear BOOT completion and return to idle");
++  endtask
++
++  task automatic complete_boot();
++    enable = 1'b1;
++    tick();
++    ht_done = 1'b1;
++    tick();
++    ht_done = 1'b0;
++    repeat (4) begin
++      tick();
++      assert (!main_sm_boot_done && !main_stage_push && !sha3_start)
++        else $fatal(1, "BOOT must wait for its seed before completing");
++    end
++    bypass_stage_rdy = 1'b1;
++    #1ns;
++    assert (main_stage_push && bypass_stage_pop && rst_bypass_mode && rst_alert_cntr)
++      else $fatal(1, "The BOOT seed must be released through the bypass path");
++    tick();
++    // Model the core clearing boot_bypass_q after the BOOT seed is pushed.
++    bypass_mode = 1'b0;
++    bypass_stage_rdy = 1'b0;
++    #1ns;
++    assert (main_sm_boot_done && seed_count == 1 && fips_seed_count == 0)
++      else $fatal(1, "BOOT must complete after releasing one non-FIPS seed");
++  endtask
++
++  initial begin
++    reset_dut();
++    complete_boot();
++
++    // With the block left enabled, all combinations of datapath and health-test inputs must
++    // leave BOOT completion asserted without starting the conditioner or releasing another seed.
++    for (int pattern = 0; pattern < 512; pattern++) begin
++      {bypass_mode, ht_done, ht_fail, alert_thresh_fail, final_fifo_full,
++       main_stage_rdy, bypass_stage_rdy, sha3_state_vld, halt_ack} = 9'(pattern);
++      tick();
++      assert (main_sm_boot_done && !main_sm_idle && !main_sm_err && !main_sm_alert)
++        else $fatal(1, "BOOT completion must persist while enabled");
++      assert (!(main_stage_push || bypass_stage_pop || sha3_start || sha3_process ||
++                sha3_done || halt_req || rst_bypass_mode || rst_alert_cntr))
++        else $fatal(1, "Post-boot activity must wait for firmware reconfiguration");
++      assert (seed_count == 1 && fips_seed_count == 0)
++        else $fatal(1, "No additional seeds may be released after BOOT");
++    end
++
++    // Firmware disables the block, configures FIPS operation, then re-enables it.
++    enable = 1'b0;
++    tick();
++    assert (main_sm_idle && !main_sm_boot_done)
++      else $fatal(1, "Disabling must release the BOOT wait state");
++    bypass_mode = 1'b0;
++    ht_done = 1'b0;
++    ht_fail = 1'b0;
++    alert_thresh_fail = 1'b0;
++    final_fifo_full = 1'b0;
++    main_stage_rdy = 1'b1;
++    bypass_stage_rdy = 1'b0;
++    sha3_state_vld = 1'b0;
++    halt_ack = 1'b0;
++    enable = 1'b1;
++    tick();
++    assert (sha3_start && !main_sm_boot_done)
++      else $fatal(1, "Explicit FIPS restart must start the conditioner");
++    tick();
++    ht_done = 1'b1;
++    tick();
++    ht_done = 1'b0;
++    tick();
++    assert (seed_count == 1 && !main_stage_push && !sha3_process)
++      else $fatal(1, "FIPS startup must require two passing health-test windows");
++    ht_done = 1'b1;
++    tick();
++    ht_done = 1'b0;
++    tick();
++    assert (halt_req) else $fatal(1, "FIPS processing must request the power handshake");
++    halt_ack = 1'b1;
++    tick();
++    assert (sha3_process) else $fatal(1, "FIPS processing must condition the seed");
++    tick();
++    sha3_state_vld = 1'b1;
++    tick();
++    assert (main_stage_push && sha3_done && !main_sm_boot_done)
++      else $fatal(1, "FIPS startup must release its conditioned seed");
++    tick();
++    assert (seed_count == 2 && fips_seed_count == 1)
++      else $fatal(1, "Explicit FIPS restart must release one new seed");
++
++    // A failed BOOT health test must not report completion or release a seed.
++    reset_dut();
++    enable = 1'b1;
++    tick();
++    ht_done = 1'b1;
++    ht_fail = 1'b1;
++    alert_thresh_fail = 1'b1;
++    tick();
++    assert (main_sm_alert && !main_sm_boot_done && seed_count == 0)
++      else $fatal(1, "Failed BOOT health tests must alert without releasing entropy");
++
++    // Counter escalation still overrides the BOOT wait state and latches the error.
++    reset_dut();
++    complete_boot();
++    local_escalate = 1'b1;
++    tick();
++    assert (main_sm_err && !main_sm_boot_done && !main_stage_push)
++      else $fatal(1, "Local escalation must override the BOOT wait state");
++    local_escalate = 1'b0;
++    enable = 1'b0;
++    tick();
++    assert (main_sm_err) else $fatal(1, "Escalation must remain latched until reset");
++
++    reset_dut();
++    complete_boot();
++    reset_dut();
++    $display("entropy_src_main_sm BOOT handoff regression passed");
++    $finish;
++  end
++
++  initial begin
++    #20us;
++    $fatal(1, "BOOT handoff regression timed out");
++  end
++endmodule
+diff --git a/hw/ip/entropy_src/entropy_src_main_sm_sim.core b/hw/ip/entropy_src/entropy_src_main_sm_sim.core
+new file mode 100644
+index 000000000..bbe474993
+--- /dev/null
++++ b/hw/ip/entropy_src/entropy_src_main_sm_sim.core
+@@ -0,0 +1,33 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:entropy_src_main_sm_sim:0.1"
++description: "Entropy source main FSM BOOT handoff regression"
++filesets:
++  files_rtl:
++    depend:
++      - lowrisc:prim:flop
++      - lowrisc:prim:sparse_fsm
++    files:
++      - rtl/entropy_src_main_sm.sv
++    file_type: systemVerilogSource
++
++  files_dv:
++    files:
++      - dv/tb/entropy_src_main_sm_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    default_tool: vcs
++    filesets:
++      - files_rtl
++      - files_dv
++    toplevel: entropy_src_main_sm_tb
++    tools:
++      vcs:
++        vcs_options:
++          - "-timescale=1ns/1ps"
++        run_options:
++          - "-exitstatus"
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index 385c2aba2..6a714b8d8 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -374,6 +374,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                     es_bus_cmp_alert;
+   logic                     es_thresh_cfg_alert;
+   logic                     es_main_sm_idle;
++  logic                     es_main_sm_boot_done;
+   logic [7:0]               es_main_sm_state;
+   logic                     fifo_write_err_sum;
+   logic                     fifo_read_err_sum;
+@@ -796,6 +797,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+ 
+   // state machine status
+   assign hw2reg.debug_status.main_sm_idle.d = es_main_sm_idle;
++  assign hw2reg.debug_status.main_sm_boot_done.d = es_main_sm_boot_done;
+   assign hw2reg.debug_status.main_sm_state.d = es_main_sm_state;
+ 
+   //--------------------------------------------
+@@ -2334,6 +2336,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .local_escalate_i     (es_cntr_err_sum),
+     .main_sm_alert_o      (es_main_sm_alert),
+     .main_sm_idle_o       (es_main_sm_idle),
++    .main_sm_boot_done_o  (es_main_sm_boot_done),
+     .main_sm_state_o      (es_main_sm_state),
+     .main_sm_err_o        (es_main_sm_err)
+   );
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+index 77f03f9eb..360b90553 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+@@ -33,12 +33,13 @@ module entropy_src_main_sm #(
+   input logic                   local_escalate_i,
+   output logic                  main_sm_alert_o,
+   output logic                  main_sm_idle_o,
++  output logic                  main_sm_boot_done_o,
+   output logic [StateWidth-1:0] main_sm_state_o,
+   output logic                  main_sm_err_o
+ );
+ 
+ // Encoding generated with:
+-// $ ./util/design/sparse-fsm-encode.py -d 3 -m 18 -n 8 \
++// $ ./util/design/sparse-fsm-encode.py -d 3 -m 19 -n 8 \
+ //      -s 281987796 --language=sv
+ //
+ // Hamming distance histogram:
+@@ -46,38 +47,39 @@ module entropy_src_main_sm #(
+ //  0: --
+ //  1: --
+ //  2: --
+-//  3: |||||||||||||||| (31.37%)
+-//  4: |||||||||||||||||||| (37.91%)
+-//  5: |||||||| (15.69%)
+-//  6: |||| (9.15%)
+-//  7: ||| (5.88%)
+-//  8: --
++//  3: |||||||||||||||| (30.41%)
++//  4: |||||||||||||||||||| (38.01%)
++//  5: ||||||||| (17.54%)
++//  6: |||| (8.77%)
++//  7: || (4.68%)
++//  8:  (0.58%)
+ //
+ // Minimum Hamming distance: 3
+-// Maximum Hamming distance: 7
+-// Minimum Hamming weight: 2
+-// Maximum Hamming weight: 7
++// Maximum Hamming distance: 8
++// Minimum Hamming weight: 1
++// Maximum Hamming weight: 6
+ //
+ 
+   typedef enum logic [StateWidth-1:0] {
+-    Idle              = 8'b10001000, // idle
+-    BootHTRunning     = 8'b11101100, // boot mode, wait for health test done pulse
+-    BootPostHTChk     = 8'b01000001, // boot mode, wait for post health test packer not empty state
+-    StartupHTStart    = 8'b00100110, // startup mode, pulse the sha3 start input
+-    StartupPhase1     = 8'b11110110, // startup mode, look for first test pass/fail
+-    StartupPass1      = 8'b01110000, // startup mode, look for first test pass/fail, done if pass
+-    StartupFail1      = 8'b00101101, // startup mode, look for second fail, alert if fail
+-    ContHTStart       = 8'b01101010, // continuous test mode, pulse the sha3 start input
+-    ContHTRunning     = 8'b11111001, // continuous test mode, wait for health test done pulse
+-    Sha3MsgDone       = 8'b10010011, // sha3 mode, all input messages added, ready to process
+-    Sha3Prep          = 8'b00001011, // sha3 mode, request csrng arb to reduce power
+-    Sha3Process       = 8'b01111111, // sha3 mode, pulse the sha3 process input
+-    Sha3Valid         = 8'b00010101, // sha3 mode, wait for sha3 valid indication
+-    Sha3Done          = 8'b10111010, // sha3 mode, capture sha3 result, pulse done input
+-    Sha3Quiesce       = 8'b00011110, // sha3 mode, goto alert state or continuous check mode
+-    AlertState        = 8'b11000010, // if some alert condition occurs, pulse an alert indication
+-    AlertHang         = 8'b10100001, // after pulsing alert signal, hang here until sw handles
+-    Error             = 8'b11001111  // illegal state reached and hang
++    Idle              = 8'b10010101, // idle
++    BootHTRunning     = 8'b10100111, // boot mode, wait for health test done pulse
++    BootPostHTChk     = 8'b01001000, // boot mode, wait for post health test packer not empty state
++    BootPhaseDone     = 8'b11101100, // boot mode, wait for software to disable the block
++    StartupHTStart    = 8'b10111110, // startup mode, pulse the sha3 start input
++    StartupPhase1     = 8'b00101001, // startup mode, look for first test pass/fail
++    StartupPass1      = 8'b01010001, // startup mode, look for first test pass/fail, done if pass
++    StartupFail1      = 8'b01011110, // startup mode, look for second fail, alert if fail
++    ContHTStart       = 8'b11110010, // continuous test mode, pulse the sha3 start input
++    ContHTRunning     = 8'b11001011, // continuous test mode, wait for health test done pulse
++    Sha3MsgDone       = 8'b00000010, // sha3 mode, all input messages added, ready to process
++    Sha3Prep          = 8'b00110011, // sha3 mode, request csrng arb to reduce power
++    Sha3Process       = 8'b10100000, // sha3 mode, pulse the sha3 process input
++    Sha3Valid         = 8'b10011000, // sha3 mode, wait for sha3 valid indication
++    Sha3Done          = 8'b00001111, // sha3 mode, capture sha3 result, pulse done input
++    Sha3Quiesce       = 8'b11111001, // sha3 mode, goto alert state or continuous check mode
++    AlertState        = 8'b00110100, // if some alert condition occurs, pulse an alert indication
++    AlertHang         = 8'b01100101, // after pulsing alert signal, hang here until sw handles
++    Error             = 8'b11000110  // illegal state reached and hang
+   } state_e;
+ 
+   state_e state_d, state_q;
+@@ -113,6 +115,7 @@ module entropy_src_main_sm #(
+     cs_aes_halt_req_o = 1'b0;
+     main_sm_alert_o = 1'b0;
+     main_sm_idle_o = 1'b0;
++    main_sm_boot_done_o = 1'b0;
+     main_sm_err_o = 1'b0;
+     unique case (state_q)
+       Idle: begin
+@@ -155,10 +158,18 @@ module entropy_src_main_sm #(
+             rst_bypass_mode_o = 1'b1;
+             bypass_stage_pop_o = 1'b1;
+             main_stage_push_o = 1'b1;
+-            state_d = StartupHTStart;
++            state_d = BootPhaseDone;
+           end
+         end
+       end
++      BootPhaseDone: begin
++        // Firmware must disable the block and configure the post-boot health tests before
++        // restarting in FIPS mode. Do not generate any more seeds until then.
++        main_sm_boot_done_o = 1'b1;
++        if (!enable_i) begin
++          state_d = Idle;
++        end
++      end
+       StartupHTStart: begin
+         if (!enable_i || sfifo_esfinal_full_i) begin
+           state_d = Idle;
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv b/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv
+index cffe8f05f..90020d0d1 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_reg_pkg.sv
+@@ -553,6 +553,9 @@ package entropy_src_reg_pkg;
+     struct packed {
+       logic        d;
+     } main_sm_idle;
++    struct packed {
++      logic        d;
++    } main_sm_boot_done;
+     struct packed {
+       logic [7:0]  d;
+     } main_sm_state;
+@@ -683,41 +686,41 @@ package entropy_src_reg_pkg;
+ 
+   // HW -> register type
+   typedef struct packed {
+-    entropy_src_hw2reg_intr_state_reg_t intr_state; // [1052:1045]
+-    entropy_src_hw2reg_regwen_reg_t regwen; // [1044:1043]
+-    entropy_src_hw2reg_entropy_data_reg_t entropy_data; // [1042:1011]
+-    entropy_src_hw2reg_repcnt_thresholds_reg_t repcnt_thresholds; // [1010:979]
+-    entropy_src_hw2reg_repcnts_thresholds_reg_t repcnts_thresholds; // [978:947]
+-    entropy_src_hw2reg_adaptp_hi_thresholds_reg_t adaptp_hi_thresholds; // [946:915]
+-    entropy_src_hw2reg_adaptp_lo_thresholds_reg_t adaptp_lo_thresholds; // [914:883]
+-    entropy_src_hw2reg_bucket_thresholds_reg_t bucket_thresholds; // [882:851]
+-    entropy_src_hw2reg_markov_hi_thresholds_reg_t markov_hi_thresholds; // [850:819]
+-    entropy_src_hw2reg_markov_lo_thresholds_reg_t markov_lo_thresholds; // [818:787]
+-    entropy_src_hw2reg_extht_hi_thresholds_reg_t extht_hi_thresholds; // [786:755]
+-    entropy_src_hw2reg_extht_lo_thresholds_reg_t extht_lo_thresholds; // [754:723]
+-    entropy_src_hw2reg_repcnt_hi_watermarks_reg_t repcnt_hi_watermarks; // [722:691]
+-    entropy_src_hw2reg_repcnts_hi_watermarks_reg_t repcnts_hi_watermarks; // [690:659]
+-    entropy_src_hw2reg_adaptp_hi_watermarks_reg_t adaptp_hi_watermarks; // [658:627]
+-    entropy_src_hw2reg_adaptp_lo_watermarks_reg_t adaptp_lo_watermarks; // [626:595]
+-    entropy_src_hw2reg_extht_hi_watermarks_reg_t extht_hi_watermarks; // [594:563]
+-    entropy_src_hw2reg_extht_lo_watermarks_reg_t extht_lo_watermarks; // [562:531]
+-    entropy_src_hw2reg_bucket_hi_watermarks_reg_t bucket_hi_watermarks; // [530:499]
+-    entropy_src_hw2reg_markov_hi_watermarks_reg_t markov_hi_watermarks; // [498:467]
+-    entropy_src_hw2reg_markov_lo_watermarks_reg_t markov_lo_watermarks; // [466:435]
+-    entropy_src_hw2reg_repcnt_total_fails_reg_t repcnt_total_fails; // [434:403]
+-    entropy_src_hw2reg_repcnts_total_fails_reg_t repcnts_total_fails; // [402:371]
+-    entropy_src_hw2reg_adaptp_hi_total_fails_reg_t adaptp_hi_total_fails; // [370:339]
+-    entropy_src_hw2reg_adaptp_lo_total_fails_reg_t adaptp_lo_total_fails; // [338:307]
+-    entropy_src_hw2reg_bucket_total_fails_reg_t bucket_total_fails; // [306:275]
+-    entropy_src_hw2reg_markov_hi_total_fails_reg_t markov_hi_total_fails; // [274:243]
+-    entropy_src_hw2reg_markov_lo_total_fails_reg_t markov_lo_total_fails; // [242:211]
+-    entropy_src_hw2reg_extht_hi_total_fails_reg_t extht_hi_total_fails; // [210:179]
+-    entropy_src_hw2reg_extht_lo_total_fails_reg_t extht_lo_total_fails; // [178:147]
+-    entropy_src_hw2reg_alert_summary_fail_counts_reg_t alert_summary_fail_counts; // [146:131]
+-    entropy_src_hw2reg_alert_fail_counts_reg_t alert_fail_counts; // [130:103]
+-    entropy_src_hw2reg_extht_fail_counts_reg_t extht_fail_counts; // [102:95]
+-    entropy_src_hw2reg_fw_ov_rd_data_reg_t fw_ov_rd_data; // [94:63]
+-    entropy_src_hw2reg_debug_status_reg_t debug_status; // [62:44]
++    entropy_src_hw2reg_intr_state_reg_t intr_state; // [1053:1046]
++    entropy_src_hw2reg_regwen_reg_t regwen; // [1045:1044]
++    entropy_src_hw2reg_entropy_data_reg_t entropy_data; // [1043:1012]
++    entropy_src_hw2reg_repcnt_thresholds_reg_t repcnt_thresholds; // [1011:980]
++    entropy_src_hw2reg_repcnts_thresholds_reg_t repcnts_thresholds; // [979:948]
++    entropy_src_hw2reg_adaptp_hi_thresholds_reg_t adaptp_hi_thresholds; // [947:916]
++    entropy_src_hw2reg_adaptp_lo_thresholds_reg_t adaptp_lo_thresholds; // [915:884]
++    entropy_src_hw2reg_bucket_thresholds_reg_t bucket_thresholds; // [883:852]
++    entropy_src_hw2reg_markov_hi_thresholds_reg_t markov_hi_thresholds; // [851:820]
++    entropy_src_hw2reg_markov_lo_thresholds_reg_t markov_lo_thresholds; // [819:788]
++    entropy_src_hw2reg_extht_hi_thresholds_reg_t extht_hi_thresholds; // [787:756]
++    entropy_src_hw2reg_extht_lo_thresholds_reg_t extht_lo_thresholds; // [755:724]
++    entropy_src_hw2reg_repcnt_hi_watermarks_reg_t repcnt_hi_watermarks; // [723:692]
++    entropy_src_hw2reg_repcnts_hi_watermarks_reg_t repcnts_hi_watermarks; // [691:660]
++    entropy_src_hw2reg_adaptp_hi_watermarks_reg_t adaptp_hi_watermarks; // [659:628]
++    entropy_src_hw2reg_adaptp_lo_watermarks_reg_t adaptp_lo_watermarks; // [627:596]
++    entropy_src_hw2reg_extht_hi_watermarks_reg_t extht_hi_watermarks; // [595:564]
++    entropy_src_hw2reg_extht_lo_watermarks_reg_t extht_lo_watermarks; // [563:532]
++    entropy_src_hw2reg_bucket_hi_watermarks_reg_t bucket_hi_watermarks; // [531:500]
++    entropy_src_hw2reg_markov_hi_watermarks_reg_t markov_hi_watermarks; // [499:468]
++    entropy_src_hw2reg_markov_lo_watermarks_reg_t markov_lo_watermarks; // [467:436]
++    entropy_src_hw2reg_repcnt_total_fails_reg_t repcnt_total_fails; // [435:404]
++    entropy_src_hw2reg_repcnts_total_fails_reg_t repcnts_total_fails; // [403:372]
++    entropy_src_hw2reg_adaptp_hi_total_fails_reg_t adaptp_hi_total_fails; // [371:340]
++    entropy_src_hw2reg_adaptp_lo_total_fails_reg_t adaptp_lo_total_fails; // [339:308]
++    entropy_src_hw2reg_bucket_total_fails_reg_t bucket_total_fails; // [307:276]
++    entropy_src_hw2reg_markov_hi_total_fails_reg_t markov_hi_total_fails; // [275:244]
++    entropy_src_hw2reg_markov_lo_total_fails_reg_t markov_lo_total_fails; // [243:212]
++    entropy_src_hw2reg_extht_hi_total_fails_reg_t extht_hi_total_fails; // [211:180]
++    entropy_src_hw2reg_extht_lo_total_fails_reg_t extht_lo_total_fails; // [179:148]
++    entropy_src_hw2reg_alert_summary_fail_counts_reg_t alert_summary_fail_counts; // [147:132]
++    entropy_src_hw2reg_alert_fail_counts_reg_t alert_fail_counts; // [131:104]
++    entropy_src_hw2reg_extht_fail_counts_reg_t extht_fail_counts; // [103:96]
++    entropy_src_hw2reg_fw_ov_rd_data_reg_t fw_ov_rd_data; // [95:64]
++    entropy_src_hw2reg_debug_status_reg_t debug_status; // [63:44]
+     entropy_src_hw2reg_recov_alert_sts_reg_t recov_alert_sts; // [43:18]
+     entropy_src_hw2reg_err_code_reg_t err_code; // [17:0]
+   } entropy_src_hw2reg_t;
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_reg_top.sv b/hw/ip/entropy_src/rtl/entropy_src_reg_top.sv
+index 461d170fe..940c3a8f7 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_reg_top.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_reg_top.sv
+@@ -309,6 +309,7 @@ module entropy_src_reg_top (
+   logic debug_status_sha3_absorbed_qs;
+   logic debug_status_sha3_err_qs;
+   logic debug_status_main_sm_idle_qs;
++  logic debug_status_main_sm_boot_done_qs;
+   logic [7:0] debug_status_main_sm_state_qs;
+   logic recov_alert_sts_we;
+   logic recov_alert_sts_fips_enable_field_alert_qs;
+@@ -2111,6 +2112,20 @@ module entropy_src_reg_top (
+     .qs     (debug_status_main_sm_idle_qs)
+   );
+ 
++  //   F[main_sm_boot_done]: 17:17
++  prim_subreg_ext #(
++    .DW    (1)
++  ) u_debug_status_main_sm_boot_done (
++    .re     (debug_status_re),
++    .we     (1'b0),
++    .wd     ('0),
++    .d      (hw2reg.debug_status.main_sm_boot_done.d),
++    .qre    (),
++    .qe     (),
++    .q      (),
++    .qs     (debug_status_main_sm_boot_done_qs)
++  );
++
+   //   F[main_sm_state]: 31:24
+   prim_subreg_ext #(
+     .DW    (8)
+@@ -3261,6 +3276,7 @@ module entropy_src_reg_top (
+         reg_rdata_next[8] = debug_status_sha3_absorbed_qs;
+         reg_rdata_next[9] = debug_status_sha3_err_qs;
+         reg_rdata_next[16] = debug_status_main_sm_idle_qs;
++        reg_rdata_next[17] = debug_status_main_sm_boot_done_qs;
+         reg_rdata_next[31:24] = debug_status_main_sm_state_qs;
+       end
+ 

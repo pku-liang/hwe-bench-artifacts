@@ -1,0 +1,106 @@
+diff --git a/rules/opentitan/cc.bzl b/rules/opentitan/cc.bzl
+index 64d2bde41c..f5492fc65c 100644
+--- a/rules/opentitan/cc.bzl
++++ b/rules/opentitan/cc.bzl
+@@ -160,6 +160,74 @@ def _binary_name(ctx, exec_env):
+         exec_env = exec_env.exec_env,
+     )
+ 
++def _update_manifest_address_translation(ctx, name, manifest, mapfile):
++    """Update the address_translation field from the final link map.
++
++    The linker script computes `_manifest_address_translation` from the actual
++    `_text_start` address. If that symbol is unavailable, fall back to checking
++    `_text_start` against the eFlash region in the map file. Other manifests
++    are copied unchanged.
++    """
++    output = ctx.actions.declare_file("{}.{}.address_translation.json".format(name, manifest.basename))
++    script = ctx.actions.declare_file("{}.{}.update_manifest.sh".format(name, manifest.basename))
++    ctx.actions.write(script, r'''#!/bin/bash
++set -e
++
++mapfile="$1"
++manifest="$2"
++out="$3"
++
++# Only ROM_EXT manifests carry the ROM_EXT identifier.
++if ! grep -q '"0x4552544f"' "$manifest"; then
++  cp "$manifest" "$out"
++  exit 0
++fi
++
++get_symbol() {
++  symbol="$1"
++  grep -E "^[[:space:]]*[0-9a-fA-F]+[[:space:]]+${symbol}([[:space:]]|$)" "$mapfile" | \
++    tail -n1 | sed -E 's/^[[:space:]]*([0-9a-fA-F]+)[[:space:]]+.*$/\1/' || true
++}
++
++translation=$(get_symbol _manifest_address_translation)
++old=$(grep -E "^[[:space:]]*\"address_translation\"" "$manifest" | tail -n1 | sed -E 's/^[[:space:]]*"address_translation"[[:space:]]*:[[:space:]]*"([^"]+)".*$/\1/') || true
++if [ -z "$translation" ]; then
++  text_start=$(get_symbol _text_start)
++  if [ -n "$text_start" ]; then
++    eflash_origin=$(awk '$1 == "eflash" {print $2; exit}' "$mapfile")
++    eflash_length=$(awk '$1 == "eflash" {print $3; exit}' "$mapfile")
++    if [ -n "$eflash_origin" ] && [ -n "$eflash_length" ]; then
++      text=$(printf '%d' "0x${text_start#0x}")
++      origin=$(printf '%d' "0x${eflash_origin#0x}")
++      length=$(printf '%d' "0x${eflash_length#0x}")
++      if [ "$text" -ge "$origin" ] && [ "$text" -lt "$((origin + length))" ]; then
++        translation=0x1d4
++      else
++        translation=0x739
++      fi
++    fi
++  fi
++fi
++
++case "$old" in
++  0x1d4|0x1D4|0x739|0x739) recognized=true ;;
++  *) recognized=false ;;
++esac
++
++if [ -n "$translation" ] && { [ -z "$old" ] || [ "$recognized" = true ]; }; then
++  sed -E 's/("address_translation"[[:space:]]*:[[:space:]]*)"([^"]+)"/\1"'"$translation"'/' "$manifest" > "$out"
++else
++  cp "$manifest" "$out"
++fi
++''', is_executable = True)
++    ctx.actions.run(
++        executable = script,
++        inputs = [manifest, mapfile],
++        outputs = [output],
++        arguments = [mapfile.path, manifest.path, output.path],
++    )
++    return output
++
+ def _build_binary(ctx, exec_env, name, deps, kind):
+     """Build a binary, sign and perform output file transformations.
+ 
+@@ -191,6 +259,8 @@ def _build_binary(ctx, exec_env, name, deps, kind):
+     )
+ 
+     manifest = get_fallback(ctx, "file.manifest", exec_env)
++    if manifest:
++        manifest = _update_manifest_address_translation(ctx, name, manifest, mapfile)
+     ecdsa_key = get_fallback(ctx, "attr.ecdsa_key", exec_env)
+     rsa_key = get_fallback(ctx, "attr.rsa_key", exec_env)
+     spx_key = get_fallback(ctx, "attr.spx_key", exec_env)
+diff --git a/sw/device/silicon_creator/rom_ext/rom_ext_common.ld b/sw/device/silicon_creator/rom_ext/rom_ext_common.ld
+index f3989e894a..5e28922821 100644
+--- a/sw/device/silicon_creator/rom_ext/rom_ext_common.ld
++++ b/sw/device/silicon_creator/rom_ext/rom_ext_common.ld
+@@ -88,6 +88,13 @@ SECTIONS {
+     . = ALIGN(4);
+   } > rom_ext_flash
+ 
++  /*
++   * Address translation is only necessary when the text section is linked
++   * outside of eFlash. eFlash is the normal location for ROM_EXT images.
++   */
++  _manifest_address_translation =
++      (_text_start < ORIGIN(eflash) + LENGTH(eflash)) ? 0x1d4 : 0x739;
++
+   /**
+    * Shutdown text section, containing shutdown function(s).
+    *

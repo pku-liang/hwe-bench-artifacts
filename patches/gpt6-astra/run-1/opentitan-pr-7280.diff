@@ -1,0 +1,356 @@
+diff --git a/hw/ip/kmac/data/kmac.hjson b/hw/ip/kmac/data/kmac.hjson
+index a0e3e2baa..142029117 100644
+--- a/hw/ip/kmac/data/kmac.hjson
++++ b/hw/ip/kmac/data/kmac.hjson
+@@ -249,6 +249,10 @@
+ 
+           In SwMode, the software should update the internal LFSR seed
+           through !!ENTROPY_SEED_LOWER and !!ENTROPY_SEED_UPPER.
++
++          The entropy generator captures this field when software first sets
++          !!CFG.entropy_ready. Later writes do not change the active entropy
++          mode until the KMAC IP is reset.
+           '''
+ 
+           enum: [
+diff --git a/hw/ip/kmac/doc/_index.md b/hw/ip/kmac/doc/_index.md
+index 47f2c937d..cd7787f6b 100644
+--- a/hw/ip/kmac/doc/_index.md
++++ b/hw/ip/kmac/doc/_index.md
+@@ -328,6 +328,7 @@ If SW misconfigures the entropy mode and let the entropy module prepare the rand
+ The state machine moves to Wait state after reporting the error.
+ 
+ The SW may move the state machine to the reset state by issuing {{<regref "CFG.err_processed" >}}.
++Changing the captured entropy mode requires resetting the KMAC IP.
+ 
+ #### UnexpectedModeStrength (0x06)
+ 
+diff --git a/hw/ip/kmac/dv/kmac_entropy_tb.sv b/hw/ip/kmac/dv/kmac_entropy_tb.sv
+new file mode 100644
+index 000000000..0e5491988
+--- /dev/null
++++ b/hw/ip/kmac/dv/kmac_entropy_tb.sv
+@@ -0,0 +1,184 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module kmac_entropy_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import kmac_pkg::*;
++
++  bit clk_i = 0;
++  logic rst_ni;
++  entropy_mode_e mode;
++  logic entropy_ready, entropy_req, entropy_ack, entropy_refresh_req;
++  logic [MsgWidth-1:0] entropy_data;
++  logic rand_valid, rand_consumed, in_keyblock, seed_update;
++  logic [sha3_pkg::StateW-1:0] rand_data;
++  logic [63:0] seed_data;
++  logic [kmac_reg_pkg::HashCntW-1:0] hash_cnt, hash_threshold;
++  err_t err;
++
++  always #5ns clk_i = ~clk_i;
++
++  kmac_entropy dut (
++    .clk_i,
++    .rst_ni,
++    .entropy_req_o(entropy_req),
++    .entropy_ack_i(entropy_ack),
++    .entropy_data_i(entropy_data),
++    .rand_valid_o(rand_valid),
++    .rand_data_o(rand_data),
++    .rand_consumed_i(rand_consumed),
++    .in_keyblock_i(in_keyblock),
++    .mode_i(mode),
++    .entropy_ready_i(entropy_ready),
++    .fast_process_i(1'b0),
++    .seed_update_i(seed_update),
++    .seed_data_i(seed_data),
++    .entropy_refresh_req_i(entropy_refresh_req),
++    .wait_timer_prescaler_i('0),
++    .wait_timer_limit_i('0),
++    .hash_cnt_o(hash_cnt),
++    .hash_cnt_clr_i(1'b0),
++    .hash_threshold_i(hash_threshold),
++    .err_o(err),
++    .err_processed_i(1'b0)
++  );
++
++  task automatic tick();
++    @(posedge clk_i);
++    #1ns;
++  endtask
++
++  task automatic reset_dut();
++    rst_ni = 0;
++    mode = EntropyModeNone;
++    entropy_ready = 0;
++    entropy_ack = 0;
++    entropy_data = '0;
++    entropy_refresh_req = 0;
++    rand_consumed = 0;
++    in_keyblock = 0;
++    seed_update = 0;
++    seed_data = 64'h0123_4567_89ab_cdef;
++    hash_threshold = '0;
++    repeat (2) tick();
++    rst_ni = 1;
++    tick();
++  endtask
++
++  task automatic configure(entropy_mode_e selected_mode);
++    mode = selected_mode;
++    entropy_ready = 1;
++    tick();
++    entropy_ready = 0;
++  endtask
++
++  task automatic wait_for_entropy();
++    for (int i = 0; i < 20; i++) begin
++      if (rand_valid === 1'b1) return;
++      tick();
++    end
++    $fatal(1, "Timed out waiting for expanded entropy");
++  endtask
++
++  task automatic check_seed(logic [63:0] expected_seed);
++    wait_for_entropy();
++    // The first stored LFSR word is the seed itself, before any expansion steps.
++    if (rand_data[63:0] !== expected_seed) begin
++      $fatal(1, "Wrong entropy source: expected seed %h, got %h",
++             expected_seed, rand_data[63:0]);
++    end
++  endtask
++
++  task automatic supply_edn(logic [63:0] new_seed);
++    for (int i = 0; i < 20 && entropy_req !== 1'b1; i++) tick();
++    if (entropy_req !== 1'b1) $fatal(1, "EDN request missing");
++    // Exercise a delayed EDN response and require the request to stay asserted.
++    repeat (3) begin
++      tick();
++      if (entropy_req !== 1'b1) $fatal(1, "EDN request dropped before acknowledgement");
++    end
++    entropy_data = new_seed;
++    entropy_ack = 1;
++    tick();
++    entropy_ack = 0;
++    if (rand_valid !== 1'b0) $fatal(1, "Entropy was not invalidated for reseeding");
++    if (entropy_req !== 1'b0) $fatal(1, "EDN acknowledgement was not consumed");
++    check_seed(new_seed);
++  endtask
++
++  always @(posedge clk_i) begin
++    if (rst_ni && err.valid) $fatal(1, "Unexpected entropy error: %h", err);
++  end
++
++  initial begin
++    reset_dut();
++    // Mode writes before entropy_ready must not freeze the configuration.
++    mode = EntropyModeSw;
++    tick();
++    configure(EntropyModeEdn);
++    supply_edn(64'h1234_5678_9abc_def0);
++
++    // Complete a key-block entropy cycle and return to the ready state.
++    in_keyblock = 1;
++    rand_consumed = 1;
++    tick();
++    in_keyblock = 0;
++    rand_consumed = 0;
++    wait_for_entropy();
++
++    // The reported failure: rewrite the mode after initial seeding, then refresh.
++    mode = EntropyModeNone;
++    tick();
++    entropy_refresh_req = 1;
++    tick();
++    entropy_refresh_req = 0;
++    supply_edn(64'hfedc_ba98_7654_3210);
++
++    // Further ready pulses and every mode encoding must preserve the EDN source.
++    for (int i = 0; i < 4; i++) begin
++      configure(entropy_mode_e'(i));
++      entropy_refresh_req = 1;
++      tick();
++      entropy_refresh_req = 0;
++      supply_edn(64'h8765_4321_abcd_ef00 + 64'(i));
++    end
++
++    // Automatic refreshes after a completed hash must use the same source.
++    mode = EntropyModeNone;
++    hash_threshold = 1;
++    in_keyblock = 1;
++    tick();
++    in_keyblock = 0;
++    supply_edn(64'h1357_9bdf_2468_ace0);
++    hash_threshold = 0;
++
++    // Reset unlocks the mode. A rewrite while waiting for a software seed must
++    // not replace the newly selected software source.
++    reset_dut();
++    configure(EntropyModeSw);
++    configure(EntropyModeEdn);
++    mode = EntropyModeNone;
++    seed_update = 1;
++    tick();
++    seed_update = 0;
++    check_seed(seed_data);
++    if (entropy_req !== 1'b0) $fatal(1, "Unexpected EDN request in software mode");
++
++    // Also check a rewrite while the initial EDN request is outstanding.
++    reset_dut();
++    configure(EntropyModeEdn);
++    mode = EntropyModeNone;
++    supply_edn(64'h2468_ace0_1357_9bdf);
++
++    $display("PASS: KMAC entropy mode remains fixed until reset");
++    $finish;
++  end
++
++  initial begin
++    #10us;
++    $fatal(1, "Test timed out");
++  end
++endmodule
+diff --git a/hw/ip/kmac/kmac_entropy_sim.core b/hw/ip/kmac/kmac_entropy_sim.core
+new file mode 100644
+index 000000000..ef1efbd6a
+--- /dev/null
++++ b/hw/ip/kmac/kmac_entropy_sim.core
+@@ -0,0 +1,38 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:kmac_entropy_sim:0.1"
++description: "KMAC entropy source configuration regression"
++
++filesets:
++  files_rtl:
++    depend:
++      - lowrisc:prim:flop
++      - lowrisc:prim:lfsr
++    files:
++      - rtl/sha3_pkg.sv
++      - rtl/kmac_pkg.sv
++      - rtl/kmac_reg_pkg.sv
++      - rtl/kmac_entropy.sv
++    file_type: systemVerilogSource
++
++  files_dv:
++    files:
++      - dv/kmac_entropy_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    default_tool: vcs
++    filesets:
++      - files_rtl
++      - files_dv
++    toplevel: kmac_entropy_tb
++    tools:
++      vcs:
++        vcs_options:
++          - "-full64"
++          - "-timescale=1ns/1ps"
++        run_options:
++          - "-exitstatus"
+diff --git a/hw/ip/kmac/rtl/kmac_entropy.sv b/hw/ip/kmac/rtl/kmac_entropy.sv
+index 461b86d09..517c5cbe9 100644
+--- a/hw/ip/kmac/rtl/kmac_entropy.sv
++++ b/hw/ip/kmac/rtl/kmac_entropy.sv
+@@ -142,9 +142,9 @@ module kmac_entropy
+     // replicating the PR entropy five times w/ compile-time shuffling scheme.
+     StRandExpand = 10'b 1011110110,
+ 
+-    // ErrWaitExpired: If Edn timer expires, FSM moves to this state and wait
+-    // the software response. Software should switch to manual mode then disable
+-    // the timer (to 0) and update the seed via register interface.
++    // ErrWaitExpired: If Edn timer expires, FSM moves to this state and waits
++    // for the software response. Software can adjust the timer and retry;
++    // changing the entropy mode requires an IP reset.
+     StRandErrWaitExpired = 10'b 0000001100,
+ 
+     // ErrNoValidMode: If SW sets entropy ready but the mode is not either
+@@ -167,6 +167,9 @@ module kmac_entropy
+   // Signals //
+   /////////////
+ 
++  entropy_mode_e mode_d, mode_q;
++  logic mode_latched_q;
++
+   // Timers
+   // "Wait Timer": This timer is in active when FSM sends entropy request to EDN
+   //   If EDN does not return the entropy data until the timer expired, FSM
+@@ -202,6 +205,21 @@ module kmac_entropy
+   // Datapath //
+   //////////////
+ 
++  // Capture the entropy mode when software first completes configuration.
++  // Later CFG writes, including entropy_ready pulses, cannot change the source
++  // until the IP is reset.
++  assign mode_d = (entropy_ready_i && !mode_latched_q) ? mode_i : mode_q;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      mode_q <= EntropyModeNone;
++      mode_latched_q <= 1'b 0;
++    end else begin
++      mode_q <= mode_d;
++      if (entropy_ready_i) mode_latched_q <= 1'b 1;
++    end
++  end
++
+   // Timers ===================================================================
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -277,7 +295,7 @@ module kmac_entropy
+   //// FSM controls the seed enable signal `lfsr_seed_en`.
+   //// Seed selection
+   always_comb begin
+-    unique case (mode_i)
++    unique case (mode_q)
+       EntropyModeNone: lfsr_seed = '0;
+       // TODO: Check EDN Bus width
+       EntropyModeEdn:  lfsr_seed = entropy_data_i;
+@@ -285,7 +303,7 @@ module kmac_entropy
+       default:         lfsr_seed = '0;
+     endcase
+   end
+-  `ASSERT_KNOWN(ModeKnown_A, mode_i)
++  `ASSERT_KNOWN(ModeKnown_A, mode_q)
+ 
+   prim_lfsr #(
+     .LfsrDw(EntropyLfsrW),
+@@ -421,7 +439,8 @@ module kmac_entropy
+           rand_valid_clear = 1'b 1;
+ 
+           // SW has configured KMAC
+-          unique case (mode_i)
++          // Use the mode being captured on the first entropy_ready pulse.
++          unique case (mode_d)
+             EntropyModeSw: begin
+               st_d = StSwSeedWait;
+             end
+@@ -557,7 +576,7 @@ module kmac_entropy
+ 
+         err_o = '{ valid: 1'b 1,
+                    code: ErrIncorrectEntropyMode,
+-                   info: 24'(mode_i)
++                   info: 24'(mode_q)
+                  };
+       end
+ 
+@@ -586,6 +605,8 @@ module kmac_entropy
+   // Assertions //
+   ////////////////
+ 
++  `ASSERT(ModeStable_A, mode_latched_q |=> $stable(mode_q))
++
+   // entropy storage cannot be exceed the Entry number.
+   // filled is asserted when the storage index meets the Entry number.
+   // So, if filled, no update signal shall be asserted

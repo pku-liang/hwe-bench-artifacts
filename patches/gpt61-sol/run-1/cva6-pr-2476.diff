@@ -1,0 +1,463 @@
+diff --git a/core/load_store_unit.sv b/core/load_store_unit.sv
+index c1db6e1d..a0e8fd9e 100644
+--- a/core/load_store_unit.sv
++++ b/core/load_store_unit.sv
+@@ -289,6 +289,9 @@ module load_store_unit
+     );
+ 
+   end else begin : gen_no_mmu
++    riscv::pmp_access_t pmp_access_type;
++    logic              pmp_data_allow;
++    exception_t        pmp_exception;
+ 
+     if (CVA6Cfg.VLEN > CVA6Cfg.PLEN) begin
+       assign mmu_vaddr_plen   = mmu_vaddr[CVA6Cfg.PLEN-1:0];
+@@ -317,6 +320,38 @@ module load_store_unit
+     assign dtlb_ppn                            = mmu_vaddr_plen[CVA6Cfg.PLEN-1:12];
+     assign dtlb_hit                            = 1'b1;
+ 
++    // Physical accesses still require PMP checks when no MMU is present.
++    assign pmp_access_type = st_translation_req ? riscv::ACCESS_WRITE : riscv::ACCESS_READ;
++
++    pmp #(
++        .CVA6Cfg   (CVA6Cfg),
++        .PLEN      (CVA6Cfg.PLEN),
++        .PMP_LEN   (CVA6Cfg.PLEN - 2),
++        .NR_ENTRIES(CVA6Cfg.NrPMPEntries)
++    ) i_pmp_data (
++        .addr_i       (mmu_vaddr_plen),
++        .priv_lvl_i   (ld_st_priv_lvl_i),
++        .access_type_i(pmp_access_type),
++        .conf_addr_i  (pmpaddr_i),
++        .conf_i       (pmpcfg_i),
++        .allow_o      (pmp_data_allow)
++    );
++
++    always_comb begin
++      pmp_exception = misaligned_exception;
++      pmp_exception.valid = misaligned_exception.valid && translation_req;
++      if (translation_req && !misaligned_exception.valid && !pmp_data_allow) begin
++        pmp_exception.cause = st_translation_req ? riscv::ST_ACCESS_FAULT : riscv::LD_ACCESS_FAULT;
++        pmp_exception.valid = 1'b1;
++        if (CVA6Cfg.TvalEn) pmp_exception.tval = CVA6Cfg.XLEN'(mmu_vaddr_plen);
++        if (CVA6Cfg.RVH) begin
++          pmp_exception.tval2 = '0;
++          pmp_exception.tinst = mmu_tinst;
++          pmp_exception.gva   = ld_st_v_i;
++        end
++      end
++    end
++
+     always_ff @(posedge clk_i or negedge rst_ni) begin
+       if (~rst_ni) begin
+         mmu_paddr         <= '0;
+@@ -325,7 +360,7 @@ module load_store_unit
+       end else begin
+         mmu_paddr         <= mmu_vaddr_plen;
+         translation_valid <= translation_req;
+-        mmu_exception     <= misaligned_exception;
++        mmu_exception     <= pmp_exception;
+       end
+     end
+   end
+diff --git a/core/pmp/tb/lsu/Makefile b/core/pmp/tb/lsu/Makefile
+new file mode 100644
+index 00000000..95db726d
+--- /dev/null
++++ b/core/pmp/tb/lsu/Makefile
+@@ -0,0 +1,36 @@
++# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++
++REPO_ROOT := $(abspath ../../../..)
++TARGET_CFG ?= cv32a65x
++BUILD_DIR ?= $(REPO_ROOT)/build/lsu-pmp/$(TARGET_CFG)
++VERILATOR ?= verilator
++VERILATOR_FLAGS ?=
++LSU_RTL ?= $(REPO_ROOT)/core/load_store_unit.sv
++
++SOURCES := \
++	$(REPO_ROOT)/core/include/config_pkg.sv \
++	$(REPO_ROOT)/core/include/$(TARGET_CFG)_config_pkg.sv \
++	$(REPO_ROOT)/core/include/riscv_pkg.sv \
++	$(REPO_ROOT)/core/include/ariane_pkg.sv \
++	$(REPO_ROOT)/core/include/build_config_pkg.sv \
++	$(REPO_ROOT)/vendor/pulp-platform/common_cells/src/cf_math_pkg.sv \
++	$(REPO_ROOT)/vendor/pulp-platform/common_cells/src/lzc.sv \
++	$(REPO_ROOT)/vendor/pulp-platform/common_cells/src/shift_reg.sv \
++	$(REPO_ROOT)/core/pmp/src/pmp_entry.sv \
++	$(REPO_ROOT)/core/pmp/src/pmp.sv \
++	$(REPO_ROOT)/core/cva6_fifo_v3.sv \
++	$(REPO_ROOT)/core/amo_buffer.sv \
++	$(REPO_ROOT)/core/store_buffer.sv \
++	$(REPO_ROOT)/core/store_unit.sv \
++	$(REPO_ROOT)/core/load_unit.sv \
++	$(REPO_ROOT)/core/lsu_bypass.sv \
++	$(LSU_RTL) \
++	lsu_pmp_tb.sv
++
++.PHONY: test
++test:
++	mkdir -p $(BUILD_DIR)
++	$(VERILATOR) --binary --timing --timescale 1ns/1ps --assert -Wno-fatal -j 1 \
++		--top-module lsu_pmp_tb --Mdir $(BUILD_DIR) \
++		$(VERILATOR_FLAGS) $(SOURCES)
++	$(BUILD_DIR)/Vlsu_pmp_tb
+diff --git a/core/pmp/tb/lsu/lsu_pmp_tb.sv b/core/pmp/tb/lsu/lsu_pmp_tb.sv
+new file mode 100644
+index 00000000..9a67b539
+--- /dev/null
++++ b/core/pmp/tb/lsu/lsu_pmp_tb.sv
+@@ -0,0 +1,353 @@
++// SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++
++module lsu_pmp_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import ariane_pkg::*;
++
++  parameter bit TvalEn = cva6_config_pkg::cva6_cfg.TvalEn;
++  parameter int unsigned NrPMPEntries = cva6_config_pkg::cva6_cfg.NrPMPEntries;
++
++  function automatic config_pkg::cva6_cfg_t test_config();
++    config_pkg::cva6_cfg_t cfg = build_config_pkg::build_config(cva6_config_pkg::cva6_cfg);
++    cfg.MmuPresent = 1'b0;
++    cfg.TvalEn = TvalEn;
++    cfg.NrPMPEntries = NrPMPEntries;
++    return cfg;
++  endfunction
++
++  localparam config_pkg::cva6_cfg_t CVA6Cfg = test_config();
++  localparam logic [CVA6Cfg.XLEN-1:0] ProtectedAddr = CVA6Cfg.XLEN'('h8000_1000);
++  localparam logic [CVA6Cfg.XLEN-1:0] StoreData = 'h1234_5678;
++  localparam logic [CVA6Cfg.TRANS_ID_BITS-1:0] TransId = 3;
++
++  typedef struct packed {
++    logic [CVA6Cfg.XLEN-1:0] cause;
++    logic [CVA6Cfg.XLEN-1:0] tval;
++    logic [CVA6Cfg.GPLEN-1:0] tval2;
++    logic [31:0] tinst;
++    logic gva;
++    logic valid;
++  } exception_t;
++
++  typedef struct packed {
++    fu_t fu;
++    fu_op operation;
++    logic [CVA6Cfg.XLEN-1:0] operand_a;
++    logic [CVA6Cfg.XLEN-1:0] operand_b;
++    logic [CVA6Cfg.XLEN-1:0] imm;
++    logic [CVA6Cfg.TRANS_ID_BITS-1:0] trans_id;
++  } fu_data_t;
++
++  typedef struct packed {
++    logic valid;
++    logic [CVA6Cfg.VLEN-1:0] vaddr;
++    logic [31:0] tinst;
++    logic hs_ld_st_inst;
++    logic hlvx_inst;
++    logic overflow;
++    logic g_overflow;
++    logic [CVA6Cfg.XLEN-1:0] data;
++    logic [(CVA6Cfg.XLEN/8)-1:0] be;
++    fu_t fu;
++    fu_op operation;
++    logic [CVA6Cfg.TRANS_ID_BITS-1:0] trans_id;
++  } lsu_ctrl_t;
++
++  typedef struct packed {
++    logic fetch_valid;
++    logic [CVA6Cfg.PLEN-1:0] fetch_paddr;
++    exception_t fetch_exception;
++  } icache_areq_t;
++
++  typedef struct packed {
++    logic fetch_req;
++    logic [CVA6Cfg.VLEN-1:0] fetch_vaddr;
++  } icache_arsp_t;
++
++  typedef struct packed {
++    logic [CVA6Cfg.DCACHE_INDEX_WIDTH-1:0] address_index;
++    logic [CVA6Cfg.DCACHE_TAG_WIDTH-1:0] address_tag;
++    logic [CVA6Cfg.XLEN-1:0] data_wdata;
++    logic [CVA6Cfg.DCACHE_USER_WIDTH-1:0] data_wuser;
++    logic data_req;
++    logic data_we;
++    logic [(CVA6Cfg.XLEN/8)-1:0] data_be;
++    logic [1:0] data_size;
++    logic [CVA6Cfg.DcacheIdWidth-1:0] data_id;
++    logic kill_req;
++    logic tag_valid;
++  } dcache_req_i_t;
++
++  typedef struct packed {
++    logic data_gnt;
++    logic data_rvalid;
++    logic [CVA6Cfg.DcacheIdWidth-1:0] data_rid;
++    logic [CVA6Cfg.XLEN-1:0] data_rdata;
++    logic [CVA6Cfg.DCACHE_USER_WIDTH-1:0] data_ruser;
++  } dcache_req_o_t;
++
++  logic clk_i = 1'b0;
++  logic rst_ni = 1'b0;
++  logic lsu_valid_i, lsu_ready_o, commit_i, commit_ready_o;
++  logic load_valid_o, store_valid_o;
++  logic [CVA6Cfg.TRANS_ID_BITS-1:0] load_trans_id_o, store_trans_id_o;
++  logic [CVA6Cfg.XLEN-1:0] load_result_o;
++  exception_t load_exception_o, store_exception_o;
++  fu_data_t fu_data_i;
++  riscv::priv_lvl_t ld_st_priv_lvl_i;
++  riscv::pmpcfg_t [CVA6Cfg.NrPMPEntries-1:0] pmpcfg_i;
++  logic [CVA6Cfg.NrPMPEntries-1:0][CVA6Cfg.PLEN-3:0] pmpaddr_i;
++  dcache_req_o_t [2:0] dcache_req_ports_i;
++  dcache_req_i_t [2:0] dcache_req_ports_o;
++  logic load_pending;
++  logic [CVA6Cfg.DcacheIdWidth-1:0] load_id;
++  int unsigned cases_run = 0;
++
++  always #5ns clk_i = ~clk_i;
++
++  // Model a cache hit, including the response acknowledging a killed load.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      load_pending <= 1'b0;
++      load_id <= '0;
++    end else begin
++      if (dcache_req_ports_o[1].tag_valid) load_pending <= 1'b0;
++      if (dcache_req_ports_o[1].data_req && dcache_req_ports_i[1].data_gnt) begin
++        load_pending <= 1'b1;
++        load_id <= dcache_req_ports_o[1].data_id;
++      end
++    end
++  end
++
++  always_comb begin
++    dcache_req_ports_i = '0;
++    dcache_req_ports_i[1].data_gnt = 1'b1;
++    dcache_req_ports_i[1].data_rvalid = load_pending && dcache_req_ports_o[1].tag_valid;
++    dcache_req_ports_i[1].data_rid = load_id;
++    dcache_req_ports_i[1].data_rdata = StoreData;
++    dcache_req_ports_i[2].data_gnt = 1'b1;
++  end
++
++  load_store_unit #(
++      .CVA6Cfg(CVA6Cfg),
++      .dcache_req_i_t(dcache_req_i_t),
++      .dcache_req_o_t(dcache_req_o_t),
++      .exception_t(exception_t),
++      .fu_data_t(fu_data_t),
++      .icache_areq_t(icache_areq_t),
++      .icache_arsp_t(icache_arsp_t),
++      .lsu_ctrl_t(lsu_ctrl_t)
++  ) dut (
++      .clk_i,
++      .rst_ni,
++      .flush_i(1'b0),
++      .stall_st_pending_i(1'b0),
++      .no_st_pending_o(),
++      .amo_valid_commit_i(1'b0),
++      .tinst_i('0),
++      .fu_data_i,
++      .lsu_ready_o,
++      .lsu_valid_i,
++      .load_trans_id_o,
++      .load_result_o,
++      .load_valid_o,
++      .load_exception_o,
++      .store_trans_id_o,
++      .store_result_o(),
++      .store_valid_o,
++      .store_exception_o,
++      .commit_i,
++      .commit_ready_o,
++      .commit_tran_id_i(TransId),
++      .enable_translation_i(1'b0),
++      .enable_g_translation_i(1'b0),
++      .en_ld_st_translation_i(1'b0),
++      .en_ld_st_g_translation_i(1'b0),
++      .icache_areq_i(icache_arsp_t'('0)),
++      .icache_areq_o(),
++      .priv_lvl_i(riscv::PRIV_LVL_M),
++      .v_i(1'b0),
++      .ld_st_priv_lvl_i,
++      .ld_st_v_i(1'b0),
++      .csr_hs_ld_st_inst_o(),
++      .sum_i(1'b0),
++      .vs_sum_i(1'b0),
++      .mxr_i(1'b0),
++      .vmxr_i(1'b0),
++      .satp_ppn_i('0),
++      .asid_i('0),
++      .vsatp_ppn_i('0),
++      .vs_asid_i('0),
++      .hgatp_ppn_i('0),
++      .vmid_i('0),
++      .asid_to_be_flushed_i('0),
++      .vmid_to_be_flushed_i('0),
++      .vaddr_to_be_flushed_i('0),
++      .gpaddr_to_be_flushed_i('0),
++      .flush_tlb_i(1'b0),
++      .flush_tlb_vvma_i(1'b0),
++      .flush_tlb_gvma_i(1'b0),
++      .itlb_miss_o(),
++      .dtlb_miss_o(),
++      .dcache_req_ports_i,
++      .dcache_req_ports_o,
++      .dcache_wbuffer_empty_i(1'b1),
++      .dcache_wbuffer_not_ni_i(1'b1),
++      .amo_req_o(),
++      .amo_resp_i(amo_resp_t'('0)),
++      .pmpcfg_i,
++      .pmpaddr_i,
++      .rvfi_lsu_ctrl_o(),
++      .rvfi_mem_paddr_o()
++  );
++
++  task automatic run_access(
++      input string name,
++      input bit is_store,
++      input logic [CVA6Cfg.XLEN-1:0] address,
++      input riscv::priv_lvl_t privilege,
++      input bit locked,
++      input logic [2:0] permissions,
++      input logic [CVA6Cfg.XLEN-1:0] cause,
++      input riscv::pmp_addr_mode_t mode = riscv::NAPOT
++  );
++    exception_t result_exception;
++    logic [CVA6Cfg.XLEN-1:0] expected_cause;
++    logic [CVA6Cfg.XLEN-1:0] expected_tval;
++    bit completed;
++
++    @(negedge clk_i);
++    rst_ni = 1'b0;
++    lsu_valid_i = 1'b0;
++    commit_i = 1'b0;
++    fu_data_i = '0;
++    ld_st_priv_lvl_i = privilege;
++    pmpcfg_i = '0;
++    pmpaddr_i = '0;
++    if (CVA6Cfg.NrPMPEntries > 0) begin
++      pmpcfg_i[0].locked = locked;
++      pmpcfg_i[0].addr_mode = mode;
++      pmpcfg_i[0].access_type = riscv::pmpcfg_access_t'(permissions);
++      // An eight-byte NAPOT region, or the equivalent NA4/TOR boundary.
++      pmpaddr_i[0] = (CVA6Cfg.PLEN-2)'(ProtectedAddr >> 2);
++      if (mode == riscv::TOR) pmpaddr_i[0] += 2;
++    end
++    repeat (2) @(negedge clk_i);
++    rst_ni = 1'b1;
++    @(negedge clk_i);
++    assert (lsu_ready_o) else $fatal(1, "%s: LSU not ready after reset", name);
++    assert (!load_exception_o.valid && !store_exception_o.valid)
++    else $fatal(1, "%s: exception without an access request", name);
++    fu_data_i.fu = is_store ? STORE : LOAD;
++    fu_data_i.operation = is_store ? SW : LW;
++    fu_data_i.operand_a = address;
++    fu_data_i.operand_b = StoreData;
++    fu_data_i.trans_id = TransId;
++    lsu_valid_i = 1'b1;
++    @(negedge clk_i);
++    lsu_valid_i = 1'b0;
++
++    completed = 1'b0;
++    for (int cycle = 0; cycle < 12; cycle++) begin
++      #1ns;
++      if (is_store ? store_valid_o : load_valid_o) begin
++        completed = 1'b1;
++        break;
++      end
++      @(negedge clk_i);
++    end
++    assert (completed) else $fatal(1, "%s: access did not complete", name);
++    result_exception = is_store ? store_exception_o : load_exception_o;
++    expected_cause = cause;
++    if (CVA6Cfg.NrPMPEntries == 0 &&
++        (cause == riscv::ST_ACCESS_FAULT || cause == riscv::LD_ACCESS_FAULT)) expected_cause = '0;
++    assert (result_exception.valid == (expected_cause != 0))
++    else $fatal(1, "%s: expected exception valid=%0b, got %0b", name,
++                expected_cause != 0, result_exception.valid);
++    assert ((is_store ? store_trans_id_o : load_trans_id_o) == TransId)
++    else $fatal(1, "%s: wrong transaction ID", name);
++    if (expected_cause != 0) begin
++      assert (result_exception.cause == expected_cause)
++      else $fatal(1, "%s: expected cause %0d, got %0d", name, expected_cause,
++                  result_exception.cause);
++      expected_tval = CVA6Cfg.TvalEn ? CVA6Cfg.XLEN'(CVA6Cfg.PLEN'(address)) : '0;
++      assert (result_exception.tval == expected_tval)
++      else $fatal(1, "%s: wrong fault address: %h", name, result_exception.tval);
++    end else if (!is_store) begin
++      assert (load_result_o == StoreData) else $fatal(1, "%s: wrong load data", name);
++    end
++
++    if (is_store) begin
++      @(negedge clk_i);
++      #1ns;
++      if (expected_cause != 0) begin
++        assert (dut.i_store_unit.store_buffer_empty_o && !dcache_req_ports_o[2].data_req)
++        else $fatal(1, "%s: denied store entered the store buffer", name);
++      end else begin
++        assert (!dut.i_store_unit.store_buffer_empty_o && commit_ready_o)
++        else $fatal(1, "%s: allowed store was not buffered", name);
++        commit_i = 1'b1;
++        @(negedge clk_i);
++        commit_i = 1'b0;
++        #1ns;
++        assert (dcache_req_ports_o[2].data_req && dcache_req_ports_o[2].data_we &&
++                {dcache_req_ports_o[2].address_tag, dcache_req_ports_o[2].address_index} ==
++                CVA6Cfg.PLEN'(address))
++        else $fatal(1, "%s: allowed store did not reach the cache", name);
++      end
++    end
++    cases_run++;
++  endtask
++
++  initial begin
++    lsu_valid_i = 1'b0;
++    commit_i = 1'b0;
++    fu_data_i = '0;
++    ld_st_priv_lvl_i = riscv::PRIV_LVL_M;
++    pmpcfg_i = '0;
++    pmpaddr_i = '0;
++
++    run_access("locked M-mode store denied", 1, ProtectedAddr, riscv::PRIV_LVL_M,
++               1, 3'b001, riscv::ST_ACCESS_FAULT);
++    run_access("locked M-mode load denied", 0, ProtectedAddr, riscv::PRIV_LVL_M,
++               1, 3'b000, riscv::LD_ACCESS_FAULT);
++    run_access("read-only load allowed", 0, ProtectedAddr, riscv::PRIV_LVL_M, 1, 3'b001, 0);
++    run_access("writable store allowed", 1, ProtectedAddr, riscv::PRIV_LVL_M, 1, 3'b011, 0);
++    run_access("unlocked M-mode store allowed", 1, ProtectedAddr, riscv::PRIV_LVL_M,
++               0, 3'b001, 0);
++    run_access("effective U-mode store denied", 1, ProtectedAddr, riscv::PRIV_LVL_U,
++               0, 3'b001, riscv::ST_ACCESS_FAULT);
++    run_access("effective S-mode store denied", 1, ProtectedAddr, riscv::PRIV_LVL_S,
++               0, 3'b001, riscv::ST_ACCESS_FAULT);
++    run_access("U-mode load allowed", 0, ProtectedAddr, riscv::PRIV_LVL_U, 0, 3'b001, 0);
++    run_access("unmatched U-mode store denied", 1, ProtectedAddr + 8, riscv::PRIV_LVL_U,
++               0, 3'b011, riscv::ST_ACCESS_FAULT);
++    run_access("unmatched M-mode store allowed", 1, ProtectedAddr + 8, riscv::PRIV_LVL_M,
++               1, 3'b001, 0);
++    run_access("misaligned store has priority", 1, ProtectedAddr + 1, riscv::PRIV_LVL_M,
++               1, 3'b000, riscv::ST_ADDR_MISALIGNED);
++    run_access("misaligned load has priority", 0, ProtectedAddr + 1, riscv::PRIV_LVL_M,
++               1, 3'b000, riscv::LD_ADDR_MISALIGNED);
++    run_access("NA4 store denied", 1, ProtectedAddr, riscv::PRIV_LVL_M,
++               1, 3'b001, riscv::ST_ACCESS_FAULT, riscv::NA4);
++    run_access("TOR store denied", 1, ProtectedAddr, riscv::PRIV_LVL_M,
++               1, 3'b001, riscv::ST_ACCESS_FAULT, riscv::TOR);
++    run_access("disabled PMP entry ignored", 1, ProtectedAddr, riscv::PRIV_LVL_M,
++               1, 3'b000, 0, riscv::OFF);
++    if (CVA6Cfg.IS_XLEN64) begin
++      run_access("PMP checks the truncated physical address", 1,
++                 ProtectedAddr | (CVA6Cfg.XLEN'(1) << CVA6Cfg.PLEN),
++                 riscv::PRIV_LVL_M, 1, 3'b001, riscv::ST_ACCESS_FAULT);
++    end
++    $display("PASS: %0d no-MMU LSU PMP cases (XLEN=%0d, TvalEn=%0d, NrPMPEntries=%0d)",
++             cases_run, CVA6Cfg.XLEN, CVA6Cfg.TvalEn, CVA6Cfg.NrPMPEntries);
++    $finish;
++  end
++
++  initial begin
++    #20us;
++    $fatal(1, "LSU PMP test timed out");
++  end
++endmodule

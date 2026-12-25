@@ -1,0 +1,201 @@
+diff --git a/hw/ip/keymgr/data/keymgr.hjson b/hw/ip/keymgr/data/keymgr.hjson
+index 33f90381a0..666168bf76 100644
+--- a/hw/ip/keymgr/data/keymgr.hjson
++++ b/hw/ip/keymgr/data/keymgr.hjson
+@@ -709,7 +709,10 @@
+           name: "VAL",
+           resval: "0x100"
+           desc: '''
+-            Number of key manager cycles before the entropy is reseeded
++            Number of internal PRNG updates before the entropy is reseeded.
++
++            The count only advances when key manager updates its internal PRNG and restarts once a reseed completes.
++            Key manager therefore does not request fresh entropy while it is idle.
+           '''
+         },
+       ]
+diff --git a/hw/ip/keymgr/doc/registers.md b/hw/ip/keymgr/doc/registers.md
+index e9bb347d7e..dab20d1a2c 100644
+--- a/hw/ip/keymgr/doc/registers.md
++++ b/hw/ip/keymgr/doc/registers.md
+@@ -306,10 +306,10 @@ Reseed interval for key manager entropy reseed
+ {"reg": [{"name": "VAL", "bits": 16, "attr": ["rw"], "rotate": 0}, {"bits": 16}], "config": {"lanes": 1, "fontsize": 10, "vspace": 80}}
+ ```
+ 
+-|  Bits  |  Type  |  Reset  | Name   | Description                                                 |
+-|:------:|:------:|:-------:|:-------|:------------------------------------------------------------|
+-| 31:16  |        |         |        | Reserved                                                    |
+-|  15:0  |   rw   |  0x100  | VAL    | Number of key manager cycles before the entropy is reseeded |
++|  Bits  |  Type  |  Reset  | Name   | Description                                                                                                                                                                                                                                     |
++|:------:|:------:|:-------:|:-------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
++| 31:16  |        |         |        | Reserved                                                                                                                                                                                                                                        |
++|  15:0  |   rw   |  0x100  | VAL    | Number of internal PRNG updates before the entropy is reseeded. The count only advances when key manager updates its internal PRNG and restarts once a reseed completes. Key manager therefore does not request fresh entropy while it is idle. |
+ 
+ ## SW_BINDING_REGWEN
+ Register write enable for SOFTWARE_BINDING
+diff --git a/hw/ip/keymgr/dv/README.md b/hw/ip/keymgr/dv/README.md
+index 4c8b30b7a1..7fbbe32713 100644
+--- a/hw/ip/keymgr/dv/README.md
++++ b/hw/ip/keymgr/dv/README.md
+@@ -94,6 +94,7 @@ It creates the following analysis ports to retrieve the data monitored by corres
+ * Unknown checks on DUT outputs: The RTL has assertions to ensure all outputs are initialized to known values after coming out of reset.
+ * Check(Kmac|Aes|Otbn)Key: Check keys on the 3 sideload interfaces.
+ * CheckEdn1stReq / CheckEdn2ndReq: Check KEYMGR sends 2 EDN request periodically based on the CSR `reseed_interval`.
++  The interval is counted in internal PRNG updates, so no EDN request is expected while KEYMGR is idle.
+ 
+ ## Building and running tests
+ We are using our in-house developed [regression tool](../../../../util/dvsim/README.md) for building and running our tests and regressions.
+diff --git a/hw/ip/keymgr/dv/env/keymgr_if.sv b/hw/ip/keymgr/dv/env/keymgr_if.sv
+index 62fc907b89..05e5619ea8 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_if.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_if.sv
+@@ -72,6 +72,9 @@ interface keymgr_if(input clk, input rst_n);
+   // second req. 0: wait for 1st req, 1: for 2nd
+   bit edn_req_cnt;
+   int edn_wait_cnt;
++  // number of internal PRNG updates since the last EDN data was received. The reseed interval is
++  // measured in PRNG updates rather than clock cycles
++  int edn_prng_upd_cnt;
+   int edn_interval;
+   // synchronize req/ack from async domain
+   bit edn_req_sync;
+@@ -618,6 +621,20 @@ interface keymgr_if(input clk, input rst_n);
+     end
+   end
+ 
++  // The count restarts as soon as the EDN ack is seen, which is before the design clears its own
++  // reseed counter (only done once the ack is synchronized and the full seed is collected), so this
++  // count is never less than the one in the design.
++  wire prng_en = tb.dut.u_lfsr.lfsr_en_i;
++  always @(posedge clk or negedge rst_n) begin
++    if (!rst_n) begin
++      edn_prng_upd_cnt <= 0;
++    end else if (edn_req_ack_sync && !edn_req_ack_sync_done) begin
++      edn_prng_upd_cnt <= 0;
++    end else if (prng_en) begin
++      edn_prng_upd_cnt <= edn_prng_upd_cnt + 1;
++    end
++  end
++
+   initial begin
+     forever begin
+       wait(rst_n === 1);
+@@ -634,8 +651,12 @@ interface keymgr_if(input clk, input rst_n);
+   // `edn_tolerance_cycs` tolerance error on the cnt.
+   // `edn_tolerance_cycs` default value is 20, but if the frequency difference between edn and main
+   // clock is too big, the testbench will scale it up to a larger value.
++  // The reseed interval counts internal PRNG updates, so a reseed must not be requested before
++  // `edn_interval` PRNG updates have happened since the previous one, regardless of how many cycles
++  // the keymgr has been idle for.
+   `ASSERT(CheckEdn1stReq, $rose(edn_req_sync) && edn_req_cnt == 0 && start_edn_req |->
+-          (edn_wait_cnt > edn_interval) && (edn_wait_cnt - edn_interval < edn_tolerance_cycs),
++          (edn_prng_upd_cnt >= edn_interval) &&
++          (edn_prng_upd_cnt - edn_interval < edn_tolerance_cycs),
+           clk, !rst_n || !en_chk)
+ 
+   `ASSERT(CheckEdn2ndReq, $rose(edn_req_sync) && edn_req_cnt == 1 |->
+diff --git a/hw/ip/keymgr/rtl/keymgr.sv b/hw/ip/keymgr/rtl/keymgr.sv
+index 2955090d49..eab579ed68 100644
+--- a/hw/ip/keymgr/rtl/keymgr.sv
++++ b/hw/ip/keymgr/rtl/keymgr.sv
+@@ -185,6 +185,11 @@ module keymgr
+   logic reseed_req;
+   logic reseed_ack;
+   logic reseed_cnt_err;
++  logic lfsr_en;
++  logic ctrl_lfsr_en, data_lfsr_en, sideload_lfsr_en;
++
++  // the lfsr is updated whenever any of its consumers requests fresh randomness
++  assign lfsr_en = ctrl_lfsr_en | data_lfsr_en | sideload_lfsr_en;
+ 
+   keymgr_reseed_ctrl u_reseed_ctrl (
+     .clk_i,
+@@ -196,13 +201,13 @@ module keymgr
+     .reseed_interval_i(reg2hw.reseed_interval_shadowed.q),
+     .edn_o,
+     .edn_i,
++    .lfsr_en_i(lfsr_en),
+     .seed_en_o(seed_en),
+     .seed_o(seed),
+     .cnt_err_o(reseed_cnt_err)
+   );
+ 
+   logic [63:0] lfsr;
+-  logic ctrl_lfsr_en, data_lfsr_en, sideload_lfsr_en;
+ 
+   prim_lfsr #(
+     .LfsrDw(LfsrWidth),
+@@ -214,7 +219,7 @@ module keymgr
+   ) u_lfsr (
+     .clk_i,
+     .rst_ni,
+-    .lfsr_en_i(ctrl_lfsr_en | data_lfsr_en | sideload_lfsr_en),
++    .lfsr_en_i(lfsr_en),
+     // The seed update is skipped if there is an ongoing keymgr transaction.
+     // This is not really done for any functional purpose but more to simplify
+     // DV. When an invalid operation is selected, the keymgr just starts transmitting
+diff --git a/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv
+index 4e30e1c6a1..0593360238 100644
+--- a/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv
+@@ -25,6 +25,7 @@ module keymgr_reseed_ctrl import keymgr_pkg::*; (
+   input edn_pkg::edn_rsp_t edn_i,
+ 
+   // interface to lfsr
++  input lfsr_en_i,
+   output logic seed_en_o,
+   output logic [LfsrWidth-1:0] seed_o,
+ 
+@@ -88,6 +89,8 @@ module keymgr_reseed_ctrl import keymgr_pkg::*; (
+   end
+ 
+   // whenever reseed count reaches reseed_interval, issue a request and wait for ack
++  // The count only advances when the lfsr is updated, so the reseed interval is measured
++  // in lfsr updates rather than clock cycles and no entropy is requested while idle.
+   // SEC_CM: RESEED.CTR.REDUN
+   prim_count #(
+     .Width(16)
+@@ -97,7 +100,7 @@ module keymgr_reseed_ctrl import keymgr_pkg::*; (
+     .clr_i(edn_done),
+     .set_i('0),
+     .set_cnt_i('0),
+-    .incr_en_i(cnt_en),
++    .incr_en_i(cnt_en & lfsr_en_i),
+     .decr_en_i(1'b0),
+     .step_i(16'h1),
+     .commit_i(1'b1),
+diff --git a/sw/device/lib/dif/dif_keymgr.h b/sw/device/lib/dif/dif_keymgr.h
+index f3cf7d6105..cb9d7587a5 100644
+--- a/sw/device/lib/dif/dif_keymgr.h
++++ b/sw/device/lib/dif/dif_keymgr.h
+@@ -66,11 +66,13 @@ typedef enum dif_keymgr_sideload_clr {
+  */
+ typedef struct dif_keymgr_config {
+   /**
+-   * Number of key manager cycles before the entropy is reseeded.
++   * Number of internal PRNG updates before the entropy is reseeded.
+    *
+    * Key manager uses random values generated by the entropy source for
+    * initializing its state and clearing sideload keys. This value determines
+-   * the frequency at which this random value is updated.
++   * the frequency at which this random value is updated. Since the interval
++   * only advances when the internal PRNG is updated, key manager does not
++   * request fresh entropy while it is idle.
+    */
+   uint16_t entropy_reseed_interval;
+ } dif_keymgr_config_t;
+diff --git a/sw/device/silicon_creator/lib/drivers/keymgr.h b/sw/device/silicon_creator/lib/drivers/keymgr.h
+index 3ba4661f6c..92298874ae 100644
+--- a/sw/device/silicon_creator/lib/drivers/keymgr.h
++++ b/sw/device/silicon_creator/lib/drivers/keymgr.h
+@@ -150,8 +150,8 @@ void sc_keymgr_owner_max_ver_set(uint32_t max_key_ver);
+ /**
+  * Sets the entropy reseed interval of the key manager.
+  *
+- * @param entropy_reseed_interval Number of key manager cycles before the
+- * entropy is reseeded.
++ * @param entropy_reseed_interval Number of internal key manager PRNG updates
++ * before the entropy is reseeded.
+  * @return The result of the operation.
+  */
+ void sc_keymgr_entropy_reseed_interval_set(uint16_t entropy_reseed_interval);

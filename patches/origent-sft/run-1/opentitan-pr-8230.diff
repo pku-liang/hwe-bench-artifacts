@@ -1,0 +1,236 @@
+diff --git a/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl b/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
+index 4565bef87..681bd0d13 100644
+--- a/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
++++ b/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
+@@ -183,6 +183,7 @@ module flash_ctrl
+   flash_sel_e if_sel;
+   logic sw_sel;
+   flash_lcmgr_phase_e hw_phase;
++  logic lcmgr_state_err;
+   logic creator_seed_priv;
+   logic owner_seed_priv;
+ 
+@@ -458,7 +459,12 @@ module flash_ctrl
+     .rand_i(rand_val),
+ 
+     // init ongoing
+-    .init_busy_o(ctrl_init_busy)
++    .init_busy_o(ctrl_init_busy),
++
++    // state integrity error
++    .fatal_err_o(lcmgr_state_err),
++    .fsm_err_o(lcmgr_state_err),
++    .state_intg_err_o()
+   );
+ 
+   // Program FIFO
+@@ -871,7 +877,7 @@ module flash_ctrl
+   assign recov_err = sw_ctrl_done & |sw_ctrl_err;
+ 
+   logic fatal_err;
+-  assign fatal_err = |reg2hw.fault_status;
++  assign fatal_err = |reg2hw.fault_status | lcmgr_state_err;
+ 
+ 
+   assign alert_srcs = { fatal_err,
+diff --git a/hw/ip/flash_ctrl/rtl/flash_ctrl.sv b/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
+index fae6622f2..19cdbef2c 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
+@@ -183,6 +183,7 @@ module flash_ctrl
+   flash_sel_e if_sel;
+   logic sw_sel;
+   flash_lcmgr_phase_e hw_phase;
++  logic lcmgr_state_err;
+   logic creator_seed_priv;
+   logic owner_seed_priv;
+ 
+@@ -458,7 +459,12 @@ module flash_ctrl
+     .rand_i(rand_val),
+ 
+     // init ongoing
+-    .init_busy_o(ctrl_init_busy)
++    .init_busy_o(ctrl_init_busy),
++
++    // state integrity error
++    .fatal_err_o(lcmgr_state_err),
++    .fsm_err_o(lcmgr_state_err),
++    .state_intg_err_o()
+   );
+ 
+   // Program FIFO
+@@ -872,7 +878,7 @@ module flash_ctrl
+   assign recov_err = sw_ctrl_done & |sw_ctrl_err;
+ 
+   logic fatal_err;
+-  assign fatal_err = |reg2hw.fault_status;
++  assign fatal_err = |reg2hw.fault_status | lcmgr_state_err;
+ 
+ 
+   assign alert_srcs = { fatal_err,
+diff --git a/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv b/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv
+index 53b8e1f84..ae40be212 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_ctrl_lcmgr.sv
+@@ -71,7 +71,12 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+   input [BusWidth-1:0] rand_i,
+ 
+   // init ongoing
+-  output logic init_busy_o
++  output logic init_busy_o,
++
++  // fatal indication when the RMA FSM is in an invalid encoded state
++  output logic fatal_err_o,
++  output logic fsm_err_o,
++  output logic state_intg_err_o
+ );
+ 
+   // total number of pages to be wiped during RMA entry
+@@ -88,17 +93,44 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+   logic [NumSeeds-1:0][SeedReads-1:0][BusWidth-1:0] seeds_q;
+ 
+   // progress through and read out the various pieces of content
+-  // This FSM should become sparse, especially for StRmaRsp
+-  typedef enum logic [3:0] {
+-    StIdle,
+-    StReqAddrKey,
+-    StReqDataKey,
+-    StReadSeeds,
+-    StWait,
+-    StEntropyReseed,
+-    StRmaWipe,
+-    StRmaRsp,
+-    StInvalid
++  // The FSM encoding is deliberately sparse so that a single-bit state
++  // corruption can never map to another valid state encoding.  When the
++  // encoded state is invalid, we raise the fatal state integrity error.
++  //
++  // Encoding generated with:
++  // $ ./util/design/sparse-fsm-encode.py -d 5 -m 9 -n 10 \
++  //       -s 1681748120 --language=sv
++  //
++  // Hamming distance histogram:
++  //
++  //  0: --
++  //  1: --
++  //  2: --
++  //  3: --
++  //  4: --
++  //  5: |||||||||||||||||||| (52.78%)
++  //  6: ||||||||||||||||| (41.67%)
++  //  7: | (2.78%)
++  //  8: | (2.78%)
++  //  9: --
++  // 10: --
++  //
++  // Minimum Hamming distance: 5
++  // Maximum Hamming distance: 8
++  // Minimum Hamming weight: 3
++  // Maximum Hamming weight: 8
++  //
++  localparam int StateWidth = 10;
++  typedef enum logic [StateWidth-1:0] {
++    StIdle         = 10'b0000100101,
++    StReqAddrKey   = 10'b1111101101,
++    StReqDataKey   = 10'b0011011000,
++    StReadSeeds    = 10'b1101111010,
++    StWait         = 10'b1010001011,
++    StEntropyReseed = 10'b0110100010,
++    StRmaWipe      = 10'b1100010001,
++    StRmaRsp       = 10'b0111010111,
++    StInvalid      = 10'b1001000110
+   } state_e;
+ 
+   state_e state_q, state_d;
+@@ -116,22 +148,42 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+   flash_lcmgr_phase_e phase;
+   logic seed_phase;
+   logic rma_phase;
++  logic state_intg_err;
++  logic state_intg_err_d, state_intg_err_q;
+ 
+   assign seed_phase = phase == PhaseSeed;
+   assign rma_phase = phase == PhaseRma;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+-      state_q <= StIdle;
+       rma_ack_q <= lc_ctrl_pkg::Off;
+       validate_q <= 1'b0;
++      state_intg_err_q <= 1'b0;
+     end else begin
+-      state_q <= state_d;
+       rma_ack_q <= rma_ack_d;
+       validate_q <= validate_d;
++      state_intg_err_q <= state_intg_err_d;
+     end
+   end
+ 
++  // A single-bit state upset can never map to another valid encoding.  The
++  // fatal indication is latched once an invalid encoding has been observed.
++  assign state_intg_err = state_intg_err_q | state_intg_err_d;
++
++  // This primitive is used to place a size-only constraint on the FSM flops
++  // in order to prevent state encoding optimizations.
++  logic [StateWidth-1:0] state_raw_q;
++  assign state_q = state_e'(state_raw_q);
++  prim_flop #(
++    .Width(StateWidth),
++    .ResetValue(StateWidth'(StIdle))
++  ) u_state_regs (
++    .clk_i,
++    .rst_ni,
++    .d_i ( state_d     ),
++    .q_o ( state_raw_q )
++  );
++
+   // seed cnt tracks which seed round we are handling at the moment
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -420,12 +472,17 @@ module flash_ctrl_lcmgr import flash_ctrl_pkg::*; #(
+         phase = PhaseInvalid;
+         rma_ack_d = lc_ctrl_pkg::Off;
+         state_d = StInvalid;
++        state_intg_err_d = 1'b1;
+       end
+ 
+     endcase // unique case (state_q)
+ 
+   end // always_comb
+ 
++  assign state_intg_err_o = state_intg_err;
++  assign fsm_err_o = state_intg_err;
++  assign fatal_err_o = state_intg_err;
++
+   ///////////////////////////////
+   // RMA wiping Mechanism
+   ///////////////////////////////
+diff --git a/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv b/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
+index bbcd48ac5..f958bec60 100644
+--- a/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
++++ b/hw/top_earlgrey/ip/flash_ctrl/rtl/autogen/flash_ctrl.sv
+@@ -464,7 +464,12 @@ module flash_ctrl
+     .rand_i(rand_val),
+ 
+     // init ongoing
+-    .init_busy_o(ctrl_init_busy)
++    .init_busy_o(ctrl_init_busy),
++
++    // state integrity error
++    .fatal_err_o(),
++    .fsm_err_o(),
++    .state_intg_err_o()
+   );
+ 
+   // Program FIFO
+@@ -878,7 +883,9 @@ module flash_ctrl
+   assign recov_err = sw_ctrl_done & |sw_ctrl_err;
+ 
+   logic fatal_err;
+-  assign fatal_err = |reg2hw.fault_status;
++  logic lcmgr_state_err;
++
++  assign fatal_err = |reg2hw.fault_status | lcmgr_state_err;
+ 
+ 
+   assign alert_srcs = { fatal_err,

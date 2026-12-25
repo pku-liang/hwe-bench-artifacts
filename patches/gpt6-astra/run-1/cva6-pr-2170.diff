@@ -1,0 +1,269 @@
+diff --git a/core/cache_subsystem/cache_ctrl.sv b/core/cache_subsystem/cache_ctrl.sv
+index 02899e02..c28e3efa 100644
+--- a/core/cache_subsystem/cache_ctrl.sv
++++ b/core/cache_subsystem/cache_ctrl.sv
+@@ -362,6 +362,12 @@ module cache_ctrl
+         miss_req_o.we = mem_req_q.we;
+         miss_req_o.wdata = mem_req_q.wdata;
+ 
++        // RV32 stores are aligned within a 32-bit word. Select the addressed AXI lane.
++        if (CVA6Cfg.XLEN == 32 && CVA6Cfg.AxiDataWidth == 64 && mem_req_q.bypass && mem_req_q.index[2]) begin
++          miss_req_o.be = {mem_req_q.be[3:0], 4'b0};
++          miss_req_o.wdata = {mem_req_q.wdata[31:0], 32'b0};
++        end
++
+         // got a grant so go to valid
+         if (bypass_gnt_i) begin
+           state_d = WAIT_REFILL_VALID;
+diff --git a/corev_apu/tb/tb_wb_dcache/Makefile b/corev_apu/tb/tb_wb_dcache/Makefile
+index 81c6d411..68182de0 100755
+--- a/corev_apu/tb/tb_wb_dcache/Makefile
++++ b/corev_apu/tb/tb_wb_dcache/Makefile
+@@ -44,3 +44,35 @@ clean:
+ 
+ .PHONY: clean simc sim build
+ 
++# Directed bypass-store regression using only the local RTL and Verilator.
++VERILATOR ?= verilator
++uncacheable_src := ../../../core/include/riscv_pkg.sv \
++                  ../../../vendor/pulp-platform/axi/src/axi_pkg.sv \
++                  ../../../core/include/ariane_pkg.sv \
++                  ../../../core/include/build_config_pkg.sv \
++                  ../../../core/include/std_cache_pkg.sv \
++                  ../../../vendor/pulp-platform/tech_cells_generic/src/rtl/tc_sram.sv \
++                  ../../../common/local/util/tc_sram_wrapper.sv \
++                  ../../../common/local/util/sram.sv \
++                  ../../../vendor/pulp-platform/common_cells/src/lfsr_8bit.sv \
++                  ../../../core/cache_subsystem/cache_ctrl.sv \
++                  ../../../core/cache_subsystem/miss_handler.sv \
++                  ../../../core/cache_subsystem/axi_adapter.sv \
++                  ../../../core/cache_subsystem/tag_cmp.sv \
++                  ../../../core/cache_subsystem/std_nbdcache.sv \
++                  hdl/tb_uncacheable_stores.sv
++
++sim-uncacheable: sim-uncacheable-32 sim-uncacheable-64
++
++sim-uncacheable-32: uncacheable_config := cv32a6_imac_sv32
++sim-uncacheable-64: uncacheable_config := cv64a6_imafdc_sv39_wb
++sim-uncacheable-32 sim-uncacheable-64:
++	mkdir -p $(library)/$@
++	$(VERILATOR) --binary --timing --assert -Wno-fatal --timescale 1ns/1ps \
++		--top-module tb_uncacheable_stores --Mdir $(abspath $(library)/$@) \
++		+incdir+../../../vendor/pulp-platform/axi/include \
++		../../../core/include/config_pkg.sv \
++		../../../core/include/$(uncacheable_config)_config_pkg.sv $(uncacheable_src)
++	$(library)/$@/Vtb_uncacheable_stores
++
++.PHONY: sim-uncacheable sim-uncacheable-32 sim-uncacheable-64
+diff --git a/corev_apu/tb/tb_wb_dcache/hdl/tb_uncacheable_stores.sv b/corev_apu/tb/tb_wb_dcache/hdl/tb_uncacheable_stores.sv
+new file mode 100644
+index 00000000..f18b58d7
+--- /dev/null
++++ b/corev_apu/tb/tb_wb_dcache/hdl/tb_uncacheable_stores.sv
+@@ -0,0 +1,206 @@
++// SPDX-License-Identifier: Apache-2.0 WITH SHL-2.0
++
++`include "axi/typedef.svh"
++
++// Exercise the complete write-back cache bypass path against a byte-addressed peripheral.
++module tb_uncacheable_stores;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  function automatic config_pkg::cva6_cfg_t wb_config();
++    config_pkg::cva6_user_cfg_t cfg = cva6_config_pkg::cva6_cfg;
++    cfg.DCacheType = config_pkg::WB;
++    return build_config_pkg::build_config(cfg);
++  endfunction
++
++  localparam config_pkg::cva6_cfg_t CVA6Cfg = wb_config();
++  localparam logic [63:0] PeripheralBase = 64'h1000;
++
++  typedef struct packed {
++    logic [CVA6Cfg.DCACHE_INDEX_WIDTH-1:0] address_index;
++    logic [CVA6Cfg.DCACHE_TAG_WIDTH-1:0] address_tag;
++    logic [CVA6Cfg.XLEN-1:0] data_wdata;
++    logic [CVA6Cfg.DCACHE_USER_WIDTH-1:0] data_wuser;
++    logic data_req;
++    logic data_we;
++    logic [CVA6Cfg.XLEN/8-1:0] data_be;
++    logic [1:0] data_size;
++    logic [CVA6Cfg.DcacheIdWidth-1:0] data_id;
++    logic kill_req;
++    logic tag_valid;
++  } dcache_req_t;
++
++  typedef struct packed {
++    logic data_gnt;
++    logic data_rvalid;
++    logic [CVA6Cfg.DcacheIdWidth-1:0] data_rid;
++    logic [CVA6Cfg.XLEN-1:0] data_rdata;
++    logic [CVA6Cfg.DCACHE_USER_WIDTH-1:0] data_ruser;
++  } dcache_rsp_t;
++
++  `AXI_TYPEDEF_ALL(axi, logic [CVA6Cfg.AxiAddrWidth-1:0],
++                  logic [CVA6Cfg.AxiIdWidth-1:0], logic [63:0], logic [7:0],
++                  logic [CVA6Cfg.AxiUserWidth-1:0])
++
++  logic clk = 1'b0;
++  logic rst_n = 1'b0;
++  logic enable = 1'b1;
++  dcache_req_t [0:0] core_req;
++  dcache_rsp_t [0:0] core_rsp;
++  axi_req_t axi_req, refill_req;
++  axi_resp_t axi_rsp;
++  byte unsigned peripheral [16];
++  byte unsigned expected [16];
++  int unsigned stores = 0;
++
++  always #5 clk = ~clk;
++
++  std_nbdcache #(
++      .CVA6Cfg(CVA6Cfg),
++      .dcache_req_i_t(dcache_req_t),
++      .dcache_req_o_t(dcache_rsp_t),
++      .NumPorts(1),
++      .axi_req_t(axi_req_t),
++      .axi_rsp_t(axi_resp_t)
++  ) dut (
++      .clk_i(clk),
++      .rst_ni(rst_n),
++      .enable_i(enable),
++      .flush_i(1'b0),
++      .flush_ack_o(),
++      .miss_o(),
++      .amo_req_i('0),
++      .amo_resp_o(),
++      .req_ports_i(core_req),
++      .req_ports_o(core_rsp),
++      .axi_data_o(refill_req),
++      .axi_data_i('0),
++      .axi_bypass_o(axi_req),
++      .axi_bypass_i(axi_rsp)
++  );
++
++  always @(posedge clk) begin
++    if (rst_n) begin
++      assert (!axi_req.ar_valid && !refill_req.ar_valid && !refill_req.aw_valid)
++      else $fatal(1, "Uncacheable stores must use the AXI bypass write channel");
++    end
++  end
++
++  task automatic store(input int unsigned offset, input int unsigned size,
++                       input logic [63:0] value, input int unsigned aw_delay,
++                       input int unsigned w_delay);
++    logic [63:0] addr;
++    logic [7:0] expected_strb;
++    logic [CVA6Cfg.AxiIdWidth-1:0] id;
++    bit aw_seen, w_seen, granted;
++    int unsigned core_lane, bus_lane;
++
++    addr = PeripheralBase + 64'(offset);
++    core_lane = offset % (CVA6Cfg.XLEN / 8);
++    bus_lane = int'(addr % 8);
++    expected_strb = 8'(((1 << (1 << size)) - 1) << bus_lane);
++    for (int i = 0; i < (1 << size); i++) expected[offset+i] = value[8*i+:8];
++
++    @(negedge clk);
++    core_req = '0;
++    core_req[0].address_index = CVA6Cfg.DCACHE_INDEX_WIDTH'(addr);
++    core_req[0].address_tag = CVA6Cfg.DCACHE_TAG_WIDTH'(addr >> CVA6Cfg.DCACHE_INDEX_WIDTH);
++    // The store unit aligns data and byte enables within an XLEN-sized word.
++    core_req[0].data_wdata = CVA6Cfg.XLEN'(value) << (8 * core_lane);
++    core_req[0].data_be = (CVA6Cfg.XLEN/8)'(((1 << (1 << size)) - 1) << core_lane);
++    core_req[0].data_size = 2'(size);
++    core_req[0].data_we = 1'b1;
++    core_req[0].data_req = 1'b1;
++    core_req[0].tag_valid = 1'b1;
++    axi_rsp = '0;
++    aw_seen = 0;
++    w_seen = 0;
++    granted = 0;
++
++    for (int cycle = 0; !(aw_seen && w_seen && granted); cycle++) begin
++      assert (cycle < 100) else $fatal(1, "Store timed out at address %h", addr);
++      axi_rsp.aw_ready = !aw_seen && cycle >= aw_delay;
++      axi_rsp.w_ready = !w_seen && cycle >= w_delay;
++      @(posedge clk);
++      if (core_rsp[0].data_gnt) granted = 1;
++      if (axi_req.aw_valid && axi_rsp.aw_ready) begin
++        assert (axi_req.aw.addr == addr && axi_req.aw.size == 3'(size) &&
++                axi_req.aw.len == 0 && axi_req.aw.atop == 0 && !axi_req.aw.lock)
++        else $fatal(1, "Incorrect AXI write address or attributes at %h", addr);
++        id = axi_req.aw.id;
++        aw_seen = 1;
++      end
++      if (axi_req.w_valid && axi_rsp.w_ready) begin
++        assert (axi_req.w.last && axi_req.w.strb == expected_strb)
++        else $fatal(1, "Address %h: expected WSTRB=%h, got %h", addr,
++                    expected_strb, axi_req.w.strb);
++        for (int lane = 0; lane < 8; lane++) begin
++          if (axi_req.w.strb[lane]) begin
++            peripheral[(offset / 8) * 8 + lane] = axi_req.w.data[8*lane+:8];
++          end
++        end
++        w_seen = 1;
++      end
++      @(negedge clk);
++      if (granted) core_req = '0;
++    end
++
++    // A peripheral acknowledgement alone is insufficient: also check the written bytes.
++    axi_rsp = '0;
++    axi_rsp.b_valid = 1'b1;
++    axi_rsp.b.id = id;
++    axi_rsp.b.resp = axi_pkg::RESP_OKAY;
++    do @(posedge clk); while (!axi_req.b_ready);
++    @(negedge clk);
++    axi_rsp = '0;
++    foreach (peripheral[i]) begin
++      assert (peripheral[i] == expected[i])
++      else $fatal(1, "Store at %h: peripheral byte %0d expected %h, got %h",
++                  addr, i, expected[i], peripheral[i]);
++    end
++    stores++;
++    repeat (2) @(negedge clk);
++  endtask
++
++  initial begin
++    core_req = '0;
++    axi_rsp = '0;
++    foreach (peripheral[i]) begin
++      peripheral[i] = 8'ha5;
++      expected[i] = 8'ha5;
++    end
++    assert (CVA6Cfg.AxiDataWidth == 64);
++    assert (!config_pkg::is_inside_cacheable_regions(CVA6Cfg, PeripheralBase));
++    repeat (3) @(negedge clk);
++    rst_n = 1'b1;
++    // Allow the cache to initialize its valid and dirty arrays.
++    repeat (CVA6Cfg.DCACHE_NUM_WORDS + 2) @(negedge clk);
++
++    for (int bypass = 0; bypass < 2; bypass++) begin
++      enable = (bypass == 0);
++      // Accept both channels together, W before AW, and AW before W.
++      for (int delay_mode = 0; delay_mode < 3; delay_mode++) begin
++        // Start with word stores to the lower and upper halves of each AXI beat.
++        for (int size = 2; size >= 0; size--) begin
++          for (int offset = 0; offset < 16; offset += (1 << size)) begin
++            store(offset, size, 64'h89ab_cdef_7654_3210 ^ 64'(stores),
++                  delay_mode == 1 ? 8 : 0, delay_mode == 2 ? 8 : 0);
++          end
++        end
++        if (CVA6Cfg.XLEN == 64) begin
++          store(0, 3, 64'h0123_4567_89ab_cdef, delay_mode == 1 ? 8 : 0,
++                delay_mode == 2 ? 8 : 0);
++          store(8, 3, 64'hfedc_ba98_7654_3210, delay_mode == 1 ? 8 : 0,
++                delay_mode == 2 ? 8 : 0);
++        end
++      end
++    end
++    $display("PASS: %0d RV%0d uncacheable stores reached the peripheral", stores, CVA6Cfg.XLEN);
++    $finish;
++  end
++
++  initial begin
++    #100000;
++    $fatal(1, "Uncacheable store regression timed out");
++  end
++endmodule

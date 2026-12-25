@@ -1,0 +1,164 @@
+diff --git a/hw/dv/sv/spi_agent/spi_agent_pkg.sv b/hw/dv/sv/spi_agent/spi_agent_pkg.sv
+index da091a9f4..60a083f35 100644
+--- a/hw/dv/sv/spi_agent/spi_agent_pkg.sv
++++ b/hw/dv/sv/spi_agent/spi_agent_pkg.sv
+@@ -21,6 +21,7 @@ package spi_agent_pkg;
+   parameter uint TPM_ADDR_WIDTH_BYTE = TPM_ADDR_WIDTH / 8;
+   parameter byte TPM_WAIT            = 8'h00;
+   parameter byte TPM_START           = 8'h01;
++  parameter byte TPM_INVALID         = 8'hff;
+   parameter byte MAX_TPM_SIZE        = 64;
+   parameter byte TPM_CMD_DIR_BIT_POS = 7;
+   parameter bit TPM_CMD_WRITE_BIT_VALUE = 0;
+diff --git a/hw/dv/sv/spi_agent/spi_host_driver.sv b/hw/dv/sv/spi_agent/spi_host_driver.sv
+index c4ed9e8c8..d875c7196 100644
+--- a/hw/dv/sv/spi_agent/spi_host_driver.sv
++++ b/hw/dv/sv/spi_agent/spi_host_driver.sv
+@@ -227,7 +227,9 @@ class spi_host_driver extends spi_driver;
+         sck_pulses += 8;
+         issue_data(.transfer_data(dummy_bytes), .returned_data(returned_bytes), .last_data(0));
+         tpm_rsp = returned_bytes[0];
+-        `DV_CHECK(tpm_rsp inside {TPM_WAIT, TPM_START})
++        // Invalid-locality reads can return 0xff instead of a START byte.
++        `DV_CHECK(tpm_rsp inside {TPM_WAIT, TPM_START} ||
++                  (!req.write_command && tpm_rsp == TPM_INVALID))
+       end while (tpm_rsp == TPM_WAIT);
+       , , TPM_START_MAX_WAIT_TIME_NS)
+ 
+diff --git a/hw/dv/sv/spi_agent/spi_monitor.sv b/hw/dv/sv/spi_agent/spi_monitor.sv
+index 20f4cf1b7..552134b98 100644
+--- a/hw/dv/sv/spi_agent/spi_monitor.sv
++++ b/hw/dv/sv/spi_agent/spi_monitor.sv
+@@ -270,7 +270,9 @@ class spi_monitor extends dv_base_monitor#(
+     `DV_SPINWAIT(
+       do begin
+         cfg.read_byte(.num_lanes(1), .is_device_rsp(1), .data(tpm_rsp));
+-        `DV_CHECK(tpm_rsp inside {TPM_WAIT, TPM_START})
++        // Invalid-locality reads can return 0xff instead of a START byte.
++        `DV_CHECK(tpm_rsp inside {TPM_WAIT, TPM_START} ||
++                  (!item.write_command && tpm_rsp == TPM_INVALID))
+       end while (tpm_rsp == TPM_WAIT);
+       , , TPM_START_MAX_WAIT_TIME_NS)
+     `uvm_info(`gfn, "Received TPM START", UVM_MEDIUM)
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_tpm_sts_read_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_tpm_sts_read_vseq.sv
+index 084b256aa..1865d8cd9 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_tpm_sts_read_vseq.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_tpm_sts_read_vseq.sv
+@@ -9,8 +9,6 @@ class spi_device_tpm_sts_read_vseq extends spi_device_tpm_base_vseq;
+   `uvm_object_new
+ 
+   virtual task body();
+-    bit [23:0] tpm_addr;
+-    bit [7:0] returned_bytes[$];
+     uint locality_idx;
+ 
+     spi_device_init();
+@@ -18,6 +16,7 @@ class spi_device_tpm_sts_read_vseq extends spi_device_tpm_base_vseq;
+     // randomised tpm configuration.
+     tpm_init();
+     tpm_configure_locality();
++    csr_wr(.ptr(ral.intr_enable.tpm_header_not_empty), .value(1));
+     repeat (num_trans) begin
+       `DV_CHECK_RANDOMIZE_FATAL(ral.tpm_access_0)
+       `DV_CHECK_RANDOMIZE_FATAL(ral.tpm_access_1)
+@@ -28,18 +27,31 @@ class spi_device_tpm_sts_read_vseq extends spi_device_tpm_base_vseq;
+       cfg.clk_rst_vif.wait_clks(100);
+       `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(locality_idx, locality_idx < MAX_TPM_LOCALITY;)
+ 
+-      tpm_addr = get_tpm_addr(locality_idx, TPM_STS_OFFSET);
+-
+-      spi_host_xfer_tpm_item(.write(0), .tpm_size(4), .addr(tpm_addr),
+-                              .payload_q(returned_bytes));
+-      if (cfg.get_locality_active(locality_idx) == 1) begin
+-        `DV_CHECK_CASE_EQ({returned_bytes[3], returned_bytes[2], returned_bytes[1],
+-                          returned_bytes[0]}, `gmv(ral.tpm_sts))
+-      end else begin
+-        `DV_CHECK_CASE_EQ({returned_bytes[3], returned_bytes[2], returned_bytes[1],
+-                          returned_bytes[0]}, 32'hFFFFFFFF)
+-      end
++      // Read an unsupported locality, then a supported one without clearing any TPM state.
++      read_and_check_sts(MAX_TPM_LOCALITY);
++      read_and_check_sts(locality_idx);
+     end
+   endtask : body
+ 
++  virtual task read_and_check_sts(uint locality_idx);
++    bit [23:0] tpm_addr = get_tpm_addr(locality_idx, TPM_STS_OFFSET);
++    bit [7:0] returned_bytes[$];
++    bit [31:0] exp_data = 32'hFFFFFFFF;
++
++    if (locality_idx < MAX_TPM_LOCALITY) begin
++      if (cfg.get_locality_active(locality_idx)) exp_data = `gmv(ral.tpm_sts);
++    end
++    spi_host_xfer_tpm_item(.write(0), .tpm_size(4), .addr(tpm_addr),
++                          .payload_q(returned_bytes));
++    `DV_CHECK_EQ(returned_bytes.size(), 4)
++    `DV_CHECK_CASE_EQ({returned_bytes[3], returned_bytes[2], returned_bytes[1],
++                      returned_bytes[0]}, exp_data)
++
++    // Allow the command/address FIFO and interrupt to propagate to the system clock domain.
++    cfg.clk_rst_vif.wait_clks(4);
++    csr_rd_check(.ptr(ral.tpm_status.cmdaddr_notempty), .compare_value(0));
++    csr_rd_check(.ptr(ral.intr_state.tpm_header_not_empty), .compare_value(0));
++    `DV_CHECK_EQ(cfg.intr_vif.pins[TpmHeaderNotEmpty], 0)
++  endtask : read_and_check_sts
++
+ endclass : spi_device_tpm_sts_read_vseq
+diff --git a/hw/ip/spi_device/rtl/spi_tpm.sv b/hw/ip/spi_device/rtl/spi_tpm.sv
+index 6f2809247..2310838f5 100644
+--- a/hw/ip/spi_device/rtl/spi_tpm.sv
++++ b/hw/ip/spi_device/rtl/spi_tpm.sv
+@@ -515,9 +515,6 @@ module spi_tpm
+     end
+   end
+ 
+-  // Push to CmdAddr buffer if the command is not processed by HW.
+-  assign sck_cmdaddr_wvalid = cmdaddr_bitcnt == 5'h 1F && !is_hw_reg;
+-
+   // Control signals:
+   //  latch_cmd_type
+   assign latch_cmd_type = (cmdaddr_bitcnt == 5'h 0) && (sck_st_q == StIdle);
+@@ -929,6 +926,7 @@ module spi_tpm
+   //  - wrdata_shift_en
+   //  - p2s_valid
+   //  - sck_data_sel
++  //  - sck_cmdaddr_wvalid
+ 
+   always_ff @(posedge clk_in_i or negedge rst_n) begin
+     if (!rst_n) begin
+@@ -952,6 +950,9 @@ module spi_tpm
+     sck_p2s_valid = 1'b 0;
+     sck_data_sel  = SelWait;
+ 
++    // Upload only commands that require SW handling.
++    sck_cmdaddr_wvalid = 1'b 0;
++
+     unique case (sck_st_q)
+       StIdle: begin
+         cmdaddr_shift_en = 1'b 1;
+@@ -994,21 +995,24 @@ module spi_tpm
+             // If out of TPM register (not staring with 0xD4_XXXX) or
+             // TPM mode is CRB, always processed by SW
+             sck_st_d = StWait;
++            sck_cmdaddr_wvalid = 1'b 1;
+           end else if (is_hw_reg) begin
+             // If read command and HW REG, then return by HW
+             // is_hw_reg contains (is_tpm_reg && (locality < NumLocality))
+             sck_st_d = StStartByte;
+           end else if (invalid_locality && sys_clk_tpm_cfg.invalid_locality) begin
+             // The read request is out of supported Localities.
+-            // Return FFh
++            // Return FFh without uploading the command and address.
+             sck_st_d = StInvalid;
+           end else begin
+             // Other read command sends to Wait, till SW response
+             sck_st_d = StWait;
++            sck_cmdaddr_wvalid = 1'b 1;
+           end
+         end // cmdaddr_bitcnt == 5'h 1F
+ 
+         if (cmdaddr_bitcnt == 5'h 1F && cmd_type == Write) begin
++          sck_cmdaddr_wvalid = 1'b 1;
+           if (~|sck_wrfifo_wdepth) begin
+             // Write command and FIFO is empty. Ready to push
+             // TODO: Change the state machine to send start byte at

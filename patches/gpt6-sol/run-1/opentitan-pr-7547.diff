@@ -1,0 +1,209 @@
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index ae89e12c1..90daa8af0 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -91,7 +91,9 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   tl_h2d_t tl_i_int;
+   tl_d2h_t tl_o_int;
+   tlul_sram_byte #(
+-    .EnableIntg(ByteAccess & CmdIntgCheck & !ErrOnWrite)
++    .EnableIntg(ByteAccess & CmdIntgCheck & !ErrOnWrite),
++    .EnableRspIntgGen(EnableRspIntgGen),
++    .Outstanding(Outstanding)
+   ) u_sram_byte (
+     .clk_i,
+     .rst_ni,
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index 440c583ce..6687af6dc 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -16,7 +16,9 @@
+  * incoming tlul transaction is directly muxed out.
+  */
+ module tlul_sram_byte import tlul_pkg::*; #(
+-  parameter bit EnableIntg  = 0  // Enable integrity handling at byte level
++  parameter bit EnableIntg       = 0, // Enable integrity handling at byte level
++  parameter bit EnableRspIntgGen = 0,
++  parameter int Outstanding      = 1
+ ) (
+   input clk_i,
+   input rst_ni,
+@@ -37,7 +39,8 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   typedef enum logic [1:0] {
+     StPassThru,
+     StWaitRd,
+-    StWriteCmd
++    StWriteCmd,
++    StWaitWrRsp
+   } state_e;
+ 
+   // signal select enumeration
+@@ -64,23 +67,42 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   logic a_ack;  // upstream a channel acknowledgement
+   logic sram_a_ack; // downstream a channel acknowledgement
+   logic sram_d_ack; // downstream d channel acknowledgement
++  logic host_d_ack; // upstream d channel acknowledgement
+   logic wr_txn;
+   logic byte_wr_txn;
+   logic byte_req_ack;
++  localparam int OutstandingWidth = (Outstanding > 1) ? $clog2(Outstanding + 1) : 1;
++  logic [OutstandingWidth-1:0] outstanding_q;
+ 
+   assign a_ack = tl_i.a_valid & tl_o.a_ready;
+   assign sram_a_ack = tl_sram_o.a_valid & tl_sram_i.a_ready;
+   assign sram_d_ack = tl_sram_i.d_valid & tl_sram_o.d_ready;
++  assign host_d_ack = tl_o.d_valid & tl_i.d_ready;
+   assign wr_txn = (tl_i.a_opcode == PutFullData) | (tl_i.a_opcode == PutPartialData);
+   assign byte_req_ack = byte_wr_txn & a_ack & ~error_i;
+ 
+   // when to select internal signals instead of passthru
+   if (EnableIntg) begin : gen_dyn_sel
+     assign byte_wr_txn = tl_i.a_valid & ~&tl_i.a_mask & wr_txn;
+-    assign sel_int = byte_wr_txn | stall_host ? SelInt : SelPassThru;
++    assign sel_int = ((byte_wr_txn & ~error_i) | stall_host) ? SelInt : SelPassThru;
++
++    // Start a read-modify-write only after earlier host responses have drained.
++    // Its internal read response must be the next downstream response.
++    always_ff @(posedge clk_i or negedge rst_ni) begin
++      if (!rst_ni) begin
++        outstanding_q <= '0;
++      end else begin
++        unique case ({a_ack, host_d_ack})
++          2'b10: outstanding_q <= outstanding_q + 1'b1;
++          2'b01: outstanding_q <= outstanding_q - 1'b1;
++          default:;
++        endcase
++      end
++    end
+   end else begin : gen_static_sel
+     assign byte_wr_txn = '0;
+     assign sel_int = SelPassThru;
++    assign outstanding_q = '0;
+   end
+ 
+   // state machine handling
+@@ -91,6 +113,9 @@ module tlul_sram_byte import tlul_pkg::*; #(
+ 
+     unique case (state_q)
+       StPassThru: begin
++        if (byte_wr_txn && !error_i && (|outstanding_q)) begin
++          stall_host = 1'b1;
++        end
+ 
+         if (byte_req_ack) begin
+           state_d = StWaitRd;
+@@ -110,6 +135,14 @@ module tlul_sram_byte import tlul_pkg::*; #(
+         wr_phase = 1'b1;
+ 
+         if (sram_a_ack) begin
++          state_d = StWaitWrRsp;
++        end
++      end
++
++      StWaitWrRsp: begin
++        stall_host = 1'b1;
++
++        if (host_d_ack) begin
+           state_d = StPassThru;
+         end
+       end
+@@ -181,6 +214,8 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   // do not re-arbitrate on every cycle if its transactions are not accepted.
+   // As a result, it is better to capture the transaction attributes.
+   logic [top_pkg::TL_DW-1:0] combined_data;
++  localparam int WordSize = $clog2(top_pkg::TL_DBW);
++
+   always_comb begin
+     for (int i = 0; i < top_pkg::TL_DBW; i++) begin
+       combined_data[i*8 +: 8] = held_data.a_mask[i] ?
+@@ -195,13 +230,14 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     a_valid:   (tl_i.a_valid & ~stall_host) | wr_phase,
+     a_opcode:  wr_phase ? PutFullData         : Get,
+     a_param:   wr_phase ? held_data.a_param   : tl_i.a_param,  // registered param
+-    a_size:    wr_phase ? held_data.a_size    : tl_i.a_size,   // registered size
++    a_size:    top_pkg::TL_SZW'(WordSize),
+     a_source:  wr_phase ? held_data.a_source  : tl_i.a_source, // registered source
+-    a_address: wr_phase ? held_data.a_address : tl_i.a_address,// registered address
++    a_address: wr_phase ? {held_data.a_address[top_pkg::TL_AW-1:WordSize], {WordSize{1'b0}}} :
++                          {tl_i.a_address[top_pkg::TL_AW-1:WordSize], {WordSize{1'b0}}},
+     a_mask:    '{default: '1},
+     a_data:    wr_phase ? combined_data       : tl_i.a_data,   // registered data
+     a_user:    wr_phase ? held_data.a_user    : tl_i.a_user,   // registered user
+-    d_ready:   1'b1
++    d_ready:   (state_q == StWaitRd) ? 1'b1 : tl_i.d_ready
+   };
+ 
+   // outgoing tlul transactions
+@@ -213,22 +249,43 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   );
+ 
+   if (EnableIntg) begin : gen_intg_hookup
++    tl_d2h_t tl_rsp_size, tl_rsp_intg;
++
+     assign tl_sram_o = (sel_int == SelInt) ? tl_h2d_intg : tl_i;
+ 
++    always_comb begin
++      tl_rsp_size = tl_sram_i;
++      tl_rsp_size.d_size = held_data.a_size;
++    end
++
++    tlul_rsp_intg_gen #(
++      .EnableRspIntgGen(EnableRspIntgGen),
++      .EnableDataIntgGen(1'b0)
++    ) u_rsp_intg_gen (
++      .tl_i(tl_rsp_size),
++      .tl_o(tl_rsp_intg)
++    );
++
+     always_comb begin
+       tl_o = tl_sram_i;
+ 
+       // pass a_ready through directly if we are not stalling
+       tl_o.a_ready = tl_sram_i.a_ready & ~stall_host & fifo_rdy;
+ 
+-      // when internal logic has taken over, do not show response to host during
+-      // read phase.  During write phase, allow the host to see the completion.
+-      tl_o.d_valid = tl_sram_i.d_valid & ~stall_host;
++      // Hide the internal read response, then return the write completion with
++      // the original request size and corresponding response integrity.
++      tl_o.d_valid = tl_sram_i.d_valid &
++                     (state_q == StPassThru || state_q == StWaitWrRsp);
++      if (state_q == StWaitWrRsp) begin
++        tl_o.d_size = tl_rsp_intg.d_size;
++        tl_o.d_user.rsp_intg = tl_rsp_intg.d_user.rsp_intg;
++      end
+     end
+ 
+   end else begin : gen_tieoffs
+     logic unused_sigs;
+-    assign unused_sigs = |tl_h2d_intg ^ |sel_int ^ fifo_rdy ^ byte_req_ack ^ wr_txn ^ error_i;
++    assign unused_sigs = |tl_h2d_intg ^ |sel_int ^ fifo_rdy ^ byte_req_ack ^ wr_txn ^
++                         host_d_ack ^ error_i;
+     assign tl_sram_o = tl_i;
+     assign tl_o = tl_sram_i;
+   end
+@@ -236,11 +293,23 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   // byte access should trigger state change
+   if (EnableIntg) begin : gen_intg_asserts
+     // when byte access detected, go to wait read
+-    `ASSERT(ByteAccessStateChange_A, a_ack & wr_txn & ~&tl_i.a_mask |=> state_q == StWaitRd)
++    `ASSERT(ByteAccessStateChange_A, byte_req_ack |=> state_q == StWaitRd)
+ 
+     // when in wait for read, a successful response should move to write phase
+     `ASSERT(ReadCompleteStateChange_A, (state_q == StWaitRd) & sram_d_ack |=> state_q == StWriteCmd)
+ 
++    // Both internal accesses cover the containing TL-UL word.
++    `ASSERT(WordRead_A, byte_req_ack |->
++            tl_sram_o.a_opcode == Get &&
++            tl_sram_o.a_address[WordSize-1:0] == '0 &&
++            tl_sram_o.a_size == top_pkg::TL_SZW'(WordSize) && (&tl_sram_o.a_mask))
++    `ASSERT(WordWrite_A, (state_q == StWriteCmd) |->
++            tl_sram_o.a_opcode == PutFullData &&
++            tl_sram_o.a_address[WordSize-1:0] == '0 &&
++            tl_sram_o.a_size == top_pkg::TL_SZW'(WordSize) && (&tl_sram_o.a_mask))
++    `ASSERT(WriteRspSize_A, (state_q == StWaitWrRsp && tl_o.d_valid) |->
++            tl_o.d_size == held_data.a_size)
++
+   end else begin : gen_non_intg_asserts
+     // state should never change, internal signal should never be selected
+     `ASSERT(StableSignals_A, (state_q == StPassThru) & sel_int == (SelPassThru))

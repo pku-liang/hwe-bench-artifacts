@@ -1,0 +1,162 @@
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/MachineLevel.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/MachineLevel.scala
+index ba3b430bb..8c84a6624 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/MachineLevel.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/MachineLevel.scala
+@@ -475,8 +475,9 @@ class MstatusModule(implicit override val p: Parameters) extends CSRModule("MSta
+ 
+   val wAliasSstatus = IO(Input(new CSRAddrWriteBundle(new SstatusBundle)))
+   for ((name, field) <- wAliasSstatus.wdataFields.elements) {
++    val aliasWen = wAliasSstatus.wen && (if (name == "SDT") this.menvcfg.DTE.asBool else true.B)
+     reg.elements(name).asInstanceOf[CSREnumType].addOtherUpdate(
+-      wAliasSstatus.wen && field.asInstanceOf[CSREnumType].isLegal,
++      aliasWen && field.asInstanceOf[CSREnumType].isLegal,
+       field.asInstanceOf[CSREnumType]
+     )
+   }
+@@ -498,12 +499,10 @@ class MstatusModule(implicit override val p: Parameters) extends CSRModule("MSta
+   when (w.wdataFields.MDT && w.wen) {
+     reg.MIE := false.B
+   }
+-  // when DTE is zero, SDT field is read-only zero(write any, read zero, side effect of write 1 is block)
++  // DTE only gates SDT writes through sstatus, including their effect on SIE.
+   val writeSDT = Wire(Bool())
+-  writeSDT := Mux(this.menvcfg.DTE.asBool, (w.wdataFields.SDT && w.wen) || (wAliasSstatus.wdataFields.SDT && wAliasSstatus.wen), 0.U)
+-  when (!this.menvcfg.DTE) {
+-    regOut.SDT := false.B
+-  }
++  writeSDT := (w.wdataFields.SDT && w.wen) ||
++    (wAliasSstatus.wdataFields.SDT && wAliasSstatus.wen && this.menvcfg.DTE.asBool)
+   // SDT and SIE is the same as MDT and MIE
+   when (writeSDT) {
+     reg.SIE := false.B
+@@ -511,6 +510,10 @@ class MstatusModule(implicit override val p: Parameters) extends CSRModule("MSta
+   // read connection
+   mstatus :|= regOut
+   sstatus := mstatus
++  // With DTE disabled, only the supervisor view of SDT is read-only zero.
++  when (!this.menvcfg.DTE) {
++    sstatus.SDT := false.B
++  }
+   rdata := mstatus.asUInt
+   sstatusRdata := sstatus.asUInt
+ }
+diff --git a/src/test/scala/xiangshan/backend/fu/NewCSR/MstatusSDTTest.scala b/src/test/scala/xiangshan/backend/fu/NewCSR/MstatusSDTTest.scala
+new file mode 100644
+index 000000000..911baf7a0
+--- /dev/null
++++ b/src/test/scala/xiangshan/backend/fu/NewCSR/MstatusSDTTest.scala
+@@ -0,0 +1,114 @@
++package xiangshan.backend.fu.NewCSR
++
++import chisel3._
++import chiseltest._
++import org.chipsalliance.cde.config.Parameters
++import xiangshan.XSTester
++
++class MstatusSDTTestHarness(implicit p: Parameters) extends Module {
++  val io = IO(new Bundle {
++    val dte = Input(Bool())
++    val machineWrite = Input(new CSRAddrWriteBundle(new MstatusBundle))
++    val supervisorWrite = Input(new CSRAddrWriteBundle(new SstatusBundle))
++    val machineRead = Output(UInt(64.W))
++    val supervisorRead = Output(UInt(64.W))
++    val machineSDT = Output(Bool())
++    val supervisorSDT = Output(Bool())
++    val storedSDT = Output(Bool())
++    val sie = Output(Bool())
++  })
++
++  private val status = Module(new MstatusModule)
++  status.w := io.machineWrite
++  status.wAliasSstatus := io.supervisorWrite
++  Seq[Data](
++    status.trapToM, status.trapToHS, status.retFromD,
++    status.retFromM, status.retFromMN, status.retFromS,
++    status.robCommit, status.writeFCSR, status.writeVCSR, status.isVirtMode,
++    status.menvcfg,
++  ).foreach(input => input := 0.U.asTypeOf(input))
++  status.menvcfg.DTE := io.dte.asUInt
++
++  io.machineRead := status.rdata
++  io.supervisorRead := status.sstatusRdata
++  io.machineSDT := status.mstatus.SDT.asBool
++  io.supervisorSDT := status.sstatus.SDT.asBool
++  io.storedSDT := status.regOut.SDT.asBool
++  io.sie := status.mstatus.SIE.asBool
++}
++
++class MstatusSDTTest extends XSTester {
++  behavior of "mstatus/sstatus SDT"
++
++  private val sdtMask = BigInt(1) << 24
++  private val sieMask = BigInt(1) << 1
++
++  private def initialize(dut: MstatusSDTTestHarness): Unit = {
++    dut.io.dte.poke(false.B)
++    dut.io.machineWrite.wen.poke(false.B)
++    dut.io.machineWrite.wdata.poke(0.U)
++    dut.io.supervisorWrite.wen.poke(false.B)
++    dut.io.supervisorWrite.wdata.poke(0.U)
++    dut.reset.poke(true.B)
++    dut.clock.step()
++    dut.reset.poke(false.B)
++  }
++
++  private def write[T <: CSRBundle](
++    dut: MstatusSDTTestHarness,
++    port: CSRAddrWriteBundle[T],
++    sdt: Boolean,
++  ): Unit = {
++    // Set SIE in the same write to check SDT's interrupt-enable side effect.
++    port.wdata.poke((sieMask | (if (sdt) sdtMask else BigInt(0))).U)
++    port.wen.poke(true.B)
++    dut.clock.step()
++    port.wen.poke(false.B)
++  }
++
++  private def expectState(dut: MstatusSDTTestHarness, sdt: Boolean, dte: Boolean, sie: Boolean): Unit = {
++    dut.io.storedSDT.expect(sdt.B)
++    dut.io.machineSDT.expect(sdt.B)
++    dut.io.supervisorSDT.expect((sdt && dte).B)
++    assert(((dut.io.machineRead.peek().litValue & sdtMask) != 0) == sdt)
++    assert(((dut.io.supervisorRead.peek().litValue & sdtMask) != 0) == (sdt && dte))
++    dut.io.sie.expect(sie.B)
++  }
++
++  it should "gate only supervisor SDT accesses and their SIE side effect with DTE" in {
++    test(new MstatusSDTTestHarness()(config)) { dut =>
++      initialize(dut)
++      for {
++        dte <- Seq(false, true)
++        machineSDT <- Seq(false, true)
++        aliasSDT <- Seq(false, true)
++      } {
++        dut.io.dte.poke(dte.B)
++        write(dut, dut.io.machineWrite, machineSDT)
++        expectState(dut, machineSDT, dte, sie = !machineSDT)
++
++        write(dut, dut.io.supervisorWrite, aliasSDT)
++        val expectedSDT = if (dte) aliasSDT else machineSDT
++        expectState(dut, expectedSDT, dte, sie = !(dte && aliasSDT))
++      }
++    }
++  }
++
++  it should "preserve machine SDT when DTE hides and restores the supervisor view" in {
++    test(new MstatusSDTTestHarness()(config)) { dut =>
++      initialize(dut)
++      write(dut, dut.io.machineWrite, sdt = true)
++      expectState(dut, sdt = true, dte = false, sie = false)
++
++      // A disabled alias write must retain SDT while still allowing SIE to change.
++      write(dut, dut.io.supervisorWrite, sdt = false)
++      expectState(dut, sdt = true, dte = false, sie = true)
++      for (dte <- Seq(true, false, true)) {
++        dut.io.dte.poke(dte.B)
++        expectState(dut, sdt = true, dte = dte, sie = true)
++        dut.clock.step()
++        expectState(dut, sdt = true, dte = dte, sie = true)
++      }
++    }
++  }
++}

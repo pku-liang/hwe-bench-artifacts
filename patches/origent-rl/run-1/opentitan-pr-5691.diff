@@ -1,0 +1,159 @@
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index 4d6b1505d..83b21a8f3 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -20,7 +20,8 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   parameter bit ErrOnRead         = 0,  // 1: Reads not allowed, automatically error
+   parameter bit CmdIntgCheck      = 0,  // 1: Enable command integrity check
+   parameter bit EnableRspIntgGen  = 0,  // 1: Generate response integrity
+-  parameter bit EnableDataIntgGen = 0   // 1: Generate data integrity
++  parameter bit EnableDataIntgGen = 0,  // 1: Generate data integrity
++  parameter bit EnableDataIntgPt  = 0   // 1: Passthrough pre-existing SRAM data integrity
+ ) (
+   input   clk_i,
+   input   rst_ni,
+@@ -45,11 +46,21 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   input        [1:0]        rerror_i // 2 bit error [1]: Uncorrectable, [0]: Correctable
+ );
+ 
++  // With data integrity passthrough enabled, the physical SRAM word width
++  // includes the integrity bits in addition to the TL-UL payload. The payload
++  // is laid out as groups of one TL-UL word followed by integrity bits.
++  localparam int DataIntgWidth = tlul_pkg::DataIntgWidth;
++  localparam int IntgWordWidth = top_pkg::TL_DW + DataIntgWidth;
+   localparam int SramByte = SramDw/8;
+-  localparam int DataBitWidth = prim_util_pkg::vbits(SramByte);
+-  localparam int WidthMult = SramDw / top_pkg::TL_DW;
+-  localparam int WoffsetWidth = (SramByte == top_pkg::TL_DBW) ? 1 :
+-                                DataBitWidth - prim_util_pkg::vbits(top_pkg::TL_DBW);
++  localparam int PassthruWords = EnableDataIntgPt ? SramDw / IntgWordWidth : 1;
++  localparam int SramDwData = PassthruWords * top_pkg::TL_DW;
++  localparam int SramDwDataBytes = EnableDataIntgPt ? PassthruWords * top_pkg::TL_DBW : SramByte;
++  localparam int DataBitWidth = EnableDataIntgPt ? prim_util_pkg::vbits(SramDwDataBytes) :
++                                                  prim_util_pkg::vbits(SramByte);
++  localparam int WidthMult = EnableDataIntgPt ? PassthruWords : SramDw / top_pkg::TL_DW;
++  localparam int WoffsetWidth = (SramDwDataBytes == top_pkg::TL_DBW) ? 1 :
++                                prim_util_pkg::vbits(SramDwDataBytes) - prim_util_pkg::vbits(top_pkg::TL_DBW);
++  localparam int WordBitOff = EnableDataIntgPt ? IntgWordWidth : top_pkg::TL_DW;
+ 
+   typedef struct packed {
+     logic [top_pkg::TL_DBW-1:0] mask ; // Byte mask within the TL-UL word
+@@ -183,7 +194,11 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   // SRAM write mask.
+   logic [WoffsetWidth-1:0] woffset;
+   if (top_pkg::TL_DW != SramDw) begin : gen_wordwidthadapt
+-    assign woffset = tl_i.a_address[DataBitWidth-1:prim_util_pkg::vbits(top_pkg::TL_DBW)];
++    if (EnableDataIntgPt && (PassthruWords == 1)) begin : gen_pt_single_word
++      assign woffset = '0;
++    end else begin : gen_wordwidthadapt_intra
++      assign woffset = tl_i.a_address[DataBitWidth-1:prim_util_pkg::vbits(top_pkg::TL_DBW)];
++    end
+   end else begin : gen_no_wordwidthadapt
+     assign woffset = '0;
+   end
+@@ -204,8 +219,37 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+     end
+   end
+ 
+-  assign wmask_o = wmask_int;
+-  assign wdata_o = wdata_int;
++  logic [SramDw-1:0] wmask_int_full;
++  logic [SramDw-1:0] wdata_int_full;
++
++  generate
++    if (EnableDataIntgPt) begin : gen_pt_write
++      always_comb begin
++        wmask_int_full = '0;
++        wdata_int_full = '0;
++
++        if (tl_i.a_valid) begin
++          for (int i = 0 ; i < top_pkg::TL_DW/8 ; i++) begin
++            wmask_int_full[woffset*WordBitOff + 8*i +: 8] = {8{tl_i.a_mask[i]}};
++            wdata_int_full[woffset*WordBitOff + 8*i +: 8] =
++                (tl_i.a_mask[i] && we_o) ? tl_i.a_data[8*i+:8] : '0;
++          end
++
++          // Keep the existing integrity bits writable. Mirror the first mask
++          // bit onto them, matching the conversion used by the OTBN memory
++          // wrappers.
++          wmask_int_full[woffset*WordBitOff + top_pkg::TL_DW +: DataIntgWidth] =
++              {DataIntgWidth{tl_i.a_mask[0]}};
++        end
++      end
++
++      assign wmask_o = wmask_int_full;
++      assign wdata_o = wdata_int_full;
++    end else begin : gen_default_write
++      assign wmask_o = wmask_int;
++      assign wdata_o = wdata_int;
++    end
++  endgenerate
+ 
+   // Begin: Request Error Detection
+ 
+@@ -286,21 +330,41 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+ 
+   assign rspfifo_wvalid = rvalid_i & reqfifo_rvalid;
+ 
+-  // Make sure only requested bytes are forwarded
+-  logic [WidthMult-1:0][top_pkg::TL_DW-1:0] rdata;
+-  logic [WidthMult-1:0][top_pkg::TL_DW-1:0] rmask;
+-  //logic [SramDw-1:0] rmask;
++  // Make sure only requested bytes are forwarded.  In passthrough mode the
++  // requested TL-UL word is one of several payload groups in the SRAM word,
++  // so the mask and word offset must be scaled by the group width.
++  logic [SramDw-1:0] rmask_pt;
++  logic [SramDw-1:0] rdata_pt;
+   logic [top_pkg::TL_DW-1:0] rdata_tlword;
+ 
+-  always_comb begin
+-    rmask = '0;
+-    for (int i = 0 ; i < top_pkg::TL_DW/8 ; i++) begin
+-      rmask[sramreqfifo_rdata.woffset][8*i +: 8] = {8{sramreqfifo_rdata.mask[i]}};
+-    end
+-  end
++  generate
++    if (EnableDataIntgPt) begin : gen_pt_read
++      always_comb begin
++        rmask_pt = '0;
++        for (int i = 0 ; i < top_pkg::TL_DW/8 ; i++) begin
++          rmask_pt[sramreqfifo_rdata.woffset*WordBitOff + 8*i +: 8] =
++              {8{sramreqfifo_rdata.mask[i]}};
++        end
++      end
+ 
+-  assign rdata = rdata_i & rmask;
+-  assign rdata_tlword = rdata[sramreqfifo_rdata.woffset];
++      assign rdata_pt = rdata_i & rmask_pt;
++      assign rdata_tlword =
++          rdata_pt[sramreqfifo_rdata.woffset*WordBitOff +: top_pkg::TL_DW];
++    end else begin : gen_default_read
++      logic [SramDw-1:0] rmask_def;
++      logic [SramDw-1:0] rdata_def;
++
++      always_comb begin
++        rmask_def = '0;
++        for (int i = 0 ; i < top_pkg::TL_DW/8 ; i++) begin
++          rmask_def[sramreqfifo_rdata.woffset*top_pkg::TL_DW + 8*i +: 8] = {8{sramreqfifo_rdata.mask[i]}};
++        end
++      end
++
++      assign rdata_def = rdata_i & rmask_def;
++      assign rdata_tlword = rdata_def[sramreqfifo_rdata.woffset*top_pkg::TL_DW +: top_pkg::TL_DW];
++    end
++  endgenerate
+ 
+   assign rspfifo_wdata  = '{
+     data : rdata_tlword,
+@@ -404,8 +468,9 @@ module tlul_adapter_sram import tlul_pkg::*; #(
+   // If both ErrOnWrite and ErrOnRead are set, this block is useless
+   `ASSERT_INIT(adapterNoReadOrWrite, (ErrOnWrite & ErrOnRead) == 0)
+ 
+-  `ASSERT_INIT(SramDwHasByteGranularity_A, SramDw % 8 == 0)
+-  `ASSERT_INIT(SramDwIsMultipleOfTlUlWidth_A, SramDw % top_pkg::TL_DW == 0)
++  `ASSERT_INIT(SramDwHasByteGranularity_A, SramDw % 8 == 0 | EnableDataIntgPt)
++  `ASSERT_INIT(SramDwIsMultipleOfTlUlWidth_A, SramDw % top_pkg::TL_DW == 0 | EnableDataIntgPt)
++  `ASSERT_INIT(SramDwDataHasByteGranularity_A, SramDwData % 8 == 0)
+ 
+   // make sure outputs are defined
+   `ASSERT_KNOWN(TlOutKnown_A,    tl_o   )

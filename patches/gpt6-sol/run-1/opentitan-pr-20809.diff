@@ -1,0 +1,140 @@
+diff --git a/hw/ip/keymgr_dpe/data/keymgr_dpe_testplan.hjson b/hw/ip/keymgr_dpe/data/keymgr_dpe_testplan.hjson
+index 7500ce0fdb..a169adf81b 100644
+--- a/hw/ip/keymgr_dpe/data/keymgr_dpe_testplan.hjson
++++ b/hw/ip/keymgr_dpe/data/keymgr_dpe_testplan.hjson
+@@ -16,7 +16,8 @@
+       name: smoke
+       desc: '''
+             Smoke test accessing a major datapath within the keymgr_dpe.
+-            Test operations (advance, gen-sw-out, gen-hw-out) at every stage.
++            Test operations (advance, gen-sw-out, gen-hw-out) at every stage,
++            then disable the block after internal key slots have been populated.
+ 
+             Stimulus:
+             - Randomly select a destination slot x and issue advance call
+@@ -34,6 +35,7 @@
+             - Check that valid bit is set to 1 in the destination slot.
+             - Check that policy field is correctly updated from POLICY_SLOT CSR.
+             - Check KMAC key, KMAC data and output SW data for correctness.
++            - Check Disable completes successfully, enters Disabled, and erases all internal slots.
+             '''
+       stage: V1
+       tests: ["keymgr_dpe_smoke"]
+diff --git a/hw/ip/keymgr_dpe/dv/env/keymgr_dpe_scoreboard.sv b/hw/ip/keymgr_dpe/dv/env/keymgr_dpe_scoreboard.sv
+index 32d8056b68..b659f04d70 100644
+--- a/hw/ip/keymgr_dpe/dv/env/keymgr_dpe_scoreboard.sv
++++ b/hw/ip/keymgr_dpe/dv/env/keymgr_dpe_scoreboard.sv
+@@ -710,10 +710,12 @@ class keymgr_dpe_scoreboard extends cip_base_scoreboard #(
+                     end
+                   end
+                   keymgr_dpe_pkg::OpDpeErase: begin
+-                    // TODO(#667) add handling of erase  and disable in "start" case of
+-                    // process_tl_access
++                    // TODO(#667) add handling of erase in "start" case of process_tl_access
+                   end
+                   keymgr_dpe_pkg::OpDpeDisable: begin
++                    foreach (current_internal_key[slot]) current_internal_key[slot] = '0;
++                    cfg.keymgr_dpe_vif.wipe_sideload_keys();
++                    is_sw_share_corrupted = 1'b1;
+                   end
+                   default: ;
+                 endcase
+diff --git a/hw/ip/keymgr_dpe/dv/env/seq_lib/keymgr_dpe_smoke_vseq.sv b/hw/ip/keymgr_dpe/dv/env/seq_lib/keymgr_dpe_smoke_vseq.sv
+index bf1647bcfd..4944ffca6d 100644
+--- a/hw/ip/keymgr_dpe/dv/env/seq_lib/keymgr_dpe_smoke_vseq.sv
++++ b/hw/ip/keymgr_dpe/dv/env/seq_lib/keymgr_dpe_smoke_vseq.sv
+@@ -41,6 +41,7 @@ class keymgr_dpe_smoke_vseq extends keymgr_dpe_base_vseq;
+          - Generate SW/HW identity's
+          - Check SW/HW output (scb)
+          - Check dst slot values (scb)
++       3. Disable and check that all internal slots are erased
+     */
+       for (int iter = 0; iter<keymgr_dpe_pkg::DpeNumSlots+1; iter++) begin
+         // retain_parent == 0, for the latched OTP
+@@ -64,6 +65,25 @@ class keymgr_dpe_smoke_vseq extends keymgr_dpe_base_vseq;
+             iter, src_slot ,dst_slot), UVM_HIGH)
+         keymgr_dpe_operations(.advance_state(1), .num_gen_op($urandom_range(1,4)), .clr_output(1));
+       end
++
++      // Disable after advance has populated at least one internal slot.
++      begin
++        bit slot_valid;
++        foreach (cfg.keymgr_dpe_vif.internal_key_slots[slot]) begin
++          slot_valid |= cfg.keymgr_dpe_vif.internal_key_slots[slot].valid;
++        end
++        `DV_CHECK_EQ(slot_valid, 1'b1)
++      end
++
++      ral.control_shadowed.operation.set(keymgr_dpe_pkg::OpDpeDisable);
++      csr_update(.csr(ral.control_shadowed));
++      csr_wr(.ptr(ral.start), .value(1));
++      wait_op_done();
++
++      `DV_CHECK_EQ(current_state, keymgr_dpe_pkg::StWorkDpeDisabled)
++      foreach (cfg.keymgr_dpe_vif.internal_key_slots[slot]) begin
++        `DV_CHECK_EQ(cfg.keymgr_dpe_vif.internal_key_slots[slot].valid, 1'b0)
++      end
+   endtask : body
+ 
+ endclass : keymgr_dpe_smoke_vseq
+diff --git a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv
+index 10167ec739..ef6020d0d2 100644
+--- a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv
++++ b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv
+@@ -131,9 +131,14 @@ module keymgr_dpe_ctrl
+   logic op_ack;
+   logic op_update;
+   logic op_busy;
++  logic disable_ack;
+   logic fsm_at_disabled;
+   logic fsm_at_invalid;
+ 
++  // Disable does not use the operation FSM. Complete it while still in Available,
++  // before START can be interpreted as an invalid request in Disabled.
++  assign disable_ack = (state_q == StCtrlDpeAvailable) & disable_cmd;
++
+   logic adv_req, gen_req, erase_req;
+   assign adv_req   = op_req & (op_i == OpDpeAdvance);
+   assign gen_req   = op_req & gen_key_op;
+@@ -351,7 +356,7 @@ module keymgr_dpe_ctrl
+ 
+   // op_req: up when both: 1) FSM is in a state to handle SW commands 2) the SW command comes
+   // op_ack: comes back from the inner FSM (op_state) to confirm that the current operation is acked
+-  assign op_done_o = op_req ? op_ack : (init_o | invalid_op);
++  assign op_done_o = disable_ack | (op_req ? op_ack : (init_o | invalid_op));
+ 
+   // SEC_CM: CTRL.FSM.LOCAL_ESC
+   // begin invalidation when faults are observed.
+@@ -472,6 +477,9 @@ module keymgr_dpe_ctrl
+       StCtrlDpeAvailable: begin
+         op_req = op_start_i;
+ 
++        // Erase every slot on the same edge that enters Disabled.
++        wipe_req = disable_cmd;
++
+         // This is the operational state, most operations are valid (modulo policy violations).
+         invalid_op = invalid_advance | invalid_erase | invalid_gen | (~en_i & op_start_i);
+ 
+@@ -724,6 +732,22 @@ module keymgr_dpe_ctrl
+   // id operation
+   `ASSERT(DataEn_A, data_hw_en_o | data_sw_en_o |-> gen_en_o & ~adv_en_o)
+ 
++  `ASSERT(DisableCompletes_A, disable_ack |-> op_done_o && wipe_key_o)
++  `ASSERT(DisableSucceeds_A, disable_ack && !(|{error_o, fault_o}) |->
++          status_o == OpDoneSuccess)
++  `ASSERT(DisableEntersDisabled_A, disable_ack && !inv_state |=>
++          state_q == StCtrlDpeDisabled)
++
++  for (genvar i = 0; i < DpeNumSlots; i++) begin : gen_disable_wipe_assert
++    `ASSERT(DisableWipesSlot_A, disable_ack |=>
++            !key_slots_q[i].valid && key_slots_q[i].boot_stage == '0 &&
++            key_slots_q[i].max_key_version == '0 && key_slots_q[i].key_policy == '0)
++    for (genvar j = 0; j < Shares; j++) begin : gen_share
++      `ASSERT(DisableOverwritesSlot_A, disable_ack |=>
++              key_slots_q[i].key[j] == {EntropyRounds{$past(entropy_i[j])}})
++    end
++  end
++
+   // Check that the FSM is linear and does not contain any loops
+   `ASSERT_FPV_LINEAR_FSM(SecCmCFILinear_A, state_q, keymgr_dpe_working_state_e)
+ 

@@ -1,0 +1,151 @@
+diff --git a/src/soc_ifc/rtl/mbox.sv b/src/soc_ifc/rtl/mbox.sv
+index f86604b..b5cfb65 100644
+--- a/src/soc_ifc/rtl/mbox.sv
++++ b/src/soc_ifc/rtl/mbox.sv
+@@ -452,7 +452,9 @@ always_comb req_hold = (dir_req_dv_q & ~req_data.write) |
+ always_comb sha_sram_hold = sram_single_ecc_error/* || sram_ecc_cor_we*/;
+ 
+ //SRAM interface
+-always_comb sram_ecc_cor_we = sram_single_ecc_error; // TODO we probably want this to be a reg-stage to reduce combo logic SRAM -> rdata -> wdata -> SRAM
++// Direct reads return corrected data without changing the mailbox contents.
++// TODO: Register ECC writeback to shorten the SRAM-to-SRAM path.
++always_comb sram_ecc_cor_we = sram_single_ecc_error & ~dir_req_rd_phase;
+ always_comb sram_we = dir_req_wr_ph | mbox_protocol_sram_we | sram_ecc_cor_we;
+ //align the direct address to a word
+ always_comb sram_rdaddr = dir_req_dv_q ? dir_req_addr : 
+diff --git a/src/soc_ifc/tb/mbox_direct_read_ecc_tb.sv b/src/soc_ifc/tb/mbox_direct_read_ecc_tb.sv
+new file mode 100644
+index 0000000..22bfb33
+--- /dev/null
++++ b/src/soc_ifc/tb/mbox_direct_read_ecc_tb.sv
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Focused mailbox SRAM ECC regression.
++module mbox_direct_read_ecc_tb;
++    import soc_ifc_pkg::*;
++
++    localparam logic [MBOX_ADDR_W-1:0] WORD_ADDR = 'd3;
++    localparam logic [31:0] GOOD_DATA = 32'h92a5_4c73;
++
++    logic clk = 0;
++    always #5 clk = ~clk;
++
++    logic rst_b = 0;
++    logic req_dv = 0;
++    logic dir_req_dv = 0;
++    soc_ifc_req_t req_data = '0;
++    logic req_hold;
++    logic mbox_error;
++    logic [31:0] rdata, dir_rdata;
++    logic sha_sram_req_dv = 0;
++    logic [MBOX_ADDR_W-1:0] sha_sram_req_addr = '0;
++    mbox_sram_resp_t sha_sram_resp;
++    logic sha_sram_hold;
++    mbox_sram_req_t mbox_sram_req;
++    mbox_sram_resp_t mbox_sram_resp = '0;
++    logic sram_single_ecc_error, sram_double_ecc_error;
++    logic uc_mbox_data_avail, soc_mbox_data_avail, soc_req_mbox_lock;
++    mbox_protocol_error_t mbox_protocol_error;
++    logic mbox_inv_pauser_axs;
++    mbox_dmi_reg_t dmi_reg;
++
++    mbox_sram_data_t memory [0:MBOX_DEPTH-1];
++    int write_count = 0;
++    logic [6:0] good_ecc;
++
++    rvecc_encode encode_good_data (.din(GOOD_DATA), .ecc_out(good_ecc));
++
++    mbox dut (
++        .clk, .rst_b, .req_dv, .req_hold, .dir_req_dv, .req_data,
++        .mbox_error, .rdata, .dir_rdata, .sha_sram_req_dv,
++        .sha_sram_req_addr, .sha_sram_resp, .sha_sram_hold,
++        .mbox_sram_req, .mbox_sram_resp, .sram_single_ecc_error,
++        .sram_double_ecc_error, .uc_mbox_data_avail,
++        .soc_mbox_data_avail, .soc_req_mbox_lock, .mbox_protocol_error,
++        .mbox_inv_pauser_axs, .dmi_inc_rdptr(1'b0), .dmi_reg
++    );
++
++    // One cycle read latency, matching the mailbox SRAM interface.
++    always @(posedge clk) begin
++        if (mbox_sram_req.cs) begin
++            if (mbox_sram_req.we) begin
++                memory[mbox_sram_req.addr] <= mbox_sram_req.wdata;
++                write_count <= write_count + 1;
++            end else begin
++                mbox_sram_resp.rdata <= memory[mbox_sram_req.addr];
++            end
++        end
++    end
++
++    initial begin
++        repeat (3) @(negedge clk);
++        rst_b = 1;
++
++        // A uC lock owner may access mailbox SRAM directly.
++        req_dv = 1;
++        req_data.addr = MBOX_REG_START_ADDR[SOC_IFC_ADDR_W-1:0];
++        @(posedge clk);
++        #1;
++        if (!dut.hwif_out.mbox_lock.lock.value)
++            $fatal(1, "mailbox lock was not acquired");
++
++        @(negedge clk);
++        req_dv = 0;
++        memory[WORD_ADDR] = '{ecc: good_ecc, data: GOOD_DATA ^ 32'h1};
++        req_data.addr = SOC_IFC_ADDR_W'(WORD_ADDR * 4);
++        dir_req_dv = 1;
++        #1;
++        if (!req_hold || !mbox_sram_req.cs || mbox_sram_req.we ||
++            mbox_sram_req.addr != WORD_ADDR)
++            $fatal(1, "direct read did not issue an SRAM read");
++
++        @(posedge clk);
++        #1;
++        if (!sram_single_ecc_error || sram_double_ecc_error ||
++            dir_rdata != GOOD_DATA)
++            $fatal(1, "direct read did not return corrected data");
++        if (mbox_sram_req.cs || mbox_sram_req.we)
++            $fatal(1, "direct read attempted ECC writeback");
++
++        @(negedge clk);
++        dir_req_dv = 0;
++        @(posedge clk);
++        #1;
++        if (write_count != 0 || memory[WORD_ADDR].data != (GOOD_DATA ^ 32'h1) ||
++            memory[WORD_ADDR].ecc != good_ecc)
++            $fatal(1, "direct read changed mailbox SRAM contents");
++
++        // SHA reads retain the existing ECC repair behavior.
++        @(negedge clk);
++        sha_sram_req_dv = 1;
++        sha_sram_req_addr = WORD_ADDR;
++        @(posedge clk);
++        #1;
++        sha_sram_req_dv = 0;
++        #1;
++        if (!sha_sram_hold || !mbox_sram_req.cs || !mbox_sram_req.we ||
++            mbox_sram_req.addr != WORD_ADDR)
++            $fatal(1, "SHA read did not request ECC repair");
++        @(posedge clk);
++        #1;
++        if (write_count != 1 || memory[WORD_ADDR].data != GOOD_DATA ||
++            memory[WORD_ADDR].ecc != good_ecc)
++            $fatal(1, "SHA ECC repair did not write corrected data");
++
++        $display("mbox_direct_read_ecc_tb PASS");
++        $finish;
++    end
++endmodule

@@ -1,0 +1,622 @@
+diff --git a/hw/ip/entropy_src/doc/_index.md b/hw/ip/entropy_src/doc/_index.md
+index cb9fb23cf..8e9d58b3e 100644
+--- a/hw/ip/entropy_src/doc/_index.md
++++ b/hw/ip/entropy_src/doc/_index.md
+@@ -228,6 +228,13 @@ The conditions that cause this to happen are either when there is a push to a fu
+ 
+ 
+ ## Main State Machine Diagram
++The sequencer runs separate boot, startup, and continuous health-test phases.
++Boot uses the bypass window and thresholds.
++Normal operation begins in `StartupHTStart`, which resets the test measurements.
++Startup requires two consecutive passing windows using the FIPS window and thresholds.
++After startup succeeds, continuous testing checks each subsequent window without repeating startup.
++Disabling and re-enabling the block requires startup testing again.
++
+ The following diagram shows how the main state machine state is constructed.
+ The larger circles show the how the overall state machine transitions.
+ The sub-state machines with smaller circles show more detail about how the large circles operate.
+diff --git a/hw/ip/entropy_src/dv/tb/entropy_src_main_sm_tb.sv b/hw/ip/entropy_src/dv/tb/entropy_src_main_sm_tb.sv
+new file mode 100644
+index 000000000..175c7603a
+--- /dev/null
++++ b/hw/ip/entropy_src/dv/tb/entropy_src_main_sm_tb.sv
+@@ -0,0 +1,286 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module entropy_src_main_sm_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  bit clk_i;
++  bit rst_ni;
++  bit enable;
++  bit boot_enabled;
++  bit boot_bypass;
++  bit sw_bypass;
++  bit final_full;
++  bit bypass_ready;
++  bit main_ready;
++  bit sha3_valid;
++  bit halt_ack;
++  bit entropy_valid;
++  logic [3:0] entropy_bits;
++  logic [15:0] boot_window, fips_window, window_size, window_count;
++  logic [15:0] threshold_hi, threshold_lo, test_count;
++  logic ht_done, ht_fail_hi, ht_fail_lo;
++  logic rst_bypass, rst_health_test, startup_done;
++  logic main_pop, bypass_pop, sha3_start, sha3_process, sha3_done, halt_req;
++  logic idle, sm_error;
++  logic [7:0] sm_state;
++  int hash_starts, startup_completions;
++
++  always #5ns clk_i = ~clk_i;
++
++  assign window_size = (boot_bypass || sw_bypass) ? boot_window : fips_window;
++  // Boot accepts any input. Normal operation requires exactly two ones per sample.
++  assign threshold_hi = (boot_bypass || sw_bypass) ? 4 * boot_window : 2 * fips_window;
++  assign threshold_lo = (boot_bypass || sw_bypass) ? 16'd0 : 2 * fips_window;
++  assign ht_done = window_count == window_size;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      boot_bypass <= boot_enabled;
++      window_count <= '0;
++      hash_starts <= 0;
++      startup_completions <= 0;
++    end else begin
++      if (rst_bypass) boot_bypass <= 1'b0;
++      if (!enable || rst_health_test || ht_done) window_count <= '0;
++      else if (entropy_valid) window_count <= window_count + 1'b1;
++      if (sha3_start) hash_starts <= hash_starts + 1;
++      if (startup_done) startup_completions <= startup_completions + 1;
++      if (sm_error) $fatal(1, "Unexpected main state machine error");
++    end
++  end
++
++  entropy_src_main_sm dut (
++    .clk_i,
++    .rst_ni,
++    .enable_i             (enable),
++    .ht_done_pulse_i      (ht_done),
++    .ht_fail_pulse_i      (ht_fail_hi || ht_fail_lo),
++    .sfifo_esfinal_full_i (final_full),
++    .rst_alert_cntr_o     (),
++    .rst_health_test_o    (rst_health_test),
++    .ht_startup_done_o    (startup_done),
++    .bypass_mode_i        (boot_bypass || sw_bypass),
++    .rst_bypass_mode_o    (rst_bypass),
++    .main_stage_rdy_i     (main_ready),
++    .bypass_stage_rdy_i   (bypass_ready),
++    .sha3_state_vld_i     (sha3_valid),
++    .main_stage_pop_o     (main_pop),
++    .bypass_stage_pop_o   (bypass_pop),
++    .sha3_start_o         (sha3_start),
++    .sha3_process_o       (sha3_process),
++    .sha3_done_o          (sha3_done),
++    .cs_aes_halt_req_o    (halt_req),
++    .cs_aes_halt_ack_i    (halt_ack),
++    .main_sm_idle_o       (idle),
++    .main_sm_state_o      (sm_state),
++    .main_sm_err_o        (sm_error)
++  );
++
++  entropy_src_adaptp_ht ht (
++    .clk_i,
++    .rst_ni,
++    .entropy_bit_i       (entropy_bits),
++    .entropy_bit_vld_i   (entropy_valid),
++    .clear_i             (rst_health_test),
++    .active_i            (enable),
++    .thresh_hi_i         (threshold_hi),
++    .thresh_lo_i         (threshold_lo),
++    .window_wrap_pulse_i (ht_done),
++    .test_cnt_o          (test_count),
++    .test_fail_hi_pulse_o(ht_fail_hi),
++    .test_fail_lo_pulse_o(ht_fail_lo)
++  );
++
++  task automatic tick();
++    @(posedge clk_i);
++    #1ns;
++  endtask
++
++  task automatic expect_state(string expected);
++    if (dut.state_q.name() != expected) begin
++      $fatal(1, "Expected %s, got %s", expected, dut.state_q.name());
++    end
++  endtask
++
++  task automatic wait_state(string expected);
++    for (int i = 0; i < 1000; i++) begin
++      if (dut.state_q.name() == expected) return;
++      tick();
++    end
++    $fatal(1, "Timed out waiting for %s, got %s", expected, dut.state_q.name());
++  endtask
++
++  task automatic reset_test(bit use_boot, int normal_window);
++    rst_ni = 1'b0;
++    enable = 1'b0;
++    boot_enabled = use_boot;
++    sw_bypass = 1'b0;
++    final_full = 1'b0;
++    bypass_ready = 1'b0;
++    main_ready = 1'b0;
++    sha3_valid = 1'b0;
++    halt_ack = 1'b0;
++    entropy_valid = 1'b1;
++    entropy_bits = 4'h5;
++    boot_window = 16'd12;
++    fips_window = 16'(normal_window);
++    repeat (2) tick();
++    rst_ni = 1'b1;
++    tick();
++    expect_state("Idle");
++    enable = 1'b1;
++    tick();
++  endtask
++
++  task automatic start_startup();
++    #1ns;
++    expect_state("StartupHTStart");
++    if (!rst_health_test || !sha3_start) $fatal(1, "Startup did not restart health testing");
++    tick();
++    expect_state("StartupHTRunning");
++    if (window_count != 0 || test_count != 0) $fatal(1, "Startup inherited boot measurements");
++  endtask
++
++  task automatic finish_window(bit fail_test);
++    entropy_bits = fail_test ? 4'hf : 4'h5;
++    for (int i = 0; i < 1000; i++) begin
++      if (ht_done) begin
++        if ((ht_fail_hi || ht_fail_lo) != fail_test) begin
++          $fatal(1, "Wrong health-test result for window %0d and count %0d",
++                 window_size, test_count);
++        end
++        tick();
++        return;
++      end
++      if (sha3_process || main_pop) $fatal(1, "Entropy released before health tests completed");
++      tick();
++    end
++    $fatal(1, "Health-test window did not finish");
++  endtask
++
++  task automatic finish_hash(bit discard = 1'b0);
++    expect_state("NormSha3CSReq");
++    repeat (2) begin
++      if (!halt_req || sha3_process) $fatal(1, "Missing conditioner halt handshake");
++      tick();
++    end
++    halt_ack = 1'b1;
++    tick();
++    if (!sha3_process || !halt_req) $fatal(1, "Conditioner processing did not start");
++    tick();
++    expect_state("NormSha3Valid");
++    repeat (2) tick();
++    sha3_valid = 1'b1;
++    tick();
++    expect_state("NormSha3Done");
++    if (enable && !discard) begin
++      if (main_pop) $fatal(1, "Entropy popped before the main stage was ready");
++      main_ready = 1'b1;
++      #1ns;
++      if (!main_pop || !sha3_done) $fatal(1, "Conditioned entropy was not released");
++    end else if (main_pop || !sha3_done) begin
++      $fatal(1, "Disabling the block did not discard the active hash");
++    end
++    tick();
++    main_ready = 1'b0;
++    sha3_valid = 1'b0;
++    halt_ack = 1'b0;
++  endtask
++
++  initial begin
++    // Exercise both directions of window-size change, as well as equal windows.
++    for (int scenario = 0; scenario < 3; scenario++) begin
++      reset_test(1'b1, scenario == 0 ? 32 : scenario == 1 ? 4 : 12);
++      expect_state("BootHTRunning");
++      entropy_bits = 4'hf;
++      wait_state("BootPostHTChk");
++      // Let the boot counter advance past a smaller normal window before handoff.
++      repeat (7) tick();
++      expect_state("BootPostHTChk");
++      bypass_ready = 1'b1;
++      #1ns;
++      if (!bypass_pop || !rst_bypass) $fatal(1, "Boot entropy was not released");
++      tick();
++      bypass_ready = 1'b0;
++      tick();
++      start_startup();
++
++      // Failing data passed the boot threshold, but must fail the FIPS threshold.
++      finish_window(1'b1);
++      expect_state("StartupHTFailed");
++      finish_window(1'b0);
++      expect_state("StartupHTPassed");
++      finish_window(1'b1);
++      expect_state("StartupHTFailed");
++      finish_window(1'b0);
++      expect_state("StartupHTPassed");
++      if (startup_completions != 0) $fatal(1, "Startup passed without two consecutive passes");
++      finish_window(1'b0);
++      if (startup_completions != 1) $fatal(1, "Startup did not complete");
++      finish_hash();
++
++      // A full output FIFO must pause continuous operation without repeating startup.
++      final_full = 1'b1;
++      #1ns;
++      repeat (3) begin
++        expect_state("NormHTStart");
++        if (rst_health_test || sha3_start) $fatal(1, "Continuous tests restarted while full");
++        tick();
++      end
++      final_full = 1'b0;
++      tick();
++      expect_state("NormHTRunning");
++      finish_window(1'b0);
++      finish_hash();
++      if (hash_starts != 2 || startup_completions != 1) $fatal(1, "Startup repeated");
++
++      // Disabling and re-enabling requires startup again.
++      tick();
++      enable = 1'b0;
++      tick();
++      finish_hash();
++      expect_state("Idle");
++      enable = 1'b1;
++      tick();
++      start_startup();
++      enable = 1'b0;
++      tick();
++      finish_hash();
++      expect_state("Idle");
++    end
++
++    // Boot bypass can be disabled from the start; startup still runs.
++    reset_test(1'b0, 16);
++    final_full = 1'b1;
++    repeat (3) begin
++      expect_state("StartupHTStart");
++      tick();
++    end
++    final_full = 1'b0;
++    start_startup();
++    finish_window(1'b0);
++    finish_window(1'b0);
++    finish_hash();
++    expect_state("NormHTStart");
++
++    // Re-enabling before hash cleanup finishes must also repeat startup.
++    tick();
++    enable = 1'b0;
++    tick();
++    enable = 1'b1;
++    finish_hash(1'b1);
++    expect_state("Idle");
++    tick();
++    start_startup();
++    $display("PASS: boot, startup, and continuous health-test sequencing");
++    $finish;
++  end
++
++  initial begin
++    #1ms;
++    $fatal(1, "Test timeout");
++  end
++endmodule
+diff --git a/hw/ip/entropy_src/entropy_src_main_sm_sim.core b/hw/ip/entropy_src/entropy_src_main_sm_sim.core
+new file mode 100644
+index 000000000..07e5e3192
+--- /dev/null
++++ b/hw/ip/entropy_src/entropy_src_main_sm_sim.core
+@@ -0,0 +1,34 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:entropy_src_main_sm_sim:0.1"
++description: "ENTROPY_SRC health-test phase sequencing regression"
++
++filesets:
++  files_rtl:
++    depend:
++      - lowrisc:prim:assert
++      - lowrisc:prim:flop
++    files:
++      - rtl/entropy_src_main_sm.sv
++      - rtl/entropy_src_adaptp_ht.sv
++    file_type: systemVerilogSource
++
++  files_dv:
++    files:
++      - dv/tb/entropy_src_main_sm_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    toplevel: entropy_src_main_sm_tb
++    filesets:
++      - files_rtl
++      - files_dv
++    default_tool: vcs
++    tools:
++      vcs:
++        vcs_options:
++          - -full64
++          - -timescale=1ns/1ps
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index e97648c09..db4b5b19b 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -149,6 +149,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic                     extht_active;
+   logic                     alert_cntrs_clr;
+   logic                     health_test_clr;
++  logic                     health_test_rst;
++  logic                     rst_health_test;
++  logic                     ht_startup_done;
+   logic                     health_test_done_pulse;
+   logic [RngBusWidth-1:0]   health_test_esbus;
+   logic                     health_test_esbus_vld;
+@@ -746,6 +749,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign extht_active = reg2hw.conf.extht_enable.q && es_enable;
+ 
+   assign health_test_clr = reg2hw.conf.health_test_clr.q;
++  // Restart test measurements at startup without clearing the diagnostic history.
++  assign health_test_rst = health_test_clr || rst_health_test;
+ 
+   assign health_test_fips_window = reg2hw.health_test_windows.fips_window.q;
+   assign health_test_bypass_window = reg2hw.health_test_windows.bypass_window.q;
+@@ -1136,7 +1141,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   // Window counter
+   assign window_cntr_d =
+          (!es_enable) ? '0 :
+-         health_test_clr ? '0 :
++         health_test_rst ? '0 :
+          health_test_done_pulse ? '0  :
+          health_test_esbus_vld ? (window_cntr_q+1) :
+          window_cntr_q;
+@@ -1156,7 +1161,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rst_ni              (rst_ni),
+     .entropy_bit_i       (health_test_esbus),
+     .entropy_bit_vld_i   (health_test_esbus_vld),
+-    .clear_i             (health_test_clr),
++    .clear_i             (health_test_rst),
+     .active_i            (repcnt_active),
+     .thresh_i            (repcnt_threshold),
+     .test_cnt_o          (repcnt_event_cnt),
+@@ -1216,7 +1221,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rst_ni              (rst_ni),
+     .entropy_bit_i       (health_test_esbus),
+     .entropy_bit_vld_i   (health_test_esbus_vld),
+-    .clear_i             (health_test_clr),
++    .clear_i             (health_test_rst),
+     .active_i            (repcnts_active),
+     .thresh_i            (repcnts_threshold),
+     .test_cnt_o          (repcnts_event_cnt),
+@@ -1276,7 +1281,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rst_ni              (rst_ni),
+     .entropy_bit_i       (health_test_esbus),
+     .entropy_bit_vld_i   (health_test_esbus_vld),
+-    .clear_i             (health_test_clr),
++    .clear_i             (health_test_rst),
+     .active_i            (adaptp_active),
+     .thresh_hi_i         (adaptp_hi_threshold),
+     .thresh_lo_i         (adaptp_lo_threshold),
+@@ -1384,7 +1389,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rst_ni              (rst_ni),
+     .entropy_bit_i       (health_test_esbus),
+     .entropy_bit_vld_i   (health_test_esbus_vld),
+-    .clear_i             (health_test_clr),
++    .clear_i             (health_test_rst),
+     .active_i            (bucket_active),
+     .thresh_i            (bucket_threshold),
+     .window_wrap_pulse_i (health_test_done_pulse),
+@@ -1446,7 +1451,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .rst_ni              (rst_ni),
+     .entropy_bit_i       (health_test_esbus),
+     .entropy_bit_vld_i   (health_test_esbus_vld),
+-    .clear_i             (health_test_clr),
++    .clear_i             (health_test_rst),
+     .active_i            (markov_active),
+     .thresh_hi_i         (markov_hi_threshold),
+     .thresh_lo_i         (markov_lo_threshold),
+@@ -1548,7 +1553,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   // set outputs to external health test
+   assign entropy_src_xht_o.entropy_bit = health_test_esbus;
+   assign entropy_src_xht_o.entropy_bit_valid = health_test_esbus_vld;
+-  assign entropy_src_xht_o.clear = health_test_clr;
++  assign entropy_src_xht_o.clear = health_test_rst;
+   assign entropy_src_xht_o.active = extht_active;
+   assign entropy_src_xht_o.thresh_hi = extht_hi_threshold;
+   assign entropy_src_xht_o.thresh_lo = extht_lo_threshold;
+@@ -1674,8 +1679,10 @@ module entropy_src_core import entropy_src_pkg::*; #(
+          extht_hi_fail_pulse || extht_lo_fail_pulse;
+ 
+ 
++  // Earlier failed startup windows must not suppress entropy after startup
++  // succeeds with two consecutive passing windows.
+   assign ht_failed_d =
+-         (!es_enable) ? 1'b0 :
++         (!es_enable || rst_health_test || ht_startup_done) ? 1'b0 :
+          sfifo_esfinal_push ? 1'b0 :
+          (any_fail_pulse && health_test_done_pulse) ? 1'b1 :
+          ht_failed_q;
+@@ -2026,6 +2033,8 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .ht_fail_pulse_i      (any_fail_pulse),
+     .sfifo_esfinal_full_i (sfifo_esfinal_full),
+     .rst_alert_cntr_o     (rst_alert_cntr),
++    .rst_health_test_o    (rst_health_test),
++    .ht_startup_done_o    (ht_startup_done),
+     .bypass_mode_i        (es_bypass_mode),
+     .rst_bypass_mode_o    (rst_bypass_mode),
+     .main_stage_rdy_i     (pfifo_cond_not_empty),
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+index 14f64a5cb..967016b9e 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_main_sm.sv
+@@ -17,6 +17,8 @@ module entropy_src_main_sm #(
+   input logic                   ht_fail_pulse_i,
+   input logic                   sfifo_esfinal_full_i,
+   output logic                  rst_alert_cntr_o,
++  output logic                  rst_health_test_o,
++  output logic                  ht_startup_done_o,
+   input logic                   bypass_mode_i,
+   output logic                  rst_bypass_mode_o,
+   input logic                   main_stage_rdy_i,
+@@ -35,7 +37,7 @@ module entropy_src_main_sm #(
+ );
+ 
+ // Encoding generated with:
+-// $ ./util/design/sparse-fsm-encode.py -d 3 -m 10 -n 8 \
++// $ ./util/design/sparse-fsm-encode.py -d 3 -m 14 -n 8 \
+ //      -s 1721366211 --language=sv
+ //
+ // Hamming distance histogram:
+@@ -43,25 +45,29 @@ module entropy_src_main_sm #(
+ //  0: --
+ //  1: --
+ //  2: --
+-//  3: ||||||||||| (24.44%)
+-//  4: |||||||||||||||||||| (44.44%)
+-//  5: |||||||||| (22.22%)
+-//  6: ||| (6.67%)
+-//  7: --
+-//  8: | (2.22%)
++//  3: |||||||||||||| (27.47%)
++//  4: |||||||||||||||||||| (37.36%)
++//  5: ||||||||||| (21.98%)
++//  6: |||| (8.79%)
++//  7: | (3.30%)
++//  8:  (1.10%)
+ //
+ // Minimum Hamming distance: 3
+ // Maximum Hamming distance: 8
+ // Minimum Hamming weight: 2
+-// Maximum Hamming weight: 5
++// Maximum Hamming weight: 6
+ //
+ 
+   typedef enum logic [StateWidth-1:0] {
+     Idle              = 8'b01110110, // idle
+     BootHTRunning     = 8'b01011011, // boot mode, wait for health test done pulse
+     BootPostHTChk     = 8'b00000111, // boot mode, wait for post health test packer not empty state
+-    NormHTStart       = 8'b11100000, // normal mode, pulse the sha3 start input
+-    NormHTRunning     = 8'b01001000, // normal mode, wait for health test done pulse
++    StartupHTStart    = 8'b00011101, // startup mode, begin a fresh health test window and hashing
++    StartupHTRunning  = 8'b11111100, // startup mode, wait for the first health test result
++    StartupHTFailed   = 8'b10111010, // startup mode, wait for a passing health test window
++    StartupHTPassed   = 8'b10100101, // startup mode, require a second consecutive passing window
++    NormHTStart       = 8'b11100000, // continuous mode, pulse the sha3 start input
++    NormHTRunning     = 8'b01001000, // continuous mode, wait for health test done pulse
+     NormSha3CSReq     = 8'b10001001, // normal mode, request csrng arb to reduce power
+     NormSha3Process   = 8'b10010000, // normal mode, pulse the sha3 process input
+     NormSha3Valid     = 8'b01100011, // normal mode, wait for sha3 valid indication
+@@ -72,6 +78,7 @@ module entropy_src_main_sm #(
+   state_e state_d, state_q;
+ 
+   logic [StateWidth-1:0] state_raw_q;
++  logic startup_done_q;
+ 
+   // This primitive is used to place a size-only constraint on the
+   // flops in order to prevent FSM state encoding optimizations.
+@@ -88,10 +95,24 @@ module entropy_src_main_sm #(
+   assign state_q = state_e'(state_raw_q);
+   assign main_sm_state_o = state_raw_q;
+ 
++  // Remember a disable even if firmware re-enables the block while SHA3 is
++  // finishing. The next enabled run must still complete startup testing.
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      startup_done_q <= 1'b0;
++    end else if (!enable_i) begin
++      startup_done_q <= 1'b0;
++    end else if (ht_startup_done_o) begin
++      startup_done_q <= 1'b1;
++    end
++  end
++
+   always_comb begin
+     state_d = state_q;
+     rst_bypass_mode_o = 1'b0;
+     rst_alert_cntr_o = 1'b0;
++    rst_health_test_o = 1'b0;
++    ht_startup_done_o = 1'b0;
+     main_stage_pop_o = 1'b0;
+     bypass_stage_pop_o = 1'b0;
+     sha3_start_o = 1'b0;
+@@ -107,7 +128,7 @@ module entropy_src_main_sm #(
+           if (bypass_mode_i) begin
+             state_d = BootHTRunning;
+           end else begin
+-            state_d = NormHTStart;
++            state_d = StartupHTStart;
+           end
+         end
+       end
+@@ -137,10 +158,42 @@ module entropy_src_main_sm #(
+           end
+         end
+       end
++      StartupHTStart: begin
++        if (!enable_i) begin
++          state_d = Idle;
++        end else if (!sfifo_esfinal_full_i) begin
++          // The boot window may differ from the FIPS window. Start with fresh
++          // test measurements so that startup checks two complete FIPS windows.
++          rst_health_test_o = 1'b1;
++          rst_alert_cntr_o = 1'b1;
++          sha3_start_o = 1'b1;
++          state_d = StartupHTRunning;
++        end
++      end
++      StartupHTRunning, StartupHTFailed: begin
++        if (!enable_i) begin
++          // Finish the active hash before returning to idle.
++          state_d = NormSha3CSReq;
++        end else if (ht_done_pulse_i) begin
++          state_d = ht_fail_pulse_i ? StartupHTFailed : StartupHTPassed;
++        end
++      end
++      StartupHTPassed: begin
++        if (!enable_i) begin
++          state_d = NormSha3CSReq;
++        end else if (ht_done_pulse_i) begin
++          if (ht_fail_pulse_i) begin
++            state_d = StartupHTFailed;
++          end else begin
++            ht_startup_done_o = 1'b1;
++            state_d = NormSha3CSReq;
++          end
++        end
++      end
+       NormHTStart: begin
+-        if (!enable_i || sfifo_esfinal_full_i) begin
++        if (!enable_i) begin
+           state_d = Idle;
+-        end else begin
++        end else if (!sfifo_esfinal_full_i) begin
+           sha3_start_o = 1'b1;
+           state_d = NormHTRunning;
+         end
+@@ -171,14 +224,14 @@ module entropy_src_main_sm #(
+         end
+       end
+       NormSha3Done: begin
+-        if (!enable_i) begin
++        if (!enable_i || !startup_done_q) begin
+           sha3_done_o = 1'b1;
+           state_d = Idle;
+         end else begin
+           if (main_stage_rdy_i) begin
+             sha3_done_o = 1'b1;
+             main_stage_pop_o = 1'b1;
+-            state_d = Idle;
++            state_d = NormHTStart;
+           end
+         end
+       end

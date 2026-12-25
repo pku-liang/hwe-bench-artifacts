@@ -1,0 +1,165 @@
+diff --git a/hw/ip/aes/data/aes.hjson b/hw/ip/aes/data/aes.hjson
+index 2fae9e9..d308034 100644
+--- a/hw/ip/aes/data/aes.hjson
++++ b/hw/ip/aes/data/aes.hjson
+@@ -86,7 +86,13 @@
+ ##############################################################################
+ # control and status registers
+   { name: "CTRL",
+-    desc: "Control Register",
++    desc: '''
++      Control Register. Can only be updated when the AES unit is idle. The
++      configuration is fixed for the block being processed once the AES unit
++      has left the idle state; CTRL writes performed while the AES unit is
++      busy are ignored and do not become the active configuration for a later
++      block.
++      ''',
+     swaccess: "rw",
+     hwaccess: "hro",
+     hwqe: "true",
+diff --git a/hw/ip/aes/doc/_index.md b/hw/ip/aes/doc/_index.md
+index 8d9987f..5f00c93 100644
+--- a/hw/ip/aes/doc/_index.md
++++ b/hw/ip/aes/doc/_index.md
+@@ -145,6 +145,9 @@ If the AES unit wants to finish the encryption/decryption of an output data bloc
+ It hangs and does not drop data.
+ It only continues once the previous output data has been read and the corresponding registers can be safely overwritten.
+ In contrast, the initial key can only be updated if the AES unit is idle, which eases design verification (DV).
++Similarly, the control register {{< regref "CTRL" >}} can only be updated if the AES unit is idle.
++The control configuration is fixed for the block being processed once the AES unit has left the idle state.
++CTRL writes performed while the AES unit is busy are ignored and do not become the active configuration for a later block; software must write {{< regref "CTRL" >}} again after the AES unit returns to idle.
+ 
+ The architecture of the AES unit is derived from the architecture proposed by Satoh et al.: [“A compact Rijndael Hardware Architecture with S-Box Optimization”](https://link.springer.com/chapter/10.1007%2F3-540-45682-1_15).
+ The expected circuit area in a 110nm CMOS technology is in the order of 12 - 22 kGE (AES-128 only).
+diff --git a/hw/ip/aes/rtl/aes_core.sv b/hw/ip/aes/rtl/aes_core.sv
+index 7ebe92d..7bb6a24 100644
+--- a/hw/ip/aes/rtl/aes_core.sv
++++ b/hw/ip/aes/rtl/aes_core.sv
+@@ -24,8 +24,12 @@ module aes_core #(
+   logic     [7:0][31:0] key_init;
+   logic     [7:0]       key_init_qe;
+ 
+-  mode_e                mode, key_expand_mode;
+-  key_len_e             key_len_q, key_len;
++  logic                 ctrl_we;
++  logic                 idle;
++  mode_e                ctrl_mode_q, key_expand_mode;
++  key_len_e             key_len_q, key_len, ctrl_key_len_q;
++  logic                 ctrl_manual_start_trigger_q;
++  logic                 ctrl_force_data_overwrite_q;
+ 
+   logic [3:0][3:0][7:0] state_init;
+   logic [3:0][3:0][7:0] state_d;
+@@ -66,9 +70,6 @@ module aes_core #(
+ 
+   // Unused signals
+   logic     [3:0][31:0] unused_data_out_q;
+-  logic                 unused_mode_qe;
+-  logic                 unused_manual_start_trigger_qe;
+-  logic                 unused_force_data_overwrite_qe;
+ 
+   // Inputs
+   assign key_init[0] = reg2hw.key[0].q;
+@@ -94,8 +95,6 @@ module aes_core #(
+   // Convert input data to state (every input data word contains one state column)
+   assign state_init = aes_transpose(data_in);
+ 
+-  assign mode = mode_e'(reg2hw.ctrl.mode.q);
+-
+   assign key_len_q = key_len_e'(reg2hw.ctrl.key_len.q);
+   always_comb begin : get_key_len
+     unique case (key_len_q)
+@@ -118,10 +117,24 @@ module aes_core #(
+   assign unused_data_out_q[2] = reg2hw.data_out[2].q;
+   assign unused_data_out_q[3] = reg2hw.data_out[3].q;
+ 
+-  // key_len is hrw and hwqe, other fields of ctrl reg are hro and don't need hwqe
+-  assign unused_mode_qe                 = reg2hw.ctrl.mode.qe;
+-  assign unused_manual_start_trigger_qe = reg2hw.ctrl.manual_start_trigger.qe;
+-  assign unused_force_data_overwrite_qe = reg2hw.ctrl.force_data_overwrite.qe;
++  assign ctrl_we = idle & (reg2hw.ctrl.mode.qe                |
++                           reg2hw.ctrl.key_len.qe             |
++                           reg2hw.ctrl.manual_start_trigger.qe |
++                           reg2hw.ctrl.force_data_overwrite.qe);
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin : reg_ctrl
++    if (!rst_ni) begin
++      ctrl_mode_q                 <= AES_ENC;
++      ctrl_key_len_q              <= AES_128;
++      ctrl_manual_start_trigger_q <= 1'b0;
++      ctrl_force_data_overwrite_q <= 1'b0;
++    end else if (ctrl_we) begin
++      ctrl_mode_q                 <= mode_e'(reg2hw.ctrl.mode.q);
++      ctrl_key_len_q              <= key_len;
++      ctrl_manual_start_trigger_q <= reg2hw.ctrl.manual_start_trigger.q;
++      ctrl_force_data_overwrite_q <= reg2hw.ctrl.force_data_overwrite.q;
++    end
++  end
+ 
+   // State registers
+   always_comb begin : state_mux
+@@ -143,19 +156,19 @@ module aes_core #(
+ 
+   // Cipher data path
+   aes_sub_bytes aes_sub_bytes (
+-    .mode_i ( mode          ),
++    .mode_i ( ctrl_mode_q   ),
+     .data_i ( state_q       ),
+     .data_o ( sub_bytes_out )
+   );
+ 
+   aes_shift_rows aes_shift_rows (
+-    .mode_i ( mode           ),
++    .mode_i ( ctrl_mode_q    ),
+     .data_i ( sub_bytes_out  ),
+     .data_o ( shift_rows_out )
+   );
+ 
+   aes_mix_columns aes_mix_columns (
+-    .mode_i ( mode            ),
++    .mode_i ( ctrl_mode_q     ),
+     .data_i ( shift_rows_out  ),
+     .data_o ( mix_columns_out )
+   );
+@@ -217,7 +230,7 @@ module aes_core #(
+     .step_i    ( key_expand_step  ),
+     .clear_i   ( key_expand_clear ),
+     .round_i   ( key_expand_round ),
+-    .key_len_i ( key_len          ),
++    .key_len_i ( ctrl_key_len_q   ),
+     .key_i     ( key_full_q       ),
+     .key_o     ( key_expand_out   )
+   );
+@@ -271,10 +284,10 @@ module aes_core #(
+     .clk_i                  ( clk_i                              ),
+     .rst_ni                 ( rst_ni                             ),
+ 
+-    .mode_i                 ( mode                               ),
+-    .key_len_i              ( key_len                            ),
+-    .force_data_overwrite_i ( reg2hw.ctrl.force_data_overwrite.q ),
+-    .manual_start_trigger_i ( reg2hw.ctrl.manual_start_trigger.q ),
++    .mode_i                 ( ctrl_mode_q                        ),
++    .key_len_i              ( ctrl_key_len_q                     ),
++    .force_data_overwrite_i ( ctrl_force_data_overwrite_q        ),
++    .manual_start_trigger_i ( ctrl_manual_start_trigger_q        ),
+     .start_i                ( reg2hw.trigger.start.q             ),
+     .key_clear_i            ( reg2hw.trigger.key_clear.q         ),
+     .data_out_clear_i       ( reg2hw.trigger.data_out_clear.q    ),
+@@ -309,7 +322,7 @@ module aes_core #(
+     .output_valid_we_o      ( hw2reg.status.output_valid.de      ),
+     .input_ready_o          ( hw2reg.status.input_ready.d        ),
+     .input_ready_we_o       ( hw2reg.status.input_ready.de       ),
+-    .idle_o                 ( hw2reg.status.idle.d               ),
++    .idle_o                 ( idle                               ),
+     .idle_we_o              ( hw2reg.status.idle.de              ),
+     .stall_o                ( hw2reg.status.stall.d              ),
+     .stall_we_o             ( hw2reg.status.stall.de             )
+@@ -321,6 +334,8 @@ module aes_core #(
+   assign hw2reg.data_out[2].d = data_out_q[2];
+   assign hw2reg.data_out[3].d = data_out_q[3];
+ 
++  assign hw2reg.status.idle.d = idle;
++
+   assign hw2reg.ctrl.key_len.d  = {key_len};
+   assign hw2reg.ctrl.key_len.de = reg2hw.ctrl.key_len.qe;
+ 

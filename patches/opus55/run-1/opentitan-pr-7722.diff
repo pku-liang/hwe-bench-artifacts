@@ -1,0 +1,173 @@
+diff --git a/hw/ip/keymgr/data/keymgr_testplan.hjson b/hw/ip/keymgr/data/keymgr_testplan.hjson
+index f2bcbfe9b..f85809e4b 100644
+--- a/hw/ip/keymgr/data/keymgr_testplan.hjson
++++ b/hw/ip/keymgr/data/keymgr_testplan.hjson
+@@ -118,6 +118,9 @@
+             Checks:
+             - If keymgr is not initialized, check it can't be initialized until life cycle enables
+               keymgr.
++            - If keymgr is being initialized (advance from StReset is ongoing), check the advance
++              fails with an invalid operation error, secrets are wiped and keymgr enters
++              StInvalid.
+             - If keymgr is in a valid state after init, key output to KMAC is wiped immediately and
+               SW output will be invalid after OP is done.
+             - If keymgr in disabled state, check the behavior is consistent with normal behavior.
+diff --git a/hw/ip/keymgr/doc/_index.md b/hw/ip/keymgr/doc/_index.md
+index deae032e9..e50a7897e 100644
+--- a/hw/ip/keymgr/doc/_index.md
++++ b/hw/ip/keymgr/doc/_index.md
+@@ -138,6 +138,8 @@ During specific life cycle states, the key manager is explicitly invalidated.
+ 
+ When invalidated, the following key manager behavior applies:
+ -  If the key manager has not been initialized, it cannot be initialized until life cycle enables key manager.
++-  If the key manager is being initialized (an advance from `Reset` is ongoing), the initialization is abandoned.
++   The key manager wipes its key contents with entropy and transitions to `Invalid`, and the ongoing advance completes with an invalid operation error.
+ -  If the key manager has been initialized and is currently in a valid state (including `Disabled`), it immediately wipes its key contents with entropy (working state, sideload keys and software keys) and transitions to `Invalid`.
+    -  Note, unlike a normal software requested disable, this path does not gracefully interact with KMAC, instead the secret contents are forcibly wiped.
+    -  If there is an ongoing transaction with KMAC, the handshake with KMAC is still completed as usual, however the results are discarded and the value sent to KMAC are also not real.
+diff --git a/hw/ip/keymgr/dv/env/keymgr_if.sv b/hw/ip/keymgr/dv/env/keymgr_if.sv
+index a8c92f1af..dac9b2bf8 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_if.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_if.sv
+@@ -33,6 +33,11 @@ interface keymgr_if(input clk, input rst_n);
+   // keymgr_en is async, create a sync one for use in scb
+   lc_ctrl_pkg::lc_tx_t keymgr_en_sync1, keymgr_en_sync2;
+ 
++  // The advance from StReset has no external indication when it completes. Probe the working state
++  // from the design, so that scb knows if this advance is still ongoing when keymgr_en is Off.
++  keymgr_pkg::keymgr_working_state_e dut_working_state;
++  always_comb dut_working_state = tb.dut.u_ctrl.working_state_o;
++
+   // indicate if check the key is same as expected or shouldn't match to any meaningful key
+   bit is_kmac_key_good;
+   bit is_aes_key_good;
+diff --git a/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv b/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
+index 8db4573c1..c289db535 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
+@@ -108,7 +108,9 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+       forever begin
+         wait(cfg.keymgr_vif.keymgr_en_sync2 != lc_ctrl_pkg::On);
+ 
+-        if (current_state != keymgr_pkg::StReset || current_op_status == keymgr_pkg::OpWip) begin
++        if (current_state == keymgr_pkg::StReset && current_op_status == keymgr_pkg::OpWip) begin
++          process_lc_disable_during_reset_adv();
++        end else if (current_state != keymgr_pkg::StReset) begin
+           wipe_hw_keys();
+         end
+ 
+@@ -964,6 +966,50 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+     join_none
+   endfunction
+ 
++  // If keymgr_en is Off during the advance from StReset, design abandons the initialization, wipes
++  // the secrets and fails the advance with an invalid operation error, then it enters StInvalid.
++  // The advance may also have completed right before keymgr_en is Off, then the result is updated
++  // when op_status is read, same as a normal advance from StReset.
++  // Use the working state from design to know which case it is and when the failed advance is
++  // done, as there is no other indication of the completion.
++  virtual task process_lc_disable_during_reset_adv();
++    fork
++      begin
++        // it takes 2 cycle to wipe sw_share. add one more negedge to avoid race condition
++        cfg.clk_rst_vif.wait_n_clks(3);
++        is_sw_share_corrupted = 1;
++      end
++    join_none
++
++    if (cfg.keymgr_vif.dut_working_state != keymgr_pkg::StReset) begin
++      `uvm_info(`gfn, "Advance from StReset is done before keymgr_en is Off", UVM_LOW)
++      return;
++    end
++
++    `uvm_info(`gfn, "Keymgr_en is Off during advance from StReset, expect the advance to fail",
++              UVM_LOW)
++    // the failed advance is done when design enters the wipe state
++    `DV_SPINWAIT_EXIT(wait(cfg.keymgr_vif.dut_working_state != keymgr_pkg::StReset);,
++                      wait(cfg.under_reset);)
++    if (cfg.under_reset) return;
++    `DV_CHECK_EQ(cfg.keymgr_vif.dut_working_state, keymgr_pkg::StInvalid)
++
++    // err_code and alert are updated at the next clock edge after done. Move to negedge first as
++    // design state is updated at posedge
++    cfg.clk_rst_vif.wait_n_clks(1);
++    cfg.clk_rst_vif.wait_clks(1);
++    if (cfg.under_reset) return;
++    void'(ral.err_code.predict(.value(1 << int'(keymgr_pkg::ErrInvalidOp))));
++    set_exp_alert("recov_operation_err");
++
++    // op_status and working_state are updated one cycle after done. If SW reads at this edge,
++    // still return old value. delay half cycle to push the update available in next cycle
++    cfg.clk_rst_vif.wait_n_clks(1);
++    if (cfg.under_reset) return;
++    current_op_status = keymgr_pkg::OpDoneFail;
++    current_state = keymgr_pkg::StInvalid;
++  endtask
++
+   virtual function void wipe_hw_keys();
+     if (current_op_status != keymgr_pkg::OpWip) begin
+       // design takes 2 cycle to update state
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index 39267810c..0bea7dac1 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -390,14 +390,21 @@ module keymgr_ctrl import keymgr_pkg::*; (
+       end
+ 
+       // reseed entropy
++      // If keymgr is disabled while the advance from reset is still ongoing, the
++      // initialization is abandoned. The ongoing advance is then completed with an
++      // error in the wipe state.
+       StCtrlEntropyReseed: begin
+         prng_reseed_req_o = 1'b1;
+-        if (prng_reseed_ack_i) begin
++        if (!en_i) begin
++          state_d = StCtrlWipe;
++        end else if (prng_reseed_ack_i) begin
+           state_d = StCtrlRandom;
+         end
+       end
+ 
+       // This state does not accept any command.
++      // The randomization is always allowed to complete so that the operation fsm
++      // returns to idle. A disable observed here is handled in StCtrlRootKey.
+       StCtrlRandom: begin
+         prng_en_o = 1'b1;
+         random_req = 1'b1;
+@@ -408,9 +415,15 @@ module keymgr_ctrl import keymgr_pkg::*; (
+       end
+ 
+       // load the root key.
++      // The root key is never loaded and initialization never completes if keymgr
++      // has been disabled, instead the ongoing advance is failed in the wipe state.
+       StCtrlRootKey: begin
+-        init_o = 1'b1;
+-        state_d = StCtrlInit;
++        if (!en_i) begin
++          state_d = StCtrlWipe;
++        end else begin
++          init_o = 1'b1;
++          state_d = StCtrlInit;
++        end
+       end
+ 
+       // Beginning from the Init state, operations are accepted.
+@@ -503,6 +516,8 @@ module keymgr_ctrl import keymgr_pkg::*; (
+         //    clear the start.
+         // 2. the operation completed before we started wiping, or there was never an operation to
+         //    begin with (op_start_i == 0), in this case, don't wait and immediately transition
++        // Any operation still pending here (including an advance from reset whose initialization
++        // was abandoned) is completed with an invalid operation error through invalid_op.
+         if (!op_start_i) begin
+           state_d = StCtrlInvalid;
+         end
+@@ -775,6 +790,9 @@ module keymgr_ctrl import keymgr_pkg::*; (
+   // stage select should always be Disable whenever it is not enabled
+   `ASSERT(StageDisableSel_A, !en_i |-> stage_sel_o == Disable)
+ 
++  // initialization can only complete when enabled
++  `ASSERT(InitEnabled_A, init_o |-> en_i)
++
+   // Unless it is a legal command, only select disable
+   `ASSERT(InitLegalCommands_A, op_start_i & en_i & state_q inside {StCtrlInit} &
+                                !(op_i inside {OpAdvance}) |-> stage_sel_o == Disable)

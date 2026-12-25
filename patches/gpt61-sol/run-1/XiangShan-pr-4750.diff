@@ -1,0 +1,361 @@
+diff --git a/src/main/scala/xiangshan/cache/dcache/loadpipe/LoadPipe.scala b/src/main/scala/xiangshan/cache/dcache/loadpipe/LoadPipe.scala
+index cd33a9978..1bd381bda 100644
+--- a/src/main/scala/xiangshan/cache/dcache/loadpipe/LoadPipe.scala
++++ b/src/main/scala/xiangshan/cache/dcache/loadpipe/LoadPipe.scala
+@@ -74,7 +74,7 @@ class LoadPipe(id: Int)(implicit p: Parameters) extends DCacheModule with HasPer
+     // find the way to be replaced
+     val replace_way = new ReplacementWayReqIO
+ 
+-    // BtoT grow check
++    // BtoT grow check at the miss handoff, with a combinational response
+     val occupy_set = Output(UInt())
+     val occupy_fail = Input(Bool())
+ 
+@@ -319,9 +319,6 @@ class LoadPipe(id: Int)(implicit p: Parameters) extends DCacheModule with HasPer
+   // check ecc error
+   val s1_flag_error = Mux(s1_need_replacement, false.B, s1_hit_error) // error reported by exist dcache error bit
+ 
+-  // occupy set check, it will fail if the number of BtoT at same set great equal nWays - 1
+-  io.occupy_set := addr_to_dcache_set(s1_vaddr)
+-
+   // --------------------------------------------------------------------------------
+   // stage 2
+   // --------------------------------------------------------------------------------
+@@ -334,6 +331,8 @@ class LoadPipe(id: Int)(implicit p: Parameters) extends DCacheModule with HasPer
+   val s2_load128Req = RegEnable(s1_load128Req, s1_fire)
+   val s2_paddr = RegEnable(s1_paddr_dup_dcache, s1_fire)
+   val s2_vaddr = RegEnable(s1_vaddr, s1_fire)
++  // Check current BtoT occupancy for the request being handed to MissQueue.
++  io.occupy_set := addr_to_dcache_set(s2_vaddr)
+   val s2_bank_oh = RegEnable(s1_bank_oh, s1_fire)
+   val s2_bank_oh_dup_0 = RegEnable(s1_bank_oh, s1_fire)
+   val s2_wpu_pred_fail = RegEnable(s1_wpu_pred_fail, s1_fire)
+@@ -369,7 +368,7 @@ class LoadPipe(id: Int)(implicit p: Parameters) extends DCacheModule with HasPer
+ 
+   val s2_miss_req_valid     = s2_valid && s2_can_send_miss_req
+   val s2_miss_req_valid_dup = s2_valid_dup && s2_can_send_miss_req_dup
+-  val s2_miss_req_fire      = s2_miss_req_valid_dup && io.miss_req.ready
++  val s2_miss_req_fire      = io.miss_req.fire
+ 
+   // lsu side tag match
+   val s2_hit_dup_lsu = RegNext(s1_tag_match_dup_lsu)
+@@ -460,7 +459,8 @@ class LoadPipe(id: Int)(implicit p: Parameters) extends DCacheModule with HasPer
+   val real_miss = !s2_real_way_en.orR
+ 
+   resp.bits.real_miss := real_miss
+-  resp.bits.miss := real_miss
++  // A resident line still misses if a write prefetch needs more permission.
++  resp.bits.miss := real_miss || s2_grow_perm_btot
+   resp.bits.data := s2_resp_data
+   io.lsu.s2_first_hit := s2_req.isFirstIssue && s2_hit
+   // load pipe need replay when there is a bank conflict or wpu predict fail
+diff --git a/src/main/scala/xiangshan/cache/dcache/mainpipe/MissQueue.scala b/src/main/scala/xiangshan/cache/dcache/mainpipe/MissQueue.scala
+index 8d05e16eb..27df84c5d 100644
+--- a/src/main/scala/xiangshan/cache/dcache/mainpipe/MissQueue.scala
++++ b/src/main/scala/xiangshan/cache/dcache/mainpipe/MissQueue.scala
+@@ -991,7 +991,7 @@ class MissQueue(edge: TLEdgeOut, reqNum: Int)(implicit p: Parameters) extends DC
+     val evict_set = Input(UInt())
+     val btot_ways_for_set = Output(UInt(nWays.W))
+ 
+-    // occupy set check
++    // combinational occupy set check for LoadPipe's miss handoff
+     val occupy_set = Input(Vec(LoadPipelineWidth, UInt()))
+     val occupy_fail = Output(Vec(LoadPipelineWidth, Bool()))
+ 
+@@ -1232,7 +1232,7 @@ class MissQueue(edge: TLEdgeOut, reqNum: Int)(implicit p: Parameters) extends DC
+     case (hit, way) => Fill(nWays, hit) & way
+   }.reduce(_|_)
+ 
+-  // LoadPipe occupy check
++  // Check occupancy at the LoadPipe miss handoff, including the last accepted request.
+   for (i <- 0 until LoadPipelineWidth) {
+     val occupy_set_hits = entries.map(
+       e => e.io.req_isBtoT && e.io.req_vaddr.valid && addr_to_dcache_set(e.io.req_vaddr.bits) === io.occupy_set(i)
+@@ -1240,7 +1240,7 @@ class MissQueue(edge: TLEdgeOut, reqNum: Int)(implicit p: Parameters) extends DC
+     val occupy_ways = occupy_set_hits.zip(btot_occupy_ways).map {
+       case (hit, way) => Fill(nWays, hit) & way
+     }.reduce(_|_)
+-    io.occupy_fail(i) := GatedValidRegNext(PopCount(occupy_ways) > (nWays-2).U)
++    io.occupy_fail(i) := PopCount(occupy_ways) >= (nWays - 1).U
+   }
+ 
+   io.full := ~Cat(entries.map(_.io.primary_ready)).andR
+diff --git a/src/test/scala/cache/LoadPipeBtoTTest.scala b/src/test/scala/cache/LoadPipeBtoTTest.scala
+new file mode 100644
+index 000000000..e670dae4c
+--- /dev/null
++++ b/src/test/scala/cache/LoadPipeBtoTTest.scala
+@@ -0,0 +1,273 @@
++package cache
++
++import chisel3._
++import chisel3.experimental.UnlocatableSourceInfo
++import chisel3.reflect.DataMirror
++import chisel3.util._
++import chiseltest._
++import freechips.rocketchip.diplomacy.{AddressSet, IdRange, RegionType, TransferSizes}
++import freechips.rocketchip.tilelink._
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.{LogUtilsOptions, LogUtilsOptionsKey, PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{DebugOptionsKey, XSCoreParamsKey, XSTileKey}
++import xiangshan.cache._
++
++// Use the real MissQueue so upgrades accepted during s1 are visible at the s2 handoff.
++class LoadPipeBtoTHarness(implicit p: Parameters) extends DCacheModule {
++  val io = IO(new Bundle {
++    val req = Flipped(Decoupled(new Bundle {
++      val addr = UInt(PAddrBits.W)
++      val cmd = UInt(M_SZ.W)
++    }))
++    val coh = Input(UInt(ClientStates.width.W))
++    val seed = Flipped(Decoupled(new Bundle {
++      val addr = UInt(PAddrBits.W)
++      val way = UInt(nWays.W)
++      val isBtoT = Bool()
++      val cancel = Bool()
++    }))
++    val resp = Output(Valid(new DCacheWordResp))
++    val mqNack = Output(Bool())
++    val missValid = Output(Bool())
++    val missAccepted = Output(Bool())
++    val occupyFail = Output(Bool())
++    val acceptedCount = Output(UInt(8.W))
++  })
++
++  val edge = new TLEdgeOut(
++    TLMasterPortParameters.v1(Seq(TLMasterParameters.v1(
++      name = "dcache", sourceId = IdRange(0, nEntries), supportsProbe = TransferSizes(blockBytes, blockBytes)
++    ))),
++    TLSlavePortParameters.v1(Seq(TLSlaveParameters.v1(
++      address = Seq(AddressSet(0, (BigInt(1) << PAddrBits) - 1)),
++      regionType = RegionType.CACHED,
++      supportsAcquireB = TransferSizes(blockBytes, blockBytes),
++      supportsAcquireT = TransferSizes(blockBytes, blockBytes),
++      supportsGet = TransferSizes(1, blockBytes),
++      supportsPutFull = TransferSizes(1, blockBytes),
++      supportsPutPartial = TransferSizes(1, blockBytes)
++    )), beatBytes = beatBytes, endSinkId = 1),
++    p, UnlocatableSourceInfo
++  )
++  val load = Module(new LoadPipe(0))
++  val queue = Module(new MissQueue(edge, 1))
++
++  // Keep unrelated interfaces idle. Selected connections below override these defaults.
++  def zeroInputs(data: Data): Unit = data match {
++    case record: Record => record.elements.values.foreach(zeroInputs)
++    case vec: Vec[_] => vec.foreach(zeroInputs)
++    case leaf if DataMirror.directionOf(leaf) == ActualDirection.Input => leaf := 0.U.asTypeOf(leaf)
++    case _ =>
++  }
++  zeroInputs(load.io)
++  zeroInputs(queue.io)
++
++  load.io.lsu.req.valid := io.req.valid
++  load.io.lsu.req.bits.cmd := io.req.bits.cmd
++  load.io.lsu.req.bits.vaddr := io.req.bits.addr
++  load.io.lsu.req.bits.vaddr_dup := io.req.bits.addr
++  load.io.lsu.req.bits.instrtype := LOAD_SOURCE.U
++  io.req.ready := load.io.lsu.req.ready
++  load.io.lsu.resp.ready := true.B
++  load.io.meta_read.ready := true.B
++  load.io.tag_read.ready := true.B
++  load.io.banked_data_read.ready := true.B
++  val s1Addr = RegEnable(io.req.bits.addr, io.req.fire)
++  load.io.lsu.s1_paddr_dup_lsu := s1Addr
++  load.io.lsu.s1_paddr_dup_dcache := s1Addr
++  load.io.meta_resp(nWays - 1).coh.state := io.coh
++  load.io.tag_resp(nWays - 1) := get_tag(s1Addr)
++
++  val seedReq = WireDefault(0.U.asTypeOf(new MissReq))
++  seedReq.source := STORE_SOURCE.U
++  seedReq.cmd := MemoryOpConstants.M_XWR
++  seedReq.addr := io.seed.bits.addr
++  seedReq.vaddr := io.seed.bits.addr
++  seedReq.req_coh.state := Mux(io.seed.bits.isBtoT, ClientStates.Branch, ClientStates.Nothing)
++  seedReq.isBtoT := io.seed.bits.isBtoT
++  seedReq.occupy_way := io.seed.bits.way
++  seedReq.cancel := io.seed.bits.cancel
++  queue.io.req.valid := io.seed.valid || load.io.miss_req.valid
++  queue.io.req.bits := Mux(io.seed.valid, seedReq, load.io.miss_req.bits)
++  io.seed.ready := queue.io.req.ready
++  load.io.miss_req.ready := queue.io.req.ready && !io.seed.valid
++  load.io.miss_resp := queue.io.resp
++  queue.io.queryMQ(0).req.valid := queue.io.req.valid
++  queue.io.queryMQ(0).req.bits := queue.io.req.bits
++  queue.io.occupy_set(0) := load.io.occupy_set
++  load.io.occupy_fail := queue.io.occupy_fail(0)
++  queue.io.mem_acquire.ready := true.B
++  queue.io.mem_finish.ready := true.B
++  queue.io.main_pipe_req.ready := true.B
++  // No grants or refill responses: accepted requests remain outstanding.
++
++  val acceptedCount = RegInit(0.U(8.W))
++  when(queue.io.req.fire && !queue.io.req.bits.cancel) {
++    acceptedCount := acceptedCount + 1.U
++  }
++  io.acceptedCount := acceptedCount
++  io.resp.valid := load.io.lsu.resp.valid
++  io.resp.bits := load.io.lsu.resp.bits
++  io.mqNack := load.io.lsu.s2_mq_nack
++  io.missValid := load.io.miss_req.valid
++  io.missAccepted := load.io.miss_req.fire
++  io.occupyFail := queue.io.occupy_fail(0)
++}
++
++class LoadPipeBtoTTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "LoadPipe BtoT admission"
++
++  it should "replay against current same-set occupancy and admit unrelated requests" in {
++    val base = new DefaultConfig
++    implicit val p: Parameters = base.alterPartial {
++      case XSCoreParamsKey => base(XSTileKey).head.copy(
++        dcacheParametersOpt = Some(base(XSTileKey).head.dcacheParametersOpt.get.copy(
++          enableTagEcc = false, enableDataEcc = false, tagECC = None, dataECC = None
++        ))
++      )
++      case DebugOptionsKey => base(DebugOptionsKey).copy(EnablePerfDebug = false)
++      case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = false, fpgaPlatform = false)
++      case PerfCounterOptionsKey => PerfCounterOptions(
++        enablePerfPrint = false, perfLevel = XSPerfLevel.VERBOSE, enablePerfDB = false, perfDBHartID = 0
++      )
++    }
++    val cfg = p(XSCoreParamsKey).dcacheParametersOpt.get
++    val ways = cfg.nWays
++    val set = 5
++    def address(tag: Int, index: Int = set): BigInt = BigInt(tag * cfg.nSets + index) * cfg.blockBytes
++
++    utility.Constantin.init(false)
++    test(new LoadPipeBtoTHarness).withAnnotations(Seq(VerilatorBackendAnnotation)) { c =>
++      def reset(): Unit = {
++        c.io.req.valid.poke(false.B)
++        c.io.seed.valid.poke(false.B)
++        c.io.coh.poke(ClientStates.Branch)
++        c.reset.poke(true.B)
++        c.clock.step(2)
++        c.reset.poke(false.B)
++        c.clock.step(2)
++      }
++      def driveSeed(way: Int, index: Int = set, btot: Boolean = true, cancel: Boolean = false): Unit = {
++        c.io.seed.valid.poke(true.B)
++        c.io.seed.bits.addr.poke(address(way + 1, index).U)
++        c.io.seed.bits.way.poke((BigInt(1) << way).U)
++        c.io.seed.bits.isBtoT.poke(btot.B)
++        c.io.seed.bits.cancel.poke(cancel.B)
++        c.io.seed.ready.expect(true.B)
++      }
++      def seed(count: Int, index: Int = set, btot: Boolean = true): Unit = {
++        for (way <- 0 until count) {
++          driveSeed(way, index, btot)
++          c.clock.step()
++        }
++        c.io.seed.valid.poke(false.B)
++        c.clock.step(2)
++      }
++      def start(cmd: UInt = MemoryOpConstants.M_PFW, index: Int = set): Unit = {
++        c.io.req.valid.poke(true.B)
++        c.io.req.bits.addr.poke(address(ways + 1, index).U)
++        c.io.req.bits.cmd.poke(cmd)
++        c.io.req.ready.expect(true.B)
++        c.clock.step() // s1
++        c.io.req.valid.poke(false.B)
++      }
++      def check(blocked: Boolean, miss: Boolean = true, realMiss: Boolean = false): Unit = {
++        if (blocked) c.io.occupyFail.expect(true.B)
++        c.io.resp.valid.expect(true.B)
++        c.io.resp.bits.real_miss.expect(realMiss.B)
++        c.io.resp.bits.miss.expect(miss.B)
++        c.io.resp.bits.replay.expect(blocked.B)
++        c.io.resp.bits.replayCarry.valid.expect(blocked.B)
++        c.io.mqNack.expect(blocked.B)
++        c.io.missValid.expect((miss && !blocked).B)
++        c.io.missAccepted.expect((miss && !blocked).B)
++        c.io.resp.bits.handled.expect((miss && !blocked).B)
++      }
++
++      withClue("same set already at the limit: ") {
++        reset()
++        seed(ways - 1)
++        start()
++        c.clock.step() // s2
++        check(blocked = true)
++        c.clock.step(3)
++        c.io.acceptedCount.expect((ways - 1).U)
++      }
++      withClue("last upgrade accepted while prefetch_w is in s1: ") {
++        reset()
++        seed(ways - 2)
++        start()
++        driveSeed(ways - 2)
++        c.clock.step() // last upgrade is in MissQueue's pipeline register, prefetch_w in s2
++        c.io.seed.valid.poke(false.B)
++        check(blocked = true)
++        c.clock.step(3)
++        c.io.acceptedCount.expect((ways - 1).U)
++      }
++      withClue("s1 accesses another set while the blocked request is in s2: ") {
++        reset()
++        seed(ways - 1)
++        start()
++        c.io.req.valid.poke(true.B)
++        c.io.req.bits.addr.poke(address(ways + 2, set + 1).U)
++        c.clock.step()
++        c.io.req.valid.poke(false.B)
++        check(blocked = true)
++      }
++      withClue("one slot remains below the BtoT limit: ") {
++        reset()
++        seed(ways - 2)
++        start()
++        c.clock.step()
++        check(blocked = false)
++        c.clock.step(3)
++        c.io.acceptedCount.expect((ways - 1).U)
++      }
++      for ((index, btot) <- Seq((set + 1, true), (set, false))) {
++        withClue(s"unrelated occupancy (set=$index, BtoT=$btot): ") {
++          reset()
++          seed(ways - 1, index, btot)
++          start()
++          c.clock.step()
++          check(blocked = false)
++        }
++      }
++      withClue("read hit at the BtoT limit: ") {
++        reset()
++        seed(ways - 1)
++        start(MemoryOpConstants.M_XRD)
++        c.clock.step()
++        check(blocked = false, miss = false)
++      }
++      withClue("write prefetch already has T permission: ") {
++        reset()
++        seed(ways - 1)
++        c.io.coh.poke(ClientStates.Trunk)
++        start()
++        c.clock.step()
++        check(blocked = false, miss = false)
++      }
++      withClue("write prefetch tag miss at the BtoT limit: ") {
++        reset()
++        seed(ways - 1)
++        c.io.coh.poke(ClientStates.Nothing)
++        start()
++        c.clock.step()
++        check(blocked = false, realMiss = true)
++      }
++      withClue("cancelled upgrade does not occupy a way: ") {
++        reset()
++        seed(ways - 2)
++        start()
++        driveSeed(ways - 2, cancel = true)
++        c.clock.step()
++        c.io.seed.valid.poke(false.B)
++        check(blocked = false)
++        c.clock.step(3)
++        c.io.acceptedCount.expect((ways - 1).U)
++      }
++    }
++  }
++}

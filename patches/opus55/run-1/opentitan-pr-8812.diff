@@ -1,0 +1,152 @@
+diff --git a/hw/ip/rstmgr/doc/_index.md b/hw/ip/rstmgr/doc/_index.md
+index 37e793d7e..31c55b917 100644
+--- a/hw/ip/rstmgr/doc/_index.md
++++ b/hw/ip/rstmgr/doc/_index.md
+@@ -157,6 +157,9 @@ This flag indication is then synchronized into the reset manager's local clock d
+ 
+ The reset manager then checks as follows:
+ - If a leaf reset has asserted, check to see either its parent or software request (synchronous to the local domain) has asserted.
++  - A software request only takes effect after it is synchronized into the leaf clock domain, and the resulting leaf reset indication must then be synchronized back.
++    Software can therefore release a request before the leaf reset it caused is visible to the checker.
++    For this reason, a released software request continues to count as a valid cause until the leaf has been seen out of reset for a few leaf clock handshakes.
+ 
+ - If the condition is not true, it is possible the parent reset indication is still being synchronized, thus we wait for the parent indication.
+ 
+@@ -166,6 +169,9 @@ The reset manager then checks as follows:
+   - If the appropriate pairing is not seen in the given amount of time, signal an error, as the leaf reset asserted without cause.
+ 
+ - If all reset conditions are satisfied, wait for the reset release to gracefully complete the cycle.
++  - The leaf reset must not release while the parent reset is still asserted.
++  - If only the software request is asserted, the leaf may briefly be out of reset while the request is synchronized (for example when software re-asserts a request it has just released).
++    The leaf reset must re-assert within a few leaf clock handshakes, otherwise an error is signaled.
+ 
+ ## Hardware Interfaces
+ 
+diff --git a/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv b/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
+index afbd8e580..819ec6143 100644
+--- a/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
++++ b/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
+@@ -27,7 +27,8 @@ module rstmgr_cnsty_chk
+   output logic err_o
+ );
+ 
+-  localparam int CntWidth = prim_util_pkg::vbits(MaxSyncDelay + 1);
++  // the counters below must be able to count up to MaxSyncDelay + 1
++  localparam int CntWidth = prim_util_pkg::vbits(MaxSyncDelay + 2);
+ 
+   // These two flops below are completely async.
+   // The value from these flops are always fed through synchronizers before use.
+@@ -113,10 +114,50 @@ module rstmgr_cnsty_chk
+     end
+   end
+ 
++  logic sync_child_ack;
++
++  // The software request is synchronous to clk_i, but it only takes effect once it has been
++  // synchronized into the child clock domain, and the resulting child reset assertion must then
++  // be synchronized back before it is seen here.  Software can therefore release a request
++  // before the child reset assertion it caused is visible.
++  //
++  // To account for this, a released software request is still considered a valid reset source
++  // until the child has been seen out of reset for more than MaxSyncDelay child handshakes.
++  // Using the child handshake instead of a local count keeps this independent of the child
++  // clock frequency.
++  logic sw_rst_req_q;
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      sw_rst_req_q <= '0;
++    end else begin
++      sw_rst_req_q <= sw_rst_req_i;
++    end
++  end
++
++  logic sw_rst_rel;
++  assign sw_rst_rel = sw_rst_req_q && !sw_rst_req_i;
++
++  logic sw_rst_pend;
++  logic [CntWidth-1:0] sw_rst_pend_cnt;
++  assign sw_rst_pend = sw_rst_rel || !(sw_rst_pend_cnt > MaxSyncDelay);
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      sw_rst_pend_cnt <= CntWidth'(MaxSyncDelay + 1);
++    end else if (sw_rst_rel) begin
++      sw_rst_pend_cnt <= '0;
++    end else if (sw_rst_pend && sync_child_ack && !sync_child_rst) begin
++      sw_rst_pend_cnt <= sw_rst_pend_cnt + 1'b1;
++    end
++  end
++
++  // sources that can validly cause a child reset assertion
+   logic src_valid;
+-  assign src_valid = sync_parent_rst || sw_rst_req_i;
++  assign src_valid = sync_parent_rst || sw_rst_req_i || sw_rst_pend;
+ 
+-  logic sync_child_ack;
++  // sources that are currently requesting a child reset
++  logic src_asserted;
++  assign src_asserted = sync_parent_rst || sw_rst_req_i;
+ 
+   always_comb begin
+     state_d = state_q;
+@@ -171,15 +212,31 @@ module rstmgr_cnsty_chk
+         end
+       end
+ 
+-      // waiting for parent reset to release
++      // waiting for parent reset and software request to release
+       WaitForSrcRelease: begin
+         // it is not possible for the child reset to release
+         // ahead of the parent reset
+-        if (!sync_child_rst && src_valid) begin
++        if (!sync_child_rst && sync_parent_rst) begin
+           state_d = Error;
+-        end else if (!src_valid) begin
++        end else if (!src_asserted) begin
+           cnt_clr = 1'b1;
+           state_d = WaitForChildRelease;
++        end else if (!sync_child_rst) begin
++          // Only software is requesting the reset, but the child is out of reset.
++          // This happens when the request is asserted while the child reset is releasing,
++          // for example when software quickly re-asserts a request it has just released,
++          // or asserts a request as the parent reset releases.  Since the request must first
++          // be synchronized into the child clock domain, give the child reset a number of
++          // child handshakes to re-assert.
++          if (sync_child_ack) begin
++            cnt_inc = 1'b1;
++          end
++
++          if (timeout) begin
++            state_d = Error;
++          end
++        end else begin
++          cnt_clr = 1'b1;
+         end
+       end
+ 
+@@ -195,9 +252,9 @@ module rstmgr_cnsty_chk
+         // count is only incremented by 1.
+         if (sync_child_ack) begin
+           cnt_inc = 1'b1;
+-          if (sync_child_rst && src_valid) begin
+-            // This condition covers the case if for whatever reason the parent reset re-asserts
+-            // in a valid way.
++          if (sync_child_rst && src_asserted) begin
++            // This condition covers the case if for whatever reason the parent reset or
++            // software request re-asserts in a valid way.
+             state_d = WaitForSrcRelease;
+             cnt_clr = 1'b1;
+           end else if (sync_child_rst && timeout) begin
+@@ -207,6 +264,12 @@ module rstmgr_cnsty_chk
+             cnt_clr = 1'b1;
+           end
+         end
++
++        // A software request that was asserted and released in the meantime can delay
++        // the child reset release, restart the wait.
++        if (sw_rst_rel) begin
++          cnt_clr = 1'b1;
++        end
+       end
+ 
+       Error: begin

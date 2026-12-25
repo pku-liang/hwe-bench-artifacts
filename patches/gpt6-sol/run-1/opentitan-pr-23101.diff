@@ -1,0 +1,144 @@
+diff --git a/hw/ip/keymgr/dv/env/keymgr_if.sv b/hw/ip/keymgr/dv/env/keymgr_if.sv
+index c27c2525d9..a1fa459470 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_if.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_if.sv
+@@ -40,6 +40,7 @@ interface keymgr_if(input clk, input rst_n);
+ 
+   // connect to PRNG to track PRNG updates for EDN assertion
+   wire lfsr_en;
++  wire reseed_busy;
+ 
+   // keymgr_en is async, create a sync one for use in scb
+   lc_ctrl_pkg::lc_tx_t keymgr_en_sync1, keymgr_en_sync2;
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_direct_to_disabled_vseq.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_direct_to_disabled_vseq.sv
+index c063047496..d384ac0747 100644
+--- a/hw/ip/keymgr/dv/env/seq_lib/keymgr_direct_to_disabled_vseq.sv
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_direct_to_disabled_vseq.sv
+@@ -9,6 +9,10 @@ class keymgr_direct_to_disabled_vseq extends keymgr_random_vseq;
+ 
+   task body();
+     `uvm_info(`gfn, "Start seq", UVM_HIGH)
++    // Use a short interval so an unintended periodic reseed is observable.
++    `DV_CHECK_RANDOMIZE_WITH_FATAL(ral.reseed_interval_shadowed.val, value == 50;)
++    csr_update(.csr(ral.reseed_interval_shadowed));
++
+     // Advance any state after StReset
+     // if it's at StReset. OpDisable is invalid, which is tested at keymgr_init
+     repeat ($urandom_range(1, 4)) begin
+@@ -28,6 +32,18 @@ class keymgr_direct_to_disabled_vseq extends keymgr_random_vseq;
+     wait_op_done();
+     if (get_check_en()) `DV_CHECK_EQ(current_state, keymgr_pkg::StDisabled)
+ 
++    // Let a reseed already in flight complete, then check that the controller
++    // makes no new request over more than two reseed intervals.
++    cfg.clk_rst_vif.wait_clks(2);
++    `DV_SPINWAIT(wait (!cfg.keymgr_vif.reseed_busy && !cfg.keymgr_vif.edn_req);)
++    repeat (120) begin
++      cfg.clk_rst_vif.wait_clks(1);
++      `DV_CHECK_EQ(cfg.keymgr_vif.reseed_busy, 1'b0,
++                   "automatic EDN reseed request in Disabled")
++      `DV_CHECK_EQ(cfg.keymgr_vif.edn_req, 1'b0,
++                   "EDN request in Disabled")
++    end
++
+     randomly_clear_sideload();
+ 
+     // issue some random operations in StDisabled
+diff --git a/hw/ip/keymgr/dv/tb.sv b/hw/ip/keymgr/dv/tb.sv
+index ebd82cf4d1..ba28384c24 100644
+--- a/hw/ip/keymgr/dv/tb.sv
++++ b/hw/ip/keymgr/dv/tb.sv
+@@ -40,6 +40,7 @@ module tb;
+   assign keymgr_if.edn_req   = edn_if[0].req;
+   assign keymgr_if.edn_ack   = edn_if[0].ack;
+   assign keymgr_if.lfsr_en   = dut.lfsr_en;
++  assign keymgr_if.reseed_busy = dut.u_reseed_ctrl.edn_req;
+ 
+   // dut
+   keymgr #(
+diff --git a/hw/ip/keymgr/rtl/keymgr.sv b/hw/ip/keymgr/rtl/keymgr.sv
+index 61150df228..936e6e42b0 100644
+--- a/hw/ip/keymgr/rtl/keymgr.sv
++++ b/hw/ip/keymgr/rtl/keymgr.sv
+@@ -189,6 +189,7 @@ module keymgr
+   logic reseed_req;
+   logic reseed_ack;
+   logic reseed_cnt_err;
++  logic ctrl_disabled;
+ 
+   keymgr_reseed_ctrl u_reseed_ctrl (
+     .clk_i,
+@@ -198,6 +199,7 @@ module keymgr
+     .reseed_req_i(reseed_req),
+     .reseed_ack_o(reseed_ack),
+     .reseed_interval_i(reg2hw.reseed_interval_shadowed.q),
++    .auto_reseed_en_i(!ctrl_disabled),
+     .edn_o,
+     .edn_i,
+     .lfsr_en_i(lfsr_en),
+@@ -303,6 +305,7 @@ module keymgr
+     .data_sw_en_o(data_sw_en),
+     .data_valid_o(data_valid),
+     .working_state_o(hw2reg.working_state.d),
++    .disabled_o(ctrl_disabled),
+     .root_key_i(otp_key_i),
+     .hw_sel_o(hw_key_sel),
+     .stage_sel_o(stage_sel),
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index 5173f20b61..be01d57c33 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -41,6 +41,8 @@ module keymgr_ctrl
+   output logic data_valid_o,
+   output logic wipe_key_o,
+   output keymgr_working_state_e working_state_o,
++  // Actual controller state; working_state_o is held during a wipe.
++  output logic disabled_o,
+   output logic sw_binding_unlock_o,
+   output logic init_o,
+ 
+@@ -234,6 +236,7 @@ module keymgr_ctrl
+   //  interaction between main fsm and prng
+   ///////////////////////////
+ 
++  assign disabled_o = disabled;
+   assign prng_en_o = random_req | disabled | invalid | wipe_req;
+ 
+   //////////////////////////
+diff --git a/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv
+index 1d7c56522d..c42994a236 100644
+--- a/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_reseed_ctrl.sv
+@@ -16,6 +16,8 @@ module keymgr_reseed_ctrl import keymgr_pkg::*; (
+   // interface to keymgr_ctrl
+   input reseed_req_i,
+   output logic reseed_ack_o,
++  // enable periodic reseeds driven by the local counter
++  input auto_reseed_en_i,
+ 
+   // interface to software
+   input [15:0] reseed_interval_i,
+@@ -41,8 +43,9 @@ module keymgr_reseed_ctrl import keymgr_pkg::*; (
+ 
+   assign edn_done = edn_req & edn_ack;
+ 
+-  // An edn request can either come from counter or from external
+-  assign local_req = reseed_cnt >= reseed_interval_i;
++  // An edn request can either come from counter or from external. Disabling
++  // automatic reseeds does not cancel a request already in progress.
++  assign local_req = auto_reseed_en_i && (reseed_cnt >= reseed_interval_i);
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+diff --git a/hw/ip/keymgr_dpe/rtl/keymgr_dpe.sv b/hw/ip/keymgr_dpe/rtl/keymgr_dpe.sv
+index ecbc767ec9..7c18aa373d 100644
+--- a/hw/ip/keymgr_dpe/rtl/keymgr_dpe.sv
++++ b/hw/ip/keymgr_dpe/rtl/keymgr_dpe.sv
+@@ -189,6 +189,7 @@ module keymgr_dpe
+     .reseed_req_i(reseed_req),
+     .reseed_ack_o(reseed_ack),
+     .reseed_interval_i(reg2hw.reseed_interval_shadowed.q),
++    .auto_reseed_en_i(1'b1),
+     .edn_o,
+     .edn_i,
+     .lfsr_en_i(lfsr_en),

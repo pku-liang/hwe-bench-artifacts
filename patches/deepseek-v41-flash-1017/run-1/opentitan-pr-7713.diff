@@ -1,0 +1,232 @@
+diff --git a/hw/ip/aes/aes.core b/hw/ip/aes/aes.core
+index ff0e4e6a7..8849d5814 100644
+--- a/hw/ip/aes/aes.core
++++ b/hw/ip/aes/aes.core
+@@ -19,6 +19,7 @@ filesets:
+       - rtl/aes_pkg.sv
+       - rtl/aes_reg_top.sv
+       - rtl/aes_core.sv
++      - rtl/aes_ctrl_reg_shadowed.sv
+       - rtl/aes_ctr.sv
+       - rtl/aes_control.sv
+       - rtl/aes_reg_status.sv
+diff --git a/hw/ip/aes/data/aes.hjson b/hw/ip/aes/data/aes.hjson
+index 546aa0d64..3ef38de23 100644
+--- a/hw/ip/aes/data/aes.hjson
++++ b/hw/ip/aes/data/aes.hjson
+@@ -169,7 +169,7 @@
+     { name: "recov_ctrl_update_err",
+       desc: '''
+         This recoverable alert is triggered upon detecting an update error in the shadowed Control Register.
+-        The content of the Control Register is not modified (See Control Register).
++        Only the fields that differ between the two write operations are rejected. Fields that match in both writes are still updated (See Control Register).
+         The AES unit can be recovered from such a condition by restarting the AES operation, i.e., by re-writing the Control Register.
+         This should be monitored by the system.
+       '''
+@@ -329,6 +329,7 @@
+       AES unit is non-idle, writes to this register are ignored.
+       This register is shadowed, meaning two subsequent write operations are required to change its content.
+       If the two write operations try to set a different value, a recoverable alert is triggered (See Status Register).
++      Only the fields that differ between the two write operations are rejected. Fields that match in both writes are still updated.
+       A read operation clears the internal phase tracking: The next write operation is always considered a first write operation of an update sequence.
+       Any write operation to this register will clear the status tracking required for automatic mode (See MANUAL_OPERATION field).
+       A write to the Control Register is considered the start of a new message.
+diff --git a/hw/ip/aes/rtl/aes_core.sv b/hw/ip/aes/rtl/aes_core.sv
+index 87cde5458..538c570a9 100644
+--- a/hw/ip/aes/rtl/aes_core.sv
++++ b/hw/ip/aes/rtl/aes_core.sv
+@@ -494,24 +494,17 @@ module aes_core
+       reg2hw.ctrl_shadowed.key_len.qe & reg2hw.ctrl_shadowed.manual_operation.qe &
+       reg2hw.ctrl_shadowed.force_zero_masks.qe;
+ 
+-  // Shadowed register primitve
+-  prim_subreg_shadow #(
+-    .DW       ( $bits(ctrl_reg_t)           ),
+-    .SwAccess ( prim_subreg_pkg::SwAccessWO ),
+-    .RESVAL   ( CTRL_RESET                  )
+-  ) u_ctrl_reg_shadowed (
+-    .clk_i       ( clk_i              ),
+-    .rst_ni      ( rst_ni             ),
+-    .re          ( ctrl_re            ),
+-    .we          ( ctrl_we            ),
+-    .wd          ( ctrl_d             ),
+-    .de          ( 1'b0               ),
+-    .d           ( '0                 ),
+-    .qe          (                    ),
+-    .q           ( ctrl_q             ),
+-    .qs          (                    ),
+-    .err_update  ( ctrl_err_update    ),
+-    .err_storage ( ctrl_err_storage_d )
++  // Shadowed register primitive. The individual fields are committed independently such that a
++  // mismatch in one field does not discard updates of fields that match in both writes.
++  aes_ctrl_reg_shadowed u_ctrl_reg_shadowed (
++    .clk_i        ( clk_i              ),
++    .rst_ni       ( rst_ni             ),
++    .we_i         ( ctrl_we            ),
++    .wd_i         ( ctrl_d             ),
++    .re_i         ( ctrl_re            ),
++    .ctrl_q_o     ( ctrl_q             ),
++    .err_update_o ( ctrl_err_update    ),
++    .err_storage_o( ctrl_err_storage_d )
+   );
+ 
+   // Get shorter references.
+diff --git a/hw/ip/aes/rtl/aes_ctrl_reg_shadowed.sv b/hw/ip/aes/rtl/aes_ctrl_reg_shadowed.sv
+new file mode 100644
+index 000000000..54f9cca13
+--- /dev/null
++++ b/hw/ip/aes/rtl/aes_ctrl_reg_shadowed.sv
+@@ -0,0 +1,153 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++//
++// AES shadowed control register
++//
++// The individual fields of the control register are shadowed and committed independently. If the
++// two writes of an update do not match for a particular field, that field is not updated and an
++// update error is signaled. Fields that match in both writes are still committed. This way, a
++// mismatch in one field does not discard the updates of all the other fields.
++
++module aes_ctrl_reg_shadowed
++  import aes_pkg::*;
++(
++  input  logic      clk_i,
++  input  logic      rst_ni,
++
++  // Software write interface.
++  input  logic      we_i,
++  input  ctrl_reg_t wd_i,
++
++  // Software read interface. A read clears the phase tracker.
++  input  logic      re_i,
++
++  // Committed value.
++  output ctrl_reg_t ctrl_q_o,
++
++  // Error conditions.
++  output logic      err_update_o,
++  output logic      err_storage_o
++);
++
++  // The staged and shadow registers hold the one's complement of the actual value. This makes it
++  // harder for a local fault to make the shadow and committed registers match.
++  ctrl_reg_t staged_q, shadow_q, committed_q;
++  ctrl_reg_t shadow_d, committed_d;
++
++  // Phase tracker: 0 for the first write, 1 for the second write of an update.
++  logic phase_q;
++
++  // Indicates which fields match between the staged value and the current write data.
++  logic [4:0] field_match;
++
++  assign field_match[0] = (staged_q.operation        == ~wd_i.operation);
++  assign field_match[1] = (staged_q.mode             == ~wd_i.mode);
++  assign field_match[2] = (staged_q.key_len          == ~wd_i.key_len);
++  assign field_match[3] = (staged_q.manual_operation == ~wd_i.manual_operation);
++  assign field_match[4] = (staged_q.force_zero_masks == ~wd_i.force_zero_masks);
++
++  // An update error is signaled if the second write differs from the first write in any field.
++  assign err_update_o = phase_q & we_i & ~(&field_match);
++
++  // The shadow and committed registers must always contain matching values.
++  assign err_storage_o = (~shadow_q != committed_q);
++
++  // The committed value is visible to software and hardware.
++  assign ctrl_q_o = committed_q;
++
++  // On the second write, only the fields that match the staged value are committed. The shadow
++  // register is updated for the same fields such that it remains consistent with the committed
++  // register.
++  always_comb begin : upd_mux
++    shadow_d    = shadow_q;
++    committed_d = committed_q;
++    if (phase_q) begin
++      if (field_match[0]) begin
++        shadow_d.operation        = staged_q.operation;
++        committed_d.operation     = wd_i.operation;
++      end
++      if (field_match[1]) begin
++        shadow_d.mode             = staged_q.mode;
++        committed_d.mode          = wd_i.mode;
++      end
++      if (field_match[2]) begin
++        shadow_d.key_len          = staged_q.key_len;
++        committed_d.key_len       = wd_i.key_len;
++      end
++      if (field_match[3]) begin
++        shadow_d.manual_operation    = staged_q.manual_operation;
++        committed_d.manual_operation = wd_i.manual_operation;
++      end
++      if (field_match[4]) begin
++        shadow_d.force_zero_masks    = staged_q.force_zero_masks;
++        committed_d.force_zero_masks = wd_i.force_zero_masks;
++      end
++    end
++  end
++
++  // Phase tracking:
++  // - Reads from software clear the phase back to 0.
++  // - Writes have priority and toggle the phase.
++  always_ff @(posedge clk_i or negedge rst_ni) begin : phase_reg
++    if (!rst_ni) begin
++      phase_q <= 1'b0;
++    end else if (we_i) begin
++      phase_q <= ~phase_q;
++    end else if (re_i) begin
++      phase_q <= 1'b0;
++    end
++  end
++
++  // The staged register holds the first write of an update.
++  prim_subreg #(
++    .DW      ( $bits(ctrl_reg_t)           ),
++    .SwAccess( prim_subreg_pkg::SwAccessWO ),
++    .RESVAL  ( ~CTRL_RESET                 )
++  ) staged_reg (
++    .clk_i ( clk_i       ),
++    .rst_ni( rst_ni      ),
++    .we    ( we_i & ~phase_q ),
++    .wd    ( ~wd_i       ),
++    .de    ( 1'b0        ),
++    .d     ( '0          ),
++    .qe    (             ),
++    .q     ( staged_q    ),
++    .qs    (             )
++  );
++
++  // The shadow register holds the one's complement of the committed value.
++  prim_subreg #(
++    .DW      ( $bits(ctrl_reg_t)           ),
++    .SwAccess( prim_subreg_pkg::SwAccessWO ),
++    .RESVAL  ( ~CTRL_RESET                 )
++  ) shadow_reg (
++    .clk_i ( clk_i       ),
++    .rst_ni( rst_ni      ),
++    .we    ( we_i & phase_q ),
++    .wd    ( shadow_d    ),
++    .de    ( 1'b0        ),
++    .d     ( '0          ),
++    .qe    (             ),
++    .q     ( shadow_q    ),
++    .qs    (             )
++  );
++
++  // The committed register holds the values that are visible to software and hardware.
++  prim_subreg #(
++    .DW      ( $bits(ctrl_reg_t)           ),
++    .SwAccess( prim_subreg_pkg::SwAccessWO ),
++    .RESVAL  ( CTRL_RESET                  )
++  ) committed_reg (
++    .clk_i ( clk_i       ),
++    .rst_ni( rst_ni      ),
++    .we    ( we_i & phase_q ),
++    .wd    ( committed_d ),
++    .de    ( 1'b0        ),
++    .d     ( '0          ),
++    .qe    (             ),
++    .q     ( committed_q ),
++    .qs    (             )
++  );
++
++endmodule

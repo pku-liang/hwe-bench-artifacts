@@ -1,0 +1,244 @@
+diff --git a/doc/03_reference/exception_interrupts.rst b/doc/03_reference/exception_interrupts.rst
+index 3a010e78..9dfc6773 100644
+--- a/doc/03_reference/exception_interrupts.rst
++++ b/doc/03_reference/exception_interrupts.rst
+@@ -55,6 +55,7 @@ In Ibex they take priority over all other interrupts and between fast interrupts
+ 
+ The NMI is enabled independent of the values in the ``mstatus`` and ``mie`` CSRs, and it is not visible through the ``mip`` CSR.
+ It has interrupt ID 31, i.e., it has the highest priority of all interrupts and the core jumps to the trap-handler base address (in ``mtvec``) plus 0x7C to handle the NMI.
++A load-data integrity failure detected by the LSU is an internal NMI request and enters this same NMI vector, with the corrupted data suppressed from the register file write.
+ When handling the NMI, all interrupts including the NMI are ignored.
+ Nested NMIs are not supported.
+ 
+diff --git a/doc/03_reference/load_store_unit.rst b/doc/03_reference/load_store_unit.rst
+index 0898fc11..183fe4e1 100644
+--- a/doc/03_reference/load_store_unit.rst
++++ b/doc/03_reference/load_store_unit.rst
+@@ -61,6 +61,10 @@ The core can optionally generate and verify check bits sent alongside the data f
+ Checkbits are generated and checked using an inverted 39/32 Hsaio code (see :file:`vendor/lowrisc_ip/ip/prim/rtl/prim_secded_inv_39_32_enc.sv`).
+ When this feature is used, any mismatch in checkbits will generate a major alert.
+ 
++A load-data integrity failure is treated as an internal non-maskable interrupt (NMI) request rather than a synchronous load exception.
++The core enters the NMI handler at ``mtvec`` + 0x7C with ``mcause`` set to the NMI cause (interrupt 31), and the corrupted load data is not written back to the register file.
++For more information, see :ref:`exceptions-interrupts`.
++
+ This feature is only used if the core is configured with the SecureIbex parameter set.
+ For all other configurations, the integrity signals can be ignored.
+ 
+diff --git a/doc/03_reference/security.rst b/doc/03_reference/security.rst
+index 866ccc60..0922b5f4 100644
+--- a/doc/03_reference/security.rst
++++ b/doc/03_reference/security.rst
+@@ -72,6 +72,7 @@ Bus integrity checking
+ 
+ Extra signals are available alongside the instruction and data side memory channels to support bus integrity checking.
+ When the SecureIbex parameter is set, incoming data will be checked against the supplied checkbits, and a bus major alert signalled if there is a mismatch.
++A load-data integrity failure is also treated as an internal non-maskable interrupt (NMI) request, so the core enters the NMI handler rather than the standard load exception handler.
+ Write data can be checked against the supplied checkbits at its destination to confirm integrity.
+ 
+ Register file ECC
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index ebf78bf2..b21cccb5 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -58,6 +58,7 @@ module ibex_controller #(
+   input  logic [31:0]           lsu_addr_last_i,         // for mtval
+   input  logic                  load_err_i,
+   input  logic                  store_err_i,
++  input  logic                  load_intg_err_i,         // load data integrity error
+   output logic                  wb_exception_o,          // Instruction in WB taking an exception
+   output logic                  id_exception_o,          // Instruction in ID taking an exception
+ 
+@@ -114,6 +115,8 @@ module ibex_controller #(
+   logic debug_mode_q, debug_mode_d;
+   logic load_err_q, load_err_d;
+   logic store_err_q, store_err_d;
++  logic load_intg_err_q;
++  logic irq_intg_err_req;
+   logic exc_req_q, exc_req_d;
+   logic illegal_insn_q, illegal_insn_d;
+ 
+@@ -172,8 +175,12 @@ module ibex_controller #(
+   // Exceptions //
+   ////////////////
+ 
+-  assign load_err_d  = load_err_i;
+-  assign store_err_d = store_err_i;
++  // A load-data integrity failure is an internal NMI request, not a synchronous exception. Keep
++  // the request pending until the NMI handler is entered. The LSU reports the integrity failure
++  // separately from load_err_o, so the synchronous exception path is left untouched.
++  assign irq_intg_err_req = load_intg_err_q | load_intg_err_i;
++  assign load_err_d       = load_err_i;
++  assign store_err_d      = store_err_i;
+ 
+   // Decoder doesn't take instr_valid into account, factor it in here.
+   assign ecall_insn      = ecall_insn_i      & instr_valid_i;
+@@ -328,7 +335,7 @@ module ibex_controller #(
+   // - while in NMI mode (nested NMIs are not supported, NMI has highest priority and
+   //   cannot be interrupted by regular interrupts).
+   assign handle_irq = ~debug_mode_q & ~nmi_mode_q &
+-      (irq_nm_i | (irq_pending_i & csr_mstatus_mie_i));
++      (irq_nm_i | irq_intg_err_req | (irq_pending_i & csr_mstatus_mie_i));
+ 
+   // generate ID of fast interrupts, highest priority to lowest ID
+   always_comb begin : gen_mfip_id
+@@ -422,7 +429,8 @@ module ibex_controller #(
+ 
+         // normal execution flow
+         // in debug mode or single step mode we leave immediately (wfi=nop)
+-        if (irq_nm_i || irq_pending_i || debug_req_i || debug_mode_q || debug_single_step_i) begin
++        if (irq_nm_i || irq_intg_err_req || irq_pending_i || debug_req_i || debug_mode_q ||
++            debug_single_step_i) begin
+           ctrl_fsm_ns = FIRST_FETCH;
+         end else begin
+           // Make sure clock remains disabled.
+@@ -542,7 +550,7 @@ module ibex_controller #(
+           csr_save_cause_o = 1'b1;
+ 
+           // interrupt priorities according to Privileged Spec v1.11 p.31
+-          if (irq_nm_i && !nmi_mode_q) begin
++          if ((irq_nm_i || irq_intg_err_req) && !nmi_mode_q) begin
+             exc_cause_o = EXC_CAUSE_IRQ_NM;
+             nmi_mode_d  = 1'b1; // enter NMI mode
+           end else if (irqs_i.irq_fast != 15'b0) begin
+@@ -786,6 +794,7 @@ module ibex_controller #(
+       enter_debug_mode_prio_q <= 1'b0;
+       load_err_q              <= 1'b0;
+       store_err_q             <= 1'b0;
++      load_intg_err_q         <= 1'b0;
+       exc_req_q               <= 1'b0;
+       illegal_insn_q          <= 1'b0;
+     end else begin
+@@ -796,6 +805,16 @@ module ibex_controller #(
+       enter_debug_mode_prio_q <= enter_debug_mode_prio_d;
+       load_err_q              <= load_err_d;
+       store_err_q             <= store_err_d;
++      // A load data integrity failure is an internal interrupt request. Hold it until the NMI
++      // handler is entered (nested NMIs are not supported). Only clear it when the NMI is actually
++      // taken, so a request arriving while another interrupt is taken is not lost. A new error in
++      // the same cycle is kept pending so it cannot be dropped.
++      if (load_intg_err_i) begin
++        load_intg_err_q <= 1'b1;
++      end else if (ctrl_fsm_cs == IRQ_TAKEN && handle_irq && (irq_nm_i || irq_intg_err_req) &&
++                   !nmi_mode_q) begin
++        load_intg_err_q <= 1'b0;
++      end
+       exc_req_q               <= exc_req_d;
+       illegal_insn_q          <= illegal_insn_d;
+     end
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 35528b3b..262f5a96 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -588,8 +588,9 @@ module ibex_core import ibex_pkg::*; #(
+     .lsu_addr_incr_req_i(lsu_addr_incr_req),
+     .lsu_addr_last_i    (lsu_addr_last),
+ 
+-    .lsu_load_err_i (lsu_load_err),
+-    .lsu_store_err_i(lsu_store_err),
++    .lsu_load_err_i      (lsu_load_err),
++    .lsu_store_err_i     (lsu_store_err),
++    .lsu_load_intg_err_i (lsu_load_intg_err),
+ 
+     // Interrupt Signals
+     .csr_mstatus_mie_i(csr_mstatus_mie),
+@@ -699,7 +700,7 @@ module ibex_core import ibex_pkg::*; #(
+   /////////////////////
+ 
+   assign data_req_o   = data_req_out & ~pmp_req_err[PMP_D];
+-  assign lsu_resp_err = lsu_load_err | lsu_store_err;
++  assign lsu_resp_err = lsu_load_err | lsu_store_err | lsu_load_intg_err;
+ 
+   ibex_load_store_unit #(
+     .MemECC(MemECC),
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index 722789fc..2b9c32af 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -130,6 +130,7 @@ module ibex_id_stage #(
+ 
+   input  logic                      lsu_load_err_i,
+   input  logic                      lsu_store_err_i,
++  input  logic                      lsu_load_intg_err_i,
+ 
+   // Debug Signal
+   output logic                      debug_mode_o,
+@@ -585,6 +586,7 @@ module ibex_id_stage #(
+     .lsu_addr_last_i(lsu_addr_last_i),
+     .load_err_i     (lsu_load_err_i),
+     .store_err_i    (lsu_store_err_i),
++    .load_intg_err_i(lsu_load_intg_err_i),
+     .wb_exception_o (wb_exception),
+     .id_exception_o (id_exception),
+ 
+diff --git a/rtl/ibex_load_store_unit.sv b/rtl/ibex_load_store_unit.sv
+index 72b563d5..c13a2bc3 100644
+--- a/rtl/ibex_load_store_unit.sv
++++ b/rtl/ibex_load_store_unit.sv
+@@ -99,6 +99,7 @@ module ibex_load_store_unit #(
+   logic         pmp_err_q, pmp_err_d;
+   logic         lsu_err_q, lsu_err_d;
+   logic         data_err, data_intg_err, data_or_pmp_err;
++  logic         load_intg_err, load_intg_err_q, load_intg_err_d;
+ 
+   typedef enum logic [2:0]  {
+     IDLE, WAIT_GNT_MIS, WAIT_RVALID_MIS, WAIT_GNT,
+@@ -487,6 +488,28 @@ module ibex_load_store_unit #(
+ 
+   assign lsu_req_done_o = (lsu_req_i | (ls_fsm_cs != IDLE)) & (ls_fsm_ns == IDLE);
+ 
++  // A load-data integrity failure is handled as an internal interrupt rather than a synchronous
++  // exception. Only a load response carries data that is checked for integrity.
++  assign load_intg_err = data_intg_err & data_rvalid_i & ~data_we_q;
++
++  // Keep track of the error for the whole transaction so a misaligned access that fails on its
++  // first part doesn't also raise a load access fault exception on its second part. The
++  // controller captures the raw pulse above and holds the NMI request until the handler is
++  // entered.
++  always_comb begin
++    load_intg_err_d = load_intg_err_q;
++
++    if (load_intg_err) begin
++      load_intg_err_d = 1'b1;
++    end
++
++    // Clear when the transaction completes so it cannot affect a later access. Completion has
++    // priority, the error is still visible on the output in that cycle via load_intg_err.
++    if (lsu_resp_valid_o) begin
++      load_intg_err_d = 1'b0;
++    end
++  end
++
+   // registers for FSM
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -494,11 +517,13 @@ module ibex_load_store_unit #(
+       handle_misaligned_q <= '0;
+       pmp_err_q           <= '0;
+       lsu_err_q           <= '0;
++      load_intg_err_q     <= 1'b0;
+     end else begin
+       ls_fsm_cs           <= ls_fsm_ns;
+       handle_misaligned_q <= handle_misaligned_d;
+       pmp_err_q           <= pmp_err_d;
+       lsu_err_q           <= lsu_err_d;
++      load_intg_err_q     <= load_intg_err_d;
+     end
+   end
+ 
+@@ -538,10 +563,12 @@ module ibex_load_store_unit #(
+   // output to ID stage: mtval + AGU for misaligned transactions
+   assign addr_last_o   = addr_last_q;
+ 
+-  // Signal a load or store error depending on the transaction type outstanding
+-  assign load_err_o      = data_or_pmp_err & ~data_we_q & lsu_resp_valid_o;
++  // Signal a load or store error depending on the transaction type outstanding. A load-data
++  // integrity failure is reported separately so it can be handled as an internal NMI.
++  assign load_intg_err_o = load_intg_err;
++  assign load_err_o      = data_or_pmp_err & ~load_intg_err & ~load_intg_err_q &
++                           ~data_we_q & lsu_resp_valid_o;
+   assign store_err_o     = data_or_pmp_err &  data_we_q & lsu_resp_valid_o;
+-  assign load_intg_err_o = data_intg_err & data_rvalid_i;
+ 
+   assign busy_o = (ls_fsm_cs != IDLE);
+ 

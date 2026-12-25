@@ -1,0 +1,195 @@
+diff --git a/hw/ip/rstmgr/doc/_index.md b/hw/ip/rstmgr/doc/_index.md
+index 37e793d7e..8ca720043 100644
+--- a/hw/ip/rstmgr/doc/_index.md
++++ b/hw/ip/rstmgr/doc/_index.md
+@@ -160,6 +160,8 @@ The reset manager then checks as follows:
+ 
+ - If the condition is not true, it is possible the parent reset indication is still being synchronized, thus we wait for the parent indication.
+ 
++- For software-controlled leaf resets, the software request is retained until the child reset indication arrives. If the request did not cause a reset, the checker discards it after three child clock acknowledgements.
++
+ - It is also possible the parent indication was seen first, but the leaf condition was not, in this case, we wait for the leaf indication.
+ 
+ - A timeout period corresponding to the maximum synchronization delay is used to cover both waits.
+diff --git a/hw/ip/rstmgr/dv/rstmgr_cnsty_chk_tb.sv b/hw/ip/rstmgr/dv/rstmgr_cnsty_chk_tb.sv
+new file mode 100644
+index 000000000..a5c4952b8
+--- /dev/null
++++ b/hw/ip/rstmgr/dv/rstmgr_cnsty_chk_tb.sv
+@@ -0,0 +1,119 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Standalone test of the software reset timing in rstmgr_cnsty_chk.
++// Compile with prim_util_pkg.sv, prim_sync_reqack.sv and rstmgr_cnsty_chk.sv.
++// Use the same two-flop timing as the generic prim_flop_2sync implementation.
++module prim_flop_2sync #(
++  parameter int Width = 1,
++  parameter logic [Width-1:0] ResetValue = '0
++) (
++  input clk_i,
++  input rst_ni,
++  input [Width-1:0] d_i,
++  output logic [Width-1:0] q_o
++);
++  logic [Width-1:0] first_stage;
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      first_stage <= ResetValue;
++      q_o <= ResetValue;
++    end else begin
++      first_stage <= d_i;
++      q_o <= first_stage;
++    end
++  end
++endmodule
++
++module rstmgr_cnsty_chk_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  logic clk = 1'b0;
++  logic child_clk = 1'b0;
++  always #5 clk = ~clk;
++  always #30 child_clk = ~child_clk;
++
++  logic rst_n = 1'b0;
++  logic parent_rst_n = 1'b0;
++  logic sw_rst_req = 1'b0;
++  logic fault_rst_n = 1'b1;
++  logic leaf_rst_n;
++  logic child_rst_n;
++  logic err;
++
++  // Model the leaf reset synchronizer: a sampled software request can cause
++  // the child reset to assert after the request has already been released.
++  prim_flop_2sync #(
++    .Width(1),
++    .ResetValue(1'b0)
++  ) u_leaf_sync (
++    .clk_i(child_clk),
++    .rst_ni(parent_rst_n),
++    .d_i(~sw_rst_req),
++    .q_o(leaf_rst_n)
++  );
++  assign child_rst_n = leaf_rst_n & fault_rst_n;
++
++  rstmgr_cnsty_chk u_dut (
++    .clk_i(clk),
++    .rst_ni(rst_n),
++    .child_clk_i(child_clk),
++    .child_rst_ni(child_rst_n),
++    .parent_rst_ni(parent_rst_n),
++    .sw_rst_req_i(sw_rst_req),
++    .err_o(err)
++  );
++
++  initial begin
++    #10000;
++    $fatal(1, "reset consistency test timed out");
++  end
++
++  initial begin : run_test
++    bit saw_leaf_rst;
++
++    repeat (5) @(negedge clk);
++    rst_n = 1'b1;
++    parent_rst_n = 1'b1;
++    repeat (60) @(negedge clk);
++    if (err) $fatal(1, "unexpected error after initial reset");
++
++    // The request is sampled by the leaf on the first child clock, then
++    // released before the second clock asserts the child reset.
++    @(negedge child_clk);
++    sw_rst_req = 1'b1;
++    @(negedge child_clk);
++    sw_rst_req = 1'b0;
++    if (!child_rst_n) $fatal(1, "child reset preceded request release");
++    saw_leaf_rst = 1'b0;
++    repeat (80) begin
++      @(negedge clk);
++      if (!child_rst_n) saw_leaf_rst = 1'b1;
++      if (err) $fatal(1, "software reset raised a consistency error");
++    end
++    if (!saw_leaf_rst) $fatal(1, "software request did not reset the child");
++
++    // A request too short for the leaf clock must expire without a reset.
++    @(negedge child_clk);
++    @(negedge clk);
++    sw_rst_req = 1'b1;
++    @(negedge clk);
++    sw_rst_req = 1'b0;
++    repeat (300) begin
++      @(negedge clk);
++      if (err) $fatal(1, "uncaptured request raised a consistency error");
++    end
++    if (!child_rst_n) $fatal(1, "short request unexpectedly reset the child");
++
++    // A subsequent child reset without either valid source must still alert.
++    fault_rst_n = 1'b0;
++    repeat (2) @(negedge clk);
++    fault_rst_n = 1'b1;
++    repeat (20) @(negedge clk);
++    if (!err) $fatal(1, "unrequested child reset was not detected");
++    $display("rstmgr_cnsty_chk_tb passed");
++    $finish;
++  end
++endmodule
+diff --git a/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv b/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
+index afbd8e580..63d67467a 100644
+--- a/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
++++ b/hw/ip/rstmgr/rtl/rstmgr_cnsty_chk.sv
+@@ -11,10 +11,7 @@
+ 
+ `include "prim_assert.sv"
+ 
+-module rstmgr_cnsty_chk
+-  import rstmgr_pkg::*;
+-  import rstmgr_reg_pkg::*;
+-#(
++module rstmgr_cnsty_chk #(
+   parameter int MaxSyncDelay = 2
+ )
+ (
+@@ -113,11 +110,37 @@ module rstmgr_cnsty_chk
+     end
+   end
+ 
+-  logic src_valid;
+-  assign src_valid = sync_parent_rst || sw_rst_req_i;
+-
+   logic sync_child_ack;
+ 
++  // A software request can be released before the leaf reset has crossed back
++  // into clk_i. Keep it until the child reset is observed. If the request did
++  // not reach the leaf, three child clock acknowledgements give its two-stage
++  // synchronizer time to drain, so a later unrelated reset is not accepted.
++  logic sw_rst_req_pending;
++  logic [1:0] sw_rst_ack_cnt;
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      sw_rst_req_pending <= 1'b0;
++      sw_rst_ack_cnt <= '0;
++    end else if (sync_child_rst || sync_parent_rst) begin
++      sw_rst_req_pending <= 1'b0;
++      sw_rst_ack_cnt <= '0;
++    end else if (sw_rst_req_i) begin
++      sw_rst_req_pending <= 1'b1;
++      sw_rst_ack_cnt <= '0;
++    end else if (sw_rst_req_pending && sync_child_ack) begin
++      if (sw_rst_ack_cnt == 2'd2) begin
++        sw_rst_req_pending <= 1'b0;
++        sw_rst_ack_cnt <= '0;
++      end else begin
++        sw_rst_ack_cnt <= sw_rst_ack_cnt + 1'b1;
++      end
++    end
++  end
++
++  logic src_valid;
++  assign src_valid = sync_parent_rst || sw_rst_req_i || sw_rst_req_pending;
++
+   always_comb begin
+     state_d = state_q;
+     err_o = '0;

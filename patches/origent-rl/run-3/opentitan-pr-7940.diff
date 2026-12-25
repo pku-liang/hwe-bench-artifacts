@@ -1,0 +1,160 @@
+diff --git a/hw/ip/keymgr/rtl/keymgr.sv b/hw/ip/keymgr/rtl/keymgr.sv
+index d562fce4c..45fc17e61 100644
+--- a/hw/ip/keymgr/rtl/keymgr.sv
++++ b/hw/ip/keymgr/rtl/keymgr.sv
+@@ -206,6 +206,7 @@ module keymgr
+   logic data_valid;
+   logic data_en;
+   logic kmac_done;
++  logic kmac_busy;
+   logic kmac_input_invalid;
+   logic kmac_cmd_err;
+   logic kmac_fsm_err;
+@@ -263,6 +264,7 @@ module keymgr
+     .kmac_fsm_err_i(kmac_fsm_err),
+     .kmac_op_err_i(kmac_op_err),
+     .kmac_cmd_err_i(kmac_cmd_err),
++    .kmac_busy_i(kmac_busy),
+     .kmac_data_i(kmac_data_truncated)
+   );
+ 
+@@ -461,6 +463,7 @@ module keymgr
+     .id_en_i(id_en),
+     .gen_en_i(gen_en),
+     .done_o(kmac_done),
++    .busy_o(kmac_busy),
+     .data_o(kmac_data),
+     .kmac_data_o,
+     .kmac_data_i,
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index adcc1660e..eb803d39f 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -53,6 +53,7 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+   input kmac_fsm_err_i, // asserted when kmac fsm reaches unexpected state
+   input kmac_op_err_i,  // asserted when kmac itself reports an error
+   input kmac_cmd_err_i, // asserted when more than one command given to kmac
++  input kmac_busy_i,
+   input [Shares-1:0][KeyWidth-1:0] kmac_data_i,
+ 
+   // prng control interface
+@@ -162,9 +163,12 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+   logic wipe_req;
+ 
+   assign advance_sel    = op_start_i & op_i == OpAdvance  & en_i;
+-  assign gen_id_sel     = op_start_i & op_i == OpGenId    & en_i;
+-  assign gen_out_sw_sel = op_start_i & op_i == OpGenSwOut & en_i;
+-  assign gen_out_hw_sel = op_start_i & op_i == OpGenHwOut & en_i;
++  assign gen_id_sel     = op_start_i & op_i == OpGenId    &
++                          (en_i | (state_q == StCtrlWipe & kmac_busy_i));
++  assign gen_out_sw_sel = op_start_i & op_i == OpGenSwOut &
++                          (en_i | (state_q == StCtrlWipe & kmac_busy_i));
++  assign gen_out_hw_sel = op_start_i & op_i == OpGenHwOut &
++                          (en_i | (state_q == StCtrlWipe & kmac_busy_i));
+   assign gen_out_sel    = gen_out_sw_sel | gen_out_hw_sel;
+   assign gen_sel        = gen_id_sel | gen_out_sel;
+ 
+@@ -338,8 +342,9 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+ 
+   // when in a state that accepts commands, look at op_ack for completion
+   // when in a state that does not accept commands, wait for other triggers.
+-  assign op_done_o = op_req ? op_ack :
+-                     (init_o | invalid_op);
++  assign op_done_o = (op_req ? op_ack :
++                      (init_o | invalid_op)) &
++                     (~kmac_busy_i | (state_q != StCtrlWipe));
+ 
+ 
+   logic next_state;
+@@ -505,6 +510,7 @@ module keymgr_ctrl import keymgr_pkg::*; #(
+         wipe_req = 1'b1;
+         stage_sel_o = Disable;
+         invalid_op = op_start_i;
++        op_req = op_start_i & (kmac_busy_i | (op_state_q != StIdle));
+ 
+         // If the enable is dropped during the middle of a transaction, we clear and wait for that
+         // transaction to gracefully complete (if it can).
+diff --git a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+index 54ce29ff5..2beaacbf0 100644
+--- a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
++++ b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+@@ -23,6 +23,7 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+   input id_en_i,
+   input gen_en_i,
+   output logic done_o,
++  output logic busy_o,
+   output logic [Shares-1:0][kmac_pkg::AppDigestW-1:0] data_o,
+ 
+   // actual connection to kmac
+@@ -117,11 +118,15 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+   logic [IfBytes-1:0] strb;
+   logic cnt_clr, cnt_set, cnt_en;
+   logic start;
++  logic [2:0] op_sel;
++  logic [2:0] op_sel_q;
+   logic [3:0] inputs_invalid_d, inputs_invalid_q;
+   logic clr_err;
+ 
+   data_state_e state_q, state_d;
+ 
++  assign op_sel = {adv_en_i, id_en_i, gen_en_i};
++
+   // 0 pad to the appropriate width
+   // this is basically for scenarios where *DataWidth % KmacDataIfWidth != 0
+   assign adv_data = KDFMaxWidth'(adv_data_i);
+@@ -168,6 +173,16 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+     .q_o ( state_raw_q )
+   );
+ 
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      op_sel_q <= '0;
++    end else if (state_q == StIdle && start) begin
++      op_sel_q <= op_sel;
++    end
++  end
++
++  assign busy_o = (state_q == StTx) | (state_q == StTxLast) | (state_q == StOpWait);
++
+   always_comb begin
+     cnt_clr = 1'b0;
+     cnt_set = 1'b0;
+@@ -227,7 +242,13 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+         valid = 1'b1;
+         last = 1'b1;
+ 
+-        if (adv_en_i) begin
++        if (op_sel_q == 3'b100) begin
++          strb = AdvByteMask;
++        end else if (op_sel_q == 3'b010) begin
++          strb = IdByteMask;
++        end else if (op_sel_q == 3'b001) begin
++          strb = GenByteMask;
++        end else if (adv_en_i) begin
+           strb = AdvByteMask;
+         end else if (id_en_i) begin
+           strb = IdByteMask;
+@@ -235,6 +256,10 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+           strb = GenByteMask;
+         end
+ 
++        if (strb == '0) begin
++          strb = {IfBytes{1'b1}};
++        end
++
+         // transaction accepted
+         cnt_clr = kmac_data_i.ready;
+         state_d = kmac_data_i.ready ? StOpWait : StTxLast;
+@@ -315,6 +340,12 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+     kmac_data_o.data  = decoy_data;
+     if (|cmd_error_o || inputs_invalid_o || fsm_error_o) begin
+       kmac_data_o.data  = decoy_data;
++    end else if (valid && (op_sel_q == 3'b100)) begin
++      kmac_data_o.data  = adv_data[adv_sel];
++    end else if (valid && (op_sel_q == 3'b010)) begin
++      kmac_data_o.data  = id_data[id_sel];
++    end else if (valid && (op_sel_q == 3'b001)) begin
++      kmac_data_o.data  = gen_data[gen_sel];
+     end else if (valid && adv_en_i) begin
+       kmac_data_o.data  = adv_data[adv_sel];
+     end else if (valid && id_en_i) begin

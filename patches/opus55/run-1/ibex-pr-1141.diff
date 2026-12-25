@@ -1,0 +1,480 @@
+diff --git a/doc/03_reference/performance_counters.rst b/doc/03_reference/performance_counters.rst
+index c48ef0c..ce3940f 100644
+--- a/doc/03_reference/performance_counters.rst
++++ b/doc/03_reference/performance_counters.rst
+@@ -46,6 +46,8 @@ The following events can be monitored using the performance counters of Ibex.
+ |           12 | NumCyclesDivWait | Cycles waiting for divide to complete                   |
+ +--------------+------------------+---------------------------------------------------------+
+ 
++Instructions that raise a synchronous exception, including ``ECALL`` and ``EBREAK``, do not retire and so are counted by neither NumInstrRet nor NumInstrRetC.
++
+ The event selector CSRs ``mhpmevent3`` - ``mhpmevent31`` define which of these events are counted by the event counters ``mhpmcounter3(h)`` - ``mhpmcounter31(h)``.
+ If a specific bit in an event selector CSR is set to 1, this means that events with this ID are being counted by the counter associated with that selector CSR.
+ If an event selector CSR is 0, this means that the corresponding counter is not counting any event.
+diff --git a/rtl/ibex_controller.sv b/rtl/ibex_controller.sv
+index b59833d..1128b54 100644
+--- a/rtl/ibex_controller.sv
++++ b/rtl/ibex_controller.sv
+@@ -59,6 +59,7 @@ module ibex_controller #(
+     input  logic                  load_err_i,
+     input  logic                  store_err_i,
+     output logic                  wb_exception_o,          // Instruction in WB taking an exception
++    output logic                  id_exception_o,          // Instruction in ID taking an exception
+ 
+     // jump/branch signals
+     input  logic                  branch_set_i,            // branch set signal (branch definitely
+@@ -215,6 +216,10 @@ module ibex_controller #(
+   // LSU exception requests
+   assign exc_req_lsu = store_err_i | load_err_i;
+ 
++  // Instruction in ID/EX is raising an exception (or entering debug mode via EBREAK). Such an
++  // instruction does not retire.
++  assign id_exception_o = exc_req_d;
++
+ 
+   // special requests: special instructions, pipeline flushes, exceptions...
+ 
+diff --git a/rtl/ibex_core.sv b/rtl/ibex_core.sv
+index 4ea3cd0..310ecfd 100644
+--- a/rtl/ibex_core.sv
++++ b/rtl/ibex_core.sv
+@@ -246,6 +246,7 @@ module ibex_core #(
+   logic        ex_valid;
+ 
+   logic        lsu_resp_valid;
++  logic        lsu_resp_err;
+ 
+   // Signals between instruction core interface and pipe (if and id stages)
+   logic        instr_req_int;          // Id stage asserts a req to instruction core interface
+@@ -298,9 +299,12 @@ module ibex_core #(
+   // signals relating to instruction movements between pipeline stages
+   // used by performance counters and RVFI
+   logic        instr_id_done;
+-  logic        instr_id_done_compressed;
+   logic        instr_done_wb;
+ 
++  logic        perf_instr_ret;
++  logic        perf_instr_ret_compressed;
++  logic        perf_instr_ret_cancel;
++  logic        perf_instr_ret_compressed_cancel;
+   logic        perf_iside_wait;
+   logic        perf_dside_wait;
+   logic        perf_mul_wait;
+@@ -627,8 +631,9 @@ module ibex_core #(
+       .perf_dside_wait_o            ( perf_dside_wait          ),
+       .perf_mul_wait_o              ( perf_mul_wait            ),
+       .perf_div_wait_o              ( perf_div_wait            ),
+-      .instr_id_done_o              ( instr_id_done            ),
+-      .instr_id_done_compressed_o   ( instr_id_done_compressed )
++      .perf_instr_ret_o             ( perf_instr_ret           ),
++      .perf_instr_ret_compressed_o  ( perf_instr_ret_compressed ),
++      .instr_id_done_o              ( instr_id_done            )
+   );
+ 
+   // for RVFI only
+@@ -731,37 +736,43 @@ module ibex_core #(
+       .perf_store_o          ( perf_store          )
+   );
+ 
++  assign lsu_resp_err = lsu_load_err | lsu_store_err;
++
+   ibex_wb_stage #(
+     .WritebackStage ( WritebackStage )
+   ) wb_stage_i (
+-    .clk_i                      ( clk                      ),
+-    .rst_ni                     ( rst_ni                   ),
+-    .en_wb_i                    ( en_wb                    ),
+-    .instr_type_wb_i            ( instr_type_wb            ),
+-    .pc_id_i                    ( pc_id                    ),
+-
+-    .ready_wb_o                 ( ready_wb                 ),
+-    .rf_write_wb_o              ( rf_write_wb              ),
+-    .outstanding_load_wb_o      ( outstanding_load_wb      ),
+-    .outstanding_store_wb_o     ( outstanding_store_wb     ),
+-    .pc_wb_o                    ( pc_wb                    ),
+-
+-    .rf_waddr_id_i              ( rf_waddr_id              ),
+-    .rf_wdata_id_i              ( rf_wdata_id              ),
+-    .rf_we_id_i                 ( rf_we_id                 ),
+-
+-    .rf_wdata_lsu_i             ( rf_wdata_lsu             ),
+-    .rf_we_lsu_i                ( rf_we_lsu                ),
+-
+-    .rf_wdata_fwd_wb_o          ( rf_wdata_fwd_wb          ),
+-
+-    .rf_waddr_wb_o              ( rf_waddr_wb              ),
+-    .rf_wdata_wb_o              ( rf_wdata_wb              ),
+-    .rf_we_wb_o                 ( rf_we_wb                 ),
+-
+-    .lsu_resp_valid_i           ( lsu_resp_valid           ),
+-
+-    .instr_done_wb_o            ( instr_done_wb            )
++    .clk_i                              ( clk                              ),
++    .rst_ni                             ( rst_ni                           ),
++    .en_wb_i                            ( en_wb                            ),
++    .instr_type_wb_i                    ( instr_type_wb                    ),
++    .pc_id_i                            ( pc_id                            ),
++    .instr_is_compressed_id_i           ( instr_is_compressed_id           ),
++
++    .ready_wb_o                         ( ready_wb                         ),
++    .rf_write_wb_o                      ( rf_write_wb                      ),
++    .outstanding_load_wb_o              ( outstanding_load_wb              ),
++    .outstanding_store_wb_o             ( outstanding_store_wb             ),
++    .pc_wb_o                            ( pc_wb                            ),
++    .perf_instr_ret_cancel_o            ( perf_instr_ret_cancel            ),
++    .perf_instr_ret_compressed_cancel_o ( perf_instr_ret_compressed_cancel ),
++
++    .rf_waddr_id_i                      ( rf_waddr_id                      ),
++    .rf_wdata_id_i                      ( rf_wdata_id                      ),
++    .rf_we_id_i                         ( rf_we_id                         ),
++
++    .rf_wdata_lsu_i                     ( rf_wdata_lsu                     ),
++    .rf_we_lsu_i                        ( rf_we_lsu                        ),
++
++    .rf_wdata_fwd_wb_o                  ( rf_wdata_fwd_wb                  ),
++
++    .rf_waddr_wb_o                      ( rf_waddr_wb                      ),
++    .rf_wdata_wb_o                      ( rf_wdata_wb                      ),
++    .rf_we_wb_o                         ( rf_we_wb                         ),
++
++    .lsu_resp_valid_i                   ( lsu_resp_valid                   ),
++    .lsu_resp_err_i                     ( lsu_resp_err                     ),
++
++    .instr_done_wb_o                    ( instr_done_wb                    )
+   );
+ 
+   ///////////////////////
+@@ -1041,19 +1052,25 @@ module ibex_core #(
+       .illegal_csr_insn_o      ( illegal_csr_insn_id      ),
+ 
+       // performance counter related signals
+-      .instr_ret_i             ( instr_id_done            ),
+-      .instr_ret_compressed_i  ( instr_id_done_compressed ),
+-      .iside_wait_i            ( perf_iside_wait          ),
+-      .jump_i                  ( perf_jump                ),
+-      .branch_i                ( perf_branch              ),
+-      .branch_taken_i          ( perf_tbranch             ),
+-      .mem_load_i              ( perf_load                ),
+-      .mem_store_i             ( perf_store               ),
+-      .dside_wait_i            ( perf_dside_wait          ),
+-      .mul_wait_i              ( perf_mul_wait            ),
+-      .div_wait_i              ( perf_div_wait            )
++      .instr_ret_i                   ( perf_instr_ret                   ),
++      .instr_ret_compressed_i        ( perf_instr_ret_compressed        ),
++      .instr_ret_cancel_i            ( perf_instr_ret_cancel            ),
++      .instr_ret_compressed_cancel_i ( perf_instr_ret_compressed_cancel ),
++      .iside_wait_i                  ( perf_iside_wait                  ),
++      .jump_i                        ( perf_jump                        ),
++      .branch_i                      ( perf_branch                      ),
++      .branch_taken_i                ( perf_tbranch                     ),
++      .mem_load_i                    ( perf_load                        ),
++      .mem_store_i                   ( perf_store                       ),
++      .dside_wait_i                  ( perf_dside_wait                  ),
++      .mul_wait_i                    ( perf_mul_wait                    ),
++      .div_wait_i                    ( perf_div_wait                    )
+   );
+ 
++  // A load/store error stops the instruction in ID/EX executing, so a count is never cancelled in
++  // the same cycle as another instruction is counted
++  `ASSERT(IbexInstrRetNotCancelled, perf_instr_ret_cancel |-> ~perf_instr_ret)
++
+   // These assertions are in top-level as instr_valid_id required as the enable term
+   `ASSERT(IbexCsrOpValid, instr_valid_id |-> csr_op inside {
+       CSR_OP_READ,
+@@ -1437,8 +1454,9 @@ module ibex_core #(
+   end
+ 
+ `else
+-  logic unused_instr_new_id, unused_instr_done_wb;
++  logic unused_instr_new_id, unused_instr_id_done, unused_instr_done_wb;
+   assign unused_instr_new_id = instr_new_id;
++  assign unused_instr_id_done = instr_id_done;
+   assign unused_instr_done_wb = instr_done_wb;
+ `endif
+ 
+diff --git a/rtl/ibex_counter.sv b/rtl/ibex_counter.sv
+index 0091d5a..25dc6bb 100644
+--- a/rtl/ibex_counter.sv
++++ b/rtl/ibex_counter.sv
+@@ -5,6 +5,7 @@ module ibex_counter #(
+   input  logic        rst_ni,
+ 
+   input  logic        counter_inc_i,
++  input  logic        counter_dec_i,
+   input  logic        counterh_we_i,
+   input  logic        counter_we_i,
+   input  logic [31:0] counter_val_i,
+@@ -29,13 +30,13 @@ module ibex_counter #(
+       counter_load[31:0]  = counter[31:0];
+     end
+ 
+-    // Increment
+-    counter_upd = counter[CounterWidth-1:0] + {{CounterWidth-1{1'b0}},1'b1};
++    // Increment or decrement
++    counter_upd = counter[CounterWidth-1:0] + {{CounterWidth-1{counter_dec_i}},1'b1};
+ 
+     // Next value logic
+     if (we) begin
+       counter_d = counter_load[CounterWidth-1:0];
+-    end else if (counter_inc_i)begin
++    end else if (counter_inc_i | counter_dec_i) begin
+       counter_d = counter_upd[CounterWidth-1:0];
+     end else begin
+       counter_d = counter[CounterWidth-1:0];
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index 16a8acd..7fd4725 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -104,17 +104,20 @@ module ibex_cs_registers #(
+                                                          // with wrong priviledge level, or
+                                                          // missing write permissions
+     // Performance Counters
+-    input  logic                 instr_ret_i,            // instr retired in ID/EX stage
+-    input  logic                 instr_ret_compressed_i, // compressed instr retired
+-    input  logic                 iside_wait_i,           // core waiting for the iside
+-    input  logic                 jump_i,                 // jump instr seen (j, jr, jal, jalr)
+-    input  logic                 branch_i,               // branch instr seen (bf, bnf)
+-    input  logic                 branch_taken_i,         // branch was taken
+-    input  logic                 mem_load_i,             // load from memory in this cycle
+-    input  logic                 mem_store_i,            // store to memory in this cycle
+-    input  logic                 dside_wait_i,           // core waiting for the dside
+-    input  logic                 mul_wait_i,             // core waiting for multiply
+-    input  logic                 div_wait_i              // core waiting for divide
++    input  logic                 instr_ret_i,                   // instr retired in ID/EX stage
++    input  logic                 instr_ret_compressed_i,        // compressed instr retired
++    input  logic                 instr_ret_cancel_i,            // retired instr faulted in WB
++    input  logic                 instr_ret_compressed_cancel_i, // compressed instr_ret_cancel_i
++    input  logic                 iside_wait_i,                  // core waiting for the iside
++    input  logic                 jump_i,                        // jump instr seen (j, jr, jal,
++                                                                // jalr)
++    input  logic                 branch_i,                      // branch instr seen (bf, bnf)
++    input  logic                 branch_taken_i,                // branch was taken
++    input  logic                 mem_load_i,                    // load from memory in this cycle
++    input  logic                 mem_store_i,                   // store to memory in this cycle
++    input  logic                 dside_wait_i,                  // core waiting for the dside
++    input  logic                 mul_wait_i,                    // core waiting for multiply
++    input  logic                 div_wait_i                     // core waiting for divide
+ );
+ 
+   import ibex_pkg::*;
+@@ -231,11 +234,13 @@ module ibex_cs_registers #(
+   logic [31:0] mhpmcounter_we;
+   logic [31:0] mhpmcounterh_we;
+   logic [31:0] mhpmcounter_incr;
++  logic [31:0] mhpmcounter_decr;
+   logic [31:0] mhpmevent [32];
+   logic  [4:0] mhpmcounter_idx;
+   logic        unused_mhpmcounter_we_1;
+   logic        unused_mhpmcounterh_we_1;
+   logic        unused_mhpmcounter_incr_1;
++  logic        unused_mhpmcounter_decr_1;
+ 
+   // Debug / trigger registers
+   logic [31:0] tselect_rdata;
+@@ -1106,6 +1111,7 @@ module ibex_cs_registers #(
+     // Assign inactive counters (first to prevent latch inference)
+     for (int unsigned i=0; i<32; i++) begin : gen_mhpmcounter_incr_inactive
+       mhpmcounter_incr[i] = 1'b0;
++      mhpmcounter_decr[i] = 1'b0;
+     end
+ 
+     // When adding or altering performance counter meanings and default
+@@ -1126,6 +1132,10 @@ module ibex_cs_registers #(
+     mhpmcounter_incr[10] = instr_ret_compressed_i; // num of compressed instr
+     mhpmcounter_incr[11] = mul_wait_i;             // cycles waiting for multiply
+     mhpmcounter_incr[12] = div_wait_i;             // cycles waiting for divide
++
++    // counts that can be cancelled again
++    mhpmcounter_decr[2]  = instr_ret_cancel_i;            // minstret
++    mhpmcounter_decr[10] = instr_ret_compressed_cancel_i; // num of compressed instr
+   end
+ 
+   // event selector (hardwired, 0 means no event)
+@@ -1151,6 +1161,7 @@ module ibex_cs_registers #(
+     .clk_i(clk_i),
+     .rst_ni(rst_ni),
+     .counter_inc_i(mhpmcounter_incr[0] & ~mcountinhibit[0]),
++    .counter_dec_i(mhpmcounter_decr[0] & ~mcountinhibit[0]),
+     .counterh_we_i(mhpmcounterh_we[0]),
+     .counter_we_i(mhpmcounter_we[0]),
+     .counter_val_i(csr_wdata_int),
+@@ -1164,6 +1175,7 @@ module ibex_cs_registers #(
+     .clk_i(clk_i),
+     .rst_ni(rst_ni),
+     .counter_inc_i(mhpmcounter_incr[2] & ~mcountinhibit[2]),
++    .counter_dec_i(mhpmcounter_decr[2] & ~mcountinhibit[2]),
+     .counterh_we_i(mhpmcounterh_we[2]),
+     .counter_we_i(mhpmcounter_we[2]),
+     .counter_val_i(csr_wdata_int),
+@@ -1175,6 +1187,7 @@ module ibex_cs_registers #(
+   assign unused_mhpmcounter_we_1   = mhpmcounter_we[1];
+   assign unused_mhpmcounterh_we_1  = mhpmcounterh_we[1];
+   assign unused_mhpmcounter_incr_1 = mhpmcounter_incr[1];
++  assign unused_mhpmcounter_decr_1 = mhpmcounter_decr[1];
+ 
+   for (genvar cnt=0; cnt < 29; cnt++) begin : gen_cntrs
+     if (cnt < MHPMCounterNum) begin : gen_imp
+@@ -1184,6 +1197,7 @@ module ibex_cs_registers #(
+         .clk_i(clk_i),
+         .rst_ni(rst_ni),
+         .counter_inc_i(mhpmcounter_incr[cnt+3] & ~mcountinhibit[cnt+3]),
++        .counter_dec_i(mhpmcounter_decr[cnt+3] & ~mcountinhibit[cnt+3]),
+         .counterh_we_i(mhpmcounterh_we[cnt+3]),
+         .counter_we_i(mhpmcounter_we[cnt+3]),
+         .counter_val_i(csr_wdata_int),
+@@ -1198,12 +1212,14 @@ module ibex_cs_registers #(
+     logic [29-MHPMCounterNum-1:0] unused_mhphcounter_we;
+     logic [29-MHPMCounterNum-1:0] unused_mhphcounterh_we;
+     logic [29-MHPMCounterNum-1:0] unused_mhphcounter_incr;
++    logic [29-MHPMCounterNum-1:0] unused_mhphcounter_decr;
+ 
+     assign mcountinhibit = {{29-MHPMCounterNum{1'b1}}, mcountinhibit_q};
+     // Lint tieoffs for unused bits
+     assign unused_mhphcounter_we   = mhpmcounter_we[31:MHPMCounterNum+3];
+     assign unused_mhphcounterh_we  = mhpmcounterh_we[31:MHPMCounterNum+3];
+     assign unused_mhphcounter_incr = mhpmcounter_incr[31:MHPMCounterNum+3];
++    assign unused_mhphcounter_decr = mhpmcounter_decr[31:MHPMCounterNum+3];
+   end else begin : g_mcountinhibit_full
+     assign mcountinhibit = mcountinhibit_q;
+   end
+diff --git a/rtl/ibex_id_stage.sv b/rtl/ibex_id_stage.sv
+index fb65298..8f7bc57 100644
+--- a/rtl/ibex_id_stage.sv
++++ b/rtl/ibex_id_stage.sv
+@@ -179,8 +179,9 @@ module ibex_id_stage #(
+                                                          // access to finish before proceeding
+     output logic                      perf_mul_wait_o,
+     output logic                      perf_div_wait_o,
+-    output logic                      instr_id_done_o,
+-    output logic                      instr_id_done_compressed_o
++    output logic                      perf_instr_ret_o,
++    output logic                      perf_instr_ret_compressed_o,
++    output logic                      instr_id_done_o
+ );
+ 
+   import ibex_pkg::*;
+@@ -194,6 +195,7 @@ module ibex_id_stage #(
+   logic        wfi_insn_dec;
+ 
+   logic        wb_exception;
++  logic        id_exception;
+ 
+   logic        branch_in_dec;
+   logic        branch_spec, branch_set_spec;
+@@ -569,6 +571,7 @@ module ibex_id_stage #(
+       .load_err_i                     ( lsu_load_err_i          ),
+       .store_err_i                    ( lsu_store_err_i         ),
+       .wb_exception_o                 ( wb_exception            ),
++      .id_exception_o                 ( id_exception            ),
+ 
+       // jump/branch control
+       .branch_set_i                   ( branch_set              ),
+@@ -984,7 +987,13 @@ module ibex_id_stage #(
+   assign perf_mul_wait_o = stall_multdiv & mult_en_dec;
+   assign perf_div_wait_o = stall_multdiv & div_en_dec;
+ 
+-  assign instr_id_done_compressed_o = instr_id_done_o & instr_is_compressed_i;
++  // Instructions leaving ID/EX are counted as retired, unless they raise an exception (this
++  // includes ECALL and EBREAK) or see a load/store error. With the writeback stage a load/store
++  // error is only seen after the instruction has been counted, the writeback stage then cancels
++  // the count.
++  assign perf_instr_ret_o            = instr_id_done_o & ~id_exception &
++                                       ~(lsu_load_err_i | lsu_store_err_i);
++  assign perf_instr_ret_compressed_o = perf_instr_ret_o & instr_is_compressed_i;
+ 
+   ////////////////
+   // Assertions //
+diff --git a/rtl/ibex_wb_stage.sv b/rtl/ibex_wb_stage.sv
+index ffe380f..5b7f85d 100644
+--- a/rtl/ibex_wb_stage.sv
++++ b/rtl/ibex_wb_stage.sv
+@@ -22,12 +22,15 @@ module ibex_wb_stage #(
+   input  logic                     en_wb_i,
+   input  ibex_pkg::wb_instr_type_e instr_type_wb_i,
+   input  logic [31:0]              pc_id_i,
++  input  logic                     instr_is_compressed_id_i,
+ 
+   output logic                     ready_wb_o,
+   output logic                     rf_write_wb_o,
+   output logic                     outstanding_load_wb_o,
+   output logic                     outstanding_store_wb_o,
+   output logic [31:0]              pc_wb_o,
++  output logic                     perf_instr_ret_cancel_o,
++  output logic                     perf_instr_ret_compressed_cancel_o,
+ 
+   input  logic [4:0]               rf_waddr_id_i,
+   input  logic [31:0]              rf_wdata_id_i,
+@@ -43,6 +46,7 @@ module ibex_wb_stage #(
+   output logic                     rf_we_wb_o,
+ 
+   input logic                      lsu_resp_valid_i,
++  input logic                      lsu_resp_err_i,
+ 
+   output logic                     instr_done_wb_o
+ );
+@@ -63,6 +67,7 @@ module ibex_wb_stage #(
+ 
+     logic           wb_valid_q;
+     logic [31:0]    wb_pc_q;
++    logic           wb_compressed_q;
+     wb_instr_type_e wb_instr_type_q;
+ 
+     logic           wb_valid_d;
+@@ -91,6 +96,7 @@ module ibex_wb_stage #(
+         rf_wdata_wb_q   <= rf_wdata_id_i;
+         wb_instr_type_q <= instr_type_wb_i;
+         wb_pc_q         <= pc_id_i;
++        wb_compressed_q <= instr_is_compressed_id_i;
+       end
+     end
+ 
+@@ -111,6 +117,12 @@ module ibex_wb_stage #(
+ 
+     assign instr_done_wb_o = wb_valid_q & wb_done;
+ 
++    // Instructions are counted as retired when leaving ID/EX, but a load/store error is only seen
++    // here so its count must be cancelled. The wrong count cannot be observed, the instruction in
++    // ID/EX doesn't execute until the outcome of the load/store is known and is then flushed.
++    assign perf_instr_ret_cancel_o            = instr_done_wb_o & lsu_resp_err_i;
++    assign perf_instr_ret_compressed_cancel_o = perf_instr_ret_cancel_o & wb_compressed_q;
++
+     // Forward data that will be written to the RF back to ID to resolve data hazards. The flopped
+     // rf_wdata_wb_q is used rather than rf_wdata_wb_o as the latter includes read data from memory
+     // that returns too late to be used on the forwarding path.
+@@ -124,6 +136,10 @@ module ibex_wb_stage #(
+     // ready needs to be constant 1 without writeback stage (otherwise ID/EX stage will stall)
+     assign ready_wb_o    = 1'b1;
+ 
++    // Load/store errors are seen in ID/EX, so there is never a count to cancel
++    assign perf_instr_ret_cancel_o            = 1'b0;
++    assign perf_instr_ret_compressed_cancel_o = 1'b0;
++
+     // Unused Writeback stage only IO & wiring
+     // Assign inputs and internal wiring to unused signals to satisfy lint checks
+     // Tie-off outputs to constant values
+@@ -132,14 +148,18 @@ module ibex_wb_stage #(
+     logic           unused_en_wb;
+     wb_instr_type_e unused_instr_type_wb;
+     logic [31:0]    unused_pc_id;
++    logic           unused_instr_is_compressed_id;
+     logic           unused_lsu_resp_valid;
+-
+-    assign unused_clk            = clk_i;
+-    assign unused_rst            = rst_ni;
+-    assign unused_en_wb          = en_wb_i;
+-    assign unused_instr_type_wb  = instr_type_wb_i;
+-    assign unused_pc_id          = pc_id_i;
+-    assign unused_lsu_resp_valid = lsu_resp_valid_i;
++    logic           unused_lsu_resp_err;
++
++    assign unused_clk                    = clk_i;
++    assign unused_rst                    = rst_ni;
++    assign unused_en_wb                  = en_wb_i;
++    assign unused_instr_type_wb          = instr_type_wb_i;
++    assign unused_pc_id                  = pc_id_i;
++    assign unused_instr_is_compressed_id = instr_is_compressed_id_i;
++    assign unused_lsu_resp_valid         = lsu_resp_valid_i;
++    assign unused_lsu_resp_err           = lsu_resp_err_i;
+ 
+     assign outstanding_load_wb_o  = 1'b0;
+     assign outstanding_store_wb_o = 1'b0;

@@ -1,0 +1,330 @@
+diff --git a/hw/ip/usbdev/dv/README.md b/hw/ip/usbdev/dv/README.md
+index 46380c973..4e7d0de13 100644
+--- a/hw/ip/usbdev/dv/README.md
++++ b/hw/ip/usbdev/dv/README.md
+@@ -92,5 +92,14 @@ Here's how to run a smoke test:
+ $ $REPO_TOP/util/dvsim/dvsim.py $REPO_TOP/hw/ip/usbdev/dv/usbdev_sim_cfg.hjson -i usbdev_smoke
+ ```
+ 
++The standalone full-speed receiver regression checks that a valid `PRE` PID ends reception before
++forwarded low-speed traffic, without reporting a bit-stuffing error. It also checks PID validation
++and reception of the next full-speed packet, across receiver modes, pin polarity, EOP settings, and
++sampling phases. Run it from the repository root with the locally installed simulator:
++
++```console
++$ fusesoc --cores-root=. run --target=sim lowrisc:dv:usb_fs_rx_sim
++```
++
+ ## Testplan
+ [Testplan](../data/usbdev_testplan.hjson)
+diff --git a/hw/ip/usbdev/dv/tb/usb_fs_rx_tb.sv b/hw/ip/usbdev/dv/tb/usb_fs_rx_tb.sv
+new file mode 100644
+index 000000000..36acd27b2
+--- /dev/null
++++ b/hw/ip/usbdev/dv/tb/usb_fs_rx_tb.sv
+@@ -0,0 +1,233 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Standalone, pin-level regression for PRE handling in the full-speed receiver.
++module usb_fs_rx_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  localparam int unsigned FsClksPerBit = 4;
++  localparam int unsigned LsClksPerBit = 32;
++  localparam logic [1:0] J = 2'b10;
++  localparam logic [1:0] K = 2'b01;
++  localparam logic [1:0] Se0 = 2'b00;
++
++  logic clk = 0;
++  logic rst_n = 0;
++  logic eop_single_bit = 0;
++  logic use_diff_rcvr = 0;
++  logic pinflip = 0;
++  logic [1:0] line_state = J;
++  logic pkt_start, pkt_end, valid_packet;
++  logic [3:0] pid;
++  logic rx_data_put, crc_error, pid_error, bitstuff_error;
++
++  logic [1:0] nrzi_state;
++  int unsigned consecutive_ones;
++  int unsigned sample_phase = 0;
++  int unsigned starts, ends, valid_ends, data_bytes;
++  int unsigned crc_errors, pid_errors, bitstuff_errors;
++  logic [3:0] last_pid;
++
++  always #10.417ns clk = ~clk;
++
++  usb_fs_rx dut (
++    .clk_i                (clk),
++    .rst_ni               (rst_n),
++    .link_reset_i         (1'b0),
++    .cfg_eop_single_bit_i (eop_single_bit),
++    .cfg_use_diff_rcvr_i  (use_diff_rcvr),
++    .cfg_pinflip_i        (pinflip),
++    .diff_rx_ok_i         (1'b1),
++    .usb_d_i              (line_state[1] ^ pinflip),
++    .usb_dp_i             (pinflip ? line_state[0] : line_state[1]),
++    .usb_dn_i             (pinflip ? line_state[1] : line_state[0]),
++    .tx_en_i              (1'b0),
++    .bit_strobe_o         (),
++    .pkt_start_o          (pkt_start),
++    .pkt_end_o            (pkt_end),
++    .pid_o                (pid),
++    .addr_o               (),
++    .endp_o               (),
++    .frame_num_o          (),
++    .rx_data_put_o        (rx_data_put),
++    .rx_data_o            (),
++    .valid_packet_o       (valid_packet),
++    .rx_idle_det_o        (),
++    .rx_j_det_o           (),
++    .crc_error_o          (crc_error),
++    .pid_error_o          (pid_error),
++    .bitstuff_error_o     (bitstuff_error)
++  );
++
++  always @(posedge clk) begin
++    if (!rst_n) begin
++      starts = 0;
++      ends = 0;
++      valid_ends = 0;
++      data_bytes = 0;
++      crc_errors = 0;
++      pid_errors = 0;
++      bitstuff_errors = 0;
++      last_pid = 0;
++    end else begin
++      if (pkt_start) starts++;
++      if (pkt_end) begin
++        ends++;
++        last_pid = pid;
++        if (valid_packet) valid_ends++;
++      end
++      if (rx_data_put) data_bytes++;
++      if (crc_error) crc_errors++;
++      if (pid_error) pid_errors++;
++      if (bitstuff_error) bitstuff_errors++;
++    end
++  end
++
++  task automatic drive_symbol(logic [1:0] symbol, int unsigned clocks);
++    line_state = symbol;
++    repeat (clocks) @(negedge clk);
++    #(sample_phase * 5ns);
++  endtask
++
++  task automatic reset_receiver();
++    @(negedge clk);
++    rst_n = 0;
++    line_state = J;
++    repeat (8) @(negedge clk);
++    rst_n = 1;
++    #(sample_phase * 5ns);
++    drive_symbol(J, 16);
++  endtask
++
++  task automatic send_bit(bit value, int unsigned clocks = FsClksPerBit);
++    if (!value) nrzi_state = ~nrzi_state;
++    drive_symbol(nrzi_state, clocks);
++    consecutive_ones = value ? consecutive_ones + 1 : 0;
++    if (consecutive_ones == 6) begin
++      nrzi_state = ~nrzi_state;
++      drive_symbol(nrzi_state, clocks);
++      consecutive_ones = 0;
++    end
++  endtask
++
++  task automatic send_byte(logic [7:0] value, int unsigned clocks = FsClksPerBit);
++    for (int unsigned i = 0; i < 8; i++) send_bit(value[i], clocks);
++  endtask
++
++  task automatic start_fs_packet();
++    drive_symbol(J, 16);
++    nrzi_state = J;
++    consecutive_ones = 0;
++    send_byte(8'h80); // SYNC, least significant bit first.
++  endtask
++
++  task automatic end_fs_packet();
++    drive_symbol(Se0, 2 * FsClksPerBit);
++    drive_symbol(J, 16);
++  endtask
++
++  task automatic check_pre_and_low_speed();
++    int unsigned ends_before_low_speed;
++
++    reset_receiver();
++    start_fs_packet();
++    send_byte(8'h3c); // Valid PRE, with no full-speed EOP.
++    drive_symbol(nrzi_state, 4 * FsClksPerBit);
++    ends_before_low_speed = ends;
++
++    // The low-speed J state has the opposite polarity to full-speed J.
++    // Forward a low-speed ACK packet, including its SYNC and EOP.
++    nrzi_state = K;
++    consecutive_ones = 0;
++    send_byte(8'h80, LsClksPerBit);
++    send_byte(8'hd2, LsClksPerBit);
++    drive_symbol(Se0, 2 * LsClksPerBit);
++    drive_symbol(K, LsClksPerBit);
++    drive_symbol(J, 16);
++
++    if (ends_before_low_speed != 1 || ends != 1 || starts != 1 || last_pid != 4'hc ||
++        crc_errors != 0 || pid_errors != 0 || bitstuff_errors != 0 || data_bytes != 0) begin
++      $fatal(1, {"PRE: early ends=%0d, total ends=%0d, starts=%0d, PID=%h, ",
++                "CRC errors=%0d, PID errors=%0d, bitstuff errors=%0d, data bytes=%0d"},
++             ends_before_low_speed, ends, starts, last_pid,
++             crc_errors, pid_errors, bitstuff_errors, data_bytes);
++    end
++
++    // Receive a full-speed packet without resetting after the low-speed traffic.
++    start_fs_packet();
++    send_byte(8'hd2);
++    end_fs_packet();
++    if (starts != 2 || ends != 2 || valid_ends != 1 || last_pid != 4'h2 ||
++        crc_errors != 0 || pid_errors != 0 || bitstuff_errors != 0) begin
++      $fatal(1, "Full-speed ACK reception failed after PRE/low-speed traffic");
++    end
++  endtask
++
++  task automatic check_pid_termination();
++    logic [3:0] packet_pid;
++
++    // Only PRE should terminate reception at a complete, valid PID.
++    for (int unsigned i = 0; i < 16; i++) begin
++      packet_pid = i[3:0];
++      reset_receiver();
++      start_fs_packet();
++      send_byte({~packet_pid, packet_pid});
++      drive_symbol(nrzi_state, 2 * FsClksPerBit);
++      if (ends != ((packet_pid == 4'hc) ? 1 : 0)) begin
++        $fatal(1, "Unexpected termination at PID %h: %0d packet ends", packet_pid, ends);
++      end
++      end_fs_packet();
++      if (ends != 1 || pid_errors != 0 || bitstuff_errors != 0) begin
++        $fatal(1, "PID %h did not terminate once without PID/bitstuff errors", packet_pid);
++      end
++    end
++
++    // The PRE nibble with a bad complement must wait for EOP and report a PID error.
++    reset_receiver();
++    start_fs_packet();
++    send_byte(8'h2c);
++    drive_symbol(nrzi_state, 2 * FsClksPerBit);
++    if (ends != 0) $fatal(1, "Malformed PRE terminated before EOP");
++    end_fs_packet();
++    if (ends != 1 || pid_errors != 1 || bitstuff_errors != 0) begin
++      $fatal(1, "Malformed PRE did not report a PID error at EOP");
++    end
++
++    // A truncated PRE must also wait for EOP rather than end on a partial PID.
++    reset_receiver();
++    start_fs_packet();
++    for (int unsigned i = 0; i < 7; i++) send_bit((8'h3c >> i) & 1);
++    end_fs_packet();
++    if (ends != 1 || pid_errors != 1 || bitstuff_errors != 0) begin
++      $fatal(1, "Truncated PRE did not report a PID error at EOP");
++    end
++  endtask
++
++  initial begin
++    for (int unsigned diff_mode = 0; diff_mode < 2; diff_mode++) begin
++      for (int unsigned flip = 0; flip < 2; flip++) begin
++        for (int unsigned single_bit = 0; single_bit < 2; single_bit++) begin
++          use_diff_rcvr = diff_mode[0];
++          pinflip = flip[0];
++          eop_single_bit = single_bit[0];
++          for (int unsigned phase = 0; phase < 4; phase++) begin
++            sample_phase = phase;
++            check_pre_and_low_speed();
++            check_pid_termination();
++          end
++          $display("PASS: diff=%0d, pinflip=%0d, single-bit EOP=%0d, all sampling phases",
++                   diff_mode, flip, single_bit);
++        end
++      end
++    end
++    $display("PASS: usb_fs_rx PRE regression");
++    $finish;
++  end
++
++  initial begin
++    #10ms;
++    $fatal(1, "usb_fs_rx PRE regression timed out");
++  end
++endmodule
+diff --git a/hw/ip/usbdev/dv/usb_fs_rx_sim.core b/hw/ip/usbdev/dv/usb_fs_rx_sim.core
+new file mode 100644
+index 000000000..e16a7df6d
+--- /dev/null
++++ b/hw/ip/usbdev/dv/usb_fs_rx_sim.core
+@@ -0,0 +1,30 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:usb_fs_rx_sim:0.1"
++description: "USB full-speed receiver PRE regression"
++
++filesets:
++  files_rtl:
++    files:
++      - ../rtl/usb_fs_rx.sv
++    file_type: systemVerilogSource
++
++  files_dv:
++    files:
++      - tb/usb_fs_rx_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    toplevel: usb_fs_rx_tb
++    filesets:
++      - files_rtl
++      - files_dv
++    default_tool: vcs
++    tools:
++      vcs:
++        vcs_options:
++          - '-full64'
++          - '-timescale=1ns/1ps'
+diff --git a/hw/ip/usbdev/rtl/usb_fs_rx.sv b/hw/ip/usbdev/rtl/usb_fs_rx.sv
+index 1c086c6e6..eb38ed4af 100644
+--- a/hw/ip/usbdev/rtl/usb_fs_rx.sv
++++ b/hw/ip/usbdev/rtl/usb_fs_rx.sv
+@@ -60,6 +60,9 @@ module usb_fs_rx (
+   logic       bitstuff_error;
+   logic       bitstuff_error_q, bitstuff_error_d;
+ 
++  logic [8:0] full_pid_q, full_pid_d;
++  logic pid_valid, pid_complete;
++
+   //////////////////////
+   // usb receive path //
+   //////////////////////
+@@ -304,8 +307,9 @@ module usb_fs_rx (
+         packet_valid_d = 1;
+       end
+ 
+-      // check for packet end: SE0 SE0
+-      else if (packet_valid_q && see_eop) begin
++      // End on SE0 SE0 or a valid PRE PID, before the following low-speed traffic.
++      else if (packet_valid_q &&
++               (see_eop || (pid_complete && pid_valid && full_pid_q[4:1] == 4'b1100))) begin
+         packet_valid_d = 0;
+ 
+       end else begin
+@@ -448,9 +452,6 @@ module usb_fs_rx (
+ 
+   // shift in the entire 8-bit pid with an additional 9th bit used as a sentinel.
+ 
+-  logic [8:0] full_pid_q, full_pid_d;
+-  logic pid_valid, pid_complete;
+-
+   assign pid_valid    = full_pid_q[4:1] == ~full_pid_q[8:5];
+   assign pid_complete = full_pid_q[0];
+ 

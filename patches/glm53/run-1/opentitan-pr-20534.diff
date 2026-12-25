@@ -1,0 +1,125 @@
+diff --git a/hw/ip/rv_dm/doc/theory_of_operation.md b/hw/ip/rv_dm/doc/theory_of_operation.md
+index c40ddfe9f..49aa1c48a 100644
+--- a/hw/ip/rv_dm/doc/theory_of_operation.md
++++ b/hw/ip/rv_dm/doc/theory_of_operation.md
+@@ -40,6 +40,11 @@ The second one is a latched version coming from the [strap sampling and TAP sele
+ In addition to the power, reset and clock managers, the `rv_dm` and the TAP selection logic in the pinmux are the only parts of the system that do not get reset when an NDM reset is triggered (see also [reset manager documentation](../../rstmgr/doc/theory_of_operation.md#system-reset-tree)).
+ The latched variant of the signal allows to keep the JTAG side of the debug module operational while the rest of the system (including the life cycle controller) undergoes a reset cycle.
+ 
++Note that the DMI transport (e.g. a JTAG DTM driving the TL-UL based DMI) remains operational while access to the debug module is gated off by these controls.
++In that case, the debug module is unavailable behind the DMI transport, and reads of the debug module register space complete with a valid, blank response: the returned data is all-zero and the response does not indicate an access error.
++Writes are silently acknowledged and have no effect.
++This ensures that a connected debugger can still probe the DMI without triggering bus errors, while the debug module contents remain inaccessible.
++
+ ### JTAG
+ 
+ The debug system provides a standard JTAG (IEEE Std 1149.1-2013) port for external debug access.
+diff --git a/hw/ip/rv_dm/rtl/rv_dm.sv b/hw/ip/rv_dm/rtl/rv_dm.sv
+index b19c6ec38..74e8e0ef3 100644
+--- a/hw/ip/rv_dm/rtl/rv_dm.sv
++++ b/hw/ip/rv_dm/rtl/rv_dm.sv
+@@ -306,7 +306,13 @@ module rv_dm
+ `ifndef DMIDirectTAP
+   tlul_pkg::tl_h2d_t dmi_tl_h2d_gated;
+   tlul_pkg::tl_d2h_t dmi_tl_d2h_gated;
+-  tlul_lc_gate u_tlul_lc_gate_dmi (
++  // The DMI transport (e.g. a JTAG DTM) remains operational while access to the debug
++  // module is gated off. Reads of the debug module register space must therefore still
++  // complete with a valid, blank (all-zero) response instead of a bus error, and writes
++  // are silently acknowledged so that the transport does not flag an access error.
++  tlul_lc_gate #(
++    .ErrOnDisable(1'b0)
++  ) u_tlul_lc_gate_dmi (
+     .clk_i,
+     .rst_ni,
+     .tl_h2d_i      (dmi_tl_h2d_i),
+diff --git a/hw/ip/tlul/rtl/tlul_err_resp.sv b/hw/ip/tlul/rtl/tlul_err_resp.sv
+index e79ad25ad..acc141418 100644
+--- a/hw/ip/tlul/rtl/tlul_err_resp.sv
++++ b/hw/ip/tlul/rtl/tlul_err_resp.sv
+@@ -5,8 +5,15 @@
+ // TL-UL error responder module, used by tlul_socket_1n to help response
+ // to requests to no correct address space. Responses are always one cycle
+ // after request with no stalling unless response is stuck on the way out.
++//
++// The module can alternatively return a valid blank response (all-zero data,
++// no error indication) by setting the ErrRsp parameter to 0.
+ 
+-module tlul_err_resp (
++module tlul_err_resp #(
++  // When set to 1 (default), an error response is returned.
++  // When set to 0, a valid response with all-zero data is returned instead.
++  parameter bit ErrRsp = 1'b1
++) (
+   input                     clk_i,
+   input                     rst_ni,
+   input  tlul_pkg::tl_h2d_t tl_h_i,
+@@ -50,7 +57,8 @@ module tlul_err_resp (
+ 
+   assign tl_h_o_int.a_ready  = ~err_rsp_pending & ~(err_req_pending & ~tl_h_i.d_ready);
+   assign tl_h_o_int.d_valid  = err_req_pending | err_rsp_pending;
+-  assign tl_h_o_int.d_data   = (mubi4_test_true_strict(err_instr_type)) ? DataWhenInstrError :
++  assign tl_h_o_int.d_data   = !ErrRsp ? '0 :
++                               (mubi4_test_true_strict(err_instr_type)) ? DataWhenInstrError :
+                                                                           DataWhenError;
+   assign tl_h_o_int.d_source = err_source;
+   assign tl_h_o_int.d_sink   = '0;
+@@ -58,7 +66,7 @@ module tlul_err_resp (
+   assign tl_h_o_int.d_size   = err_size;
+   assign tl_h_o_int.d_opcode = (err_opcode == Get) ? AccessAckData : AccessAck;
+   assign tl_h_o_int.d_user   = '0;
+-  assign tl_h_o_int.d_error  = 1'b1;
++  assign tl_h_o_int.d_error  = ErrRsp;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+diff --git a/hw/ip/tlul/rtl/tlul_lc_gate.sv b/hw/ip/tlul/rtl/tlul_lc_gate.sv
+index d21f70032..73f494393 100644
+--- a/hw/ip/tlul/rtl/tlul_lc_gate.sv
++++ b/hw/ip/tlul/rtl/tlul_lc_gate.sv
+@@ -4,7 +4,9 @@
+ //
+ // Life cycle gating module for TL-UL protocol.
+ // Transactions are passed through when lc_en_i == ON.
+-// In all other cases (lc_en_i != ON) incoming transactions return a bus error.
++// In all other cases (lc_en_i != ON) incoming transactions return a bus error,
++// unless ErrOnDisable is set to 0, in which case they are completed with a
++// valid blank response (all-zero read data, no access error).
+ //
+ // Note that the lc_en_i should be synchronized and buffered outside of this module using
+ // an instance of prim_lc_sync.
+@@ -19,7 +21,12 @@ module tlul_lc_gate
+   // Number of LC gating muxes in each direction.
+   // It is recommended to set this parameter to 2, which results
+   // in a total of 4 gating muxes.
+-  parameter int NumGatesPerDirection = 2
++  parameter int NumGatesPerDirection = 2,
++  // Determines the response type that is returned to the host while the gate is
++  // disabled (lc_en_i != ON): when set (default), a bus error is returned. Otherwise,
++  // a valid blank response with all-zero read data is returned so that the host
++  // side of the connection (e.g. a DMI transport) stays operational.
++  parameter bit ErrOnDisable = 1'b1
+ ) (
+   input clk_i,
+   input rst_ni,
+@@ -225,7 +232,8 @@ module tlul_lc_gate
+ 
+ 
+   // At the host side, we interpose the ready / valid signals so that we can return a bus error
+-  // in case the lc signal is not set to ON. Note that this logic does not have to be duplicated
++  // (or a blank response, depending on ErrOnDisable) in case the lc signal is not set to ON.
++  // Note that this logic does not have to be duplicated
+   // since erroring back is considered a convenience feature so that the bus does not lock up.
+   tl_h2d_t tl_h2d_error;
+   tl_d2h_t tl_d2h_error;
+@@ -246,7 +254,9 @@ module tlul_lc_gate
+     end
+   end
+ 
+-  tlul_err_resp u_tlul_err_resp (
++  tlul_err_resp #(
++    .ErrRsp(ErrOnDisable)
++  ) u_tlul_err_resp (
+     .clk_i,
+     .rst_ni,
+     .tl_h_i(tl_h2d_error),

@@ -1,0 +1,206 @@
+diff --git a/hw/ip/spi_device/doc/_index.md b/hw/ip/spi_device/doc/_index.md
+index f26e0cd6a..f9a73c82d 100644
+--- a/hw/ip/spi_device/doc/_index.md
++++ b/hw/ip/spi_device/doc/_index.md
+@@ -594,6 +594,11 @@ The SW does not know whether a SPI transaction is filtered or not.
+ If the SW wants to check, it needs to set the _upload_ field with the opcode in the command information list.
+ Then, the HW uploads the command into the command/ address FIFOs and the payload buffer.
+ 
++While the command is filtered, the SCK to the downstream flash device is held at
++its idle level: low in mode 0 and high in mode 3. In mode 3 the clock is inverted
++around the clock gating cell, so the gated SCK idles high and the first falling
++edge of the next forwarded transaction is preserved.
++
+ #### Address Manipulation
+ 
+ SW may configure the passthrough logic to swap certain address bits to desired values by configuring {{<regref "ADDR_SWAP_MASK">}} and {{<regref "ADDR_SWAP_DATA">}} CSRs.
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
+index c714c0b83..46ede5e72 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
+@@ -321,8 +321,7 @@ class spi_device_pass_base_vseq extends spi_device_base_vseq;
+     end else begin
+       // flash mode only supports these 2 values.
+       `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(sck_polarity_phase,
+-          // TODO (#16339), add back 'b11 once this issue is fixed
+-          sck_polarity_phase inside {0};)
++          sck_polarity_phase inside {0, 'b11};)
+     end
+     cfg.spi_host_agent_cfg.sck_polarity[0] = sck_polarity_phase[0];
+     cfg.spi_host_agent_cfg.sck_phase[0] = sck_polarity_phase[1];
+diff --git a/hw/ip/spi_device/lint/spi_device.vlt b/hw/ip/spi_device/lint/spi_device.vlt
+index 29c3a1b09..f6ff98442 100644
+--- a/hw/ip/spi_device/lint/spi_device.vlt
++++ b/hw/ip/spi_device/lint/spi_device.vlt
+@@ -21,3 +21,7 @@ lint_off -rule SYMRSVDWORD -file "*/rtl/spi_device_reg_pkg.sv" -match "Symbol ma
+ // [0+:$clog2(SubWordW)] so can represent values up to SubWordW-1. The loop runs with i from zero to
+ // SubWordW - 1.
+ lint_off -rule WIDTH -file "*/rtl/spid_fifo2sram_adapter.sv" -match "Operator EQ expects 32 bits*LHS's SEL generates*"
++
++// The SCK idle level is sampled while CSb is deasserted, to infer the SPI
++// clock polarity when the optional cpol_i input is not connected.
++lint_off -rule LATCH -file "*/rtl/spi_passthrough.sv" -match "Latch inferred for signal 'host_sck_idle'*"
+diff --git a/hw/ip/spi_device/lint/spi_device.waiver b/hw/ip/spi_device/lint/spi_device.waiver
+index 24ffc521b..2c606304a 100644
+--- a/hw/ip/spi_device/lint/spi_device.waiver
++++ b/hw/ip/spi_device/lint/spi_device.waiver
+@@ -182,6 +182,10 @@ waive -rules {TERMINAL_STATE} -location {spi_passthrough.sv} \
+ waive -rules {NOT_READ} -location {spi_passthrough.sv} \
+       -regexp {Signal 'opcode.*}
+ 
++waive -rules {LATCH} -location {spi_passthrough.sv} \
++      -regexp {'host_sck_idle' is a latch} \
++      -comment "SCK idle level is sampled while CSb is deasserted"
++
+ #### Sign/ unsigned
+ waive -rules {ASSIGN_SIGN NEG_ASSIGN} -location {spi_passthrough.sv} \
+       -regexp {'addr_size_d'} \
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index a83ccc431..20ede3d31 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -1794,6 +1794,7 @@ module spi_device
+     .cmd_info_i (cmd_info),
+ 
+     .spi_mode_i       (spi_mode),
++    .cpol_i           (cpol),
+ 
+     // Control: BUSY block
+     .passthrough_block_i (passthrough_block),
+diff --git a/hw/ip/spi_device/rtl/spi_passthrough.sv b/hw/ip/spi_device/rtl/spi_passthrough.sv
+index 556bc071a..a6da148d6 100644
+--- a/hw/ip/spi_device/rtl/spi_passthrough.sv
++++ b/hw/ip/spi_device/rtl/spi_passthrough.sv
+@@ -21,7 +21,10 @@
+  *
+  * The Command Filter blocks incoming commands if they are in the block list CSR
+  * that SW has configured. When it blocks, it raises CSb (to high) at the 8th
+- * SPI_CLK edge and holds SPI_CLK to low until the host system releases its CSb.
++ * SPI_CLK edge and holds SPI_CLK to its idle level until the host system
++ * releases its CSb. In Mode0, the idle level is low. In Mode3, it is high, so
++ * the clock is inverted around the gating cell to let the gated SCK idle high
++ * and to keep the first falling edge of the next transaction intact.
+  *
+  * The module uses a clock gating cell to not propagate the SPI_CLK to the
+  * attached SPI Flash device, mainly in order to not introduce glitches on the
+@@ -100,6 +103,16 @@ module spi_passthrough
+ 
+   input spi_mode_e spi_mode_i,
+ 
++  // Clock polarity (CPOL) of the SPI line.
++  //
++  // Only Mode0 (CPOL=0) and Mode3 (CPOL=1) are supported. The clock gating cell
++  // in the SCK path can only hold SCK low while it is disabled, so the clock is
++  // inverted around the gating cell when CPOL is 1.
++  //
++  // If this port is left unconnected, CPOL is inferred from the idle level of
++  // SCK, which is sampled while CSb is deasserted. See the SCK gating section.
++  input cpol_i,
++
+   // Control: Passthrough block
+   //   If passthrough_block_i is 1, the passthrough is turned off.
+   //   The signal should be changed when CSb is high (SPI inactive).
+@@ -622,18 +635,98 @@ module spi_passthrough
+     else         host_s_en_o <= host_s_en_inclk;
+   end
+ 
++  // SCK gating
++  //
++  // The clock gating cell latches its enable while the clock is low and its
++  // gated output can only be low when it is disabled. That is correct for Mode0
++  // (SCK idles low), but not for Mode3 (SCK idles high). Simply gating the SCK
++  // in Mode3 leaves the downstream SCK low when the command is filtered and,
++  // because SCK idles high, the enable remains unlatched until the first
++  // falling edge of the next transaction. As a result, that first falling edge
++  // is not visible to the downstream flash device.
++  //
++  // For Mode3, invert the clock around the gating cell. The cell then sees an
++  // SCK that idles low and can be disabled safely. Inverting the gated clock
++  // back restores the Mode3 waveform and its first falling edge after CSb is
++  // deasserted.
++
++  // CPOL is given by the cpol_i input. If the input is left unconnected, use
++  // the SCK level while CSb is deasserted instead, as that is the idle level of
++  // the SPI line.
++  logic host_sck_idle;
++  always_latch begin
++    if (host_csb_i) host_sck_idle = host_sck_i;
++  end
++
++  logic pt_cpol;
++  always_comb begin
++    // Mode0 unless a valid polarity is given.
++    pt_cpol = 1'b0;
++
++    case (cpol_i)
++      1'b0: pt_cpol = 1'b0;
++      1'b1: pt_cpol = 1'b1;
++      default: begin
++        // `cpol_i` is left unconnected. Use the sampled SCK idle level.
++        case (host_sck_idle)
++          1'b1:    pt_cpol = 1'b1;
++          default: pt_cpol = 1'b0;
++        endcase
++      end
++    endcase
++  end
++
++  logic host_sck_inv;
++  logic pt_sck_gate_clk;
+   logic pt_gated_sck;
++  logic pt_gated_sck_inv;
++  logic pt_sck;
++
++  prim_clock_inv #(
++    .NoFpgaBufG (1'b 1)
++  ) u_host_sck_inv (
++    .clk_i      (host_sck_i   ),
++    .clk_no     (host_sck_inv ),
++    .scanmode_i (1'b 0        )
++  );
++
++  prim_clock_mux2 #(
++    .NoFpgaBufG (1'b 1)
++  ) u_pt_sck_gate_clk_mux (
++    .clk0_i (host_sck_i   ),
++    .clk1_i (host_sck_inv ),
++    .sel_i  (pt_cpol      ),
++    .clk_o  (pt_sck_gate_clk)
++  );
++
+   prim_clock_gating #(
+     .NoFpgaGate    (1'b 0),
+     .FpgaBufGlobal (1'b 1) // Going outside of chip
+   ) u_pt_sck_cg (
+-    .clk_i     (host_sck_i  ),
+-    .en_i      (sck_gate_en ),
+-    .test_en_i (1'b 0       ), // No FF connected to this gated SCK
+-    .clk_o     (pt_gated_sck)
++    .clk_i     (pt_sck_gate_clk ),
++    .en_i      (sck_gate_en     ),
++    .test_en_i (1'b 0           ), // No FF connected to this gated SCK
++    .clk_o     (pt_gated_sck    )
++  );
++
++  prim_clock_inv #(
++    .NoFpgaBufG (1'b 1)
++  ) u_pt_sck_inv (
++    .clk_i      (pt_gated_sck     ),
++    .clk_no     (pt_gated_sck_inv ),
++    .scanmode_i (1'b 0            )
++  );
++
++  prim_clock_mux2 #(
++    .NoFpgaBufG (1'b 1)
++  ) u_pt_sck_out_mux (
++    .clk0_i (pt_gated_sck     ),
++    .clk1_i (pt_gated_sck_inv ),
++    .sel_i  (pt_cpol          ),
++    .clk_o  (pt_sck           )
+   );
+ 
+-  assign passthrough_o.sck    = pt_gated_sck;
++  assign passthrough_o.sck    = pt_sck;
+   assign passthrough_o.sck_en = 1'b 1;
+ 
+   // CSb propagation:  csb_deassert signal should be an output of FF or latch to

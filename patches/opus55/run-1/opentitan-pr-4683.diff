@@ -1,0 +1,184 @@
+diff --git a/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv b/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
+index 207b04f6..d8e09725 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_scoreboard.sv
+@@ -146,7 +146,8 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+       current_internal_key = {item.rsp_digest_share1, item.rsp_digest_share0};
+       current_state = next_state;
+       internal_key_a_array[current_state] = current_internal_key;
+-    end else if (get_operation() inside {keymgr_pkg::OpGenId, keymgr_pkg::OpGenSwOut}) begin
++    end else if (get_operation() inside {keymgr_pkg::OpGenId, keymgr_pkg::OpGenSwOut} &&
++                 !is_key_version_err()) begin
+       bit [keymgr_pkg::Shares-1:0][DIGEST_SHARE_WORD_NUM-1:0][TL_DW-1:0] sw_share_output;
+ 
+       sw_share_output = {item.rsp_digest_share1, item.rsp_digest_share0};
+@@ -299,12 +300,8 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+                   cfg.keymgr_vif.update_exp_key(current_internal_key);
+                 end else if (op == keymgr_pkg::OpDisable) begin
+                   enter_disabled_directly();
+-                end else if (op inside {keymgr_pkg::OpGenSwOut, keymgr_pkg::OpGenHwOut}) begin
+-                  // for gen-sw/hw, key_version is used as kmac data. If it's bigger than max
+-                  // version, status will be failed
+-                  if (get_current_max_version() < `gmv(ral.key_version)) begin
+-                    next_op_status = keymgr_pkg::OpDoneFail;
+-                  end
++                end else if (is_key_version_err()) begin
++                  next_op_status = keymgr_pkg::OpDoneFail;
+                 end
+ 
+               end // if (start)
+@@ -405,6 +402,15 @@ class keymgr_scoreboard extends cip_base_scoreboard #(
+     endcase
+   endfunction
+ 
++  // for gen-sw/hw in working states, key_version is used as kmac data. If it's bigger than max
++  // version, it's an invalid kmac input. Status will be failed and output isn't updated
++  virtual function bit is_key_version_err();
++    return get_operation() inside {keymgr_pkg::OpGenSwOut, keymgr_pkg::OpGenHwOut} &&
++           current_state inside {keymgr_pkg::StCreatorRootKey, keymgr_pkg::StOwnerIntKey,
++                                 keymgr_pkg::StOwnerKey} &&
++           get_current_max_version() < `gmv(ral.key_version);
++  endfunction
++
+   virtual function void compare_adv_creator_data(bit exp_match, const ref byte byte_data_q[$]);
+     adv_creator_data_t exp, act;
+     string str;
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_base_vseq.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_base_vseq.sv
+index 298f7974..4252be04 100644
+--- a/hw/ip/keymgr/dv/env/seq_lib/keymgr_base_vseq.sv
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_base_vseq.sv
+@@ -76,24 +76,27 @@ class keymgr_base_vseq extends cip_base_vseq #(
+   virtual task wait_op_done();
+     keymgr_pkg::keymgr_op_status_e exp_status;
+     bit is_good_op = 1;
++    bit is_key_version_err;
+     int key_verion = `gmv(ral.key_version);
+     keymgr_pkg::keymgr_ops_e operation = `gmv(ral.control.operation);
+     bit intr_err_exp;
++    bit [TL_DW-1:0] exp_err_code;
+ 
+     if (operation inside {keymgr_pkg::OpGenSwOut, keymgr_pkg::OpGenHwOut}) begin
+       // only when it's in 3 working state and key_verion less than max version
+       case (current_state)
+         keymgr_pkg::StCreatorRootKey: begin
+-          is_good_op = key_verion <= ral.max_creator_key_ver.get_mirrored_value();
++          is_key_version_err = key_verion > ral.max_creator_key_ver.get_mirrored_value();
+         end
+         keymgr_pkg::StOwnerIntKey: begin
+-          is_good_op = key_verion <= ral.max_owner_int_key_ver.get_mirrored_value();
++          is_key_version_err = key_verion > ral.max_owner_int_key_ver.get_mirrored_value();
+         end
+         keymgr_pkg::StOwnerKey: begin
+-          is_good_op = key_verion <= ral.max_owner_key_ver.get_mirrored_value();
++          is_key_version_err = key_verion > ral.max_owner_key_ver.get_mirrored_value();
+         end
+         default: is_good_op = 0;
+       endcase
++      if (is_key_version_err) is_good_op = 0;
+     end else if (operation == keymgr_pkg::OpGenId) begin
+       is_good_op = current_state inside {keymgr_pkg::StCreatorRootKey, keymgr_pkg::StOwnerIntKey,
+                                          keymgr_pkg::StOwnerKey};
+@@ -127,14 +130,11 @@ class keymgr_base_vseq extends cip_base_vseq #(
+     check_interrupts(.interrupts(1 << IntrOpDone), .check_set(1));
+ 
+     // check and clear err_code
+-    csr_rd_check(.ptr(ral.err_code.invalid_op), .compare_value(!is_good_op));
+-    if (!is_good_op) begin
+-      bit [TL_DW-1:0] err_code_wdata;
+-      err_code_wdata = get_csr_val_with_updated_field(.field(ral.err_code.invalid_op),
+-                                                      .csr_value(err_code_wdata),
+-                                                      .field_value(1));
+-      csr_wr(.csr(ral.err_code), .value(err_code_wdata));
+-    end
++    // key_version > max version is an invalid kmac input, other failures are invalid operations
++    exp_err_code[keymgr_pkg::ErrInvalidOp] = !is_good_op && !is_key_version_err;
++    exp_err_code[keymgr_pkg::ErrInvalidIn] = is_key_version_err;
++    csr_rd_check(.ptr(ral.err_code), .compare_value(exp_err_code));
++    if (!is_good_op) csr_wr(.csr(ral.err_code), .value(exp_err_code));
+   endtask : wait_op_done
+ 
+   virtual task read_current_state();
+diff --git a/hw/ip/keymgr/rtl/keymgr.sv b/hw/ip/keymgr/rtl/keymgr.sv
+index c1d94756..97010618 100644
+--- a/hw/ip/keymgr/rtl/keymgr.sv
++++ b/hw/ip/keymgr/rtl/keymgr.sv
+@@ -353,11 +353,16 @@ module keymgr import keymgr_pkg::*; #(
+   //  KMAC Control
+   /////////////////////////////////////
+ 
++  // When Disable is selected, random data is used regardless of operation, so there are no
++  // inputs to check.
++  logic data_chk_en;
++  assign data_chk_en = stage_sel != Disable;
++
+   logic [3:0] invalid_data;
+-  assign invalid_data[OpAdvance]  = ~key_vld | ~adv_dvalid[stage_sel];
+-  assign invalid_data[OpGenId]    = ~key_vld;
+-  assign invalid_data[OpGenSwOut] = ~key_vld | ~key_version_vld;
+-  assign invalid_data[OpGenHwOut] = ~key_vld | ~key_version_vld;
++  assign invalid_data[OpAdvance]  = data_chk_en & (~key_vld | ~adv_dvalid[stage_sel]);
++  assign invalid_data[OpGenId]    = data_chk_en & ~key_vld;
++  assign invalid_data[OpGenSwOut] = data_chk_en & (~key_vld | ~key_version_vld);
++  assign invalid_data[OpGenHwOut] = data_chk_en & (~key_vld | ~key_version_vld);
+ 
+   keymgr_kmac_if u_kmac_if (
+     .clk_i,
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index 9cce5d97..74e660c0 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -75,6 +75,7 @@ module keymgr_ctrl import keymgr_pkg::*;(
+   logic [CntWidth-1:0] cnt;
+   logic cnt_en;
+   logic cnt_clr;
++  logic kmac_out_valid;
+   logic data_valid;
+   logic op_accepted;
+   logic invalid_op;
+@@ -112,9 +113,11 @@ module keymgr_ctrl import keymgr_pkg::*;(
+   assign sw_binding_unlock_o = adv_en_o & op_done_o & ~|error_o;
+ 
+   // check incoming kmac data validity
++  assign kmac_out_valid = valid_data_chk(kmac_data_i[0]) & valid_data_chk(kmac_data_i[1])
++    & !kmac_op_err;
++
+   // also check inputs used during compute
+-  assign data_valid = valid_data_chk(kmac_data_i[0]) & valid_data_chk(kmac_data_i[1])
+-    & !kmac_input_invalid_i & !kmac_op_err;
++  assign data_valid = kmac_out_valid & !kmac_input_invalid_i;
+ 
+   // Unlike the key state, the working state can be safely reset.
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+@@ -426,10 +429,11 @@ module keymgr_ctrl import keymgr_pkg::*;(
+   assign data_valid_o = op_done_o & op_accepted & data_valid & gen_sel;
+ 
+   // data errors are not relevant when operation was not accepted.
++  // invalid inputs are a software error and only reported as such, not as invalid output.
+   assign error_o[ErrInvalidOp]  = invalid_op;
+   assign error_o[ErrInvalidCmd] = op_start_i & op_accepted & kmac_op_err;
+   assign error_o[ErrInvalidIn]  = op_done_o & op_accepted & kmac_input_invalid_i;
+-  assign error_o[ErrInvalidOut] = op_done_o & op_accepted & ~data_valid;
++  assign error_o[ErrInvalidOut] = op_done_o & op_accepted & ~kmac_out_valid;
+ 
+   always_comb begin
+     status_o = OpIdle;
+diff --git a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+index 167d443c..a6913e81 100644
+--- a/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
++++ b/hw/ip/keymgr/rtl/keymgr_kmac_if.sv
+@@ -228,11 +228,13 @@ module keymgr_kmac_if import keymgr_pkg::*;(
+                                                     {DecoyOutputCopies{entropy_i}};
+ 
+   // The input invalid check is done whenever transactions are ongoing with kmac
+-  // once set, it cannot be unset until transactions are fully complete
++  // once set, it cannot be unset until transactions are fully complete.
++  // A transaction is only complete once the control side acknowledges done by de-asserting
++  // start, so the errors must be held through done_o for the control side to observe them.
+   always_comb begin
+     inputs_invalid_d = inputs_invalid_q;
+ 
+-    if (start && done_o) begin
++    if (done_o && !start) begin
+       inputs_invalid_d = '0;
+     end else if (valid) begin
+       inputs_invalid_d[OpAdvance]  = adv_en_i & (inputs_invalid_i[OpAdvance] |

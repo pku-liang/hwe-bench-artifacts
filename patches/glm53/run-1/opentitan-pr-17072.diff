@@ -1,0 +1,269 @@
+diff --git a/hw/ip/sram_ctrl/data/sram_ctrl_testplan.hjson b/hw/ip/sram_ctrl/data/sram_ctrl_testplan.hjson
+index 7f612aba1..b81534c76 100644
+--- a/hw/ip/sram_ctrl/data/sram_ctrl_testplan.hjson
++++ b/hw/ip/sram_ctrl/data/sram_ctrl_testplan.hjson
+@@ -97,6 +97,11 @@
+       desc: '''
+             This test is the same as the multiple_keys test, except we now randomly assert the
+             lifecycle escalation signal.
++            The escalation request is driven while a stream of partial writes is in flight, so
++            that it can take effect in the middle of the internal read-modify-write sequence
++            that is used to handle a partial write. All transactions that have already been
++            accepted must still complete, so that the memory TLUL interface does not get stuck
++            with a permanently outstanding transaction.
+             Upon sending an escalation request, we verify that the DUT has properly latched it,
+             and all scrambling state has been reset.
+             In this state, we perform some memory accesses, they should all be blocked and not go
+diff --git a/hw/ip/sram_ctrl/doc/_index.md b/hw/ip/sram_ctrl/doc/_index.md
+index c1b1bc249..d37f4c3c7 100644
+--- a/hw/ip/sram_ctrl/doc/_index.md
++++ b/hw/ip/sram_ctrl/doc/_index.md
+@@ -119,6 +119,9 @@ If `lc_escalate_en_i` is set to any different value than `lc_ctrl_pkg::Off`, the
+ Any subsequent memory request to `prim_ram_1p_scr` will then be blocked as well.
+ This mechanism is part of the [life cycle]({{< relref "hw/ip/lc_ctrl/doc" >}}) state scrapping and secret wiping countermeasure triggered by the alert handler (global escalation).
+ 
++Note that memory transactions that have already been accepted on the bus when the escalation takes effect are still completed, so that the TL-UL bus does not get stuck with a permanently outstanding transaction.
++This includes partial writes that are still in the middle of their internal read-modify-write sequence - the corresponding writeback is not forwarded to the memory in that case, since the scrambling keys have already been scrapped at that point.
++
+ Note that if any local bus integrity or counter errors are detected, the SRAM controller will locally escalate without assertion of `lc_escalate_en_i`.
+ The behavior of local escalation is identical to global escalation via `lc_escalate_en_i`.
+ 
+diff --git a/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_lc_escalation_vseq.sv b/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_lc_escalation_vseq.sv
+index e76082fb8..d4d862e1b 100644
+--- a/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_lc_escalation_vseq.sv
++++ b/hw/ip/sram_ctrl/dv/env/seq_lib/sram_ctrl_lc_escalation_vseq.sv
+@@ -3,7 +3,11 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ // In this sequence, we randomly send a lifecycle escalation during operation of some memory
+-// transactions, which is expected lock up the SRAM memory.
++// transactions, including a stream of partial writes that may still be in flight (in the
++// middle of their internal read-modify-write sequence) when the escalation takes effect.
++// Any transaction that has already been accepted must still complete, and the memory TLUL
++// interface must not get stuck. Requests that are only issued after the escalation has taken
++// effect are expected lock up the SRAM memory accesses until an error response is returned.
+ // We then send some more memory requests, none of which should complete successfully.
+ // Then, we reset the design to get the SRAM out of the terminal state, and then do a small number
+ // of memory operations to verify that things are back up and functioning properly.
+@@ -38,14 +42,60 @@ class sram_ctrl_lc_escalation_vseq extends sram_ctrl_multiple_keys_vseq;
+       do_rand_ops(.num_ops($urandom_range(10, 100)), .blocking(0), .abort(0),
+                   .wait_complete(1));
+ 
+-      // any non-off value is treated as true
+-      cfg.lc_vif.drive_lc_esc_en(get_rand_lc_tx_val(.t_weight(1),
+-                                                    .f_weight(0),
+-                                                    .other_weight(1)));
+-      // After escalation, key becomes invalid and design returns invalid integrity
+-      cfg.disable_d_user_data_intg_check_for_passthru_mem = 1;
++      // Drive the LC escalation request while a stream of (mostly partial) writes is in
++      // flight. A partial write is processed as an internal read-modify-write (RMW) sequence
++      // by the DUT, so this makes it likely that the escalation takes effect while such a
++      // sequence is still in progress.
++      //
++      // Transactions that have already been accepted when the escalation takes effect must
++      // still complete - either normally or with an error response - so that the memory TLUL
++      // interface is not left with a permanently outstanding transaction. Note that all of
++      // the transactions issued below are eventually checked for completion via
++      // `wait_no_outstanding_access()`.
++      //
++      // Since it cannot be known whether a given transaction was accepted before or after the
++      // escalation took effect, response checking is disabled for these transactions.
++      fork
++        begin : send_partial_writes
++          repeat ($urandom_range(5, 20)) begin
++            bit [TL_AW-1:0] addr;
++            bit [TL_DW-1:0] data;
++            bit [TL_DBW-1:0] mask;
++            `DV_CHECK_STD_RANDOMIZE_FATAL(addr)
++            `DV_CHECK_STD_RANDOMIZE_FATAL(data)
++            `DV_CHECK_STD_RANDOMIZE_WITH_FATAL(mask,
++                // mask needs to be contiguous
++                $countones(mask ^ {mask[TL_DBW-2:0], 1'b0}) <= 2;
++                // bias towards partial writes, as those trigger the RMW sequence
++                mask dist {'1 :/ 10, [0 : '1 - 1] :/ 90};)
++            tl_access(.addr(addr),
++                      .write(1'b1),
++                      .data(data),
++                      .mask(mask),
++                      .blocking(1'b0),
++                      .check_rsp(1'b0),
++                      .tl_sequencer_h(p_sequencer.tl_sequencer_hs[cfg.sram_ral_name]));
++          end
++          csr_utils_pkg::wait_no_outstanding_access();
++        end : send_partial_writes
++        begin : drive_lc_escalation
++          // wait for a random amount of time so that the escalation request takes effect at
++          // a random point during the sequence of writes above
++          cfg.clk_rst_vif.wait_clks($urandom_range(0, 50));
+ 
+-      `uvm_info(`gfn, "Esc_en is on", UVM_MEDIUM);
++          // After escalation, key becomes invalid and design returns invalid integrity.
++          // Note that this needs to be disabled before the escalation request is driven,
++          // since read data of transactions that are still in flight when the escalation
++          // takes effect may be corrupted.
++          cfg.disable_d_user_data_intg_check_for_passthru_mem = 1;
++
++          // any non-off value is treated as true
++          cfg.lc_vif.drive_lc_esc_en(get_rand_lc_tx_val(.t_weight(1),
++                                                        .f_weight(0),
++                                                        .other_weight(1)));
++          `uvm_info(`gfn, "Esc_en is on", UVM_MEDIUM);
++        end : drive_lc_escalation
++      join
+ 
+       // after escalation request is seen, it takes 3 cycles to propagate from
+       // `sram_ctrl` to the `prim_1p_ram_scr`, and 1 more cycle to update the CSRs
+@@ -82,6 +132,7 @@ class sram_ctrl_lc_escalation_vseq extends sram_ctrl_multiple_keys_vseq;
+         end
+         begin
+           // randomly drop the escalation request, should remain latched by design
++          wait (cfg.lc_vif.lc_esc_en != lc_ctrl_pkg::Off);
+           `DV_CHECK_MEMBER_RANDOMIZE_FATAL(lc_esc_delay)
+           #lc_esc_delay;
+           cfg.lc_vif.drive_lc_esc_en(lc_ctrl_pkg::Off);
+diff --git a/hw/ip/sram_ctrl/dv/env/sram_ctrl_scoreboard.sv b/hw/ip/sram_ctrl/dv/env/sram_ctrl_scoreboard.sv
+index 722c5a971..249c67b5a 100644
+--- a/hw/ip/sram_ctrl/dv/env/sram_ctrl_scoreboard.sv
++++ b/hw/ip/sram_ctrl/dv/env/sram_ctrl_scoreboard.sv
+@@ -29,6 +29,18 @@ class sram_ctrl_scoreboard #(parameter int AddrWidth = 10) extends cip_base_scor
+   // the LC escalation has finished propagating through the design
+   bit status_lc_esc;
+ 
++  // Number of SRAM memory transactions that have been accepted by the DUT, but that have not
++  // yet returned a response.
++  //
++  // Transactions that were already accepted when an LC escalation request takes effect must
++  // still complete normally - even if the escalation takes effect in the middle of the
++  // internal read-modify-write sequence of a partial write. The responses of such in-flight
++  // transactions can hence arrive after `status_lc_esc` has been set, and they are allowed to
++  // return without an error. This counter is used to distinguish those in-flight completions
++  // from requests that arrive only after the escalation has taken effect (which are expected
++  // to return an error response).
++  int unsigned sram_txns_inflight;
++
+   // path for backdoor access
+   string write_en_path;
+   string write_addr_path;
+@@ -145,21 +157,51 @@ class sram_ctrl_scoreboard #(parameter int AddrWidth = 10) extends cip_base_scor
+       is_tl_err = !allow_ifetch;
+     end
+ 
+-    if (status_lc_esc) is_tl_err |= 1;
++    if (status_lc_esc) begin
++      if (channel == AddrChannel) begin
++        // While `handling_lc_esc` is set, the escalation request has not fully taken effect
++        // yet, and the DUT may hence still accept transactions. Such transactions are tracked
++        // via `sram_txns_inflight` further below.
++        if (!handling_lc_esc) is_tl_err |= 1;
++      end else begin
++        // A transaction that was already accepted when the escalation took effect must still
++        // complete normally - this includes partial writes whose internal read-modify-write
++        // sequence completes only after the escalation request has taken effect. Only
++        // requests that arrive after the escalation has fully taken effect are expected to
++        // return an error.
++        if (!handling_lc_esc && sram_txns_inflight == 0) is_tl_err |= 1;
++        // Error responses may already be seen while the escalation is still propagating.
++        if (handling_lc_esc && item.d_error) is_tl_err |= 1;
++      end
++    end
+ 
+     if (channel == DataChannel && is_tl_err) begin
+       `DV_CHECK_EQ(item.d_error, 1,
+           $sformatf({"item_err: %0d, allow_ifetch : %0d, sram_ifetch: %0d, exec: %0d, ",
+-                     "debug_en: %0d, lc_esc %0d"},
+-                    is_tl_err, allow_ifetch, sram_ifetch, csr_exec, hw_debug_en, status_lc_esc))
++                     "debug_en: %0d, lc_esc %0d, inflight: %0d"},
++                    is_tl_err, allow_ifetch, sram_ifetch, csr_exec, hw_debug_en, status_lc_esc,
++                    sram_txns_inflight))
+     end
+ 
+     return is_tl_err;
+   endfunction
+ 
+   virtual function bit predict_tl_err(tl_seq_item item, tl_channels_e channel, string ral_name);
+-    if (ral_name == cfg.sram_ral_name && get_sram_predict_tl_err(item, channel)) begin
+-      return 1;
++    if (ral_name == cfg.sram_ral_name) begin
++      bit is_tl_err;
++      is_tl_err = get_sram_predict_tl_err(item, channel);
++      if (!is_tl_err) begin
++        // Run the remaining (generic) error checks before tracking the transaction, so that
++        // only transactions that are actually processed by the scoreboard are accounted for.
++        is_tl_err = super.predict_tl_err(item, channel, ral_name);
++      end
++      if (!is_tl_err) begin
++        // Track the transactions that have been accepted by the DUT but that have not yet
++        // returned a response, see `sram_txns_inflight`.
++        if (channel == AddrChannel) sram_txns_inflight++;
++        else                        sram_txns_inflight--;
++      end
++      return is_tl_err;
+     end
+     return super.predict_tl_err(item, channel, ral_name);
+   endfunction
+@@ -444,6 +486,21 @@ class sram_ctrl_scoreboard #(parameter int AddrWidth = 10) extends cip_base_scor
+     end
+   endtask
+ 
++  // Once an LC escalation has taken effect, the SRAM contents are re-scrambled with the
++  // default key, and the read data of transactions that were still in flight when the
++  // escalation took effect may be corrupted. The expected memory model can hence no longer
++  // be used for comparison - note that the backdoor based memory scoreboard is reset upon
++  // escalation (see `process_lc_escalation()`).
++  virtual task process_mem_read(tl_seq_item item, string ral_name);
++    if (ral_name == cfg.sram_ral_name && status_lc_esc) return;
++    super.process_mem_read(item, ral_name);
++  endtask
++
++  virtual task process_mem_write(tl_seq_item item, string ral_name);
++    if (ral_name == cfg.sram_ral_name && status_lc_esc) return;
++    super.process_mem_write(item, ral_name);
++  endtask
++
+   // This task polls the kdi_fifo for completed key request transactions
+   virtual task process_kdi_fifo();
+     bit seed_valid;
+@@ -589,6 +646,7 @@ class sram_ctrl_scoreboard #(parameter int AddrWidth = 10) extends cip_base_scor
+     exp_status = '0;
+     handling_lc_esc = 0;
+     status_lc_esc = 0;
++    sram_txns_inflight = 0;
+     write_item_q.delete();
+     exp_mem[cfg.sram_ral_name].init();
+   endfunction
+diff --git a/hw/ip/sram_ctrl/rtl/sram_ctrl.sv b/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
+index 1e7fa6014..5209bc08f 100644
+--- a/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
++++ b/hw/ip/sram_ctrl/rtl/sram_ctrl.sv
+@@ -449,9 +449,30 @@ module sram_ctrl
+     .rerror_i    ('0)
+   );
+ 
++  // Once an LC escalation request has taken effect, the SRAM scrambling wrapper stops granting
++  // requests altogether (key_valid is tied to 0 in that case, see above). If a partial write
++  // is in flight at that point, this can deadlock the memory TL-UL interface: the TL-UL
++  // adapter has already accepted the request, but the writeback of the internal
++  // read-modify-write (RMW) sequence that is used to handle partial writes is never granted,
++  // and hence the completion response for the accepted request is never returned. Note that
++  // the TL-UL LC gate above waits for all outstanding transactions to complete before it
++  // starts to error back, which means that the bus cannot recover from this condition.
++  //
++  // Since the LC gate blocks all new requests once the escalation has taken effect, any write
++  // request seen on this interface during escalation must belong to the RMW writeback of an
++  // already accepted transaction. We therefore acknowledge such a writeback with a dummy
++  // grant, so that the TL-UL adapter is able to complete the outstanding request. The
++  // writeback itself is dropped in that case - the scrambling keys are scrapped at this
++  // point, and the memory contents are considered garbage after escalation. Note that the
++  // dummy grant must not be masked with init_req, since the SRAM primitive does not grant
++  // any requests (including initialization writes) during escalation, meaning that the
++  // initialization / transaction arbitration logic does not apply in that case.
++  logic tlul_esc_gnt;
++  assign tlul_esc_gnt = tlul_req & tlul_we & reg2hw.status.escalated.q;
++
+   // Interposing mux logic for initialization with pseudo random data.
+   assign sram_req        = tlul_req | init_req;
+-  assign tlul_gnt        = sram_gnt & ~init_req;
++  assign tlul_gnt        = (sram_gnt & ~init_req) | tlul_esc_gnt;
+   assign sram_we         = tlul_we | init_req;
+   assign sram_intg_error = |bus_integ_error[2:1] & ~init_req;
+   assign sram_addr       = (init_req) ? init_cnt          : tlul_addr;

@@ -1,0 +1,482 @@
+diff --git a/hw/ip/spi_device/data/spi_device.hjson b/hw/ip/spi_device/data/spi_device.hjson
+index 003f0cbf7..dd684cc7e 100644
+--- a/hw/ip/spi_device/data/spi_device.hjson
++++ b/hw/ip/spi_device/data/spi_device.hjson
+@@ -301,6 +301,7 @@
+           name: "addr_4b_en"
+           swaccess: "rw"
+           hwaccess: "hrw" // Updated by EN4B/EX4B
++          hwqe: true
+           desc: '''4B Address Mode enable.
+ 
+             This field configures the internal module to receive 32 bits of the SPI commands. The affected commands are the SPI read commands except QPI, and program commands.
+diff --git a/hw/ip/spi_device/data/spi_device_testplan.hjson b/hw/ip/spi_device/data/spi_device_testplan.hjson
+index 15519f3f5..b81921af7 100644
+--- a/hw/ip/spi_device/data/spi_device_testplan.hjson
++++ b/hw/ip/spi_device/data/spi_device_testplan.hjson
+@@ -400,10 +400,12 @@
+             - Configure command info slots.
+             - Configure different values for 4B/3B.
+             - Randomize configuration of EN4B and EX4B register fields.
++            - Follow EN4B and EX4B immediately with status reads using zero or minimal CSb idle time.
++            - Check that the address mode and CFG.addr_4b_en retain the commanded value.
+             - Issue supported command with required address.
+             - Check proper address propagation.'''
+       stage: V2
+-      tests: ["spi_device_cfg_cmd"]
++      tests: ["spi_device_cfg_cmd", "spi_device_addr_4b"]
+     }
+     {
+       name: write_enable_disable
+diff --git a/hw/ip/spi_device/doc/_index.md b/hw/ip/spi_device/doc/_index.md
+index c1bdb2d71..29a1af9a3 100644
+--- a/hw/ip/spi_device/doc/_index.md
++++ b/hw/ip/spi_device/doc/_index.md
+@@ -523,7 +523,8 @@ The command parser module uses the generated structures to process and trigger t
+ 
+ When the HW receives one of the commands, the HW changes the broadcast signal *cfg_addr_4b_en*.
+ Also the HW updates {{<regref "CFG.addr_4b_en">}} after passing through CDC.
+-It takes at most three SYS_CLK cycles to update the value in the *CFG* register after the completion of the SPI transaction (CSb de-assertion).
++It takes at most three SYS_CLK cycles to update the value in the *CFG* register after the address mode changes in the SPI clock domain.
++The address mode is retained across transactions even if CSb is only briefly de-asserted.
+ 
+ _Note: The HW changes the broadcasting signal and the CSR even though the SPI host system sends more than 8 beats of the SPI S[0].
+ After the logic matches the received command byte with EN4B/ EX4B, the logic ignores the rest of the SPI data._
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_addr_4b_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_addr_4b_vseq.sv
+new file mode 100644
+index 000000000..fa43b6632
+--- /dev/null
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_addr_4b_vseq.sv
+@@ -0,0 +1,79 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Address-mode commands must survive a following transaction with minimal CSb idle time.
++class spi_device_addr_4b_vseq extends spi_device_cfg_cmd_vseq;
++  `uvm_object_utils(spi_device_addr_4b_vseq)
++  `uvm_object_new
++
++  constraint device_mode_c {
++    device_mode == FlashMode;
++  }
++
++  constraint num_trans_c {
++    num_trans inside {[10:20]};
++  }
++
++  // Keep the CSR mirror behind the SPI state at the next transaction's start.
++  constraint addr_4b_freq_c {
++    spi_freq_faster == 1;
++    core_spi_freq_ratio == 4;
++  }
++
++  task body();
++    spi_device_flash_pass_init();
++
++    // Drain software configuration updates before testing hardware commands.
++    send_opcode(READ_STATUS_1, 1);
++    read_and_check_4b_en();
++
++    for (int idle_ns = 0; idle_ns <= 1; idle_ns++) begin
++      cfg.spi_host_agent_cfg.min_idle_ns_after_csb_drop = idle_ns;
++      cfg.spi_host_agent_cfg.max_idle_ns_after_csb_drop = idle_ns;
++
++      for (int i = 0; i < num_trans; i++) begin
++        bit enable_4b = !cfg.spi_host_agent_cfg.flash_addr_4b_en;
++        send_opcode(enable_4b ? EN4B : EX4B);
++        // Issue the status read immediately, before waiting for CSR synchronization.
++        send_opcode(READ_STATUS_1, 1);
++        read_and_check_4b_en();
++
++        // Further transactions must also preserve the mode.
++        send_opcode(READ_STATUS_2, 1);
++        send_opcode(READ_STATUS_3, 1);
++        read_and_check_4b_en();
++      end
++
++      // Software must still be able to override either hardware-selected mode.
++      for (int enable_4b = 0; enable_4b <= 1; enable_4b++) begin
++        send_opcode(enable_4b ? EX4B : EN4B);
++        read_and_check_4b_en();
++        csr_wr(.ptr(ral.cfg.addr_4b_en), .value(enable_4b));
++        cfg.spi_host_agent_cfg.flash_addr_4b_en = enable_4b;
++        cfg.spi_device_agent_cfg.flash_addr_4b_en = enable_4b;
++        send_opcode(READ_STATUS_1, 1);
++        read_and_check_4b_en();
++      end
++    end
++  endtask
++
++  // Bypass helpers that insert CSR accesses or status writes between SPI transactions.
++  virtual task send_opcode(bit [7:0] op, int read_size = 0);
++    spi_host_flash_seq host_seq;
++    `uvm_create_on(host_seq, p_sequencer.spi_sequencer_h)
++    `DV_CHECK_RANDOMIZE_WITH_FATAL(host_seq,
++      opcode == local::op;
++      address_q.size() == 0;
++      payload_q.size() == 0;
++      read_size == local::read_size;)
++    `uvm_send(host_seq)
++    // Let CSb de-assertion take effect even when the driver's idle delay is zero.
++    uvm_wait_for_nba_region();
++
++    if (op inside {EN4B, EX4B}) begin
++      cfg.spi_host_agent_cfg.flash_addr_4b_en = (op == EN4B);
++      cfg.spi_device_agent_cfg.flash_addr_4b_en = (op == EN4B);
++    end
++  endtask
++endclass : spi_device_addr_4b_vseq
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
+index 70c8d4f94..d90eda058 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_pass_base_vseq.sv
+@@ -302,9 +302,6 @@ class spi_device_pass_base_vseq extends spi_device_base_vseq;
+     spi_device_init();
+     `uvm_info(`gfn, "Initialize flash/passthrough mode", UVM_MEDIUM)
+ 
+-    // TODO, #14940. EN4B/EX4B may fail if the next item comes very shortly
+-    cfg.spi_host_agent_cfg.min_idle_ns_after_csb_drop = 500;
+-
+     // TODO, fixed config for now
+     cfg.spi_host_agent_cfg.sck_polarity[0] = 0;
+     cfg.spi_host_agent_cfg.sck_phase[0] = 0;
+diff --git a/hw/ip/spi_device/dv/env/seq_lib/spi_device_vseq_list.sv b/hw/ip/spi_device/dv/env/seq_lib/spi_device_vseq_list.sv
+index 18894b616..18b737dc6 100644
+--- a/hw/ip/spi_device/dv/env/seq_lib/spi_device_vseq_list.sv
++++ b/hw/ip/spi_device/dv/env/seq_lib/spi_device_vseq_list.sv
+@@ -29,6 +29,7 @@
+ `include "spi_device_mailbox_vseq.sv"
+ `include "spi_device_upload_vseq.sv"
+ `include "spi_device_cfg_cmd_vseq.sv"
++`include "spi_device_addr_4b_vseq.sv"
+ `include "spi_device_flash_mode_vseq.sv"
+ `include "spi_device_read_buffer_direct_vseq.sv"
+ `include "spi_device_flash_all_vseq.sv"
+diff --git a/hw/ip/spi_device/dv/env/spi_device_env.core b/hw/ip/spi_device/dv/env/spi_device_env.core
+index 66243bb52..11f85050b 100644
+--- a/hw/ip/spi_device/dv/env/spi_device_env.core
++++ b/hw/ip/spi_device/dv/env/spi_device_env.core
+@@ -45,6 +45,7 @@ filesets:
+       - seq_lib/spi_device_mailbox_vseq.sv: {is_include_file: true}
+       - seq_lib/spi_device_upload_vseq.sv: {is_include_file: true}
+       - seq_lib/spi_device_cfg_cmd_vseq.sv: {is_include_file: true}
++      - seq_lib/spi_device_addr_4b_vseq.sv: {is_include_file: true}
+       - seq_lib/spi_device_flash_mode_vseq.sv: {is_include_file: true}
+       - seq_lib/spi_device_read_buffer_direct_vseq.sv: {is_include_file: true}
+       - seq_lib/spi_device_flash_all_vseq.sv: {is_include_file: true}
+diff --git a/hw/ip/spi_device/dv/spi_device_sim_cfg.hjson b/hw/ip/spi_device/dv/spi_device_sim_cfg.hjson
+index fe31bf8a9..c36406789 100644
+--- a/hw/ip/spi_device/dv/spi_device_sim_cfg.hjson
++++ b/hw/ip/spi_device/dv/spi_device_sim_cfg.hjson
+@@ -170,6 +170,11 @@
+       uvm_test_seq: spi_device_cfg_cmd_vseq
+     }
+ 
++    {
++      name: spi_device_addr_4b
++      uvm_test_seq: spi_device_addr_4b_vseq
++    }
++
+     {
+       name: spi_device_flash_mode
+       uvm_test_seq: spi_device_flash_mode_vseq
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index bda516ad7..b7110beef 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -1717,14 +1717,13 @@ module spi_device
+ 
+     .spi_clk_i  (clk_spi_in_buf),
+ 
+-    .spi_csb_asserted_pulse_i  (sck_csb_asserted_pulse  ),
+-    .sys_csb_deasserted_pulse_i(sys_csb_deasserted_pulse),
+-
+     // Assume CFG.addr_4b_en is not external register.
+     // And has the permissions as below:
+     //    swaccess: "rw"
+     //    hwaccess: "hrw"
++    //    hwqe: true
+     .reg2hw_cfg_addr_4b_en_q_i  (reg2hw.cfg.addr_4b_en.q ), // registered input
++    .reg2hw_cfg_addr_4b_en_qe_i (reg2hw.cfg.addr_4b_en.qe),
+     .hw2reg_cfg_addr_4b_en_de_o (hw2reg.cfg.addr_4b_en.de),
+     .hw2reg_cfg_addr_4b_en_d_o  (hw2reg.cfg.addr_4b_en.d ),
+ 
+diff --git a/hw/ip/spi_device/rtl/spi_device_reg_pkg.sv b/hw/ip/spi_device/rtl/spi_device_reg_pkg.sv
+index 1e6930c92..9d3073ac4 100644
+--- a/hw/ip/spi_device/rtl/spi_device_reg_pkg.sv
++++ b/hw/ip/spi_device/rtl/spi_device_reg_pkg.sv
+@@ -192,6 +192,7 @@ package spi_device_reg_pkg;
+     } timer_v;
+     struct packed {
+       logic        q;
++      logic        qe;
+     } addr_4b_en;
+     struct packed {
+       logic        q;
+@@ -682,12 +683,12 @@ package spi_device_reg_pkg;
+ 
+   // Register -> HW type
+   typedef struct packed {
+-    spi_device_reg2hw_intr_state_reg_t intr_state; // [1671:1660]
+-    spi_device_reg2hw_intr_enable_reg_t intr_enable; // [1659:1648]
+-    spi_device_reg2hw_intr_test_reg_t intr_test; // [1647:1624]
+-    spi_device_reg2hw_alert_test_reg_t alert_test; // [1623:1622]
+-    spi_device_reg2hw_control_reg_t control; // [1621:1616]
+-    spi_device_reg2hw_cfg_reg_t cfg; // [1615:1602]
++    spi_device_reg2hw_intr_state_reg_t intr_state; // [1672:1661]
++    spi_device_reg2hw_intr_enable_reg_t intr_enable; // [1660:1649]
++    spi_device_reg2hw_intr_test_reg_t intr_test; // [1648:1625]
++    spi_device_reg2hw_alert_test_reg_t alert_test; // [1624:1623]
++    spi_device_reg2hw_control_reg_t control; // [1622:1617]
++    spi_device_reg2hw_cfg_reg_t cfg; // [1616:1602]
+     spi_device_reg2hw_fifo_level_reg_t fifo_level; // [1601:1570]
+     spi_device_reg2hw_rxf_ptr_reg_t rxf_ptr; // [1569:1554]
+     spi_device_reg2hw_txf_ptr_reg_t txf_ptr; // [1553:1538]
+diff --git a/hw/ip/spi_device/rtl/spi_device_reg_top.sv b/hw/ip/spi_device/rtl/spi_device_reg_top.sv
+index 6df245ecd..429abd5f6 100644
+--- a/hw/ip/spi_device/rtl/spi_device_reg_top.sv
++++ b/hw/ip/spi_device/rtl/spi_device_reg_top.sv
+@@ -2536,6 +2536,17 @@ module spi_device_reg_top (
+ 
+ 
+   // R[cfg]: V(False)
++  logic cfg_qe;
++  logic [6:0] cfg_flds_we;
++  prim_flop #(
++    .Width(1),
++    .ResetValue(0)
++  ) u_cfg0_qe (
++    .clk_i(clk_i),
++    .rst_ni(rst_ni),
++    .d_i(&cfg_flds_we),
++    .q_o(cfg_qe)
++  );
+   //   F[cpol]: 0:0
+   prim_subreg #(
+     .DW      (1),
+@@ -2554,7 +2565,7 @@ module spi_device_reg_top (
+     .d      ('0),
+ 
+     // to internal hardware
+-    .qe     (),
++    .qe     (cfg_flds_we[0]),
+     .q      (reg2hw.cfg.cpol.q),
+     .ds     (),
+ 
+@@ -2580,7 +2591,7 @@ module spi_device_reg_top (
+     .d      ('0),
+ 
+     // to internal hardware
+-    .qe     (),
++    .qe     (cfg_flds_we[1]),
+     .q      (reg2hw.cfg.cpha.q),
+     .ds     (),
+ 
+@@ -2606,7 +2617,7 @@ module spi_device_reg_top (
+     .d      ('0),
+ 
+     // to internal hardware
+-    .qe     (),
++    .qe     (cfg_flds_we[2]),
+     .q      (reg2hw.cfg.tx_order.q),
+     .ds     (),
+ 
+@@ -2632,7 +2643,7 @@ module spi_device_reg_top (
+     .d      ('0),
+ 
+     // to internal hardware
+-    .qe     (),
++    .qe     (cfg_flds_we[3]),
+     .q      (reg2hw.cfg.rx_order.q),
+     .ds     (),
+ 
+@@ -2658,7 +2669,7 @@ module spi_device_reg_top (
+     .d      ('0),
+ 
+     // to internal hardware
+-    .qe     (),
++    .qe     (cfg_flds_we[4]),
+     .q      (reg2hw.cfg.timer_v.q),
+     .ds     (),
+ 
+@@ -2684,13 +2695,14 @@ module spi_device_reg_top (
+     .d      (hw2reg.cfg.addr_4b_en.d),
+ 
+     // to internal hardware
+-    .qe     (),
++    .qe     (cfg_flds_we[5]),
+     .q      (reg2hw.cfg.addr_4b_en.q),
+     .ds     (),
+ 
+     // to register interface (read)
+     .qs     (cfg_addr_4b_en_qs)
+   );
++  assign reg2hw.cfg.addr_4b_en.qe = cfg_qe;
+ 
+   //   F[mailbox_en]: 24:24
+   prim_subreg #(
+@@ -2710,7 +2722,7 @@ module spi_device_reg_top (
+     .d      ('0),
+ 
+     // to internal hardware
+-    .qe     (),
++    .qe     (cfg_flds_we[6]),
+     .q      (reg2hw.cfg.mailbox_en.q),
+     .ds     (),
+ 
+diff --git a/hw/ip/spi_device/rtl/spid_addr_4b.sv b/hw/ip/spi_device/rtl/spid_addr_4b.sv
+index b0b51ff35..3443293b5 100644
+--- a/hw/ip/spi_device/rtl/spid_addr_4b.sv
++++ b/hw/ip/spi_device/rtl/spid_addr_4b.sv
+@@ -9,14 +9,11 @@
+ // size. As the commands are self-complete (cmd byte only) and no BUSY status
+ // follows, HW processes those commands.
+ //
+-// SW may change the value by updating !!CFG CSR. The update is applied to SPI
+-// clock domain when the SPI transaction begins. As first 8 beats of the
+-// transaction are the opcode (1 byte), the update has enough time to go
+-// through a CDC.
+-//
+-// The module needs /CS edge (puse) signals from outside. The assertion event
+-// (1 -> 0) signal should be in SPI clock domain. The deassertion event (0 ->
+-// 1) should be in SYS clock domain.
++// SW may change the value by updating !!CFG CSR. Software writes cross into
++// the SPI clock domain through an asynchronous FIFO. As the first 8 beats of
++// the transaction are the opcode (1 byte), the update has enough time to go
++// through a CDC. Hardware updates to the CSR must not be sent back to SPI:
++// the mirrored value can still be stale when the next transaction begins.
+ 
+ `include "prim_assert.sv"
+ 
+@@ -26,14 +23,13 @@ module spid_addr_4b (
+ 
+   input spi_clk_i,
+ 
+-  input spi_csb_asserted_pulse_i,
+-  input sys_csb_deasserted_pulse_i,
+-
+   // Assume CFG.addr_4b_en is not external register.
+   // And has the permissions as below:
+   //    swaccess: "rw"
+   //    hwaccess: "hrw"
++  //    hwqe: true
+   input        reg2hw_cfg_addr_4b_en_q_i, // registered input
++  input        reg2hw_cfg_addr_4b_en_qe_i, // software write pulse
+   output logic hw2reg_cfg_addr_4b_en_de_o,
+   output logic hw2reg_cfg_addr_4b_en_d_o,
+ 
+@@ -43,57 +39,55 @@ module spid_addr_4b (
+   input spi_addr_4b_clr_i  // EX4B command
+ );
+ 
+-  import spi_device_pkg::*;
+-
+   ////////////////
+   // SYS -> SPI //
+   ////////////////
+-  // The logic below converts SYS CSR output into SPI cfg_addr_4b_en value.
++  // Only software writes update the SPI configuration. Reapplying the CSR
++  // mirror at every CSb assertion could overwrite a newer EN4B/EX4B command.
+   logic spi_reg_cfg_addr_4b_en_sync;
+-  prim_flop_2sync #(
++  logic spi_reg_cfg_addr_4b_en_we;
++  prim_fifo_async #(
+     .Width(1),
+-    .ResetValue(1'b1)
++    .Depth(2)
+   ) u_sys2spi_sync (
+-    .clk_i  (spi_clk_i                    ),
+-    .rst_ni (sys_rst_ni                   ), // value to be consistent
+-    .d_i    (reg2hw_cfg_addr_4b_en_q_i    ),
+-    .q_o    (spi_reg_cfg_addr_4b_en_sync  )
++    .clk_wr_i  (sys_clk_i                    ),
++    .rst_wr_ni (sys_rst_ni                   ),
++    .wvalid_i  (reg2hw_cfg_addr_4b_en_qe_i    ),
++    .wready_o  (                            ),
++    .wdata_i   (reg2hw_cfg_addr_4b_en_q_i     ),
++    .wdepth_o  (                            ),
++
++    .clk_rd_i  (spi_clk_i                   ),
++    .rst_rd_ni (sys_rst_ni                  ),
++    .rvalid_o  (spi_reg_cfg_addr_4b_en_we    ),
++    .rready_i  (1'b1                       ),
++    .rdata_o   (spi_reg_cfg_addr_4b_en_sync  ),
++    .rdepth_o  (                           )
+   );
+ 
+   ////////////////
+   // SPI -> SYS //
+   ////////////////
+-  // When a transaction is completed, check if the cfg_addr_4b value changed.
+-  // If changed, create an event to update cfg_addr_4b in SYS clock domain so
+-  // that SW can read.
++  // Mirror changes to the SPI configuration independently of CSb. A short
++  // inactive interval may not be observed by the system clock domain.
+ 
+   logic sys_cfg_addr_4b_en_sync;
+-  prim_flop_2sync #(
+-    .Width (1),
+-    .ResetValue (1'b 0)
++  logic sys_cfg_addr_4b_en_set, sys_cfg_addr_4b_en_clr;
++  prim_edge_detector #(
++    .Width(1),
++    .ResetValue(1'b0),
++    .EnSync(1'b1)
+   ) u_spi2sys_sync (
+     .clk_i (sys_clk_i),
+     .rst_ni (sys_rst_ni),
+-    .d_i    (spi_cfg_addr_4b_en_o),
+-    .q_o    (sys_cfg_addr_4b_en_sync)
++    .d_i (spi_cfg_addr_4b_en_o),
++    .q_sync_o (sys_cfg_addr_4b_en_sync),
++    .q_posedge_pulse_o (sys_cfg_addr_4b_en_set),
++    .q_negedge_pulse_o (sys_cfg_addr_4b_en_clr)
+   );
+ 
+-  // Compare if sys_ and  sys_cfg input are different
+-  always_ff @(posedge sys_clk_i or negedge sys_rst_ni) begin
+-    if (!sys_rst_ni) begin
+-      hw2reg_cfg_addr_4b_en_de_o <= 1'b 0;
+-      hw2reg_cfg_addr_4b_en_d_o  <= 1'b 0;
+-    end else if (sys_csb_deasserted_pulse_i
+-      && (sys_cfg_addr_4b_en_sync != reg2hw_cfg_addr_4b_en_q_i)) begin
+-      // update!
+-      hw2reg_cfg_addr_4b_en_de_o <= 1'b 1;
+-      hw2reg_cfg_addr_4b_en_d_o  <= sys_cfg_addr_4b_en_sync;
+-    end else begin
+-      // Keep value 0 otherwise
+-      hw2reg_cfg_addr_4b_en_de_o <= 1'b 0;
+-      hw2reg_cfg_addr_4b_en_d_o  <= 1'b 0;
+-    end
+-  end
++  assign hw2reg_cfg_addr_4b_en_de_o = sys_cfg_addr_4b_en_set | sys_cfg_addr_4b_en_clr;
++  assign hw2reg_cfg_addr_4b_en_d_o = sys_cfg_addr_4b_en_sync;
+ 
+   ////////////////
+   // SPI domain //
+@@ -109,9 +103,8 @@ module spid_addr_4b (
+     end else if (spi_addr_4b_clr_i) begin
+       // EX4B command raises the clear event
+       spi_cfg_addr_4b_en_o <= 1'b 0;
+-    end else if (spi_csb_asserted_pulse_i
+-      && (spi_cfg_addr_4b_en_o != spi_reg_cfg_addr_4b_en_sync)) begin
+-      // Update
++    end else if (spi_reg_cfg_addr_4b_en_we) begin
++      // A software write, rather than a hardware update to the CSR mirror.
+       spi_cfg_addr_4b_en_o <= spi_reg_cfg_addr_4b_en_sync;
+     end
+   end
+diff --git a/hw/top_earlgrey/cdc/cdc_waivers.spi_device.tcl b/hw/top_earlgrey/cdc/cdc_waivers.spi_device.tcl
+index 96c116713..269c93aa2 100644
+--- a/hw/top_earlgrey/cdc/cdc_waivers.spi_device.tcl
++++ b/hw/top_earlgrey/cdc/cdc_waivers.spi_device.tcl
+@@ -92,8 +92,6 @@ set_rule_status -rule {W_DATA} -status {Waived}                    \
+ 
+ # Set from iDebug
+ 
+-set_rule_status -rule {W_CNTL} -expression {(MultiClockDomains == "IO_DIV4_CLK::SPI_DEV_IN_CLK,SPI_DEV_PASSTHRU_IN_CLK") && (ReceivingFlop == "top_earlgrey.u_spi_device.u_spid_addr_4b.u_sys2spi_sync.u_sync_1.gen_generic.u_impl_generic.q_o[0]") && (Signal == "top_earlgrey.u_spi_device.u_reg.u_cfg_addr_4b_en.q[0]") && (Association == "Data") && (SyncDepth == "2") && (SyncFlop == "top_earlgrey.u_spi_device.u_spid_addr_4b.u_sys2spi_sync.u_sync_2.gen_generic.u_impl_generic.q_o[0]")} -status {Waived} -lastedit_user {root} -lastedit_time {Thursday, 24 March 2022 13:46:23 PDT} \
+-  -comment {addr_4b_en signal is static not a pulse signal. No intention of the bit value being changed.}
+ set_rule_status -rule {W_CNTL} -expression {(MultiClockDomains == "SPI_DEV_IN_CLK,SPI_DEV_PASSTHRU_IN_CLK::IO_DIV4_CLK") && (ReceivingFlop == "top_earlgrey.u_spi_device.u_spid_status.u_busy_sync.u_sync_1.gen_generic.u_impl_generic.q_o[0]") && (Signal == "top_earlgrey.u_spi_device.u_spid_status.sck_status_busy") && (Association == "Data") && (SyncDepth == "2") && (SyncFlop == "top_earlgrey.u_spi_device.u_spid_status.u_busy_sync.u_sync_2.gen_generic.u_impl_generic.q_o[0]")} -status {Waived} -lastedit_user {root} -lastedit_time {Thursday, 24 March 2022 13:55:28 PDT} \
+   -comment {busy signal is set then stay. 2FF to SYS clock domain is fine}
+ set_rule_status -rule {W_CNTL} -expression {(MultiClockDomains == "IO_DIV4_CLK::SPI_DEV_IN_CLK,SPI_DEV_PASSTHRU_IN_CLK") && (ReceivingFlop == "top_earlgrey.u_spi_device.u_spid_status.u_busy_clr_sync.prim_flop_2sync.u_sync_1.gen_generic.u_impl_generic.q_o[0]") && (Signal == "top_earlgrey.u_spi_device.u_spid_status.u_busy_clr_sync.src_level") && (Association == "Data") && (SyncDepth == "2") && (SyncFlop == "top_earlgrey.u_spi_device.u_spid_status.u_busy_clr_sync.prim_flop_2sync.u_sync_2.gen_generic.u_impl_generic.q_o[0]")} -status {Waived} -lastedit_user {root} -lastedit_time {Thursday, 24 March 2022 14:02:56 PDT}

@@ -1,0 +1,361 @@
+diff --git a/hw/ip/csrng/csrng.core b/hw/ip/csrng/csrng.core
+index 837d2261..1eff2b5d 100644
+--- a/hw/ip/csrng/csrng.core
++++ b/hw/ip/csrng/csrng.core
+@@ -12,6 +12,7 @@ filesets:
+       - lowrisc:ip:tlul
+       - lowrisc:ip:aes
+       - lowrisc:ip:entropy_src_pkg
++      - lowrisc:ip:lc_ctrl_pkg
+     files:
+       - rtl/csrng_pkg.sv
+       - rtl/csrng_reg_pkg.sv
+diff --git a/hw/ip/csrng/data/csrng.hjson b/hw/ip/csrng/data/csrng.hjson
+index 93f4a846..803b94ca 100755
+--- a/hw/ip/csrng/data/csrng.hjson
++++ b/hw/ip/csrng/data/csrng.hjson
+@@ -31,6 +31,13 @@
+       desc: "Asserted when a FIFO error occurs."}
+   ],
+   inter_signal_list: [
++    { struct:  "lc_tx"
++      type:    "uni"
++      name:    "lc_dft_en"
++      act:     "rcv"
++      default: "lc_ctrl_pkg::Off"
++      package: "lc_ctrl_pkg"
++    }
+     { struct:  "csrng",  // csrng_req_t, csrng_rsp_t
+       type:    "req_rsp",
+       name:    "csrng_cmd",
+@@ -89,9 +96,10 @@
+             bits: "1",
+             name: "AES_CIPHER_DISABLE",
+             desc: '''
+-                  Setting this bit will disable the AES cipher core module. If set, then commands will
+-                  bypass the AES cipher core, but still move through the logical flow of CSRNG.
+-                  This mode is primarily for debug purposes.
++                  Setting this bit will disable the AES cipher core module only when the lifecycle
++                  DFT enable is On. In that case, commands bypass the AES cipher core, but still move
++                  through the logical flow of CSRNG. Otherwise, this bit is ignored and AES remains
++                  enabled. This mode is primarily for debug purposes.
+                   '''
+         },
+         {
+diff --git a/hw/ip/csrng/dv/csrng_block_encrypt_sim.core b/hw/ip/csrng/dv/csrng_block_encrypt_sim.core
+new file mode 100644
+index 00000000..13e6a398
+--- /dev/null
++++ b/hw/ip/csrng/dv/csrng_block_encrypt_sim.core
+@@ -0,0 +1,29 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:csrng_block_encrypt_sim:0.1"
++description: "CSRNG block encryption lifecycle bypass regression"
++
++filesets:
++  files_dv:
++    depend:
++      - lowrisc:ip:csrng
++    files:
++      - csrng_block_encrypt_tb.sv
++    file_type: systemVerilogSource
++
++targets:
++  sim:
++    toplevel: csrng_block_encrypt_tb
++    filesets:
++      - files_dv
++    default_tool: vcs
++    tools:
++      vcs:
++        vcs_options:
++          - "-full64"
++          - "-timescale=1ns/1ps"
++          - "-assert svaext"
++        run_options:
++          - "-exitstatus"
+diff --git a/hw/ip/csrng/dv/csrng_block_encrypt_tb.sv b/hw/ip/csrng/dv/csrng_block_encrypt_tb.sv
+new file mode 100644
+index 00000000..c6d8217e
+--- /dev/null
++++ b/hw/ip/csrng/dv/csrng_block_encrypt_tb.sv
+@@ -0,0 +1,157 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module csrng_block_encrypt_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  logic clk = 1'b0;
++  logic rst_n = 1'b0;
++  lc_ctrl_pkg::lc_tx_t lc_dft_en;
++  logic bypass, req, req_ready, ack, rsp_ready;
++  logic [255:0] key;
++  logic [127:0] block_in, block_out;
++  logic [2:0] cmd_in, cmd_out, fifo_err;
++  logic [3:0] id_in, id_out;
++  int unsigned num_checks = 0;
++
++  always #5ns clk = ~clk;
++
++  csrng_block_encrypt dut (
++    .clk_i(clk),
++    .rst_ni(rst_n),
++    .lc_dft_en_i(lc_dft_en),
++    .block_encrypt_bypass_i(bypass),
++    .block_encrypt_enable_i(1'b1),
++    .block_encrypt_req_i(req),
++    .block_encrypt_rdy_o(req_ready),
++    .block_encrypt_key_i(key),
++    .block_encrypt_v_i(block_in),
++    .block_encrypt_cmd_i(cmd_in),
++    .block_encrypt_id_i(id_in),
++    .block_encrypt_ack_o(ack),
++    .block_encrypt_rdy_i(rsp_ready),
++    .block_encrypt_cmd_o(cmd_out),
++    .block_encrypt_id_o(id_out),
++    .block_encrypt_v_o(block_out),
++    .block_encrypt_sfifo_blkenc_err_o(fifo_err)
++  );
++
++  // Convert conventional AES byte strings to the cipher core's packed state and key formats.
++  function automatic logic [127:0] pack_block(logic [127:0] bytes);
++    for (int row = 0; row < 4; row++) begin
++      for (int col = 0; col < 4; col++) begin
++        pack_block[8*(4*row+col) +: 8] = bytes[127-8*(4*col+row) -: 8];
++      end
++    end
++  endfunction
++
++  function automatic logic [255:0] pack_key(logic [255:0] bytes);
++    for (int i = 0; i < 32; i++) begin
++      pack_key[8*i +: 8] = bytes[255-8*i -: 8];
++    end
++  endfunction
++
++  task automatic run_request(lc_ctrl_pkg::lc_tx_t dft_en, bit bypass_req,
++                             bit stall_response, bit nonzero_vector);
++    logic [127:0] plaintext, ciphertext, expected;
++    logic [2:0] expected_cmd;
++    logic [3:0] expected_id;
++
++    @(negedge clk);
++    lc_dft_en = dft_en;
++    bypass = bypass_req;
++    if (nonzero_vector) begin
++      // AES-256 example from FIPS 197, Appendix C.3.
++      key = pack_key(256'h000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f);
++      plaintext = pack_block(128'h00112233445566778899aabbccddeeff);
++      ciphertext = pack_block(128'h8ea2b7ca516745bfeafc49904b496089);
++    end else begin
++      key = '0;
++      plaintext = '0;
++      ciphertext = pack_block(128'hdc95c078a2408989ad48a21492842087);
++    end
++    expected = (dft_en == lc_ctrl_pkg::On && bypass_req) ? plaintext : ciphertext;
++    expected_cmd = 3'(num_checks);
++    expected_id = 4'(num_checks);
++    block_in = plaintext;
++    cmd_in = expected_cmd;
++    id_in = expected_id;
++    rsp_ready = !stall_response;
++    req = 1'b1;
++
++    do @(posedge clk); while (req_ready !== 1'b1);
++    @(negedge clk);
++    req = 1'b0;
++    // The response must retain the accepted request, even after the inputs change.
++    key = '1;
++    block_in = ~plaintext;
++    cmd_in = ~expected_cmd;
++    id_in = ~expected_id;
++
++    if (stall_response) begin
++      // Long enough for AES-256 to finish and wait for the receiver.
++      repeat (40) begin
++        @(posedge clk);
++        if (ack !== 1'b0) $fatal(1, "Response acknowledged while receiver was stalled");
++      end
++      @(negedge clk);
++      rsp_ready = 1'b1;
++    end
++
++    do @(posedge clk); while (ack !== 1'b1);
++    if (block_out !== expected) begin
++      $fatal(1, "DFT=%h bypass=%b stall=%b: expected %h, got %h",
++             dft_en, bypass_req, stall_response, expected, block_out);
++    end
++    if (cmd_out !== expected_cmd || id_out !== expected_id) begin
++      $fatal(1, "Command or instance ID changed during encryption");
++    end
++    if (fifo_err !== '0) $fatal(1, "Block encryption FIFO error: %b", fifo_err);
++    num_checks++;
++
++    @(negedge clk);
++    if (ack !== 1'b0) $fatal(1, "Duplicate response acknowledgment");
++    rsp_ready = 1'b0;
++  endtask
++
++  task automatic check_lifecycle(lc_ctrl_pkg::lc_tx_t dft_en);
++    // Start with the security regression: bypass requested while DFT is Off.
++    for (int bypass_req = 1; bypass_req >= 0; bypass_req--) begin
++      for (int stall = 0; stall < 2; stall++) begin
++        for (int vector_id = 0; vector_id < 2; vector_id++) begin
++          run_request(dft_en, 1'(bypass_req), 1'(stall), 1'(vector_id));
++        end
++      end
++    end
++  endtask
++
++  initial begin
++    lc_dft_en = lc_ctrl_pkg::Off;
++    bypass = 1'b0;
++    req = 1'b0;
++    rsp_ready = 1'b0;
++    key = '0;
++    block_in = '0;
++    cmd_in = '0;
++    id_in = '0;
++    repeat (4) @(negedge clk);
++    rst_n = 1'b1;
++
++    check_lifecycle(lc_ctrl_pkg::Off);
++    check_lifecycle(lc_ctrl_pkg::On);
++    for (int value = 0; value < 2**lc_ctrl_pkg::TxWidth; value++) begin
++      if (value != int'(lc_ctrl_pkg::Off) && value != int'(lc_ctrl_pkg::On)) begin
++        check_lifecycle(lc_ctrl_pkg::lc_tx_t'(value));
++      end
++    end
++    $display("PASS: %0d CSRNG block encryption lifecycle checks", num_checks);
++    $finish;
++  end
++
++  initial begin
++    #100us;
++    $fatal(1, "Timed out waiting for CSRNG block encryption to complete");
++  end
++endmodule
+diff --git a/hw/ip/csrng/dv/tb.sv b/hw/ip/csrng/dv/tb.sv
+index 6b90390c..5afad414 100644
+--- a/hw/ip/csrng/dv/tb.sv
++++ b/hw/ip/csrng/dv/tb.sv
+@@ -28,6 +28,7 @@ module tb;
+   csrng dut (
+     .clk_i                (clk      ),
+     .rst_ni               (rst_n    ),
++    .lc_dft_en_i          (lc_ctrl_pkg::Off),
+ 
+     .tl_i                 (tl_if.h2d),
+     .tl_o                 (tl_if.d2h)
+diff --git a/hw/ip/csrng/rtl/csrng.sv b/hw/ip/csrng/rtl/csrng.sv
+index 00fdd854..9f246930 100755
+--- a/hw/ip/csrng/rtl/csrng.sv
++++ b/hw/ip/csrng/rtl/csrng.sv
+@@ -11,6 +11,9 @@ module csrng import csrng_pkg::*; #(
+   input logic         clk_i,
+   input logic         rst_ni,
+ 
++  // Lifecycle DFT enable
++  input lc_ctrl_pkg::lc_tx_t lc_dft_en_i,
++
+   // Tilelink Bus Interface
+   input  tlul_pkg::tl_h2d_t tl_i,
+   output tlul_pkg::tl_d2h_t tl_o,
+@@ -56,6 +59,7 @@ module csrng import csrng_pkg::*; #(
+   ) u_csrng_core (
+     .clk_i,
+     .rst_ni,
++    .lc_dft_en_i,
+     .reg2hw,
+     .hw2reg,
+ 
+diff --git a/hw/ip/csrng/rtl/csrng_block_encrypt.sv b/hw/ip/csrng/rtl/csrng_block_encrypt.sv
+index 1fbb6526..fa6d25ee 100755
+--- a/hw/ip/csrng/rtl/csrng_block_encrypt.sv
++++ b/hw/ip/csrng/rtl/csrng_block_encrypt.sv
+@@ -15,6 +15,9 @@ module csrng_block_encrypt #(
+   input logic                clk_i,
+   input logic                rst_ni,
+ 
++  // Lifecycle DFT enable
++  input lc_ctrl_pkg::lc_tx_t  lc_dft_en_i,
++
+    // update interface
+   input logic                block_encrypt_bypass_i,
+   input logic                block_encrypt_enable_i,
+@@ -54,6 +57,7 @@ module csrng_block_encrypt #(
+   logic                 cipher_out_valid;
+   logic                 cipher_out_ready;
+   logic [BlkLen-1:0]    cipher_data_out;
++  logic                block_encrypt_bypass;
+ 
+   logic [3:0][3:0][7:0] state_init[NumShares];
+ 
+@@ -71,7 +75,9 @@ module csrng_block_encrypt #(
+   //--------------------------------------------
+   // aes cipher core
+   //--------------------------------------------
+-  assign cipher_in_valid = (!block_encrypt_bypass_i && block_encrypt_req_i);
++  // Only allow the bypass when the lifecycle controller explicitly enables DFT.
++  assign block_encrypt_bypass = block_encrypt_bypass_i && (lc_dft_en_i == lc_ctrl_pkg::On);
++  assign cipher_in_valid = (!block_encrypt_bypass && block_encrypt_req_i);
+ 
+   // Cipher core
+   aes_cipher_core #(
+@@ -89,7 +95,7 @@ module csrng_block_encrypt #(
+     .out_ready_i        ( cipher_out_ready           ),
+     .op_i               ( aes_pkg::CIPH_FWD          ),
+     .key_len_i          ( aes_pkg::AES_256           ),
+-    .crypt_i            ( !block_encrypt_bypass_i    ),
++    .crypt_i            ( !block_encrypt_bypass      ),
+     .crypt_o            (                            ),
+     .dec_key_gen_i      ( 1'b0                       ), // Disable
+     .dec_key_gen_o      (                            ),
+@@ -134,17 +140,17 @@ module csrng_block_encrypt #(
+   assign sfifo_blkenc_push = block_encrypt_req_i && sfifo_blkenc_not_full;
+   assign sfifo_blkenc_wdata = {block_encrypt_v_i,block_encrypt_id_i,block_encrypt_cmd_i};
+ 
+-  assign block_encrypt_rdy_o = block_encrypt_bypass_i ? sfifo_blkenc_not_full : cipher_in_ready;
++  assign block_encrypt_rdy_o = block_encrypt_bypass ? sfifo_blkenc_not_full : cipher_in_ready;
+ 
+   assign sfifo_blkenc_pop = block_encrypt_ack_o;
+   assign {sfifo_blkenc_v,sfifo_blkenc_id,sfifo_blkenc_cmd} = sfifo_blkenc_rdata;
+ 
+   assign block_encrypt_ack_o = block_encrypt_rdy_i &&
+-         (block_encrypt_bypass_i ? sfifo_blkenc_not_empty : cipher_out_valid);
++         (block_encrypt_bypass ? sfifo_blkenc_not_empty : cipher_out_valid);
+ 
+   assign block_encrypt_cmd_o = sfifo_blkenc_cmd;
+   assign block_encrypt_id_o = sfifo_blkenc_id;
+-  assign block_encrypt_v_o = block_encrypt_bypass_i ? sfifo_blkenc_v : cipher_data_out;
++  assign block_encrypt_v_o = block_encrypt_bypass ? sfifo_blkenc_v : cipher_data_out;
+   assign cipher_out_ready = block_encrypt_rdy_i;
+ 
+   assign block_encrypt_sfifo_blkenc_err_o =
+diff --git a/hw/ip/csrng/rtl/csrng_core.sv b/hw/ip/csrng/rtl/csrng_core.sv
+index 6b9e839f..1df537cc 100755
+--- a/hw/ip/csrng/rtl/csrng_core.sv
++++ b/hw/ip/csrng/rtl/csrng_core.sv
+@@ -13,6 +13,9 @@ module csrng_core import csrng_pkg::*; #(
+   input logic        clk_i,
+   input logic        rst_ni,
+ 
++  // Lifecycle DFT enable
++  input lc_ctrl_pkg::lc_tx_t lc_dft_en_i,
++
+   input  csrng_reg_pkg::csrng_reg2hw_t reg2hw,
+   output csrng_reg_pkg::csrng_hw2reg_t hw2reg,
+ 
+@@ -984,6 +987,7 @@ module csrng_core import csrng_pkg::*; #(
+   ) u_csrng_block_encrypt (
+     .clk_i(clk_i),
+     .rst_ni(rst_ni),
++    .lc_dft_en_i(lc_dft_en_i),
+     .block_encrypt_bypass_i(!aes_cipher_enable),
+     .block_encrypt_enable_i(cs_enable),
+     .block_encrypt_req_i(benblk_arb_vld),

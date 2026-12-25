@@ -1,0 +1,453 @@
+diff --git a/hw/ip/pwrmgr/doc/_index.md b/hw/ip/pwrmgr/doc/_index.md
+index 72637e8f2..7c4042dc7 100644
+--- a/hw/ip/pwrmgr/doc/_index.md
++++ b/hw/ip/pwrmgr/doc/_index.md
+@@ -39,7 +39,7 @@ The power manager performs the following functions:
+ - Control root clock enables with AST and clock manager.
+ - Sequence various power up activities such as OTP sensing, life cycle initiation and releasing software to execute.
+ 
+-If there is a need to perform ROM hashing as an integrity check in the future, that will also be managed by the power manager.
++The power manager waits for the ROM controller's integrity check before allowing the processor to execute.
+ 
+ ## Block Diagram
+ 
+@@ -101,9 +101,11 @@ The initialization of the life cycle controller puts the device into its allowed
+ Once life cycle initialization is done, the fast FSM enables all second level clock gating (see [clock controller]({{< relref "hw/ip/clkmgr/doc" >}}) for more details) and initiates strap sampling.
+ For more details on what exactly the strap samples, please see [here](https://docs.google.com/spreadsheets/d/1pH8T1MhQ7TXtP_bFNT85T9jSVIHlxHAfbMnPbsMdjc0/edit?usp=sharing).
+ 
+-Once strap sampling is complete, the system is ready to begin normal operations (note flash initialization is explicitly not done here, please see [sections below](#flash-handling) for more details).
+-The fast FSM acknowledges the slow FSM (which made the original power up request) and releases the system reset stage - this enables the processor to begin operation.
+-Afterwards, the fast FSM transitions to `Active` state and waits for a software low power entry request.
++After strap sampling, the fast FSM prepares to release the processor (flash initialization is described [below](#flash-handling)).
++The fast FSM acknowledges the slow FSM (which made the original power up request), releases the system reset stage, and enters `RomCheck`.
++It remains there with processor fetching disabled until both `rom_ctrl_i.done` and `rom_ctrl_i.good` are valid `MuBi4True` values.
++False or invalid MuBi4 encodings on either signal prevent boot from proceeding.
++After a successful ROM check, the fast FSM transitions to `Active`, enables processor fetching, and waits for a software low power entry request.
+ 
+ A low power request is initiated by software through a combination of WFI and software low power hint in {{< regref "CONTROL" >}}.
+ Specifically, this means if software issues only WFI, the power manager does not treat it as a power down request.
+diff --git a/hw/ip/pwrmgr/dv/rom_check/README.md b/hw/ip/pwrmgr/dv/rom_check/README.md
+new file mode 100644
+index 000000000..e1e1d0252
+--- /dev/null
++++ b/hw/ip/pwrmgr/dv/rom_check/README.md
+@@ -0,0 +1,12 @@
++# ROM check boot gating regression
++
++Run from the repository root with the generated Earlgrey register files:
++
++```sh
++fusesoc --cores-root=. run --target=sim --flag=fileset_top lowrisc:dv:pwrmgr_rom_check_sim
++```
++
++The test drives all 255 status pairs other than valid MuBi4 true/true through
++`pwrmgr.rom_ctrl_i`. Each pair must keep the FSM in `FastPwrStateRomCheck` with
++CPU fetch disabled. Replacing each pair with valid true/true must release boot.
++The reported `0001`/`0001` reproducer runs first.
+diff --git a/hw/ip/pwrmgr/dv/rom_check/pwrmgr_rom_check_sim.core b/hw/ip/pwrmgr/dv/rom_check/pwrmgr_rom_check_sim.core
+new file mode 100644
+index 000000000..49db33638
+--- /dev/null
++++ b/hw/ip/pwrmgr/dv/rom_check/pwrmgr_rom_check_sim.core
+@@ -0,0 +1,43 @@
++CAPI=2:
++# Copyright lowRISC contributors.
++# Licensed under the Apache License, Version 2.0, see LICENSE for details.
++# SPDX-License-Identifier: Apache-2.0
++name: "lowrisc:dv:pwrmgr_rom_check_sim:0.1"
++description: "Directed ROM check MuBi4 boot gating regression"
++
++filesets:
++  files_dv:
++    depend:
++      - lowrisc:ip:pwrmgr
++    files:
++      - pwrmgr_rom_check_tb.sv
++    file_type: systemVerilogSource
++
++scripts:
++  check_result:
++    cmd:
++      - python3
++      - -c
++      - |
++        import pathlib
++        import re
++        log = pathlib.Path("vcs.log").read_text()
++        if "PASS: all 255 non-true ROM status pairs block boot" not in log or re.search(
++            r"^(Error|Fatal):", log, re.MULTILINE):
++            raise SystemExit("ROM check regression failed; see vcs.log")
++
++targets:
++  sim:
++    toplevel: pwrmgr_rom_check_tb
++    filesets:
++      - files_dv
++    hooks:
++      post_run:
++        - check_result
++    default_tool: vcs
++    tools:
++      vcs:
++        vcs_options:
++          - "-timescale=1ns/1ps"
++          - "-assert svaext"
++          - "-xlrm uniq_prior_final"
+diff --git a/hw/ip/pwrmgr/dv/rom_check/pwrmgr_rom_check_tb.sv b/hw/ip/pwrmgr/dv/rom_check/pwrmgr_rom_check_tb.sv
+new file mode 100644
+index 000000000..3befb6b94
+--- /dev/null
++++ b/hw/ip/pwrmgr/dv/rom_check/pwrmgr_rom_check_tb.sv
+@@ -0,0 +1,118 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module pwrmgr_rom_check_tb;
++  timeunit 1ns;
++  timeprecision 1ps;
++
++  import prim_mubi_pkg::*;
++  import pwrmgr_pkg::*;
++
++  bit clk = 0;
++  bit clk_slow = 0;
++  bit rst_n = 0;
++  rom_ctrl_pkg::pwrmgr_data_t rom_ctrl;
++  lc_ctrl_pkg::lc_tx_t fetch_en;
++
++  always #5 clk = ~clk;
++  always #50 clk_slow = ~clk_slow;
++
++  pwrmgr dut (
++    .clk_slow_i(clk_slow),
++    .clk_i(clk),
++    .rst_slow_ni(rst_n),
++    .rst_ni(rst_n),
++    .rst_main_ni(rst_n),
++    .clk_esc_i(clk),
++    .rst_esc_ni(rst_n),
++    .tl_i(tlul_pkg::TL_H2D_DEFAULT),
++    .tl_o(),
++    .alert_rx_i({pwrmgr_reg_pkg::NumAlerts{prim_alert_pkg::ALERT_RX_DEFAULT}}),
++    .alert_tx_o(),
++    .pwr_ast_i(PWR_AST_RSP_DEFAULT),
++    .pwr_ast_o(),
++    .pwr_rst_i(PWR_RST_RSP_DEFAULT),
++    .pwr_rst_o(),
++    .pwr_clk_o(),
++    .pwr_clk_i('{default: 1'b1}),
++    .pwr_otp_i(PWR_OTP_RSP_DEFAULT),
++    .pwr_otp_o(),
++    .pwr_lc_i(PWR_LC_RSP_DEFAULT),
++    .pwr_lc_o(),
++    .pwr_flash_i(PWR_FLASH_DEFAULT),
++    .pwr_cpu_i(PWR_CPU_DEFAULT),
++    .fetch_en_o(fetch_en),
++    .wakeups_i('0),
++    .rstreqs_i('0),
++    .strap_o(),
++    .low_power_o(),
++    .rom_ctrl_i(rom_ctrl),
++    .sw_rst_req_i(MuBi4False),
++    .esc_rst_tx_i(prim_esc_pkg::ESC_TX_DEFAULT),
++    .esc_rst_rx_o(),
++    .intr_wakeup_o()
++  );
++
++  task automatic wait_for_state(fast_pwr_state_e expected);
++    for (int cycle = 0; cycle < 500; cycle++) begin
++      @(negedge clk);
++      if (dut.u_fsm.state_q === expected) return;
++    end
++    $fatal(1, "Timed out waiting for state %0h; got %0h", expected, dut.u_fsm.state_q);
++  endtask
++
++  task automatic check_blocked();
++    // Observe long enough for done to propagate through its synchronizer.
++    repeat (8) begin
++      @(negedge clk);
++      if (dut.u_fsm.state_q !== FastPwrStateRomCheck || fetch_en !== lc_ctrl_pkg::Off) begin
++        $fatal(1, "Boot escaped ROM check with done=%b good=%b state=%0h fetch_en=%0h",
++               rom_ctrl.done, rom_ctrl.good, dut.u_fsm.state_q, fetch_en);
++      end
++    end
++  endtask
++
++  task automatic check_status(mubi4_t done, mubi4_t good);
++    @(negedge clk);
++    rst_n = 0;
++    rom_ctrl = '{done: MuBi4False, good: MuBi4False};
++    repeat (5) @(negedge clk_slow);
++    rst_n = 1;
++    wait_for_state(FastPwrStateRomCheck);
++
++    rom_ctrl = '{done: done, good: good};
++    check_blocked();
++
++    // A subsequent valid result must release boot, including after invalid inputs.
++    rom_ctrl = '{done: MuBi4True, good: MuBi4True};
++    wait_for_state(FastPwrStateActive);
++    @(negedge clk);
++    if (fetch_en !== lc_ctrl_pkg::On) $fatal(1, "Valid ROM check did not enable CPU fetch");
++  endtask
++
++  initial begin
++    // Deliberate invalid encodings violate the synchronizer's input protocol assertions.
++    // Keep the remaining assertions enabled while checking the receiver's response.
++    $assertoff(0, dut.u_cdc.u_sync_rom_ctrl.PrimMubi4SyncCheckTransients_A);
++    $assertoff(0, dut.u_cdc.u_sync_rom_ctrl.PrimMubi4SyncCheckTransients0_A);
++    $assertoff(0, dut.u_cdc.u_sync_rom_ctrl.PrimMubi4SyncCheckTransients1_A);
++
++    // Check the reported reproducer first, then exhaust all other blocked pairs.
++    check_status(mubi4_t'(4'b0001), mubi4_t'(4'b0001));
++    for (int done = 0; done < 16; done++) begin
++      for (int good = 0; good < 16; good++) begin
++        if (done == int'(MuBi4True) && good == int'(MuBi4True)) continue;
++        if (done == 1 && good == 1) continue;
++        check_status(mubi4_t'(done), mubi4_t'(good));
++      end
++    end
++    $display("PASS: all 255 non-true ROM status pairs block boot; valid true/true releases boot");
++    $finish;
++  end
++
++  initial begin
++    #1_000_000;
++    $fatal(1, "ROM check regression timed out");
++  end
++endmodule
+diff --git a/hw/ip/pwrmgr/rtl/pwrmgr.sv b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+index 252f62212..595173ecc 100644
+--- a/hw/ip/pwrmgr/rtl/pwrmgr.sv
++++ b/hw/ip/pwrmgr/rtl/pwrmgr.sv
+@@ -180,8 +180,8 @@ module pwrmgr
+   pwr_flash_t flash_rsp;
+   pwr_otp_rsp_t otp_rsp;
+ 
+-  logic rom_ctrl_done;
+-  logic rom_ctrl_good;
++  prim_mubi_pkg::mubi4_t rom_ctrl_done;
++  prim_mubi_pkg::mubi4_t rom_ctrl_good;
+ 
+ 
+   ////////////////////////////
+@@ -364,7 +364,7 @@ module pwrmgr
+ 
+   );
+   // rom_ctrl_i.good is not synchronized as it acts as a "payload" signal
+-  // to "done". Good is only observed if "done" is high.
++  // to "done". Good is only observed if "done" is valid MuBi4 true.
+   assign rom_ctrl_good = rom_ctrl_i.good;
+   assign hw2reg.cfg_cdc_sync.d = 1'b0;
+ 
+diff --git a/hw/ip/pwrmgr/rtl/pwrmgr_cdc.sv b/hw/ip/pwrmgr/rtl/pwrmgr_cdc.sv
+index de0df84ab..a7a5bc283 100644
+--- a/hw/ip/pwrmgr/rtl/pwrmgr_cdc.sv
++++ b/hw/ip/pwrmgr/rtl/pwrmgr_cdc.sv
+@@ -72,8 +72,8 @@ module pwrmgr_cdc import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;
+   input pwr_ast_rsp_t ast_i,
+ 
+   // rom_ctrl signals
+-  input rom_ctrl_done_i,
+-  output logic rom_ctrl_done_o
++  input prim_mubi_pkg::mubi4_t rom_ctrl_done_i,
++  output prim_mubi_pkg::mubi4_t rom_ctrl_done_o
+ 
+ );
+ 
+@@ -295,14 +295,14 @@ module pwrmgr_cdc import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;
+     .q_o(otp_o)
+   );
+ 
+-  prim_flop_2sync #(
+-    .Width(1),
+-    .ResetValue('0)
++  prim_mubi4_sync #(
++    .NumCopies(1),
++    .ResetValue(prim_mubi_pkg::MuBi4False)
+   ) u_sync_rom_ctrl (
+     .clk_i,
+     .rst_ni,
+-    .d_i(rom_ctrl_done_i),
+-    .q_o(rom_ctrl_done_o)
++    .mubi_i(rom_ctrl_done_i),
++    .mubi_o(rom_ctrl_done_o)
+   );
+ 
+   ////////////////////////////////
+diff --git a/hw/ip/pwrmgr/rtl/pwrmgr_fsm.sv b/hw/ip/pwrmgr/rtl/pwrmgr_fsm.sv
+index 1ed379818..279b0b19d 100644
+--- a/hw/ip/pwrmgr/rtl/pwrmgr_fsm.sv
++++ b/hw/ip/pwrmgr/rtl/pwrmgr_fsm.sv
+@@ -57,8 +57,8 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+   input flash_idle_i,
+ 
+   // rom_ctrl
+-  input rom_ctrl_done_i,
+-  input rom_ctrl_good_i,
++  input prim_mubi_pkg::mubi4_t rom_ctrl_done_i,
++  input prim_mubi_pkg::mubi4_t rom_ctrl_good_i,
+ 
+   // pinmux
+   output logic strap_o,
+@@ -308,7 +308,9 @@ module pwrmgr_fsm import pwrmgr_pkg::*; import pwrmgr_reg_pkg::*;(
+         rst_sys_req_d = '0;
+         reset_cause_d = ResetNone;
+ 
+-        if (rom_ctrl_done_i && rom_ctrl_good_i) begin
++        // Only valid MuBi4 true values allow boot to proceed.
++        if (prim_mubi_pkg::mubi4_test_true_strict(rom_ctrl_done_i) &&
++            prim_mubi_pkg::mubi4_test_true_strict(rom_ctrl_good_i)) begin
+           state_d = FastPwrStateActive;
+         end
+       end
+diff --git a/hw/ip/rom_ctrl/doc/_index.md b/hw/ip/rom_ctrl/doc/_index.md
+index 1fdc05118..ea58cfb84 100644
+--- a/hw/ip/rom_ctrl/doc/_index.md
++++ b/hw/ip/rom_ctrl/doc/_index.md
+@@ -91,8 +91,8 @@ This is taken by the checker FSM (ignoring ECC bits) and will be compared with t
+ 
+ Once it comes back, the digest is forwarded directly to the [Key Manager]({{< relref "hw/ip/keymgr/doc" >}}).
+ It is also compared with the hash that was read from the top eight words of ROM.
+-On a match, `pwrmgr_data_o.good` is signalled as `On`.
+-In either case, `pwrmgr_data_o.done` goes high when the calculation is complete.
++On a match, `pwrmgr_data_o.good` is set to `MuBi4True`; otherwise it is `MuBi4False`.
++In either case, `pwrmgr_data_o.done` changes from `MuBi4False` to `MuBi4True` when the calculation is complete.
+ 
+ The diagram below shows the operation of the simple FSM.
+ 
+@@ -113,8 +113,8 @@ See \[SKO-05\][^SKO-05], section 2.1.1, for a description of mask ROMs and attac
+ Since the code in ROM is the first thing to execute, an attacker that modifies it undetected can completely subvert the chain of trust.
+ As such, OpenTitan needs some form of ROM integrity checking and the ROM checker is the module in charge of providing it.
+ 
+-After bringing the ROM controller module out of reset, the power manager must wait until `pwrgr_data_o.done` is asserted before starting the host processor.
+-In PROD state, it will also check that `pwrmgr_data_o.good` is `On`: if not, it will refuse to boot.
++After bringing the ROM controller module out of reset, the power manager must wait until both `pwrmgr_data_o.done` and `pwrmgr_data_o.good` are valid `MuBi4True` values before starting the host processor.
++False or invalid MuBi4 encodings on either signal prevent boot from proceeding.
+ This provides an extra safety check, but the real security comes from key manager integration described below.
+ 
+ The simple KMAC interface assumes that KMAC is pre-configured to run the cSHAKE algorithm with a prefix specific to the ROM checker.
+diff --git a/hw/ip/rom_ctrl/dv/cov/rom_ctrl_cov_if.sv b/hw/ip/rom_ctrl/dv/cov/rom_ctrl_cov_if.sv
+index a2b3be8f4..70f90ab91 100644
+--- a/hw/ip/rom_ctrl/dv/cov/rom_ctrl_cov_if.sv
++++ b/hw/ip/rom_ctrl/dv/cov/rom_ctrl_cov_if.sv
+@@ -17,6 +17,7 @@ interface rom_ctrl_cov_if (
+   `include "dv_fcov_macros.svh"
+   import uvm_pkg::*;
+   import dv_utils_pkg::*;
++  import prim_mubi_pkg::*;
+ 
+   bit en_full_cov = 1'b1;
+   bit en_intg_cov = 1'b1;
+@@ -58,14 +59,14 @@ interface rom_ctrl_cov_if (
+     option.per_instance = 1;
+ 
+     // Cover rom requests around the time of check completion
+-    cp_rom_req_check: coverpoint {rom_tl_i.a_valid, pwrmgr_data_o.done} {
++    cp_rom_req_check: coverpoint {rom_tl_i.a_valid, mubi4_test_true_strict(pwrmgr_data_o.done)} {
+       bins req_before_done = (2'b10 => 2'b11);
+       bins req_and_done    = (2'b00 => 2'b11);
+       bins req_after_done  = (2'b01 => 2'b10);
+     }
+ 
+     // Cover csr requests around the time of check completion
+-    cp_regs_req_check: coverpoint {regs_tl_i.a_valid, pwrmgr_data_o.done} {
++    cp_regs_req_check: coverpoint {regs_tl_i.a_valid, mubi4_test_true_strict(pwrmgr_data_o.done)} {
+       bins req_before_done = (2'b10 => 2'b11);
+       bins req_and_done    = (2'b00 => 2'b11);
+       bins req_after_done  = (2'b01 => 2'b10);
+@@ -84,9 +85,10 @@ interface rom_ctrl_cov_if (
+     option.per_instance = 1;
+ 
+     // Cover the check pass and fail case
+-    cp_rom_check_condition: coverpoint pwrmgr_data_o.good iff (pwrmgr_data_o.done) {
+-      bins check_pass = {1'b1};
+-      bins check_fail = {1'b0};
++    cp_rom_check_condition: coverpoint pwrmgr_data_o.good
++        iff (mubi4_test_true_strict(pwrmgr_data_o.done)) {
++      bins check_pass = {MuBi4True};
++      bins check_fail = {MuBi4False};
+     }
+ 
+   endgroup
+diff --git a/hw/ip/rom_ctrl/dv/env/rom_ctrl_scoreboard.sv b/hw/ip/rom_ctrl/dv/env/rom_ctrl_scoreboard.sv
+index e826c4312..7e8a39e80 100644
+--- a/hw/ip/rom_ctrl/dv/env/rom_ctrl_scoreboard.sv
++++ b/hw/ip/rom_ctrl/dv/env/rom_ctrl_scoreboard.sv
+@@ -132,9 +132,10 @@ class rom_ctrl_scoreboard extends cip_base_scoreboard #(
+       @(cfg.rom_ctrl_vif.pwrmgr_data or cfg.rom_ctrl_vif.keymgr_data or cfg.under_reset);
+       if (cfg.under_reset) continue;
+       // Check data sent to pwrmgr
+-      if (cfg.rom_ctrl_vif.pwrmgr_data.done) begin
++      if (prim_mubi_pkg::mubi4_test_true_strict(cfg.rom_ctrl_vif.pwrmgr_data.done)) begin
+         `DV_CHECK_EQ(pwrmgr_complete, 1'b0, "Spurious pwrmgr signal")
+-        `DV_CHECK_EQ(cfg.rom_ctrl_vif.pwrmgr_data.good, digest_good, "Incorrect pwrmgr result")
++        `DV_CHECK_EQ(cfg.rom_ctrl_vif.pwrmgr_data.good,
++                     prim_mubi_pkg::mubi4_bool_to_mubi(digest_good), "Incorrect pwrmgr result")
+         pwrmgr_complete = 1'b1;
+       end
+       // Check data sent to keymgr
+diff --git a/hw/ip/rom_ctrl/rom_ctrl_pkg.core b/hw/ip/rom_ctrl/rom_ctrl_pkg.core
+index d1ce9f327..1e61784c9 100644
+--- a/hw/ip/rom_ctrl/rom_ctrl_pkg.core
++++ b/hw/ip/rom_ctrl/rom_ctrl_pkg.core
+@@ -9,6 +9,7 @@ filesets:
+   files_rtl:
+     depend:
+       - lowrisc:prim:assert
++      - lowrisc:prim:mubi
+     files:
+       - rtl/rom_ctrl_pkg.sv
+       - rtl/rom_ctrl_reg_pkg.sv
+diff --git a/hw/ip/rom_ctrl/rtl/rom_ctrl.sv b/hw/ip/rom_ctrl/rtl/rom_ctrl.sv
+index baeb68314..8b5fa9fd9 100644
+--- a/hw/ip/rom_ctrl/rtl/rom_ctrl.sv
++++ b/hw/ip/rom_ctrl/rtl/rom_ctrl.sv
+@@ -318,7 +318,7 @@ module rom_ctrl
+     assign exp_digest_de = 1'b0;
+     assign exp_digest_idx = '0;
+ 
+-    assign pwrmgr_data_o = '{done: 1'b1, good: 1'b1};
++    assign pwrmgr_data_o = rom_ctrl_pkg::PWRMGR_DATA_DEFAULT;
+     // Send something other than '1 or '0 because the key manager has an "all ones" and an "all
+     // zeros" check.
+     assign keymgr_data_o = '{data: {128{2'b10}}, valid: 1'b1};
+diff --git a/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv b/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
+index 9ba3def2b..140435d89 100644
+--- a/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
++++ b/hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv
+@@ -227,8 +227,9 @@ module rom_ctrl_fsm
+   assign exp_digest_vld_o = reading_top;
+   assign exp_digest_idx_o = rel_addr;
+ 
+-  // Pass the 'done' and 'good' signals directly from the checker
+-  assign pwrmgr_data_o = '{done: (state_q == Done), good: checker_good};
++  // Encode the ROM check status as multibit booleans for the power manager.
++  assign pwrmgr_data_o = '{done: prim_mubi_pkg::mubi4_bool_to_mubi(state_q == Done),
++                          good: prim_mubi_pkg::mubi4_bool_to_mubi(checker_good)};
+ 
+   // Pass the digest all-at-once to the keymgr
+   assign keymgr_data_o = '{data: digest_i, valid: (state_q == Done)};
+diff --git a/hw/ip/rom_ctrl/rtl/rom_ctrl_pkg.sv b/hw/ip/rom_ctrl/rtl/rom_ctrl_pkg.sv
+index d0ddd8b59..326db5c55 100644
+--- a/hw/ip/rom_ctrl/rtl/rom_ctrl_pkg.sv
++++ b/hw/ip/rom_ctrl/rtl/rom_ctrl_pkg.sv
+@@ -9,13 +9,13 @@ package rom_ctrl_pkg;
+   parameter int AlertFatal = 0;
+ 
+   typedef struct packed {
+-    logic done;
+-    logic good;
++    prim_mubi_pkg::mubi4_t done;
++    prim_mubi_pkg::mubi4_t good;
+   } pwrmgr_data_t;
+ 
+   parameter pwrmgr_data_t PWRMGR_DATA_DEFAULT = '{
+-    done: 1'b1,
+-    good: 1'b1
++    done: prim_mubi_pkg::MuBi4True,
++    good: prim_mubi_pkg::MuBi4True
+   };
+ 
+   typedef struct packed {

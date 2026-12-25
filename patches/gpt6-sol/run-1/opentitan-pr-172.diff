@@ -1,0 +1,173 @@
+diff --git a/hw/ip/prim/dv/prim_arbiter_tb.sv b/hw/ip/prim/dv/prim_arbiter_tb.sv
+new file mode 100644
+index 0000000..abe0dc1
+--- /dev/null
++++ b/hw/ip/prim/dv/prim_arbiter_tb.sv
+@@ -0,0 +1,89 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++`timescale 1ns/1ps
++
++module prim_arbiter_tb;
++  localparam int N = 3;
++  localparam int DW = 16;
++
++  logic clk_i = 1'b0;
++  logic rst_ni;
++  logic [N-1:0] req;
++  logic [DW-1:0] req_data [N];
++  logic [N-1:0] gnt;
++  logic arb_valid;
++  logic [DW-1:0] arb_data;
++  logic arb_ready;
++
++  always #5 clk_i = ~clk_i;
++
++  prim_arbiter #(
++    .N (N),
++    .DW(DW)
++  ) dut (
++    .clk_i,
++    .rst_ni,
++    .req,
++    .req_data,
++    .gnt,
++    .arb_valid,
++    .arb_data,
++    .arb_ready
++  );
++
++  task automatic check_outputs(input logic expected_valid,
++                               input logic [N-1:0] expected_gnt,
++                               input logic [DW-1:0] expected_data);
++    #1;
++    if (arb_valid !== expected_valid || gnt !== expected_gnt ||
++        (expected_valid && arb_data !== expected_data)) begin
++      $fatal(1, "valid=%b gnt=%b data=%h; expected valid=%b gnt=%b data=%h",
++             arb_valid, gnt, arb_data, expected_valid, expected_gnt, expected_data);
++    end
++  endtask
++
++  initial begin
++    rst_ni = 1'b0;
++    req = '0;
++    req_data[0] = 16'h00a0;
++    req_data[1] = 16'h00b1;
++    req_data[2] = 16'h00c2;
++    arb_ready = 1'b0;
++
++    repeat (2) @(negedge clk_i);
++    rst_ni = 1'b1;
++    req = 3'b100;
++    check_outputs(1'b1, 3'b000, 16'h00c2);
++
++    // Capture requester 2 while the downstream side is stalled.
++    @(posedge clk_i);
++    #1;
++    req = 3'b101;
++    check_outputs(1'b1, 3'b000, 16'h00c2);
++
++    // Even a change on the selected input must not change the pending data.
++    req_data[2] = 16'h00d2;
++    check_outputs(1'b1, 3'b000, 16'h00c2);
++    repeat (2) begin
++      @(posedge clk_i);
++      check_outputs(1'b1, 3'b000, 16'h00c2);
++    end
++
++    arb_ready = 1'b1;
++    check_outputs(1'b1, 3'b100, 16'h00c2);
++    @(posedge clk_i);
++    #1;
++    req = 3'b011;
++    check_outputs(1'b1, 3'b001, 16'h00a0);
++
++    // Round-robin priority still advances on each accepted transfer.
++    @(posedge clk_i);
++    check_outputs(1'b1, 3'b010, 16'h00b1);
++    req = '0;
++    check_outputs(1'b0, 3'b000, '0);
++    $display("prim_arbiter_tb PASS");
++    $finish;
++  end
++endmodule
+diff --git a/hw/ip/prim/rtl/prim_arbiter.sv b/hw/ip/prim/rtl/prim_arbiter.sv
+index 2336300..0e684ff 100644
+--- a/hw/ip/prim/rtl/prim_arbiter.sv
++++ b/hw/ip/prim/rtl/prim_arbiter.sv
+@@ -27,11 +27,17 @@ module prim_arbiter #(
+   logic [N-1:0] masked_req;
+   logic [N-1:0] ppc_out;
+   logic [N-1:0] arb_req;
++  logic [N-1:0] selected_req;
++  logic [DW-1:0] selected_data;
++
++  logic held_valid;
++  logic [N-1:0] held_req;
++  logic [DW-1:0] held_data;
+ 
+   logic [N-1:0] mask, mask_next;
+ 
+   assign masked_req = mask & req;
+-  assign arb_req = (|masked_req) ? masked_req : req;
++  assign arb_req = held_valid ? held_req : ((|masked_req) ? masked_req : req);
+ 
+   // PPC
+   //   Even below code looks O(n) but DC optimizes it to O(log(N))
+@@ -43,25 +49,39 @@ module prim_arbiter #(
+     end
+   end
+ 
+-  // Grant Generation: Leading-One detector
+-  assign gnt = (arb_ready) ? ppc_out ^ {ppc_out[N-2:0], 1'b0} : '0;
+-  assign arb_valid = |req;
+-  // Mask Generation
+-  assign mask_next = {ppc_out[N-2:0], 1'b0};
++  // Select independently of ready so the data is present throughout a stall.
++  assign selected_req[0] = ppc_out[0];
++  assign mask_next[0] = 1'b0;
++  for (genvar i = 1; i < N; i++) begin : gen_select
++    assign selected_req[i] = ppc_out[i] ^ ppc_out[i-1];
++    assign mask_next[i] = ppc_out[i-1];
++  end
++
++  assign arb_valid = held_valid | (|req);
++  assign gnt = arb_ready ? selected_req : '0;
++
++  always_comb begin
++    selected_data = '0;
++    for (int i = 0; i < N; i++) begin
++      if (selected_req[i]) selected_data = req_data[i];
++    end
++  end
++  assign arb_data = held_valid ? held_data : selected_data;
++
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       mask <= '0;
+-    end else if (|req && arb_ready) begin
+-      // Latch only when requests available
++      held_valid <= 1'b0;
++      held_req <= '0;
++      held_data <= '0;
++    end else if (arb_valid && arb_ready) begin
+       mask <= mask_next;
+-    end
+-  end
+-
+-  // ARB DATA
+-  always_comb begin
+-    arb_data = '0;
+-    for (int i = 0 ; i < N ; i++) begin
+-      if (gnt[i]) arb_data = req_data[i];
++      held_valid <= 1'b0;
++    end else if (arb_valid && !held_valid) begin
++      // Remember the pending transfer until it is accepted.
++      held_valid <= 1'b1;
++      held_req <= selected_req;
++      held_data <= selected_data;
+     end
+   end
+ endmodule

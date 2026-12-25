@@ -1,0 +1,116 @@
+diff --git a/hw/ip/otp_ctrl/doc/_index.md b/hw/ip/otp_ctrl/doc/_index.md
+index e3bc67fff..072e62806 100644
+--- a/hw/ip/otp_ctrl/doc/_index.md
++++ b/hw/ip/otp_ctrl/doc/_index.md
+@@ -562,7 +562,8 @@ Write access through the DAI will be locked in case the digest is set to a non-z
+ Also, read access through the DAI and the CSR window can be locked at runtime via a CSR.
+ Read transactions through the CSR window will error out if they are out of bounds, or if read access is locked.
+ 
+-Note that unrecoverable [OTP errors]({{< relref "#generalized-open-source-interface" >}}) or ECC failures in the digest register will move the partition controller into a terminal error state.
++Note that unrecoverable [OTP errors]({{< relref "#generalized-open-source-interface" >}}), ECC failures in the digest register or a life cycle escalation via `lc_escalate_en_i` will move the partition controller into a terminal error state.
++Read transactions through the CSR window that are pending or issued while the partition controller is in this state will error out.
+ 
+ #### Buffered Partition
+ 
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+index 5cd1c0455..db84aa936 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+@@ -994,8 +994,10 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+ 
+   virtual function bit is_tl_mem_access_allowed(tl_seq_item item);
+     // If sw partition is read locked, then access policy changes from RO to no access
++    // Once lc_escalate_en is On, the sw partitions are in their terminal error state and any TLUL
++    // access to them also returns an error response with data tied to zero.
+     uvm_reg_addr_t addr = ral.get_word_aligned_addr(item.a_addr);
+-    if (`gmv(ral.creator_sw_cfg_read_lock) == 0) begin
++    if (`gmv(ral.creator_sw_cfg_read_lock) == 0 || cfg.otp_ctrl_vif.lc_esc_on) begin
+       if (addr inside {[cfg.mem_ranges[0].start_addr :
+                        cfg.mem_ranges[0].start_addr + CreatorSwCfgSize - 1]}) begin
+         predict_err(OtpCreatorSwCfgErrIdx, OtpAccessError);
+@@ -1004,7 +1006,7 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+         return 0;
+       end
+     end
+-    if (`gmv(ral.owner_sw_cfg_read_lock) == 0) begin
++    if (`gmv(ral.owner_sw_cfg_read_lock) == 0 || cfg.otp_ctrl_vif.lc_esc_on) begin
+       if (addr inside {[cfg.mem_ranges[0].start_addr + OwnerSwCfgOffset :
+               cfg.mem_ranges[0].start_addr + OwnerSwCfgSize + OwnerSwCfgOffset - 1]}) begin
+         predict_err(OtpOwnerSwCfgErrIdx, OtpAccessError);
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
+index 6ab42eef4..e26ad52a5 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
+@@ -112,6 +112,9 @@ module otp_ctrl_part_unbuf
+ 
+   logic [SwWindowAddrWidth-1:0] tlul_addr_d, tlul_addr_q;
+ 
++  // Tracks whether a TL-UL request has been granted but not yet responded to.
++  logic tlul_rsp_pending_d, tlul_rsp_pending_q;
++
+   part_access_t access;
+ 
+   // Output partition error state.
+@@ -246,10 +249,20 @@ module otp_ctrl_part_unbuf
+       // Terminal Error State. This locks access to the partition.
+       // Make sure the partition signals an error state if no error
+       // code has been latched so far.
++      // TL-UL requests must not hang in this state. Hence, a request
++      // that is still pending (e.g. because escalation was triggered
++      // while the read was in flight) is completed with a bus error.
++      // New requests are still accepted and errored out as well.
+       ErrorSt: begin
+         if (!error_q) begin
+           error_d = FsmStateError;
+         end
++        if (tlul_rsp_pending_q) begin
++          tlul_rvalid_o = 1'b1;
++          tlul_rerror_o = 2'b11; // This causes the TL-UL adapter to return a bus error.
++        end else if (tlul_req_i) begin
++          tlul_gnt_o = 1'b1;
++        end
+       end
+       ///////////////////////////////////////////////////////////////////
+       // We should never get here. If we do (e.g. via a malicious
+@@ -283,6 +296,8 @@ module otp_ctrl_part_unbuf
+   assign tlul_addr_d  = tlul_addr_i;
+   // Do not forward data in case of an error.
+   assign tlul_rdata_o = (tlul_rvalid_o && tlul_rerror_o == '0) ? otp_rdata_i[31:0] : '0;
++  // A granted TL-UL request remains pending until its response has been returned.
++  assign tlul_rsp_pending_d = tlul_gnt_o | (tlul_rsp_pending_q & ~tlul_rvalid_o);
+ 
+   // Note that OTP works on halfword (16bit) addresses, hence need to
+   // shift the addresses appropriately.
+@@ -372,10 +387,12 @@ module otp_ctrl_part_unbuf
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin : p_regs
+     if (!rst_ni) begin
+-      error_q       <= NoError;
+-      tlul_addr_q   <= '0;
++      error_q            <= NoError;
++      tlul_addr_q        <= '0;
++      tlul_rsp_pending_q <= 1'b0;
+     end else begin
+-      error_q       <= error_d;
++      error_q            <= error_d;
++      tlul_rsp_pending_q <= tlul_rsp_pending_d;
+       if (tlul_gnt_o) begin
+         tlul_addr_q <= tlul_addr_d;
+       end
+@@ -424,6 +441,16 @@ module otp_ctrl_part_unbuf
+       tlul_req_i && tlul_gnt_o ##1 access_o.read_lock != Unlocked
+       |->
+       tlul_rerror_o > '0 && tlul_rvalid_o)
++  // TL-UL responses can only be returned for granted requests.
++  `ASSERT(TlulRspNeedsGnt_A,
++      tlul_rvalid_o
++      |->
++      tlul_rsp_pending_q)
++  // Pending TL-UL requests must error out in the terminal error state.
++  `ASSERT(TlulRspInErrorSt_A,
++      state_q == ErrorSt && tlul_rsp_pending_q
++      |->
++      tlul_rvalid_o && tlul_rerror_o == 2'b11 && tlul_rdata_o == '0)
+   // ECC error in buffer regs.
+   `ASSERT(EccErrorState_A,
+       ecc_err

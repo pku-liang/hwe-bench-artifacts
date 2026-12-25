@@ -1,0 +1,106 @@
+diff --git a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+index 5cd1c0455..35ca98b62 100644
+--- a/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
++++ b/hw/ip/otp_ctrl/dv/env/otp_ctrl_scoreboard.sv
+@@ -403,9 +403,14 @@ class otp_ctrl_scoreboard extends cip_base_scoreboard #(
+         {[SW_WINDOW_BASE_ADDR : SW_WINDOW_BASE_ADDR + SW_WINDOW_SIZE]}) begin
+       if (data_phase_read) begin
+         bit [TL_AW-1:0] otp_addr = (csr_addr & addr_mask - SW_WINDOW_BASE_ADDR) >> 2;
+-        `DV_CHECK_EQ(item.d_data, otp_a[otp_addr],
+-                     $sformatf("mem read mismatch at TLUL addr %0h, csr_addr %0h",
+-                     csr_addr, otp_addr << 2))
++        if (item.d_error) begin
++          `DV_CHECK_EQ(item.d_data, '0,
++                       $sformatf("errored mem read returned data at TLUL addr %0h", csr_addr))
++        end else begin
++          `DV_CHECK_EQ(item.d_data, otp_a[otp_addr],
++                       $sformatf("mem read mismatch at TLUL addr %0h, csr_addr %0h",
++                       csr_addr, otp_addr << 2))
++        end
+       end
+       return;
+     // TEST ACCESS window
+diff --git a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_parallel_lc_esc_vseq.sv b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_parallel_lc_esc_vseq.sv
+index 9ee55b82f..e6b1fd4c9 100644
+--- a/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_parallel_lc_esc_vseq.sv
++++ b/hw/ip/otp_ctrl/dv/env/seq_lib/otp_ctrl_parallel_lc_esc_vseq.sv
+@@ -41,6 +41,8 @@ class otp_ctrl_parallel_lc_esc_vseq extends otp_ctrl_dai_errs_vseq;
+   endtask
+ 
+   virtual task set_lc_esc_and_check();
++    bit [TL_DW-1:0] tlul_data;
++
+     // TODO: random drive any values instead of just on and off
+     cfg.otp_ctrl_vif.drive_lc_escalate_en(lc_ctrl_pkg::On);
+ 
+@@ -55,6 +57,14 @@ class otp_ctrl_parallel_lc_esc_vseq extends otp_ctrl_dai_errs_vseq;
+     // Wait 5 clock cycles until async lc_escalate_en propogate to each state machine.
+     cfg.clk_rst_vif.wait_clks(5);
+ 
++    // Both unbuffered software partitions must finish reads with an error after escalation.
++    tl_access(.addr(ral.get_addr_from_offset(get_sw_window_offset(CreatorSwCfgOffset))),
++              .write(0), .data(tlul_data), .exp_err_rsp(1), .exp_data(0), .check_exp_data(1),
++              .blocking(1));
++    tl_access(.addr(ral.get_addr_from_offset(get_sw_window_offset(OwnerSwCfgOffset))),
++              .write(0), .data(tlul_data), .exp_err_rsp(1), .exp_data(0), .check_exp_data(1),
++              .blocking(1));
++
+     // After LC_escalate is On, we trigger the dai_errs_vseq to check interfaces will return
+     // default values and the design won't hang.
+     otp_ctrl_dai_errs_vseq::body();
+diff --git a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
+index 6ab42eef4..1826bcd77 100644
+--- a/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
++++ b/hw/ip/otp_ctrl/rtl/otp_ctrl_part_unbuf.sv
+@@ -111,6 +111,7 @@ module otp_ctrl_part_unbuf
+   logic ecc_err;
+ 
+   logic [SwWindowAddrWidth-1:0] tlul_addr_d, tlul_addr_q;
++  logic tlul_pending_q;
+ 
+   part_access_t access;
+ 
+@@ -250,6 +251,14 @@ module otp_ctrl_part_unbuf
+         if (!error_q) begin
+           error_d = FsmStateError;
+         end
++        // Complete a read accepted before escalation, or grant a new read and
++        // respond once the TL-UL adapter has recorded the request.
++        if (tlul_pending_q) begin
++          tlul_rvalid_o = 1'b1;
++          tlul_rerror_o = 2'b11;
++        end else if (tlul_req_i) begin
++          tlul_gnt_o = 1'b1;
++        end
+       end
+       ///////////////////////////////////////////////////////////////////
+       // We should never get here. If we do (e.g. via a malicious
+@@ -372,12 +381,16 @@ module otp_ctrl_part_unbuf
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin : p_regs
+     if (!rst_ni) begin
+-      error_q       <= NoError;
+-      tlul_addr_q   <= '0;
++      error_q        <= NoError;
++      tlul_addr_q    <= '0;
++      tlul_pending_q <= 1'b0;
+     end else begin
+-      error_q       <= error_d;
++      error_q        <= error_d;
+       if (tlul_gnt_o) begin
+-        tlul_addr_q <= tlul_addr_d;
++        tlul_addr_q    <= tlul_addr_d;
++        tlul_pending_q <= 1'b1;
++      end else if (tlul_rvalid_o) begin
++        tlul_pending_q <= 1'b0;
+       end
+     end
+   end
+@@ -395,6 +408,7 @@ module otp_ctrl_part_unbuf
+   `ASSERT_KNOWN(TlulRerrorKnown_A, tlul_rerror_o)
+   `ASSERT_KNOWN(TlulRvalidKnown_A, tlul_rvalid_o)
+   `ASSERT_KNOWN(TlulRdataKnown_A,  tlul_rdata_o)
++  `ASSERT_KNOWN(TlulPendingKnown_A, tlul_pending_q)
+   `ASSERT_KNOWN(OtpReqKnown_A,     otp_req_o)
+   `ASSERT_KNOWN(OtpCmdKnown_A,     otp_cmd_o)
+   `ASSERT_KNOWN(OtpSizeKnown_A,    otp_size_o)

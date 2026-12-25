@@ -1,0 +1,153 @@
+diff --git a/groundtest/src/main/scala/unittests/MSHRTest.scala b/groundtest/src/main/scala/unittests/MSHRTest.scala
+new file mode 100644
+index 0000000..dc68014
+--- /dev/null
++++ b/groundtest/src/main/scala/unittests/MSHRTest.scala
+@@ -0,0 +1,101 @@
++package groundtest.unittests
++
++import Chisel._
++import rocket.{HasL1HellaCacheParameters, L1Metadata, MSHR, ReplayQueueDepth}
++import uncore.coherence._
++import uncore.constants._
++import uncore.tilelink._
++import cde.Parameters
++
++/** Exercise secondary SCs without waiting for the primary LR to replay. */
++class MSHRLRSCSecondaryTest(implicit val p: Parameters) extends UnitTest
++    with HasL1HellaCacheParameters {
++  require(p(ReplayQueueDepth) >= 3)
++
++  val mshr = Module(new MSHR(0))
++  val (s_idle :: s_primary :: s_acquire :: s_refill :: s_metadata ::
++       s_drain :: s_done :: Nil) = Enum(UInt(), 7)
++  val state = Reg(init = s_idle)
++
++  // LR alone; SC before the refill followed by a read; SC on the final beat.
++  val scenario = Reg(init = UInt(0, 2))
++  val replays = Reg(init = UInt(0, 2))
++  val (beat, refill_done) = Counter(mshr.io.mem_grant.valid, refillCycles)
++  val last_beat = beat === UInt(refillCycles - 1)
++  val early_sc = state === s_acquire && mshr.io.mem_req.valid && scenario === UInt(1)
++  val late_sc = state === s_refill && last_beat && scenario === UInt(2)
++  val trailing_read = state === s_refill && last_beat && scenario === UInt(1)
++
++  mshr.io.req_pri_val := state === s_primary
++  mshr.io.req_sec_val := early_sc || late_sc || trailing_read
++  mshr.io.req_bits.addr := UInt(0)
++  mshr.io.req_bits.cmd := Mux(mshr.io.req_pri_val, M_XLR,
++    Mux(trailing_read, M_XRD, M_XSC))
++  mshr.io.req_bits.typ := MT_W
++  mshr.io.req_bits.tag := Mux(mshr.io.req_pri_val, UInt(0),
++    Mux(trailing_read, UInt(2), UInt(1)))
++  mshr.io.req_bits.phys := Bool(true)
++  mshr.io.req_bits.sdq_id := UInt(1)
++  mshr.io.req_bits.tag_match := Bool(false)
++  mshr.io.req_bits.old_meta := L1Metadata(UInt(0), ClientMetadata.onReset)
++  mshr.io.req_bits.way_en := UInt(1)
++
++  mshr.io.mem_req.ready := Bool(true)
++  mshr.io.meta_read.ready := Bool(true)
++  mshr.io.meta_write.ready := Bool(true)
++  mshr.io.replay.ready := state === s_drain
++  mshr.io.mem_finish.ready := Bool(true)
++  mshr.io.wb_req.ready := Bool(true)
++
++  val co = p(TLKey(p(TLId))).coherencePolicy
++  mshr.io.mem_grant.valid := state === s_refill
++  mshr.io.mem_grant.bits := Grant(
++    is_builtin_type = Bool(false),
++    g_type = co.getExclusiveGrantType(),
++    client_xact_id = UInt(0),
++    manager_xact_id = UInt(0),
++    addr_beat = beat / UInt(refillCyclesPerBeat),
++    data = UInt(0))
++  mshr.io.mem_grant.bits.manager_id := UInt(0)
++
++  when (state === s_idle && io.start) { state := s_primary }
++  when (mshr.io.req_pri_val && mshr.io.req_pri_rdy) { state := s_acquire }
++  when (mshr.io.mem_req.fire()) {
++    assert(state === s_acquire, "LR/SC secondary issued an extra Acquire")
++    state := s_refill
++  }
++  when (mshr.io.req_sec_val) {
++    assert(mshr.io.req_sec_rdy, "LR/SC secondary was not accepted")
++  }
++  when (refill_done) { state := s_metadata }
++  when (state === s_metadata && mshr.io.meta_write.fire()) {
++    val coh = mshr.io.meta_write.bits.data.coh
++    assert(coh.isHit(M_XLR), "LR refill lost write permissions")
++    assert(coh.requiresVoluntaryWriteback() === (scenario =/= UInt(0)),
++      "LR/SC refill has incorrect dirty metadata")
++    state := s_drain
++  }
++  when (mshr.io.replay.fire()) {
++    val expected_cmd = Mux(replays === UInt(0), M_XLR,
++      Mux(replays === UInt(1), M_XSC, M_XRD))
++    assert(mshr.io.replay.bits.cmd === expected_cmd,
++      "LR/SC replay command or ordering changed")
++    assert(mshr.io.replay.bits.tag === replays,
++      "LR/SC replay tag changed")
++    when (replays === UInt(1)) {
++      assert(mshr.io.replay.bits.sdq_id === UInt(1),
++        "SC replay lost its store data queue entry")
++    }
++    replays := replays + UInt(1)
++  }
++  when (state === s_drain && mshr.io.req_pri_rdy) {
++    val expected_replays = Mux(scenario === UInt(0), UInt(1),
++      Mux(scenario === UInt(1), UInt(3), UInt(2)))
++    assert(replays === expected_replays, "LR/SC replay was lost")
++    replays := UInt(0)
++    scenario := scenario + UInt(1)
++    state := Mux(scenario === UInt(2), s_done, s_primary)
++  }
++
++  io.finished := state === s_done
++}
+diff --git a/rocket/src/main/scala/nbdcache.scala b/rocket/src/main/scala/nbdcache.scala
+index 011c277..6c8c958 100644
+--- a/rocket/src/main/scala/nbdcache.scala
++++ b/rocket/src/main/scala/nbdcache.scala
+@@ -306,9 +306,12 @@ class MSHR(id: Int)(implicit p: Parameters) extends L1HellaCacheModule()(p) {
+   rpq.io.enq.bits := io.req_bits
+   rpq.io.deq.ready := io.replay.ready && state === s_drain_rpq || state === s_invalid
+ 
++  val req_sec_fire = io.req_sec_val && io.req_sec_rdy
++  // Include a secondary write even if it arrives on the final refill beat.
++  val pending_cmd = Mux(req_sec_fire && isWrite(io.req_bits.cmd), io.req_bits.cmd, req.cmd)
+   val coh_on_grant = req.old_meta.coh.onGrant(
+                           incoming = io.mem_grant.bits,
+-                          pending = req.cmd)
++                          pending = pending_cmd)
+   val coh_on_hit =  io.req_bits.old_meta.coh.onHit(io.req_bits.cmd)
+ 
+   when (state === s_drain_rpq && !rpq.io.deq.valid) {
+@@ -337,11 +340,10 @@ class MSHR(id: Int)(implicit p: Parameters) extends L1HellaCacheModule()(p) {
+   when (io.wb_req.fire()) { // s_wb_req
+     state := Mux(io.wb_req.bits.requiresAck(), s_wb_resp, s_meta_clear)
+   }
+-  when (io.req_sec_val && io.req_sec_rdy) { // s_wb_req, s_wb_resp, s_refill_req
+-    //If we get a secondary miss that needs more permissions before we've sent
+-    //  out the primary miss's Acquire, we can upgrade the permissions we're 
+-    //  going to ask for in s_refill_req
+-    when(cmd_requires_second_acquire) {
++  when (req_sec_fire) {
++    // Upgrade permissions before the Acquire is sent, or remember a write
++    // (e.g. SC after LR) so the refill metadata is marked dirty.
++    when (cmd_requires_second_acquire || isWrite(io.req_bits.cmd)) {
+       req.cmd := io.req_bits.cmd
+     }
+   }
+diff --git a/src/main/scala/TestConfigs.scala b/src/main/scala/TestConfigs.scala
+index 1de621e..bcaad08 100644
+--- a/src/main/scala/TestConfigs.scala
++++ b/src/main/scala/TestConfigs.scala
+@@ -171,6 +171,7 @@ class WithUnitTest extends Config(
+     case UnitTests => (testParams: Parameters) => {
+       implicit val p = testParams
+       Seq(
++        Module(new MSHRLRSCSecondaryTest),
+         Module(new MultiWidthFifoTest),
+         Module(new SmiConverterTest),
+         Module(new AtosConverterTest),

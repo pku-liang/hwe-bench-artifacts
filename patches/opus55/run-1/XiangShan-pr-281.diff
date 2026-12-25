@@ -1,0 +1,201 @@
+diff --git a/src/main/scala/xiangshan/backend/rename/FreeList.scala b/src/main/scala/xiangshan/backend/rename/FreeList.scala
+index 34b095bd..99580338 100644
+--- a/src/main/scala/xiangshan/backend/rename/FreeList.scala
++++ b/src/main/scala/xiangshan/backend/rename/FreeList.scala
+@@ -70,8 +70,10 @@ class FreeList extends XSModule with HasFreeListConsts with HasCircularQueuePtrH
+   tailPtr := tailPtrNext
+ 
+   // allocate new pregs to rename instructions
+-  val freeRegs = distanceBetween(headPtr, tailPtr)
+-  val hasEnoughRegs = RegNext(freeRegs >= RenameWidth.U, true.B)
++  // number of free regs (freed regs enqueue at tailPtr and allocated regs dequeue at headPtr)
++  val freeRegs = distanceBetween(tailPtr, headPtr)
++  // registered for better timing, updated with the free regs of next cycle (see below)
++  val hasEnoughRegs = RegInit(true.B)
+   XSDebug(p"free regs: $freeRegs\n")
+ 
+ 
+@@ -90,18 +92,23 @@ class FreeList extends XSModule with HasFreeListConsts with HasCircularQueuePtrH
+     }
+     XSDebug(p"req:${io.allocReqs(i)} canAlloc:$hasEnoughRegs pdest:${io.pdests(i)}\n")
+   }
+-  val headPtrNext = Mux(hasEnoughRegs, newHeadPtrs.last, headPtr)
++  val headPtrAllocated = Mux(hasEnoughRegs, newHeadPtrs.last, headPtr)
+ 
+-  headPtr := Mux(io.redirect.valid, // mispredict or exception happen
++  val headPtrNext = Mux(io.redirect.valid, // mispredict or exception happen
+     Mux(io.redirect.bits.isException || io.redirect.bits.isFlushPipe, // TODO: need check by JiaWei
+       FreeListPtr(!tailPtrNext.flag, tailPtrNext.value),
+       Mux(io.redirect.bits.isMisPred,
+         checkPoints(io.redirect.bits.brTag.value),
+-        headPtrNext // replay
++        headPtrAllocated // replay
+       )
+     ),
+-    headPtrNext
++    headPtrAllocated
+   )
++  headPtr := headPtrNext
++
++  // up to RenameWidth regs may be allocated in one cycle, so only allow allocation
++  // when there will be at least RenameWidth free regs after this cycle's alloc/dealloc/redirect
++  hasEnoughRegs := distanceBetween(tailPtrNext, headPtrNext) >= RenameWidth.U
+ 
+   XSDebug(p"head:$headPtr tail:$tailPtr\n")
+ 
+diff --git a/src/test/scala/xiangshan/backend/rename/FreeListTest.scala b/src/test/scala/xiangshan/backend/rename/FreeListTest.scala
+new file mode 100644
+index 00000000..33d447cd
+--- /dev/null
++++ b/src/test/scala/xiangshan/backend/rename/FreeListTest.scala
+@@ -0,0 +1,150 @@
++package xiangshan.backend.rename
++
++import chisel3._
++import chiseltest._
++import org.scalatest._
++import org.scalatest.flatspec.AnyFlatSpec
++import org.scalatest.matchers.must.Matchers
++
++import scala.collection.mutable
++import scala.util.Random
++
++class FreeListTest extends AnyFlatSpec
++  with ChiselScalatestTester
++  with Matchers
++  with ParallelTestExecution
++  with HasFreeListConsts {
++
++  def initInputs(c: FreeList): Unit = {
++    c.io.redirect.valid.poke(false.B)
++    c.io.allocReqs.foreach(_.poke(false.B))
++    c.io.cpReqs.foreach(_.valid.poke(false.B))
++    c.io.deallocReqs.foreach(_.poke(false.B))
++    c.io.deallocPregs.foreach(_.poke(0.U))
++  }
++
++  // up to RenameWidth regs can be allocated in one cycle,
++  // so canAlloc should be true only when there are at least RenameWidth free regs
++  def expectCanAlloc(c: FreeList, freeRegs: Int): Boolean = {
++    val canAlloc = freeRegs >= RenameWidth
++    c.io.canAlloc.foreach(_.expect(canAlloc.B, s"free regs: $freeRegs"))
++    canAlloc
++  }
++
++  // send alloc requests and return the pdests of the requests
++  def alloc(c: FreeList, reqs: Seq[Boolean]): Seq[BigInt] = {
++    c.io.allocReqs.zip(reqs).foreach { case (req, valid) => req.poke(valid.B) }
++    c.io.pdests.zip(reqs).filter(_._2).map(_._1.peek().litValue)
++  }
++
++  def redirect(c: FreeList, isException: Boolean, isMisPred: Boolean, brTag: Int = 0): Unit = {
++    c.io.redirect.valid.poke(true.B)
++    c.io.redirect.bits.isException.poke(isException.B)
++    c.io.redirect.bits.isMisPred.poke(isMisPred.B)
++    c.io.redirect.bits.isReplay.poke(false.B)
++    c.io.redirect.bits.isFlushPipe.poke(false.B)
++    c.io.redirect.bits.brTag.flag.poke(false.B)
++    c.io.redirect.bits.brTag.value.poke(brTag.U)
++    c.clock.step(1)
++    c.io.redirect.valid.poke(false.B)
++  }
++
++  it should "not allow allocation when there are less than RenameWidth free regs" in {
++    // number of alloc requests in each cycle, 0 for random requests
++    for (allocWidth <- 0 to RenameWidth) {
++      test(new FreeList) { c =>
++        initInputs(c)
++        val rand = new Random(allocWidth)
++        val allocated = mutable.Set[BigInt]()
++        var freeRegs = FL_SIZE
++        var stallCycles = 0
++        while (stallCycles < 5) {
++          val reqs = Seq.tabulate(RenameWidth)(i => if (allocWidth == 0) rand.nextBoolean() else i < allocWidth)
++          val pdests = alloc(c, reqs)
++          if (expectCanAlloc(c, freeRegs)) {
++            for (pdest <- pdests) {
++              assert(pdest >= 32 && pdest < NRPhyRegs, s"invalid pdest $pdest")
++              assert(!allocated.contains(pdest), s"pdest $pdest is allocated twice")
++              allocated += pdest
++            }
++            freeRegs -= pdests.length
++          } else {
++            stallCycles += 1
++          }
++          c.clock.step(1)
++        }
++        assert(freeRegs < RenameWidth)
++      }
++    }
++  }
++
++  it should "allow allocation again once enough regs are freed" in {
++    test(new FreeList) { c =>
++      initInputs(c)
++      val allocated = mutable.Queue[BigInt]()
++      var freeRegs = FL_SIZE
++      while (expectCanAlloc(c, freeRegs)) {
++        val pdests = alloc(c, Seq.tabulate(RenameWidth)(_ < RenameWidth - 1))
++        allocated ++= pdests
++        freeRegs -= pdests.length
++        c.clock.step(1)
++      }
++      c.io.allocReqs.foreach(_.poke(false.B))
++
++      // free one reg per cycle
++      val freed = mutable.Set[BigInt]()
++      while (freeRegs < RenameWidth) {
++        expectCanAlloc(c, freeRegs)
++        val preg = allocated.dequeue()
++        c.io.deallocReqs(0).poke(true.B)
++        c.io.deallocPregs(0).poke(preg.U)
++        freed += preg
++        freeRegs += 1
++        c.clock.step(1)
++      }
++      c.io.deallocReqs(0).poke(false.B)
++
++      expectCanAlloc(c, freeRegs)
++      val pdests = alloc(c, Seq.fill(RenameWidth)(true))
++      assert(pdests.distinct.length == RenameWidth)
++      assert(freed.subsetOf(pdests.toSet), s"freed regs $freed should be allocated, got $pdests")
++      c.clock.step(1)
++      freeRegs -= RenameWidth
++      expectCanAlloc(c, freeRegs)
++    }
++  }
++
++  it should "recover free regs on redirect" in {
++    test(new FreeList) { c =>
++      initInputs(c)
++      // a branch with brTag 0 is renamed together with the first RenameWidth allocations
++      val brTag = 0
++      c.io.cpReqs(RenameWidth - 1).valid.poke(true.B)
++      c.io.cpReqs(RenameWidth - 1).bits.flag.poke(false.B)
++      c.io.cpReqs(RenameWidth - 1).bits.value.poke(brTag.U)
++      var freeRegs = FL_SIZE
++      def allocAll(): Unit = {
++        while (expectCanAlloc(c, freeRegs)) {
++          freeRegs -= alloc(c, Seq.fill(RenameWidth)(true)).length
++          c.clock.step(1)
++          c.io.cpReqs.foreach(_.valid.poke(false.B))
++        }
++        c.io.allocReqs.foreach(_.poke(false.B))
++      }
++
++      allocAll()
++      // mispredict: regs allocated after the branch are free again
++      redirect(c, isException = false, isMisPred = true, brTag = brTag)
++      freeRegs = FL_SIZE - RenameWidth
++      expectCanAlloc(c, freeRegs)
++      alloc(c, Seq.fill(RenameWidth)(true)) mustBe Seq.tabulate(RenameWidth)(i => BigInt(32 + RenameWidth + i))
++
++      allocAll()
++      // exception: all regs are free again
++      redirect(c, isException = true, isMisPred = false)
++      freeRegs = FL_SIZE
++      expectCanAlloc(c, freeRegs)
++      alloc(c, Seq.fill(RenameWidth)(true)) mustBe Seq.tabulate(RenameWidth)(i => BigInt(32 + i))
++    }
++  }
++}

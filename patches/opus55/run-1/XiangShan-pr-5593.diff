@@ -1,0 +1,266 @@
+diff --git a/src/main/scala/xiangshan/cache/dcache/Uncache.scala b/src/main/scala/xiangshan/cache/dcache/Uncache.scala
+index e27534062..77540d35b 100644
+--- a/src/main/scala/xiangshan/cache/dcache/Uncache.scala
++++ b/src/main/scala/xiangshan/cache/dcache/Uncache.scala
+@@ -340,6 +340,7 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+   val e0_req_valid = req.valid
+   val e0_req = req.bits
+ 
++  val e0_rejectVec = Wire(Vec(UncacheBufferSize, Bool()))
+   val e0_mergeVec = Wire(Vec(UncacheBufferSize, Bool()))
+   val e0_allocWaitSameVec = Wire(Vec(UncacheBufferSize, Bool()))
+   sizeForeach(i => {
+@@ -347,6 +348,7 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+     val isAddrMatch = addrMatch(e0_req, entries(i))
+     val canMerge1 = canMergePrimary(e0_req, entries(i), i.U)
+     val canMerge2 = canMergeSecondary(i.U)
++    e0_rejectVec(i) := valid && isAddrMatch && !canMerge1
+     e0_mergeVec(i) := valid && isAddrMatch && canMerge1 && canMerge2
+     e0_allocWaitSameVec(i) := valid && isAddrMatch && canMerge1 && !canMerge2
+   })
+@@ -357,7 +359,8 @@ class UncacheImp(outer: Uncache)extends LazyModuleImp(outer)
+   val (e0_allocIdx, e0_canAlloc) = PriorityEncoderWithFlag(e0_invalidVec)
+   val e0_allocWaitSame = e0_allocWaitSameVec.reduce(_ || _)
+   val e0_sid = Mux(e0_canMerge, e0_mergeIdx, e0_allocIdx)
+-  val e0_reject = do_uarch_drain || (!e0_canMerge && !e0_canAlloc)
++  // merge first; if not, an entry of the same block that can not be merged must block the alloc
++  val e0_reject = do_uarch_drain || !e0_canMerge && (!e0_canAlloc || e0_rejectVec.asUInt.orR)
+ 
+   // e0_fire is used to guarantee that it will not be rejected
+   when(e0_canMerge && e0_fire){
+diff --git a/src/test/scala/cache/UncacheConflictTest.scala b/src/test/scala/cache/UncacheConflictTest.scala
+new file mode 100644
+index 000000000..bf62cfb39
+--- /dev/null
++++ b/src/test/scala/cache/UncacheConflictTest.scala
+@@ -0,0 +1,230 @@
++package cache
++
++import chisel3._
++import chiseltest._
++import freechips.rocketchip.diplomacy.{AddressSet, LazyModule, LazyModuleImp, RegionType, TransferSizes}
++import freechips.rocketchip.tilelink.{TLManagerNode, TLMessages, TLSlaveParameters, TLSlavePortParameters}
++import org.chipsalliance.cde.config.Parameters
++import org.scalatest.flatspec.AnyFlatSpec
++import top.DefaultConfig
++import utility.{LogUtilsOptions, LogUtilsOptionsKey, PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{DebugOptionsKey, XSCoreParamsKey, XSTileKey}
++import xiangshan.cache.{MemoryOpConstants, Uncache}
++
++// Uncache with its TileLink port exposed, so that the test plays the role of the bus
++class UncacheConflictTestTop()(implicit p: Parameters) extends LazyModule {
++  val uncache = LazyModule(new Uncache())
++  val sinkNode = TLManagerNode(Seq(TLSlavePortParameters.v1(
++    managers = Seq(TLSlaveParameters.v1(
++      address = Seq(AddressSet(0, 0xffffffffL)),
++      regionType = RegionType.UNCACHED,
++      supportsGet = TransferSizes(1, 8),
++      supportsPutFull = TransferSizes(1, 8),
++      supportsPutPartial = TransferSizes(1, 8)
++    )),
++    beatBytes = 8
++  )))
++  sinkNode := uncache.clientNode
++
++  lazy val module = new UncacheConflictTestTopImp(this)
++}
++
++class UncacheConflictTestTopImp(outer: UncacheConflictTestTop) extends LazyModuleImp(outer) {
++  val u = outer.uncache.module
++  val bus = outer.sinkNode.makeIOs()
++  val enableOutstanding = IO(Input(Bool()))
++  val lsq = IO(chiselTypeOf(u.io.lsq))
++  val forward = IO(chiselTypeOf(u.io.forward))
++
++  u.io.hartId := 0.U
++  u.io.enableOutstanding := enableOutstanding
++  u.io.flush.valid := false.B
++  u.io.wfi.wfiReq := false.B
++  u.io.lsq <> lsq
++  u.io.forward <> forward
++}
++
++class UncacheConflictTest extends AnyFlatSpec with ChiselScalatestTester {
++  behavior of "Uncache"
++
++  val defaultConfig = new DefaultConfig
++  implicit val config: Parameters = defaultConfig.alterPartial({
++    case XSCoreParamsKey => defaultConfig(XSTileKey).head
++  }).alter((site, here, up) => {
++    case LogUtilsOptionsKey => LogUtilsOptions(
++      here(DebugOptionsKey).EnableDebug,
++      here(DebugOptionsKey).EnablePerfDebug,
++      here(DebugOptionsKey).FPGAPlatform,
++      here(DebugOptionsKey).EnableXMR
++    )
++    case PerfCounterOptionsKey => PerfCounterOptions(
++      enablePerfPrint = false,
++      enablePerfDB = false,
++      perfLevel = XSPerfLevel.VERBOSE,
++      perfDBHartID = 0
++    )
++  })
++
++  val addr = 0x80001000L
++
++  def init(c: UncacheConflictTestTopImp): Unit = {
++    c.enableOutstanding.poke(true.B)
++    c.lsq.req.valid.poke(false.B)
++    c.lsq.resp.ready.poke(true.B)
++    c.forward.foreach(_.valid.poke(false.B))
++    c.bus.head.a.ready.poke(false.B)
++    c.bus.head.d.valid.poke(false.B)
++  }
++
++  def pokeReq(c: UncacheConflictTestTopImp, cmd: UInt, mask: Int, data: BigInt, id: Int): Unit = {
++    val req = c.lsq.req
++    req.valid.poke(true.B)
++    req.bits.cmd.poke(cmd)
++    req.bits.addr.poke((addr + Integer.numberOfTrailingZeros(mask)).U)
++    req.bits.vaddr.poke((addr + Integer.numberOfTrailingZeros(mask)).U)
++    req.bits.data.poke(data.U)
++    req.bits.mask.poke(mask.U)
++    req.bits.id.poke(id.U)
++    req.bits.nc.poke(true.B)
++    req.bits.memBackTypeMM.poke(false.B)
++  }
++
++  def store(c: UncacheConflictTestTopImp, mask: Int, data: BigInt, id: Int): Unit =
++    pokeReq(c, MemoryOpConstants.M_XWR, mask, data, id)
++
++  // the request is accepted in this cycle, then the sid is returned in the next cycle
++  def expectAccept(c: UncacheConflictTestTopImp, id: Int, sid: Int): Unit = {
++    c.lsq.req.ready.expect(true.B)
++    c.clock.step()
++    c.lsq.req.valid.poke(false.B)
++    c.lsq.idResp.valid.expect(true.B)
++    c.lsq.idResp.bits.mid.expect(id.U)
++    c.lsq.idResp.bits.sid.expect(sid.U)
++  }
++
++  def expectBlocked(c: UncacheConflictTestTopImp, cycles: Int): Unit = {
++    for (_ <- 0 until cycles) {
++      c.lsq.req.ready.expect(false.B)
++      c.clock.step()
++      c.lsq.idResp.valid.expect(false.B)
++    }
++  }
++
++  // send the oldest request to the bus, return (source, mask, data, size)
++  def acquire(c: UncacheConflictTestTopImp): (BigInt, BigInt, BigInt, BigInt) = {
++    val a = c.bus.head.a
++    a.ready.poke(true.B)
++    a.valid.expect(true.B)
++    val res = (a.bits.source.peek().litValue, a.bits.mask.peek().litValue,
++      a.bits.data.peek().litValue, a.bits.size.peek().litValue)
++    c.clock.step()
++    a.ready.poke(false.B)
++    res
++  }
++
++  def grant(c: UncacheConflictTestTopImp, source: BigInt, size: BigInt): Unit = {
++    val d = c.bus.head.d
++    d.valid.poke(true.B)
++    d.bits.opcode.poke(TLMessages.AccessAck)
++    d.bits.param.poke(0.U)
++    d.bits.size.poke(size.U)
++    d.bits.source.poke(source.U)
++    d.bits.sink.poke(0.U)
++    d.bits.denied.poke(false.B)
++    d.bits.corrupt.poke(false.B)
++    d.bits.data.poke(0.U)
++    d.ready.expect(true.B)
++    c.clock.step()
++    d.valid.poke(false.B)
++  }
++
++  def expectResp(c: UncacheConflictTestTopImp, sid: Int): Unit = {
++    c.lsq.resp.valid.expect(true.B)
++    c.lsq.resp.bits.id.expect(sid.U)
++    c.clock.step()
++  }
++
++  def dut = {
++    val top = LazyModule(new UncacheConflictTestTop())
++    top.module
++  }
++
++  it should "block a non-mergeable store to the same word while the older store is not sent" in {
++    test(dut) { c =>
++      init(c)
++      store(c, mask = 0x03, data = 0x2211, id = 1)
++      expectAccept(c, id = 1, sid = 0)
++
++      // 0x03 | 0x04 is not continuous and naturally aligned, so they can not be merged
++      store(c, mask = 0x04, data = 0x330000, id = 2)
++      expectBlocked(c, 4)
++      c.bus.head.a.valid.expect(true.B)
++
++      // the older store goes alone
++      val (source, mask, data, size) = acquire(c)
++      assert(source == 0 && mask == 0x03 && (data & 0xffff) == 0x2211)
++      expectBlocked(c, 2)
++      c.bus.head.a.valid.expect(false.B)
++      grant(c, source, size)
++      c.lsq.req.ready.expect(false.B)
++      expectResp(c, 0)
++
++      // the conflict is gone, the store can enter now
++      expectAccept(c, id = 2, sid = 0)
++      val (source2, mask2, data2, _) = acquire(c)
++      assert(source2 == 0 && mask2 == 0x04 && ((data2 >> 16) & 0xff) == 0x33)
++    }
++  }
++
++  it should "block a non-mergeable store to the same word while the older store is inflight" in {
++    test(dut) { c =>
++      init(c)
++      store(c, mask = 0x03, data = 0x2211, id = 1)
++      expectAccept(c, id = 1, sid = 0)
++      val (source, _, _, size) = acquire(c)
++
++      // without the block, it would be sent while the older one is still inflight
++      store(c, mask = 0x30, data = 0x665500000000L, id = 2)
++      expectBlocked(c, 4)
++      c.bus.head.a.valid.expect(false.B)
++
++      grant(c, source, size)
++      c.lsq.req.ready.expect(false.B)
++      expectResp(c, 0)
++      expectAccept(c, id = 2, sid = 0)
++    }
++  }
++
++  it should "block a load to the same word as a buffered store" in {
++    test(dut) { c =>
++      init(c)
++      store(c, mask = 0xff, data = 0, id = 1)
++      expectAccept(c, id = 1, sid = 0)
++
++      pokeReq(c, MemoryOpConstants.M_XRD, mask = 0xff, data = 0, id = 2)
++      expectBlocked(c, 4)
++    }
++  }
++
++  it should "still accept a mergeable store to the same word" in {
++    test(dut) { c =>
++      init(c)
++      store(c, mask = 0x0f, data = 0x44332211L, id = 1)
++      expectAccept(c, id = 1, sid = 0)
++      val (source, _, _, size) = acquire(c)
++
++      // the older one is inflight: allocate a new entry waiting for it
++      store(c, mask = 0xf0, data = BigInt("8877665500000000", 16), id = 2)
++      expectAccept(c, id = 2, sid = 1)
++      // can not merge with the inflight entry 0, but can merge into entry 1
++      store(c, mask = 0x30, data = BigInt("0000aa9900000000", 16), id = 3)
++      expectAccept(c, id = 3, sid = 1)
++      c.bus.head.a.valid.expect(false.B)
++
++      grant(c, source, size)
++      expectResp(c, 0)
++      val (source2, mask2, data2, _) = acquire(c)
++      assert(source2 == 1 && mask2 == 0xf0 && (data2 >> 32) == BigInt("8877aa99", 16))
++    }
++  }
++}

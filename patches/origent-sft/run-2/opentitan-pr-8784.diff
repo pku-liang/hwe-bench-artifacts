@@ -1,0 +1,139 @@
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index c2752e19a..7c10bb1a5 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -95,6 +95,7 @@ module tlul_adapter_sram
+   tl_d2h_t tl_o_int;
+   tlul_sram_byte #(
+     .EnableIntg(ByteAccess & CmdIntgCheck & !ErrOnWrite),
++    .EnableRspIntg(EnableRspIntgGen),
+     .Outstanding(Outstanding)
+   ) u_sram_byte (
+     .clk_i,
+diff --git a/hw/ip/tlul/rtl/tlul_sram_byte.sv b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+index 8cb8409bf..bec37cf93 100644
+--- a/hw/ip/tlul/rtl/tlul_sram_byte.sv
++++ b/hw/ip/tlul/rtl/tlul_sram_byte.sv
+@@ -17,6 +17,7 @@
+  */
+ module tlul_sram_byte import tlul_pkg::*; #(
+   parameter bit EnableIntg  = 0,  // Enable integrity handling at byte level
++  parameter bit EnableRspIntg = 1, // Enable generation of response integrity
+   parameter int Outstanding = 1
+ ) (
+   input clk_i,
+@@ -71,6 +72,15 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   logic byte_req_ack;
+   logic a_ack_q;
+ 
++  // Original partial-write transaction attributes, latched while the RMW
++  // sequence is in flight so the host-visible response is independent of the
++  // internal full-word read and write.
++  logic byte_wr_in_progress;
++  logic       final_wb_done;
++  logic       final_wb_resp_ready;
++  logic [top_pkg::TL_SZW-1:0] final_wb_size;
++  logic [top_pkg::TL_AIW-1:0] final_wb_source;
++
+   assign a_ack = tl_i.a_valid & tl_o.a_ready;
+   assign sram_a_ack = tl_sram_o.a_valid & tl_sram_i.a_ready;
+   assign sram_d_ack = tl_sram_i.d_valid & tl_sram_o.d_ready;
+@@ -95,6 +105,33 @@ module tlul_sram_byte import tlul_pkg::*; #(
+     assign a_ack_q = 1'b0;
+   end
+ 
++  if (EnableIntg) begin : p_final_wb_regs
++    always_ff @(posedge clk_i or negedge rst_ni) begin
++      if (!rst_ni) begin
++        byte_wr_in_progress <= 1'b0;
++        final_wb_done <= 1'b0;
++        final_wb_size <= '0;
++        final_wb_source <= '0;
++      end else begin
++        byte_wr_in_progress <= (byte_wr_in_progress & ~final_wb_resp_ready) || byte_req_ack;
++        if (final_wb_done) begin
++          final_wb_done <= ~final_wb_resp_ready;
++        end else begin
++          final_wb_done <= (wr_phase !== 1'b1) ? 1'b0 : sram_a_ack && wr_phase;
++        end
++        if (byte_req_ack) begin
++          final_wb_size <= tl_i.a_size;
++          final_wb_source <= tl_i.a_source;
++        end
++      end
++    end
++  end else begin : p_final_wb_tie
++    assign byte_wr_in_progress = 1'b0;
++    assign final_wb_done = 1'b0;
++    assign final_wb_size = '0;
++    assign final_wb_source = '0;
++  end
++
+   // state machine handling
+   always_comb begin
+     stall_host = 1'b0;
+@@ -252,6 +289,34 @@ module tlul_sram_byte import tlul_pkg::*; #(
+   if (EnableIntg) begin : gen_intg_hookup
+     assign tl_sram_o = (sel_int == SelInt) ? tl_h2d_intg : tl_i;
+ 
++    // Response metadata constructed from the original transaction.  It is
++    // returned independently of the metadata in the adapter's request FIFO,
++    // which can be contaminated by the internal RMW transactions.
++    tl_d2h_t final_wb_resp, final_wb_resp_intg;
++
++    assign final_wb_resp = '{
++      d_valid  : (byte_wr_in_progress & final_wb_done),
++      d_opcode : AccessAck,
++      d_param  : '0,
++      d_size   : final_wb_size,
++      d_source : final_wb_source,
++      d_sink   : 1'b0,
++      d_data   : '0,
++      d_user   : '{rsp_intg: 7'(0), data_intg: 7'(1)},
++      d_error  : tl_sram_i.d_error,
++      a_ready  : tl_sram_i.a_ready & ~stall_host & fifo_rdy
++    };
++
++    tlul_rsp_intg_gen #(
++      .EnableRspIntgGen(EnableRspIntg),
++      .EnableDataIntgGen(1'b0)
++    ) u_rsp_intg_gen (
++      .tl_i(final_wb_resp),
++      .tl_o(final_wb_resp_intg)
++    );
++
++    assign final_wb_resp_ready = (byte_wr_in_progress & final_wb_done) & tl_i.d_ready;
++
+     logic [top_pkg::TL_SZW-1:0] a_size;
+     prim_fifo_sync #(
+       .Width(top_pkg::TL_SZW),
+@@ -278,15 +343,20 @@ module tlul_sram_byte import tlul_pkg::*; #(
+       // pass a_ready through directly if we are not stalling
+       tl_o.a_ready = tl_sram_i.a_ready & ~stall_host & fifo_rdy;
+ 
+-      // when internal logic has taken over, do not show response to host during
+-      // read phase.  During write phase, allow the host to see the completion.
+-      // TODO(#7461): change rd_wait back to stall_host once the issue is resolved.
+-      tl_o.d_valid = tl_sram_i.d_valid & ~rd_wait;
+-
+-      // the size returned by tl_sram_i does not always correspond to the actual
+-      // transaction size in cases where a read modify write operation is
+-      // performed. Hence, we always return the registered size here.
+-      tl_o.d_size  = (tl_o.d_valid) ? a_size : '0;
++      if (byte_wr_in_progress & final_wb_done) begin
++        tl_o = final_wb_resp;
++        tl_o.d_user.rsp_intg = final_wb_resp_intg.d_user.rsp_intg;
++      end else begin
++        // while an RMW is in flight, hold the host response so that an internal
++        // completion cannot be mistaken for the original transaction response.
++        tl_o.d_valid = byte_wr_in_progress ? 1'b0 :
++                      (tl_sram_i.d_valid & ~rd_wait);
++
++        // the size returned by tl_sram_i does not always correspond to the actual
++        // transaction size in cases where a read modify write operation is
++        // performed. Hence, we always return the registered size here.
++        tl_o.d_size  = (tl_o.d_valid) ? a_size : '0;
++      end
+     end
+ 
+   end else begin : gen_tieoffs

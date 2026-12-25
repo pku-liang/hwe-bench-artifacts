@@ -1,0 +1,102 @@
+diff --git a/hw/ip/csrng/data/csrng.hjson b/hw/ip/csrng/data/csrng.hjson
+index fe19326e67..63ca912a43 100644
+--- a/hw/ip/csrng/data/csrng.hjson
++++ b/hw/ip/csrng/data/csrng.hjson
+@@ -380,7 +380,7 @@
+                 0x0: Request completed successfully.
+                 0x1: Request completed with an invalid application command error.
+                      This error indicates that the issued application command doesn't represent a valid operation.
+-                     If this error appears, the main state machine will hang and the entropy complex has to be restarted.
++                     The invalid command is ignored and CSRNG continues to operate.
+                 0x2: Request completed with an invalid counter drbg generation command error.
+                      This error indicates that CSRNG entropy was generated for a command that is not a generate command.
+                      In this case the entropy should not be considered as valid.
+diff --git a/hw/ip/csrng/doc/registers.md b/hw/ip/csrng/doc/registers.md
+index 84864d6770..7f657eaaf1 100644
+--- a/hw/ip/csrng/doc/registers.md
++++ b/hw/ip/csrng/doc/registers.md
+@@ -210,7 +210,7 @@ To check whether a command was succesful, wait for [`INTR_STATE.CS_CMD_REQ_DONE`
+ 0x0: Request completed successfully.
+ 0x1: Request completed with an invalid application command error.
+      This error indicates that the issued application command doesn't represent a valid operation.
+-     If this error appears, the main state machine will hang and the entropy complex has to be restarted.
++     The invalid command is ignored and CSRNG continues to operate.
+ 0x2: Request completed with an invalid counter drbg generation command error.
+      This error indicates that CSRNG entropy was generated for a command that is not a generate command.
+      In this case the entropy should not be considered as valid.
+diff --git a/hw/ip/csrng/doc/theory_of_operation.md b/hw/ip/csrng/doc/theory_of_operation.md
+index 73e4489907..6ffa4509c6 100644
+--- a/hw/ip/csrng/doc/theory_of_operation.md
++++ b/hw/ip/csrng/doc/theory_of_operation.md
+@@ -47,7 +47,8 @@ This process repeats until the `glen` field value has been matched.
+ Because each request is pipelined, requests from other `cmd_stage` blocks can be processed before the original generate command is completely done.
+ This provides some interleaving of commands since a generate command can be programmed to take a very long time.
+ 
+-When sending an unsupported or illegal command, `CS_MAIN_SM_ALERT` will be triggered, but there will be no status response or indication of which app the error occurred in.
++When sending an unsupported or illegal command, `CS_MAIN_SM_ALERT` will be triggered.
++The command is discarded and the affected command staging interface remains usable.
+ 
+ #### Working State Values
+ The CSRNG working state data base (`state_db`) contains the current working state for a given DRBG instance.
+diff --git a/hw/ip/csrng/rtl/csrng_cmd_stage.sv b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+index 2dcfaba1ab..552673f7bd 100644
+--- a/hw/ip/csrng/rtl/csrng_cmd_stage.sv
++++ b/hw/ip/csrng/rtl/csrng_cmd_stage.sv
+@@ -325,10 +325,17 @@ module csrng_cmd_stage import csrng_pkg::*; #(
+           end
+         end
+         GenCmdChk: begin
+-          if (cmd_gen_flag_q) begin
+-            cmd_gen_cnt_dec = 1'b1;
++          if (!(cmd_gen_cmd_q[2:0] inside {INS, RES, GEN, UPD, UNI})) begin
++            // The main state machine rejects unsupported commands and raises a recoverable
++            // alert. It does not issue a command ack in that case, so do not wait for one
++            // here as that would leave this command staging path unusable.
++            state_d = Idle;
++          end else begin
++            if (cmd_gen_flag_q) begin
++              cmd_gen_cnt_dec = 1'b1;
++            end
++            state_d = CmdAck;
+           end
+-          state_d = CmdAck;
+         end
+         CmdAck: begin
+           if (cmd_ack_i) begin
+diff --git a/hw/ip/csrng/rtl/csrng_core.sv b/hw/ip/csrng/rtl/csrng_core.sv
+index 21f5c0812b..5778ec1e50 100644
+--- a/hw/ip/csrng/rtl/csrng_core.sv
++++ b/hw/ip/csrng/rtl/csrng_core.sv
+@@ -912,8 +912,8 @@ module csrng_core import csrng_pkg::*; #(
+   // cmd ack sts
+   assign hw2reg.sw_cmd_sts.cmd_sts.de = sw_sts_ack;
+   assign hw2reg.sw_cmd_sts.cmd_sts.d =
+-      ((shid_q == StateId'(NApps-1)) && cs_main_sm_invalid_cmd_seq) ? CMD_STS_INVALID_ACMD :
+-      ((shid_q == StateId'(NApps-1)) && cs_main_sm_alert)           ? CMD_STS_INVALID_CMD_SEQ :
++      ((shid_q == StateId'(NApps-1)) && cs_main_sm_alert)           ? CMD_STS_INVALID_ACMD :
++      ((shid_q == StateId'(NApps-1)) && cs_main_sm_invalid_cmd_seq) ? CMD_STS_INVALID_CMD_SEQ :
+       cmd_stage_ack_sts[NApps-1];
+   // genbits
+   assign hw2reg.genbits_vld.genbits_vld.d = genbits_stage_vldo_sw;
+diff --git a/hw/ip/csrng/rtl/csrng_main_sm.sv b/hw/ip/csrng/rtl/csrng_main_sm.sv
+index b47dbe14f2..3ea5b401ae 100644
+--- a/hw/ip/csrng/rtl/csrng_main_sm.sv
++++ b/hw/ip/csrng/rtl/csrng_main_sm.sv
+@@ -155,9 +155,14 @@ module csrng_main_sm import csrng_pkg::*; #(
+                 state_d = MainSmUninstantPrep;
+               end
+             end else begin
+-              // Command was not supported.
+-              state_d = MainSmIdle;
+-              main_sm_alert_o = 1'b1;
++              // Command was not supported. Wait for the end of the command so that any
++              // additional command words are consumed before raising the error.
++              if (acmd_eop_i) begin
++                state_d = MainSmIdle;
++                main_sm_alert_o = 1'b1;
++                // Discard any additional data that was received with the invalid command.
++                clr_adata_packer_o = 1'b1;
++              end
+             end
+           end
+         end

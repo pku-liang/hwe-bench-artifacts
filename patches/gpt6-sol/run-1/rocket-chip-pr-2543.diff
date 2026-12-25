@@ -1,0 +1,111 @@
+diff --git a/src/main/scala/groundtest/TraceGen.scala b/src/main/scala/groundtest/TraceGen.scala
+index 96b9e43f..b07c7d8b 100644
+--- a/src/main/scala/groundtest/TraceGen.scala
++++ b/src/main/scala/groundtest/TraceGen.scala
+@@ -205,13 +205,15 @@ class TagMan(val logNumTags : Int) extends Module {
+ // Trace generator
+ // ===============
+ 
+-class TraceGenerator(val params: TraceGenParams)(implicit val p: Parameters) extends Module
++class TraceGenerator(val params: TraceGenParams, hartIdWidth: Int)(implicit val p: Parameters) extends Module
+     with HasTraceGenParams {
++  def this(params: TraceGenParams)(implicit p: Parameters) = this(params, log2Up(params.numGens))(p)
++
+   val io = new Bundle {
+     val finished = Bool(OUTPUT)
+     val timeout = Bool(OUTPUT)
+     val mem = new HellaCacheIO
+-    val hartid = UInt(INPUT, log2Up(numGens))
++    val hartid = UInt(INPUT, hartIdWidth)
+   }
+ 
+   val totalNumAddrs = addressBag.size + numExtraAddrs
+@@ -610,7 +612,7 @@ class TraceGenTile private(
+ 
+ class TraceGenTileModuleImp(outer: TraceGenTile) extends GroundTestTileModuleImp(outer) {
+ 
+-  val tracegen = Module(new TraceGenerator(outer.params))
++  val tracegen = Module(new TraceGenerator(outer.params, outer.hartIdSinkNode.bundle.getWidth))
+   tracegen.io.hartid := outer.hartIdSinkNode.bundle
+ 
+   outer.dcacheOpt foreach { dcache =>
+diff --git a/src/main/scala/rocket/Frontend.scala b/src/main/scala/rocket/Frontend.scala
+index ae5653a6..74507b0e 100644
+--- a/src/main/scala/rocket/Frontend.scala
++++ b/src/main/scala/rocket/Frontend.scala
+@@ -64,7 +64,7 @@ class Frontend(val icacheParams: ICacheParams, staticIdForMetadataUseOnly: Int)(
+   val icache = LazyModule(new ICache(icacheParams, staticIdForMetadataUseOnly))
+   val masterNode = icache.masterNode
+   val slaveNode = icache.slaveNode
+-  val resetVectorSinkNode = BundleBridgeSink[UInt](Some(() => UInt(masterNode.edges.out.head.bundle.addressBits.W)))
++  val resetVectorSinkNode = BundleBridgeSink[UInt](Some(() => UInt(p(XLen).W)))
+ }
+ 
+ class FrontendBundle(val outer: Frontend) extends CoreBundle()(outer.p) {
+@@ -109,7 +109,7 @@ class FrontendModule(outer: Frontend) extends LazyModuleImp(outer)
+   s1_valid := s0_valid
+   val s1_pc = Reg(UInt(width=vaddrBitsExtended))
+   val s1_speculative = Reg(Bool())
+-  val s2_pc = RegInit(t = UInt(width = vaddrBitsExtended), alignPC(io_reset_vector))
++  val s2_pc = RegInit(t = UInt(width = vaddrBitsExtended), alignPC(io_reset_vector(vaddrBitsExtended-1, 0)))
+   val s2_btb_resp_valid = if (usingBTB) Reg(Bool()) else false.B
+   val s2_btb_resp_bits = Reg(new BTBResp)
+   val s2_btb_taken = s2_btb_resp_valid && s2_btb_resp_bits.taken
+diff --git a/src/main/scala/subsystem/HasTiles.scala b/src/main/scala/subsystem/HasTiles.scala
+index 752cbc45..a762c546 100644
+--- a/src/main/scala/subsystem/HasTiles.scala
++++ b/src/main/scala/subsystem/HasTiles.scala
+@@ -32,8 +32,7 @@ case object SubsystemExternalHartIdWidthKey extends Field[Option[Int]](None)
+ 
+ /** Whether per-tile reset vectors are going to be driven as inputs into the subsystem.
+   *
+-  * Unlike the hart ids, the reset vector width is determined by the sinks within the tiles,
+-  * based on the size of the address map visible to the tiles.
++  * Every tile uses the configured XLEN as its reset-vector input width.
+   */
+ case object SubsystemExternalResetVectorKey extends Field[Boolean](true)
+ 
+diff --git a/src/main/scala/tile/BaseTile.scala b/src/main/scala/tile/BaseTile.scala
+index 874f7c84..e3ad37c7 100644
+--- a/src/main/scala/tile/BaseTile.scala
++++ b/src/main/scala/tile/BaseTile.scala
+@@ -198,7 +198,8 @@ abstract class BaseTile private (val crossing: ClockCrossingType, q: Parameters)
+ 
+   private val reset_vector = BundleBridgeIdentityNode[UInt]()
+   val resetVectorNode: BundleBridgeNode[UInt] = BundleBroadcast[UInt]() := reset_vector
+-  val resetVectorSinkNode = BundleBridgeSink[UInt](Some(() => UInt(visiblePhysAddrBits.W)))
++  // Keep the reset-vector bridge width the same across tiles with different address maps.
++  val resetVectorSinkNode = BundleBridgeSink[UInt](Some(() => UInt(xLen.W)))
+   resetVectorSinkNode := resetVectorNode
+ 
+   // Node for legacy instruction trace from core
+diff --git a/src/main/scala/tile/Core.scala b/src/main/scala/tile/Core.scala
+index 114443ea..e42d20e3 100644
+--- a/src/main/scala/tile/Core.scala
++++ b/src/main/scala/tile/Core.scala
+@@ -6,6 +6,7 @@ import Chisel._
+ 
+ import freechips.rocketchip.config._
+ import freechips.rocketchip.rocket._
++import freechips.rocketchip.subsystem.SubsystemExternalHartIdWidthKey
+ import freechips.rocketchip.util._
+ 
+ case object XLen extends Field[Int]
+@@ -104,12 +105,12 @@ trait HasCoreParameters extends HasTileParameters {
+     require(vMemDataBits >= eLen && vLen % vMemDataBits == 0, s"vMemDataBits ($vMemDataBits) must divide vLen ($vLen) and be no less than eLen ($eLen)")
+   }
+ 
+-  lazy val hartIdLen: Int = p(MaxHartIdBits)
++  lazy val hartIdLen: Int = p(MaxHartIdBits) max p(SubsystemExternalHartIdWidthKey).getOrElse(0)
+   lazy val resetVectorLen: Int = {
+-    val externalLen = paddrBits
+-    require(externalLen <= xLen, s"External reset vector length ($externalLen) must be <= XLEN ($xLen)")
+-    require(externalLen <= vaddrBitsExtended, s"External reset vector length ($externalLen) must be <= virtual address bit width ($vaddrBitsExtended)")
+-    externalLen
++    val physicalLen = paddrBits
++    require(physicalLen <= xLen, s"Physical address width ($physicalLen) must be <= XLEN ($xLen)")
++    require(physicalLen <= vaddrBitsExtended, s"Physical address width ($physicalLen) must be <= virtual address bit width ($vaddrBitsExtended)")
++    xLen
+   }
+ 
+   // Print out log of committed instructions and their writeback values.

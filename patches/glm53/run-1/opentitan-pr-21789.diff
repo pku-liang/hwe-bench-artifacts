@@ -1,0 +1,177 @@
+diff --git a/hw/ip/i2c/data/i2c.hjson b/hw/ip/i2c/data/i2c.hjson
+index 3a43221d0e..3c7e98f993 100644
+--- a/hw/ip/i2c/data/i2c.hjson
++++ b/hw/ip/i2c/data/i2c.hjson
+@@ -105,11 +105,27 @@
+   param_list: [
+     { name: "FifoDepth",
+       desc: '''
+-            Depth of FMT, RX, TX, and ACQ FIFOs.
++            Depth of FMT, RX, and TX FIFOs.
+             The maximum supported value is 2^12-1, although much lower values are recommended to keep area requirements reasonable.
+             ''',
+       type: "int",
+       default: "64",
++    },
++    { name: "AcqFifoDepth",
++      desc: '''
++            Depth of the ACQ FIFO.
++            In target mode, one ACQ FIFO entry is allocated for the address byte following START,
++            one entry for each received write-data byte, and one entry for the terminating STOP
++            (or repeated START) condition. The ACQ FIFO is deliberately deeper than the other
++            FIFOs so that a long, standards-compliant single write transaction - such as an
++            SMBus Block Write of up to 255 data bytes plus overhead bytes - can run to completion
++            and be drained by firmware after the STOP condition, instead of forcing the target
++            to stretch SCL and require FIFO servicing while the transaction is still on the bus.
++            The maximum supported value is 2^12-1, although much lower values are recommended
++            to keep area requirements reasonable.
++            ''',
++      type: "int",
++      default: "512",
+     }
+   ],
+   features: [
+diff --git a/hw/ip/i2c/doc/theory_of_operation.md b/hw/ip/i2c/doc/theory_of_operation.md
+index 67bd78d371..c9c942abda 100644
+--- a/hw/ip/i2c/doc/theory_of_operation.md
++++ b/hw/ip/i2c/doc/theory_of_operation.md
+@@ -104,6 +104,8 @@ When the target accepts a transaction, it inserts the transaction address, read/
+ ACQ FIFO output corresponds to [`ACQDATA`](registers.md#acqdata).
+ If the transaction is a write operation (R/W bit = 0), the target proceeds to read bytes from the bus and insert them into ACQ FIFO until the host terminates the transaction by sending a STOP or a repeated START signal.
+ A STOP or repeated START indicator is inserted into ACQ FIFO as the next entry following the last byte received, in which case other bits may be junk.
++The ACQ FIFO is deeper than the other FIFOs (its depth is set by the `AcqFifoDepth` parameter) so that a long single write transaction - such as a maximum-length SMBus Block Write, which consists of up to 255 data bytes plus overhead bytes - can run to completion with room left over for the terminating STOP or repeated START entry.
++This allows software to drain the ACQ FIFO after the write transaction has finished, rather than forcing the target to stretch SCL and requiring FIFO servicing while the transaction is still on the bus.
+ The following diagram shows consecutive entries inserted into ACQ FIFO during a write operation:
+ 
+ ![](../doc/I2C_acq_fifo_write.svg)
+@@ -190,6 +192,7 @@ In the first two scenarios, it is after the ACK bit sent by the target, in the l
+ 
+ #### Stretching during write
+ - Similar to the scenario above, if the host tries to write a data byte into the ACQ FIFO when there is no available space, the clock is also stretched after the ACK bit.
++  Since the ACQ FIFO is deep enough for the longest standards-compliant single write transaction (see [Acquired Formatted Data](#acquired-formatted-data)), this situation only arises for write transactions that exceed the ACQ FIFO depth, or when earlier, unhandled entries are still resident in the ACQ FIFO.
+ - The `acq_full` interrupt is generated to alert software to such a situation.
+ 
+ #### Stretching during read
+diff --git a/hw/ip/i2c/rtl/i2c_core.sv b/hw/ip/i2c/rtl/i2c_core.sv
+index 1d6b8d76ce..702c3ee561 100644
+--- a/hw/ip/i2c/rtl/i2c_core.sv
++++ b/hw/ip/i2c/rtl/i2c_core.sv
+@@ -6,7 +6,13 @@
+ 
+ module i2c_core import i2c_pkg::*;
+ #(
+-  parameter int                    FifoDepth = 64
++  // Depths of the FMT, RX and TX FIFOs.
++  parameter int                    FifoDepth = 64,
++  // Depth of the ACQ FIFO. Deeper than the other FIFOs so that a long
++  // standards-compliant write transaction (e.g. an SMBus Block Write) can
++  // complete and be handled by firmware after the STOP condition, rather than
++  // requiring firmware to drain the ACQ FIFO while the transaction is on the bus.
++  parameter int                    AcqFifoDepth = 512
+ ) (
+   input                            clk_i,
+   input                            rst_ni,
+@@ -39,6 +45,9 @@ module i2c_core import i2c_pkg::*;
+   // Number of bits required to represent the FIFO level/depth.
+   localparam int unsigned FifoDepthW = $clog2(FifoDepth + 1);
+ 
++  // Number of bits required to represent the ACQ FIFO level/depth.
++  localparam int unsigned AcqFifoDepthW = $clog2(AcqFifoDepth + 1);
++
+   // Maximum number of bits required to represent the level/depth of any FIFO.
+   localparam int unsigned MaxFifoDepthW = 12;
+ 
+@@ -120,7 +129,7 @@ module i2c_core import i2c_pkg::*;
+   logic                     acq_fifo_wvalid;
+   logic                     acq_fifo_wready;
+   logic [9:0]               acq_fifo_wdata;
+-  logic [FifoDepthW-1:0]    acq_fifo_depth;
++  logic [AcqFifoDepthW-1:0] acq_fifo_depth;
+   logic                     acq_fifo_rvalid;
+   logic                     acq_fifo_rready;
+   logic [9:0]               acq_fifo_rdata;
+@@ -357,7 +366,7 @@ module i2c_core import i2c_pkg::*;
+   prim_fifo_sync #(
+     .Width(10),
+     .Pass(1'b0),
+-    .Depth(FifoDepth)
++    .Depth(AcqFifoDepth)
+   ) u_i2c_acqfifo (
+     .clk_i,
+     .rst_ni,
+@@ -395,7 +404,8 @@ module i2c_core import i2c_pkg::*;
+   );
+ 
+   i2c_fsm #(
+-    .FifoDepth(FifoDepth)
++    .FifoDepth(FifoDepth),
++    .AcqFifoDepth(AcqFifoDepth)
+   ) u_i2c_fsm (
+     .clk_i,
+     .rst_ni,
+@@ -680,5 +690,6 @@ module i2c_core import i2c_pkg::*;
+   );
+ 
+   `ASSERT_INIT(FifoDepthValid_A, FifoDepth > 0 && FifoDepthW <= MaxFifoDepthW)
++  `ASSERT_INIT(AcqFifoDepthValid_A, AcqFifoDepth > 0 && AcqFifoDepthW <= MaxFifoDepthW)
+ 
+ endmodule
+diff --git a/hw/ip/i2c/rtl/i2c_fsm.sv b/hw/ip/i2c/rtl/i2c_fsm.sv
+index 68520c8ea6..d2040e3478 100644
+--- a/hw/ip/i2c/rtl/i2c_fsm.sv
++++ b/hw/ip/i2c/rtl/i2c_fsm.sv
+@@ -7,7 +7,10 @@
+ module i2c_fsm import i2c_pkg::*;
+ #(
+   parameter int FifoDepth = 64,
+-  localparam int FifoDepthWidth = $clog2(FifoDepth+1)
++  // Depth of the ACQ FIFO, see `AcqFifoDepth` in i2c.hjson.
++  parameter int AcqFifoDepth = 512,
++  localparam int FifoDepthWidth = $clog2(FifoDepth+1),
++  localparam int AcqFifoDepthWidth = $clog2(AcqFifoDepth+1)
+ ) (
+   input        clk_i,  // clock
+   input        rst_ni, // active low reset
+@@ -42,7 +45,7 @@ module i2c_fsm import i2c_pkg::*;
+ 
+   output logic       acq_fifo_wvalid_o, // high if there is valid data in acq_fifo
+   output logic [9:0] acq_fifo_wdata_o,  // byte and signal in acq_fifo read from target
+-  input [FifoDepthWidth-1:0] acq_fifo_depth_i,
++  input [AcqFifoDepthWidth-1:0] acq_fifo_depth_i,
+   output logic       acq_fifo_wready_o, // local version of ready
+   input [9:0]        acq_fifo_rdata_i,  // only used for assertion
+ 
+@@ -342,9 +345,9 @@ module i2c_fsm import i2c_pkg::*;
+   // space for this entry, the target module would need to stretch the
+   // repeat start / stop indication.  If a system does not support stretching,
+   // there's no good way for a stop to be NACK'd.
+-  logic [FifoDepthWidth-1:0] acq_fifo_remainder;
+-  assign acq_fifo_remainder = FifoDepth - acq_fifo_depth_i;
+-  assign acq_fifo_wready = acq_fifo_remainder > FifoDepthWidth'(1'b1);
++  logic [AcqFifoDepthWidth-1:0] acq_fifo_remainder;
++  assign acq_fifo_remainder = AcqFifoDepth - acq_fifo_depth_i;
++  assign acq_fifo_wready = acq_fifo_remainder > AcqFifoDepthWidth'(1'b1);
+ 
+   // State definitions
+   typedef enum logic [5:0] {
+@@ -811,7 +814,7 @@ module i2c_fsm import i2c_pkg::*;
+   // Only the fifo depth is checked here, because stretch_tx is only evaluated by the
+   // fsm on the read path. This means a read start byte has already been deposited.
+   assign stretch_tx = ~tx_fifo_rvalid_i |
+-                      (acq_fifo_depth_i > FifoDepthWidth'(1'b1));
++                      (acq_fifo_depth_i > AcqFifoDepthWidth'(1'b1));
+ 
+   // Only used for assertion
+   logic unused_acq_rdata;
+diff --git a/hw/ip/i2c/rtl/i2c_reg_pkg.sv b/hw/ip/i2c/rtl/i2c_reg_pkg.sv
+index 687cebcdba..a5b6c87247 100644
+--- a/hw/ip/i2c/rtl/i2c_reg_pkg.sv
++++ b/hw/ip/i2c/rtl/i2c_reg_pkg.sv
+@@ -8,6 +8,7 @@ package i2c_reg_pkg;
+ 
+   // Param list
+   parameter int FifoDepth = 64;
++  parameter int AcqFifoDepth = 512;
+   parameter int NumAlerts = 1;
+ 
+   // Address widths within the block

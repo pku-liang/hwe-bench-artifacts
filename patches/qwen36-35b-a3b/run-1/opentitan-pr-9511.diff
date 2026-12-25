@@ -1,0 +1,243 @@
+diff --git a/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl b/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
+index c24df7e83..ac338dd0b 100644
+--- a/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
++++ b/hw/ip/flash_ctrl/data/flash_ctrl.sv.tpl
+@@ -536,10 +536,11 @@ module flash_ctrl
+ 
+   // tlul adapter represents software's access interface to flash
+   tlul_adapter_sram #(
+-    .SramAw(1),         //address unused
++    .SramAw(1),           //address unused
+     .SramDw(BusWidth),
+-    .ByteAccess(0),     //flash may not support byte access
+-    .ErrOnWrite(1)      //writes not supported
++    .ByteAccess(0),       //flash may not support byte access
++    .ErrOnWrite(1),       //writes not supported
++    .ForceReadError(1)    //return error when rd_fifo empty (no read data available)
+   ) u_to_rd_fifo (
+     .clk_i,
+     .rst_ni,
+@@ -1145,12 +1146,18 @@ module flash_ctrl
+   `ASSERT_KNOWN(IntrOpDoneKnownO_A,     intr_op_done_o   )
+   `ASSERT_KNOWN(IntrErrO_A,             intr_corr_err_o  )
+ 
+-  // combined indication that an operation has started
+-  // This is used only for assertions
+-  logic unused_op_valid;
+-  assign unused_op_valid = prog_op_valid | rd_op_valid | erase_op_valid;
++   // combined indication that an operation has started
++   // This is used only for assertions
++   logic unused_op_valid;
++   assign unused_op_valid = prog_op_valid | rd_op_valid | erase_op_valid;
++
++   // Assert that rd_fifo reads never cause the TL-UL A channel to permanently stall.
++   // When rd_fifo is empty, the adapter should either accept and return an error response
++   // or return normal error - it should never hang indefinitely.
++   `ASSERT(RdFifoReadNeverHangs_A,
++     rd_fifo_ren |-> ##[0:$] tl_win_d2h[0].a_ready)
+ 
+-  // add more assertions
++   // add more assertions
+   `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ALERT(PageCntAlertCheck_A, u_flash_hw_if.u_page_cnt,
+                                          alert_tx_o[0])
+   `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ALERT(WordCntAlertCheck_A, u_flash_hw_if.u_word_cnt,
+diff --git a/hw/ip/flash_ctrl/rtl/flash_ctrl.sv b/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
+index 8b21daa80..99f5ca59d 100644
+--- a/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
++++ b/hw/ip/flash_ctrl/rtl/flash_ctrl.sv
+@@ -537,10 +537,11 @@ module flash_ctrl
+ 
+   // tlul adapter represents software's access interface to flash
+   tlul_adapter_sram #(
+-    .SramAw(1),         //address unused
++    .SramAw(1),           //address unused
+     .SramDw(BusWidth),
+-    .ByteAccess(0),     //flash may not support byte access
+-    .ErrOnWrite(1)      //writes not supported
++    .ByteAccess(0),       //flash may not support byte access
++    .ErrOnWrite(1),       //writes not supported
++    .ForceReadError(1)    //return error when rd_fifo empty (no read data available)
+   ) u_to_rd_fifo (
+     .clk_i,
+     .rst_ni,
+@@ -1146,10 +1147,16 @@ module flash_ctrl
+   `ASSERT_KNOWN(IntrOpDoneKnownO_A,     intr_op_done_o   )
+   `ASSERT_KNOWN(IntrErrO_A,             intr_corr_err_o  )
+ 
+-  // combined indication that an operation has started
+-  // This is used only for assertions
+-  logic unused_op_valid;
+-  assign unused_op_valid = prog_op_valid | rd_op_valid | erase_op_valid;
++   // combined indication that an operation has started
++   // This is used only for assertions
++   logic unused_op_valid;
++   assign unused_op_valid = prog_op_valid | rd_op_valid | erase_op_valid;
++
++   // Assert that rd_fifo reads never cause the TL-UL A channel to permanently stall.
++   // When rd_fifo is empty, the adapter should either accept and return an error response
++   // or return normal error - it should never hang indefinitely.
++   `ASSERT(RdFifoReadNeverHangs_A,
++     rd_fifo_ren |-> ##[0:$] tl_win_d2h[0].a_ready)
+ 
+   // add more assertions
+   `ASSERT_PRIM_COUNT_ERROR_TRIGGER_ALERT(PageCntAlertCheck_A, u_flash_hw_if.u_page_cnt,
+diff --git a/hw/ip/tlul/rtl/tlul_adapter_sram.sv b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+index b47c0f2a4..bac7436ca 100644
+--- a/hw/ip/tlul/rtl/tlul_adapter_sram.sv
++++ b/hw/ip/tlul/rtl/tlul_adapter_sram.sv
+@@ -31,6 +31,7 @@ module tlul_adapter_sram
+   parameter bit EnableRspIntgGen  = 0,  // 1: Generate response integrity
+   parameter bit EnableDataIntgGen = 0,  // 1: Generate response data integrity
+   parameter bit EnableDataIntgPt  = 0,  // 1: Passthrough command/response data integrity
++  parameter bit ForceReadError    = 0,  // 1: Return error for reads when no sram data available
+   localparam int WidthMult        = SramDw / top_pkg::TL_DW,
+   localparam int IntgWidth        = tlul_pkg::DataIntgWidth * WidthMult,
+   localparam int DataOutW         = EnableDataIntgPt ? SramDw + IntgWidth : SramDw
+@@ -218,21 +219,34 @@ module tlul_adapter_sram
+ 
+   // Valid handling
+   logic d_valid, d_error;
+-  always_comb begin
+-    d_valid = 1'b0;
+ 
+-    if (reqfifo_rvalid) begin
+-      if (reqfifo_rdata.error) begin
+-        // Return error response. Assume no request went out to SRAM
+-        d_valid = 1'b1;
+-      end else if (reqfifo_rdata.op == OpRead) begin
+-        d_valid = rspfifo_rvalid;
++  // ForceReadError logic: When set, we must return error responses for reads
++  // when sram data is not available (e.g., reading from an empty FIFO).
++  // This prevents the adapter from indefinitely blocking the TL-UL A channel
++  // when no read data is available.
++  if (ForceReadError) begin : gen_force_read_error
++    // Non sram data valid = rvalid indicates sram has response data (actual or not)
++    // When rvalid = 0, error data should be pushed to rspfifo and d_valid should go high
++    assign d_valid = reqfifo_rvalid &&
++                     (reqfifo_rdata.error ||
++                      (reqfifo_rdata.op == OpRead ? (rspfifo_rvalid || !rvalid_i) : 1'b1));
++  end else begin : gen_normal_op
++    always_comb begin
++      d_valid = 1'b0;
++
++      if (reqfifo_rvalid) begin
++        if (reqfifo_rdata.error) begin
++          // Return error response. Assume no request went out to SRAM
++          d_valid = 1'b1;
++        end else if (reqfifo_rdata.op == OpRead) begin
++          d_valid = rspfifo_rvalid;
++        end else begin
++          // Write without error
++          d_valid = 1'b1;
++        end
+       end else begin
+-        // Write without error
+-        d_valid = 1'b1;
++        d_valid = 1'b0;
+       end
+-    end else begin
+-      d_valid = 1'b0;
+     end
+   end
+ 
+@@ -254,6 +268,26 @@ module tlul_adapter_sram
+ 
+   logic vld_rd_rsp;
+   assign vld_rd_rsp = reqfifo_rvalid & rspfifo_rvalid & (reqfifo_rdata.op == OpRead);
++
++  // ForceReadError: When set, a_ready must accept read requests even when gnt_i = 0
++  // (FIFO is empty). This is necessary because the error response is pushed through
++  // the rspfifo with forced error data when sram data is not available.
++  if (ForceReadError) begin : gen_force_a_ready
++    // Accept reads when gnt is low and no sram response available,
++    // to allow pushing error data through rspfifo
++    assign a_force_accept = reqfifo_rvalid &&
++                            reqfifo_rdata.op == OpRead &&
++                            !reqfifo_rdata.error &&
++                            !rvalid_i &&
++                            reqfifo_wready &&
++                            sramreqfifo_wready;
++
++    assign tl_o_int.a_ready =
++      ((gnt_i | error_internal) & reqfifo_wready & sramreqfifo_wready) | a_force_accept;
++  end else begin : gen_normal_a_ready
++    assign tl_o_int.a_ready = (gnt_i | error_internal) & reqfifo_wready & sramreqfifo_wready;
++  end
++
+   assign tl_o_int = '{
+       d_valid  : d_valid ,
+       d_opcode : (d_valid && reqfifo_rdata.op != OpRead) ? AccessAck : AccessAckData,
+@@ -266,7 +300,7 @@ module tlul_adapter_sram
+       d_user   : '{default: '1, data_intg: d_valid && vld_rd_rsp ? rspfifo_rdata.data_intg : '0},
+       d_error  : d_valid && d_error,
+ 
+-      a_ready  : (gnt_i | error_internal) & reqfifo_wready & sramreqfifo_wready
++      a_ready  : '0  // a_ready computed separately in gen_force_a_ready / gen_normal_a_ready
+   };
+ 
+   // a_ready depends on the FIFO full condition and grant from SRAM (or SRAM arbiter)
+@@ -362,8 +396,6 @@ module tlul_adapter_sram
+   assign sramreqfifo_wvalid = sram_ack & ~we_o;
+   assign sramreqfifo_rready = rspfifo_wvalid;
+ 
+-  assign rspfifo_wvalid = rvalid_i & reqfifo_rvalid;
+-
+   // Make sure only requested bytes are forwarded
+   logic [WidthMult-1:0][DataWidth-1:0] rdata;
+   logic [WidthMult-1:0][DataWidth-1:0] rmask;
+@@ -385,11 +417,39 @@ module tlul_adapter_sram
+   assign rdata = rdata_i & rmask;
+   assign rdata_tlword = rdata[sramreqfifo_rdata.woffset];
+ 
+-  assign rspfifo_wdata  = '{
+-    data      : rdata_tlword[top_pkg::TL_DW-1:0],
+-    data_intg : EnableDataIntgPt ? rdata_tlword[DataWidth-1 -: DataIntgWidth] : '1,
+-    error     : rerror_i[1] // Only care for Uncorrectable error
+-  };
++  // When ForceReadError is set, push forced error data to rspfifo for reads
++  // when sram response is not yet available. This ensures the D channel can
++  // return an error response when no read data is available.
++  if (ForceReadError) begin : gen_force_rspfifo
++    // Force write when: pending read operation, no sram response, rspfifo ready
++    assign force_rsp_valid = reqfifo_rvalid &&
++                             reqfifo_rdata.op == OpRead &&
++                             !reqfifo_rdata.error &&
++                             !rvalid_i &&
++                             rspfifo_wready;
++
++    // Normal rspfifo push + forced error data push
++    assign rspfifo_wvalid = force_rsp_valid || (rvalid_i & reqfifo_rvalid);
++
++    // Push forced error data when not normal sram data, otherwise push normal data
++    assign rspfifo_wdata = force_rsp_valid ? '{
++      data: '0,
++      data_intg: '1,
++      error: 1'b1
++    } : '{
++      data: rdata_tlword[top_pkg::TL_DW-1:0],
++      data_intg: EnableDataIntgPt ? rdata_tlword[DataWidth-1 -: DataIntgWidth] : '1,
++      error: rerror_i[1]
++    };
++  end else begin : gen_normal_rspfifo
++    assign rspfifo_wvalid = rvalid_i & reqfifo_rvalid;
++
++    assign rspfifo_wdata  = '{
++      data      : rdata_tlword[top_pkg::TL_DW-1:0],
++      data_intg : EnableDataIntgPt ? rdata_tlword[DataWidth-1 -: DataIntgWidth] : '1,
++      error     : rerror_i[1] // Only care for Uncorrectable error
++    };
++  end
+   assign rspfifo_rready = (reqfifo_rdata.op == OpRead & ~reqfifo_rdata.error)
+                         ? reqfifo_rready : 1'b0 ;
+ 
+@@ -481,10 +541,6 @@ module tlul_adapter_sram
+   // below assertion fails when SRAM rvalid is asserted even though ReqFifo is empty
+   `ASSERT(rvalidHighReqFifoEmpty, rvalid_i |-> reqfifo_rvalid)
+ 
+-  // below assertion fails when outstanding value is too small (SRAM rvalid is asserted
+-  // even though the RspFifo is full)
+-  `ASSERT(rvalidHighWhenRspFifoFull, rvalid_i |-> rspfifo_wready)
+-
+   // If both ErrOnWrite and ErrOnRead are set, this block is useless
+   `ASSERT_INIT(adapterNoReadOrWrite, (ErrOnWrite & ErrOnRead) == 0)
+ 

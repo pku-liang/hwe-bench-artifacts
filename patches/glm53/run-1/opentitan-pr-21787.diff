@@ -1,0 +1,280 @@
+diff --git a/hw/ip/entropy_src/doc/interfaces.md b/hw/ip/entropy_src/doc/interfaces.md
+index b4e9c6a55c..3862298077 100644
+--- a/hw/ip/entropy_src/doc/interfaces.md
++++ b/hw/ip/entropy_src/doc/interfaces.md
+@@ -13,7 +13,7 @@ Referring to the [Comportable guideline for peripheral device functionality](htt
+ | Port Name                  | Package::Struct                    | Type    | Act   |   Width | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+ |:---------------------------|:-----------------------------------|:--------|:------|--------:|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+ | entropy_src_hw_if          | entropy_src_pkg::entropy_src_hw_if | req_rsp | rsp   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+-| cs_aes_halt                | entropy_src_pkg::cs_aes_halt       | req_rsp | req   |       1 | Coordinate activity between CSRNG's AES and Entropy Source's SHA3. The idea is that Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts its SHA3. While SHA3 runs, Entropy Source keeps the request high. CSRNG may not drop the acknowledge before Entropy Source drops the request. Current limitations: 1. During startup and in Firmware Override - Extract & Insert mode, Entropy Source makes no AES Halt requests but still activates its SHA3 engine. 2. Outside Firmware Override - Extract & Insert mode, Entropy Source may activate its SHA3 engine without requesting AES Halt, but no more than for 24 Keccak rounds (24 clock cycles) every 512 clock cycles. |
++| cs_aes_halt                | entropy_src_pkg::cs_aes_halt       | req_rsp | req   |       1 | Coordinate activity between CSRNG's AES and Entropy Source's SHA3. The idea is that Entropy Source requests CSRNG's AES to halt and waits for CSRNG to acknowledge before it starts its SHA3. While SHA3 runs, Entropy Source keeps the request high. CSRNG may not drop the acknowledge before Entropy Source drops the request. Current limitations: 1. In Firmware Override - Extract & Insert mode, Entropy Source does not wait for the AES Halt handshake before activating its SHA3 engine for Keccak runs triggered by firmware-inserted data; in this mode, SHA3 activity is essentially controlled by firmware. |
+ | entropy_src_rng            | entropy_src_pkg::entropy_src_rng   | req_rsp | req   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+ | entropy_src_xht            | entropy_src_pkg::entropy_src_xht   | req_rsp | req   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+ | otp_en_entropy_src_fw_read | prim_mubi_pkg::mubi8               | uni     | rcv   |       1 |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+diff --git a/hw/ip/entropy_src/rtl/entropy_src_core.sv b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+index acc348ae02..ed20412e67 100644
+--- a/hw/ip/entropy_src/rtl/entropy_src_core.sv
++++ b/hw/ip/entropy_src/rtl/entropy_src_core.sv
+@@ -417,6 +417,7 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   logic [2:0]                   sha3_fsm;
+   logic [32:0]                  sha3_err;
+   logic                         cs_aes_halt_req;
++  logic                         sha3_keccak_run_req;
+   logic                         sha3_msg_rdy;
+   logic [WINDOW_CNTR_WIDTH-1:0] window_cntr;
+ 
+@@ -2612,6 +2613,16 @@ module entropy_src_core import entropy_src_pkg::*; #(
+     .run_i      (1'b0             ), // For software application
+     .done_i     (sha3_done        ),
+ 
++    // Keccak runs (including runs autonomously triggered upon absorption of full blocks) must
++    // only start while the cs_aes_halt handshake with CSRNG is active, i.e. after CSRNG has
++    // acknowledged that its AES engine is halted, and the request must remain asserted until
++    // the Keccak run has completed.  The only exception is *Firmware Override - Extract &
++    // Insert* mode, where software explicitly controls the SHA3 engine and its message stream,
++    // so Keccak runs are not gated there.
++    .keccak_run_req_o (sha3_keccak_run_req),
++    .keccak_run_gnt_i (fw_ov_mode_entropy_insert ||
++                       (cs_aes_halt_q & cs_aes_halt_i.cs_aes_halt_ack)),
++
+     // LC escalation
+     .lc_escalate_en_i (lc_ctrl_pkg::Off),
+ 
+@@ -2715,7 +2726,12 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   );
+ 
+   // es to cs halt request to reduce power spikes
+-  assign cs_aes_halt_d = cs_aes_halt_req;
++  // The halt request is asserted by the main state machine for the final conditioning
++  // operations and, via sha3_keccak_run_req, whenever the SHA3 engine is about to run or is
++  // running Keccak (e.g. upon absorption of full 832-bit blocks mid-window).  This ensures that
++  // Keccak activity in the conditioner is always serialized with the AES engine in CSRNG and
++  // that the request is kept asserted until the Keccak operation has completed.
++  assign cs_aes_halt_d = cs_aes_halt_req | sha3_keccak_run_req;
+   assign cs_aes_halt_o.cs_aes_halt_req = cs_aes_halt_q;
+ 
+   //--------------------------------------------
+@@ -2929,14 +2945,16 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   //--------------------------------------------
+ 
+ `ifdef INC_ASSERT
+-  // entropy_src is known to activate Keccak without AES Halt handshakes with CSRNG (#17941).
+-  // This code ensures that this does not happen too often (i.e., at most `KAWAH_THRESHOLD` out of
+-  // `KAWAH_WINDOW_SIZE` consecutive clock cycles) outside *Firmware Override - Extract & Insert*
+-  // mode.  When firmware inserts entropy, it is essentially in control of the SHA3 core
+-  // and the current HW implementation cannot make guarantees around AES Halt and Keccak activity.
+-  //
+-  // When issue #17941 gets resolved and there are assertions (or equivalent checks) in place to
+-  // ensure that Keccak is not activated without AES Halt handshakes, this code should be removed.
++  // Keccak activity in the conditioner must always be serialized with the AES engine in CSRNG
++  // via the cs_aes_halt request/acknowledge handshake (#17941): whenever the Entropy Source is
++  // about to start a Keccak operation, it asserts cs_aes_halt_req, waits for CSRNG to
++  // acknowledge that its AES engine is halted, and keeps the request asserted until the Keccak
++  // operation has completed.  Keccak must thus never be active while the handshake is not
++  // active.  The handshake is driven by the main state machine (for the final conditioning
++  // operations) and by the SHA3 engine itself (for Keccak runs triggered upon absorption of
++  // full blocks).  The only exception is *Firmware Override - Extract & Insert* mode, where
++  // firmware is essentially in control of the SHA3 engine and its message stream, so no
++  // guarantees are made around AES Halt and Keccak activity.
+ 
+   // Track activity of Keccak.
+   logic keccak_active;
+@@ -2948,46 +2966,9 @@ module entropy_src_core import entropy_src_pkg::*; #(
+   assign cs_aes_halt_active = cs_aes_halt_o.cs_aes_halt_req && cs_aes_halt_i.cs_aes_halt_ack;
+   `ASSERT_KNOWN(CsAesHaltActiveKnown_A, cs_aes_halt_active)
+ 
+-  // Track when Keccak is active without AES Halt ('KAWAH') outside FW entropy insertion mode.
+-  localparam int unsigned KAWAH_WINDOW_SIZE = 512;
+-  logic [KAWAH_WINDOW_SIZE-1:0] kawah_window_d, kawah_window_q;
+-  assign kawah_window_d[0] = keccak_active & ~cs_aes_halt_active & ~fw_ov_mode_entropy_insert;
+-  assign kawah_window_d[KAWAH_WINDOW_SIZE-1:1] = kawah_window_q[KAWAH_WINDOW_SIZE-2:0];
+-
+-  // Count how many cycles Keccak was active without AES Halt in the current window.
+-  localparam int unsigned KAWAH_COUNTER_SIZE = $clog2(KAWAH_WINDOW_SIZE);
+-  logic [KAWAH_COUNTER_SIZE-1:0] kawah_counter_d, kawah_counter_q;
+-  always_comb begin
+-    kawah_counter_d = kawah_counter_q;
+-    // Increment counter if Keccak is active without AES Halt in the current cycle.
+-    if (kawah_window_d[0]) kawah_counter_d += 1;
+-    // Decrement counter if Keccak was active without AES Halt in the cycle that falls out of the
+-    // sliding window in this cycle.
+-    if (kawah_window_q[KAWAH_WINDOW_SIZE-1]) begin
+-      // If the counter would underflow, a testbench error has happened (only relevant if reset is
+-      // deasserted).
+-      `ASSERT_I(KawahCounterNoUnderflow_A, rst_ni !== 1'b1 || kawah_counter_d > 0)
+-      kawah_counter_d -= 1;
+-    end
+-  end
+-  // Ensure counter does not overflow.
+-  `ASSERT(KawahCounterNoOverflow_A, kawah_counter_d < KAWAH_WINDOW_SIZE - 1)
+-
+-  // Assert that in the last KAWAH_WINDOW_SIZE clock cycles, Keccak was active without AES Halt for
+-  // at most KAWAH_THRESHOLD clock cycles.
+-  localparam int unsigned KAWAH_THRESHOLD = 24;
+-  `ASSERT(KeccakNotTooActiveWithoutAesHalt_A, kawah_counter_q <= KAWAH_THRESHOLD)
+-  `ASSERT_INIT(KawahParametersLegal_A, KAWAH_THRESHOLD < KAWAH_WINDOW_SIZE)
+-
+-  always_ff @(posedge clk_i, negedge rst_ni) begin
+-    if (!rst_ni) begin
+-      kawah_counter_q <= '0;
+-      kawah_window_q  <= '0;
+-    end else begin
+-      kawah_counter_q <= kawah_counter_d;
+-      kawah_window_q  <= kawah_window_d;
+-    end
+-  end
++  // Whenever Keccak is active, the AES Halt handshake with CSRNG must be active.
++  `ASSERT(KeccakActiveOnlyUnderCsAesHaltActive_A,
++          keccak_active |-> cs_aes_halt_active || fw_ov_mode_entropy_insert)
+ `endif
+ 
+   //--------------------------------------------
+diff --git a/hw/ip/kmac/fpv/tb/sha3_fpv.sv b/hw/ip/kmac/fpv/tb/sha3_fpv.sv
+index 45013dade6..73f35225d4 100644
+--- a/hw/ip/kmac/fpv/tb/sha3_fpv.sv
++++ b/hw/ip/kmac/fpv/tb/sha3_fpv.sv
+@@ -53,7 +53,18 @@ module sha3_fpv
+   sha3 #(
+     .EnMasking(EnMasking)
+   ) u_sha3 (
+-    .*
++    .*,
++    // Outputs not used in FPV and inputs not driven here.
++    .rand_update_o             (),
++    .squeezing_o               (),
++    .block_processed_o         (),
++    .sparse_fsm_error_o        (),
++    .count_error_o             (),
++    .keccak_storage_rst_error_o(),
++    .lc_escalate_en_i (lc_ctrl_pkg::Off),
++    // Keccak run gating is not used here.
++    .keccak_run_gnt_i (1'b 1),
++    .keccak_run_req_o ()
+   );
+ 
+   // Assumption for testvector
+diff --git a/hw/ip/kmac/rtl/kmac.sv b/hw/ip/kmac/rtl/kmac.sv
+index 4bd0d06556..c05da00bc7 100644
+--- a/hw/ip/kmac/rtl/kmac.sv
++++ b/hw/ip/kmac/rtl/kmac.sv
+@@ -953,6 +953,10 @@ module kmac
+     .run_i      (sha3_run         ),
+     .done_i     (sha3_done        ),
+ 
++    // Keccak run gating is not used in KMAC.
++    .keccak_run_gnt_i (1'b 1),
++    .keccak_run_req_o (),
++
+     // LC escalation
+     .lc_escalate_en_i (lc_escalate_en[2]),
+ 
+diff --git a/hw/ip/kmac/rtl/kmac_reduced.sv b/hw/ip/kmac/rtl/kmac_reduced.sv
+index 874051a3c7..6839c3b61c 100644
+--- a/hw/ip/kmac/rtl/kmac_reduced.sv
++++ b/hw/ip/kmac/rtl/kmac_reduced.sv
+@@ -233,6 +233,10 @@ module kmac_reduced
+     .block_processed_o,
+     .sha3_fsm_o,
+ 
++    // Keccak run gating is not used in KMAC.
++    .keccak_run_gnt_i (1'b 1),
++    .keccak_run_req_o (),
++
+     // State output
+     .state_valid_o(state_valid_o),
+     .state_o      (state_o),
+diff --git a/hw/ip/kmac/rtl/sha3.sv b/hw/ip/kmac/rtl/sha3.sv
+index d744a2a7a3..f05b1a7acd 100644
+--- a/hw/ip/kmac/rtl/sha3.sv
++++ b/hw/ip/kmac/rtl/sha3.sv
+@@ -50,6 +50,15 @@ module sha3
+   input                        run_i,
+   input prim_mubi_pkg::mubi4_t done_i,    // see sha3pad for details
+ 
++  // Keccak run gating.  Keccak runs requested by the padding logic (i.e. runs triggered
++  // automatically whenever a full block has been absorbed or the final partial block needs to be
++  // processed) are held off while keccak_run_gnt_i is low.  This allows a system to serialize
++  // Keccak activity with other operations.  The request output is asserted from the moment the
++  // padding logic wants to run Keccak until the Keccak run has completed, so that the conflicting
++  // operation can be held off for the entire duration of the Keccak run.
++  input  logic keccak_run_gnt_i,
++  output logic keccak_run_req_o,
++
+   output prim_mubi_pkg::mubi4_t absorbed_o,
+   output logic                  squeezing_o,
+ 
+@@ -152,12 +161,61 @@ module sha3
+ 
+   // Keccak round run signal can be controlled by sha3pad and also by software
+   // after all message feeding is done. it is mainly used for sponge squeezing
+-  // operation after absorbing is completed when output length is longer than
+-  // the block size.
++  // operation after absorbing is completed when output length is longer than the
++  // block size.
+   logic keccak_run, sha3pad_keccak_run, sw_keccak_run;
+   logic keccak_complete;
+ 
+-  assign keccak_run = sha3pad_keccak_run | sw_keccak_run;
++  // Keccak runs requested by the padding logic are latched here until they are granted (see
++  // keccak_run_gnt_i).  Software-triggered runs via run_i are not affected by the grant.
++  logic keccak_run_issue;
++  logic keccak_run_req_q, keccak_run_req_d;
++  logic keccak_run_active_q, keccak_run_active_d;
++
++  assign keccak_run_issue = (sha3pad_keccak_run || keccak_run_req_q) & keccak_run_gnt_i;
++
++  assign keccak_run = keccak_run_issue | sw_keccak_run;
++
++  always_comb begin
++    keccak_run_req_d = keccak_run_req_q;
++    // Latch a new run request from the padding logic.
++    if (sha3pad_keccak_run) begin
++      keccak_run_req_d = 1'b 1;
++    end
++    // The request has been granted and the Keccak run is starting.
++    if (keccak_run_issue) begin
++      keccak_run_req_d = 1'b 0;
++    end
++    // Drop stalled requests if the hashing operation is aborted.
++    if (prim_mubi_pkg::mubi4_test_true_strict(keccak_done)) begin
++      keccak_run_req_d = 1'b 0;
++    end
++  end
++
++  // Track whether a Keccak run is in progress.  The completion indication from keccak_round
++  // lags the actual completion by one clock cycle.
++  always_comb begin
++    keccak_run_active_d = keccak_run_active_q;
++    if (keccak_complete) begin
++      keccak_run_active_d = 1'b 0;
++    end
++    if (keccak_run_issue || sw_keccak_run) begin
++      keccak_run_active_d = 1'b 1;
++    end
++  end
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      keccak_run_req_q    <= 1'b 0;
++      keccak_run_active_q <= 1'b 0;
++    end else begin
++      keccak_run_req_q    <= keccak_run_req_d;
++      keccak_run_active_q <= keccak_run_active_d;
++    end
++  end
++
++  // Indicate that the padding logic wants to run Keccak or that a Keccak run is in progress.
++  assign keccak_run_req_o = keccak_run_req_q | keccak_run_active_q;
+ 
+   // Absorb pulse output : used to generate interrupts
+   // Latch absorbed signal as kmac_keymgr asserts `CmdDone` when it sees
+@@ -481,6 +539,9 @@ module sha3
+ 
+   // skip the msg interface assertions as they are in sha3pad.sv
+ 
++  // The Keccak run signal is a pulse.
++  `ASSERT(KeccakRunPulse_A, keccak_run |=> !keccak_run)
++
+   // Software run signal happens in Squeezing stage
+   `ASSUME(SwRunInSqueezing_a, run_i |-> error_o.valid || (st == StSqueeze_sparse))
+ 

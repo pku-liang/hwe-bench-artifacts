@@ -1,0 +1,167 @@
+diff --git a/hw/ip/kmac/data/kmac.hjson b/hw/ip/kmac/data/kmac.hjson
+index 89acde9f8..dba6f2727 100644
+--- a/hw/ip/kmac/data/kmac.hjson
++++ b/hw/ip/kmac/data/kmac.hjson
+@@ -939,6 +939,12 @@
+               If Masking feature is enabled, the software reads two shares from
+               this memory space.
+ 
++              For SW initiated KMAC operations using a sideloaded key, the
++              capacity portion of each share reads as zero. Only the rate
++              portion is visible: the first 168 bytes for L128 or 136 bytes
++              for L256. Operations that do not use a sideloaded key expose
++              the full state.
++
+               0x400 - 0x4C7: State share
+               0x500 - 0x5C7: Mask share of the state, 0 if EnMasking = 0
+               '''
+diff --git a/hw/ip/kmac/data/kmac_testplan.hjson b/hw/ip/kmac/data/kmac_testplan.hjson
+index f1c92a807..8c25cdd06 100644
+--- a/hw/ip/kmac/data/kmac_testplan.hjson
++++ b/hw/ip/kmac/data/kmac_testplan.hjson
+@@ -90,8 +90,11 @@
+       desc: '''
+             Same as the smoke test, except we set cfg.sideload and provide a
+             valid sideloaded key as well as a valid SW-provided key.
+-            KMAC should operate on the sideloaded key regardless of the cfg_shadowed.sideload field
+-            value.
++            KMAC should operate on the sideloaded key rather than the SW-provided key.
++            For software-initiated KMAC operations, read the capacity portion of both STATE
++            shares and check that it returns zero, while checking the rate against the digest
++            model. Repeat these checks after each manual squeeze, for both KMAC strengths,
++            both state endiannesses, partial read masks, and masked and unmasked builds.
+             '''
+       stage: V2
+       tests: ["{name}_sideload"]
+diff --git a/hw/ip/kmac/doc/programmers_guide.md b/hw/ip/kmac/doc/programmers_guide.md
+index 2f7c6c091..c7861b943 100644
+--- a/hw/ip/kmac/doc/programmers_guide.md
++++ b/hw/ip/kmac/doc/programmers_guide.md
+@@ -344,6 +344,10 @@ If the `EnMasking` parameter is set, the `SwKeyMasked` parameter has no effect:
+ 
+ After the Keccak round completes the KMAC/SHA3 operation, the contents of the Keccak state contain the digest value.
+ The software can access the 1600 bit of the Keccak state directly through the window of the KMAC/SHA3 register.
++For software-initiated KMAC operations using a sideloaded KeyMgr key, only the rate portion is visible.
++The capacity portion (the last `2 * security_strength` bits) reads as zero in each share.
++The visible rate is 1344 bits (168 bytes) for KMAC128 and 1088 bits (136 bytes) for KMAC256, including after each Run command.
++Operations that do not use a sideloaded key retain access to the full state.
+ 
+ If the compile-time parameter masking feature is enabled, the upper 256B of the window is the second share of the Keccak state.
+ If not, the upper address space is zero value.
+diff --git a/hw/ip/kmac/dv/env/kmac_scoreboard.sv b/hw/ip/kmac/dv/env/kmac_scoreboard.sv
+index 2d0b74779..419ba644e 100644
+--- a/hw/ip/kmac/dv/env/kmac_scoreboard.sv
++++ b/hw/ip/kmac/dv/env/kmac_scoreboard.sv
+@@ -1104,11 +1104,20 @@ class kmac_scoreboard extends cip_base_scoreboard #(
+       bit [TL_DW-1:0] digest_word;
+       bit [7:0] digest_byte;
+       bit  [TL_DBW-1:0] state_mask;
++      int unsigned state_offset;
++      int unsigned rate_bytes;
++
++      state_offset = (csr_addr & csr_addr_mask) -
++                     (share0_access ? KMAC_STATE_SHARE0_BASE : KMAC_STATE_SHARE1_BASE);
++      rate_bytes = sha3_pkg::KeccakRate[strength] * sha3_pkg::MsgWidth / 8;
+ 
+       `uvm_info(`gfn, $sformatf("share0: %0d", share0_access), UVM_HIGH)
+       `uvm_info(`gfn, $sformatf("share1: %0d", share1_access), UVM_HIGH)
+ 
+-      if (data_phase_read) begin
++      if (data_phase_read && kmac_en && sideload_en && state_offset >= rate_bytes) begin
++        // Capacity reads must return zero and must not contribute to the output digest.
++        `DV_CHECK_EQ_FATAL(item.d_data, '0, "Sideloaded KMAC capacity must be hidden")
++      end else if (data_phase_read) begin
+         state_mask = item.a_mask;
+         digest_word = item.d_data;
+ 
+diff --git a/hw/ip/kmac/dv/env/seq_lib/kmac_base_vseq.sv b/hw/ip/kmac/dv/env/seq_lib/kmac_base_vseq.sv
+index 7dc68c730..1967bc4c4 100644
+--- a/hw/ip/kmac/dv/env/seq_lib/kmac_base_vseq.sv
++++ b/hw/ip/kmac/dv/env/seq_lib/kmac_base_vseq.sv
+@@ -862,6 +862,22 @@ class kmac_base_vseq extends cip_base_vseq #(
+ 
+   endtask
+ 
++  // Check every capacity word of both state shares, including after manual squeezing.
++  virtual task read_sideload_capacity();
++    bit [TL_DW-1:0] capacity_word;
++    for (int share = 0; share < 2; share++) begin
++      bit [TL_AW-1:0] state_base = share == 0 ? KMAC_STATE_SHARE0_BASE : KMAC_STATE_SHARE1_BASE;
++      for (int offset = keccak_block_size; offset < sha3_pkg::StateW / 8; offset += TL_DBW) begin
++        `DV_CHECK_MEMBER_RANDOMIZE_WITH_FATAL(data_mask, data_mask != '0;)
++        tl_access(.addr(ral.get_addr_from_offset(state_base + offset)),
++                  .write(1'b0),
++                  .mask(data_mask),
++                  .data(capacity_word));
++        `DV_CHECK_EQ_FATAL(capacity_word, '0, "Sideloaded KMAC capacity must be hidden")
++      end
++    end
++  endtask
++
+   // This task reads the full `output_len` bytes from the digest window,
+   // using the helper task `read_digest_chunk()` to read a block at a time
+   // from the digest window.
+@@ -877,7 +893,10 @@ class kmac_base_vseq extends cip_base_vseq #(
+     int unsigned cur_chunk_size = 0;
+ 
+     while (remaining_output_len > 0) begin
+-      cur_chunk_size = (remaining_output_len <= keccak_block_size) ? remaining_output_len : keccak_block_size;
++      cur_chunk_size = (remaining_output_len <= keccak_block_size) ? remaining_output_len :
++                                                                   keccak_block_size;
++
++      if (kmac_en && reg_en_sideload) read_sideload_capacity();
+ 
+       read_digest_chunk(KMAC_STATE_SHARE0_BASE, cur_chunk_size, share0);
+       read_digest_chunk(KMAC_STATE_SHARE1_BASE, en_masking ? cur_chunk_size : 200, share1);
+diff --git a/hw/ip/kmac/rtl/kmac_app.sv b/hw/ip/kmac/rtl/kmac_app.sv
+index 4008fa769..b29c55aa5 100644
+--- a/hw/ip/kmac/rtl/kmac_app.sv
++++ b/hw/ip/kmac/rtl/kmac_app.sv
+@@ -701,10 +701,28 @@ module kmac_app
+ 
+   // Keccak state Demux
+   // Keccak state --> Register output is enabled when state is in StSw
++  // With a sideloaded key, only expose the rate; the capacity must remain secret.
++  logic [sha3_pkg::StateW-1:0] sw_state_mask;
++  always_comb begin
++    sw_state_mask = '1;
++    if (keymgr_key_en_i && kmac_en_o) begin
++      unique case (keccak_strength_o)
++        sha3_pkg::L128: sw_state_mask[sha3_pkg::StateW-1:1344] = '0;
++        sha3_pkg::L224: sw_state_mask[sha3_pkg::StateW-1:1152] = '0;
++        sha3_pkg::L256: sw_state_mask[sha3_pkg::StateW-1:1088] = '0;
++        sha3_pkg::L384: sw_state_mask[sha3_pkg::StateW-1:832] = '0;
++        sha3_pkg::L512: sw_state_mask[sha3_pkg::StateW-1:576] = '0;
++        default: sw_state_mask = '0;
++      endcase
++    end
++  end
++
+   always_comb begin
+     if ((mux_sel_buf_output == SelSw) && (lc_escalate_en_i == lc_ctrl_pkg::Off)) begin
+       reg_state_valid = keccak_state_valid_i;
+-      reg_state_o = keccak_state_i;
++      for (int i = 0; i < Share; i++) begin
++        reg_state_o[i] = keccak_state_i[i] & sw_state_mask;
++      end
+     end else begin
+       reg_state_valid = 1'b 0;
+       reg_state_o = '{default:'0};
+@@ -852,6 +870,17 @@ module kmac_app
+   `ASSERT_INIT(SideloadKeySameToDigest_A, KeyMgrKeyW <= AppDigestW)
+   `ASSERT_INIT(AppIntfInRange_A, AppDigestW inside {128, 192, 256, 384, 512})
+ 
++  for (genvar i = 0; i < Share; i++) begin : gen_sw_state_assert
++    `ASSERT(SideloadCapacityHidden_A,
++      reg_state_valid_o && keymgr_key_en_i && kmac_en_o &&
++      (keccak_strength_o inside {sha3_pkg::L128, sha3_pkg::L224, sha3_pkg::L256,
++                                sha3_pkg::L384, sha3_pkg::L512}) |->
++      (reg_state_o[i] >> (sha3_pkg::KeccakRate[keccak_strength_o] * sha3_pkg::MsgWidth)) == '0)
++    `ASSERT(SwFullStateVisible_A,
++      reg_state_valid_o && (!keymgr_key_en_i || !kmac_en_o) |->
++      reg_state_o[i] == keccak_state_i[i])
++  end
++
+   // Issue(#13655): Having a coverage that sideload keylen and CSR keylen are
+   // different.
+   `COVER(AppIntfUseDifferentSizeKey_C,

@@ -1,0 +1,218 @@
+diff --git a/hw/ip/keymgr_dpe/dv/env/keymgr_dpe_scoreboard.sv b/hw/ip/keymgr_dpe/dv/env/keymgr_dpe_scoreboard.sv
+index 32d8056b68..3bd125a973 100644
+--- a/hw/ip/keymgr_dpe/dv/env/keymgr_dpe_scoreboard.sv
++++ b/hw/ip/keymgr_dpe/dv/env/keymgr_dpe_scoreboard.sv
+@@ -798,6 +798,20 @@ class keymgr_dpe_scoreboard extends cip_base_scoreboard #(
+               current_state = get_next_state(current_state);
+               void'(ral.intr_state.predict(.value(1 << int'(IntrOpDone))));
+ 
++              // Upon a successful disable, all internal key slots are wiped when keymgr_dpe
++              // enters the Disabled state
++              if (get_operation() == keymgr_dpe_pkg::OpDpeDisable &&
++                  current_state == keymgr_dpe_pkg::StWorkDpeDisabled &&
++                  current_op_status == keymgr_pkg::OpDoneSuccess) begin
++                foreach (current_internal_key[slot]) begin
++                  current_internal_key[slot].key = '0;
++                  current_internal_key[slot].key_policy = '0;
++                  current_internal_key[slot].boot_stage = '0;
++                  current_internal_key[slot].max_key_version = '0;
++                  current_internal_key[slot].valid = '0;
++                end
++              end
++
+               // keymgr_dpe should request 2 EDN data during advancing from StWorkDpeReset
+               // function `used` returns the number of entries put into the FIFO
+               `DV_CHECK_EQ(edn_fifos[0].used(), 2)
+diff --git a/hw/ip/keymgr_dpe/dv/env/seq_lib/keymgr_dpe_base_vseq.sv b/hw/ip/keymgr_dpe/dv/env/seq_lib/keymgr_dpe_base_vseq.sv
+index 7533d742c9..d750476b88 100644
+--- a/hw/ip/keymgr_dpe/dv/env/seq_lib/keymgr_dpe_base_vseq.sv
++++ b/hw/ip/keymgr_dpe/dv/env/seq_lib/keymgr_dpe_base_vseq.sv
+@@ -204,9 +204,11 @@ class keymgr_dpe_base_vseq extends cip_base_vseq #(
+         });
+       end
+       keymgr_dpe_pkg::OpDpeDisable: begin
++        // Disable is only valid in the Available state
+         is_good_op = !(current_state inside {
+           keymgr_dpe_pkg::StWorkDpeInvalid,
+-          keymgr_dpe_pkg::StWorkDpeDisabled
++          keymgr_dpe_pkg::StWorkDpeDisabled,
++          keymgr_dpe_pkg::StWorkDpeReset
+         });
+       end
+       default: begin
+diff --git a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv
+index 10167ec739..c4f4b28aba 100644
+--- a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv
++++ b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_ctrl.sv
+@@ -115,12 +115,10 @@ module keymgr_dpe_ctrl
+   //  interaction between software and main fsm
+   ///////////////////////////
+   logic advance_cmd;
+-  logic disable_cmd;
+   logic gen_hw_key_cmd;
+ 
+   assign advance_cmd    = op_start_i & (op_i == OpDpeAdvance)  & en_i;
+   assign gen_hw_key_cmd = op_start_i & (op_i == OpDpeGenHwOut) & en_i;
+-  assign disable_cmd    = op_start_i & (op_i == OpDpeDisable)  & en_i;
+ 
+   ///////////////////////////
+   //  interaction between main control fsm and operation fsm
+@@ -134,10 +132,11 @@ module keymgr_dpe_ctrl
+   logic fsm_at_disabled;
+   logic fsm_at_invalid;
+ 
+-  logic adv_req, gen_req, erase_req;
++  logic adv_req, gen_req, erase_req, dis_req;
+   assign adv_req   = op_req & (op_i == OpDpeAdvance);
+   assign gen_req   = op_req & gen_key_op;
+   assign erase_req = op_req & (op_i == OpDpeErase);
++  assign dis_req   = op_req & (op_i == OpDpeDisable);
+ 
+   ///////////////////////////
+   //  interaction between operation fsm and software
+@@ -191,6 +190,7 @@ module keymgr_dpe_ctrl
+                          op_update & (op_err | fsm_at_disabled) ? SlotUpdateIdle   :
+                          op_update & adv_req                    ? SlotLoadFromKmac :
+                          op_update & erase_req                  ? SlotErase        :
++                         op_update & dis_req                    ? SlotEraseAll     :
+                          SlotUpdateIdle;
+ 
+   ///////////////////////////
+@@ -307,6 +307,20 @@ module keymgr_dpe_ctrl
+         end
+       end
+ 
++      // `SlotEraseAll` is used when a disable command moves keymgr_DPE into the `Disabled`
++      // working state. Similar to `SlotErase`, it is invoked by a regular SW command, but it
++      // erases all internal key slots at once. Unlike `SlotQuickWipeAll`, it does not clear the
++      // sideload key slots nor the software output keys, so that the last generated keys remain
++      // usable after keymgr_DPE is disabled.
++      SlotEraseAll: begin
++        for (int i = 0; i < DpeNumSlots; i++) begin
++          key_slots_d[i] = '0;
++          for (int j = 0; j < Shares; j++) begin
++            key_slots_d[i].key[j] = {EntropyRounds{entropy_i[j]}};
++          end
++        end
++      end
++
+       // `SlotQuickWipeAll` is used in a panic/terminal state where keymgr_dpe won't be reused until
+       // next reboot. This is triggered by detection of a fault attack.
+       SlotQuickWipeAll: begin
+@@ -468,7 +482,8 @@ module keymgr_dpe_ctrl
+       end
+ 
+       // In Available state, advance/generate/erase/disable operations are accepted.
+-      // Except for disable command or unexpected faults, FSM should linger on this state.
++      // Except for a completed disable command or unexpected faults, FSM should linger on this
++      // state.
+       StCtrlDpeAvailable: begin
+         op_req = op_start_i;
+ 
+@@ -479,7 +494,7 @@ module keymgr_dpe_ctrl
+         // clearing the sensitive root key.
+         if (!en_i | inv_state) begin
+           state_d = StCtrlDpeWipe;
+-        end else if (disable_cmd) begin
++        end else if (dis_req & op_ack) begin
+           state_d = StCtrlDpeDisabled;
+         end
+       end
+@@ -558,6 +573,7 @@ module keymgr_dpe_ctrl
+     .adv_req_i(adv_req),
+     .gen_req_i(gen_req),
+     .erase_req_i(erase_req),
++    .dis_req_i(dis_req),
+     .op_ack_o(op_ack),
+     .op_busy_o(op_busy),
+     .op_update_o(op_update),
+diff --git a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_op_state_ctrl.sv b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_op_state_ctrl.sv
+index c781de9046..94018e756a 100644
+--- a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_op_state_ctrl.sv
++++ b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_op_state_ctrl.sv
+@@ -17,6 +17,7 @@ module keymgr_dpe_op_state_ctrl
+   input adv_req_i,
+   input gen_req_i,
+   input erase_req_i,
++  input dis_req_i,
+ 
+   // `op_ack_o` signals to the top module that the requested operation is completed
+   output logic op_ack_o,
+@@ -32,12 +33,35 @@ module keymgr_dpe_op_state_ctrl
+ 
+ );
+ 
+-  localparam int OpStateWidth = 8;
++  localparam int OpStateWidth = 9;
++  // Encoding generated with:
++  // $ ./util/design/sparse-fsm-encode.py -d 5 -m 5 -n 9 \
++  //      -s 4101887575 --language=sv
++  //
++  // Hamming distance histogram:
++  //
++  //  0: --
++  //  1: --
++  //  2: --
++  //  3: --
++  //  4: --
++  //  5: |||||||||||||||||||| (60.00%)
++  //  6: ||||||||||||| (40.00%)
++  //  7: --
++  //  8: --
++  //  9: --
++  //
++  // Minimum Hamming distance: 5
++  // Maximum Hamming distance: 6
++  // Minimum Hamming weight: 3
++  // Maximum Hamming weight: 6
++  //
+   typedef enum logic [OpStateWidth-1:0] {
+-    StIdle   = 8'b10010101,
+-    StAdv    = 8'b00101000,
+-    StErase  = 8'b01000011,
+-    StWait   = 8'b11111110
++    StIdle   = 9'b100101010,
++    StAdv    = 9'b001011001,
++    StErase  = 9'b111100001,
++    StWait   = 9'b100010100,
++    StDis    = 9'b010110111
+   } state_e;
+ 
+   state_e state_q, state_d;
+@@ -66,6 +90,8 @@ module keymgr_dpe_op_state_ctrl
+           state_d = StWait;
+         end else if (erase_req_i) begin
+           state_d = StErase;
++        end else if (dis_req_i) begin
++          state_d = StDis;
+         end
+       end
+ 
+@@ -78,6 +104,15 @@ module keymgr_dpe_op_state_ctrl
+         state_d = StIdle;
+       end
+ 
++      // Disabling happens in a single clock cycle in keymgr slot MUX of ctrl, therefore:
++      // `op_update_o` signal is used as input to MUX (so that MUX is activated to erase all slots)
++      // `op_ack_o` signal is used to communicate successful completion of command
++      StDis: begin
++        op_ack_o = 1'b1;
++        op_update_o = 1'b1;
++        state_d = StIdle;
++      end
++
+       StAdv: begin
+         adv_en_o = 1'b1;
+         op_busy_o = 1'b1;
+diff --git a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_pkg.sv b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_pkg.sv
+index f8705549f8..5e617a0705 100644
+--- a/hw/ip/keymgr_dpe/rtl/keymgr_dpe_pkg.sv
++++ b/hw/ip/keymgr_dpe/rtl/keymgr_dpe_pkg.sv
+@@ -89,6 +89,7 @@ package keymgr_dpe_pkg;
+     SlotLoadRoot,
+     SlotLoadFromKmac,
+     SlotErase,
++    SlotEraseAll,
+     SlotQuickWipeAll
+   } keymgr_dpe_key_update_e;
+ 

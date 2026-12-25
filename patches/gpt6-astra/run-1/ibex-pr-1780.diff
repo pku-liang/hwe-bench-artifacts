@@ -1,0 +1,360 @@
+diff --git a/dv/cs_registers/README.md b/dv/cs_registers/README.md
+index 281ef0fe..5840f295 100644
+--- a/dv/cs_registers/README.md
++++ b/dv/cs_registers/README.md
+@@ -19,6 +19,14 @@ VCS version:
+    fusesoc --cores-root=. run --target=sim --tool=vcs lowrisc:ibex:tb_cs_registers
+    ```
+ 
++The directed PMP CSR regression checks all permission encodings, address modes,
++and CSR write/set/clear operations with MML and RLB enabled and disabled. It also
++checks that ignored writes preserve each entry without raising a CSR error:
++
++   ```sh
++   fusesoc --cores-root=. run --target=pmp --tool=verilator lowrisc:ibex:tb_cs_registers
++   ```
++
+ Testbench file structure
+ ------------------------
+ 
+diff --git a/dv/cs_registers/model/base_register.cc b/dv/cs_registers/model/base_register.cc
+index a0716f5d..2e94a5a2 100644
+--- a/dv/cs_registers/model/base_register.cc
++++ b/dv/cs_registers/model/base_register.cc
+@@ -155,6 +155,22 @@ uint32_t PmpCfgRegister::RegisterWrite(uint32_t newval) {
+   uint32_t lock_mask = GetLockMask();
+   uint32_t read_value = register_value_;
+ 
++  uint32_t mseccfg = GetRegisterFromMap(kCSRMSeccfg)->RegisterRead();
++  if ((mseccfg & kMSeccfgMml) && !(mseccfg & kMSeccfgRlb)) {
++    for (int i = 0; i < 4; i++) {
++      // Under MML these encodings permit M-mode execution. Preserve the
++      // entire entry when an attempted write would introduce one of them.
++      switch ((newval >> (8 * i)) & 0x87) {
++        case 0x82:  // Shared execute-only
++        case 0x84:  // M-mode execute-only
++        case 0x85:  // M-mode read/execute
++        case 0x86:  // M-mode read/execute, U-mode execute-only
++          lock_mask |= 0xffu << (8 * i);
++          break;
++      }
++    }
++  }
++
+   register_value_ &= lock_mask;
+   register_value_ |= (newval & ~lock_mask);
+   register_value_ = HandleReservedVals(register_value_);
+@@ -163,23 +179,11 @@ uint32_t PmpCfgRegister::RegisterWrite(uint32_t newval) {
+ }
+ 
+ uint32_t PmpCfgRegister::RegisterSet(uint32_t newval) {
+-  uint32_t lock_mask = GetLockMask();
+-  uint32_t read_value = register_value_;
+-
+-  register_value_ |= (newval & ~lock_mask);
+-  register_value_ = HandleReservedVals(register_value_);
+-
+-  return read_value;
++  return RegisterWrite(register_value_ | newval);
+ }
+ 
+ uint32_t PmpCfgRegister::RegisterClear(uint32_t newval) {
+-  uint32_t lock_mask = GetLockMask();
+-  uint32_t read_value = register_value_;
+-
+-  register_value_ &= (~newval | lock_mask);
+-  register_value_ = HandleReservedVals(register_value_);
+-
+-  return read_value;
++  return RegisterWrite(register_value_ & ~newval);
+ }
+ 
+ uint32_t PmpCfgRegister::HandleReservedVals(uint32_t cfg_val) {
+diff --git a/dv/cs_registers/tb/pmp_cs_registers_test.cc b/dv/cs_registers/tb/pmp_cs_registers_test.cc
+new file mode 100644
+index 00000000..fddd3625
+--- /dev/null
++++ b/dv/cs_registers/tb/pmp_cs_registers_test.cc
+@@ -0,0 +1,135 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdlib>
++#include <iostream>
++
++#include "../reg_driver/register_transaction.h"
++#include "Vtb_pmp_cs_registers.h"
++#include "verilated.h"
++
++// Indexed by L, X, W, R. These are the four encodings that permit execution
++// in M-mode under MML, including the two locked shared executable regions.
++static const bool kMmlExecutable[16] = {
++    false, false, false, false, false, false, false, false,
++    false, false, true,  false, true,  true,  true,  false};
++
++class PmpTest {
++ public:
++  void Reset() {
++    dut_.csr_access_i = 0;
++    dut_.rst_ni = 0;
++    Tick();
++    dut_.rst_ni = 1;
++    Tick();
++  }
++
++  uint32_t Access(uint32_t addr, CSRegisterOperation op, uint32_t data = 0) {
++    dut_.csr_access_i = 1;
++    dut_.csr_addr_i = addr;
++    dut_.csr_op_i = op;
++    dut_.csr_wdata_i = data;
++    dut_.eval();
++    if (dut_.illegal_csr_insn_o || dut_.csr_shadow_err_o) {
++      std::cerr << "Unexpected CSR error at address 0x" << std::hex << addr
++                << " with data 0x" << data << std::endl;
++      std::exit(EXIT_FAILURE);
++    }
++    uint32_t result = dut_.csr_rdata_o;
++    Tick();
++    dut_.csr_access_i = 0;
++    dut_.eval();
++    return result;
++  }
++
++ private:
++  void Tick() {
++    dut_.clk_i = 0;
++    dut_.eval();
++    dut_.clk_i = 1;
++    dut_.eval();
++    dut_.clk_i = 0;
++    dut_.eval();
++  }
++
++  Vtb_pmp_cs_registers dut_;
++};
++
++static uint32_t ExpectedConfig(uint32_t old, uint32_t proposed,
++                               uint32_t mseccfg) {
++  uint32_t result = 0;
++  for (unsigned int shift = 0; shift < 32; shift += 8) {
++    uint32_t before = (old >> shift) & 0xff;
++    uint32_t after = (proposed >> shift) & 0x9f;
++    unsigned int permissions = ((after >> 4) & 8) | (after & 7);
++    if (!(mseccfg & kMSeccfgRlb) &&
++        ((before & 0x80) ||
++         ((mseccfg & kMSeccfgMml) && kMmlExecutable[permissions]))) {
++      after = before;
++    } else if (!(mseccfg & kMSeccfgMml) && (after & 3) == 2) {
++      // Base PMP reserves W=1, R=0 and clears W on writes.
++      after &= ~2u;
++    }
++    result |= after << shift;
++  }
++  return result;
++}
++
++// Required by older Verilator releases; this test does not use timed RTL.
++double sc_time_stamp() { return 0; }
++
++int main(int argc, char **argv) {
++  Verilated::commandArgs(argc, argv);
++  PmpTest test;
++  unsigned int cases = 0;
++
++  for (uint32_t mseccfg : {0u, 1u, 4u, 5u}) {
++    for (uint32_t csr = kCSRPMPCfg0; csr < kCSRPMPCfg0 + 4; ++csr) {
++      for (unsigned int shift = 0; shift < 32; shift += 8) {
++        for (uint32_t before : {0x09u, 0x1bu, 0x9bu}) {
++          for (uint32_t mode : {0u, 8u, 16u, 24u}) {
++            for (uint32_t permissions = 0; permissions < 16; ++permissions) {
++              for (auto op : {kCSRWrite, kCSRSet, kCSRClear}) {
++                test.Reset();
++                // RLB permits setup of an existing locked entry. Clear it
++                // before the tested access when testing lockdown behavior.
++                test.Access(kCSRMSeccfg, kCSRWrite, mseccfg | kMSeccfgRlb);
++                uint32_t mask = 0xffu << shift;
++                uint32_t old = (0x19191919u & ~mask) | (before << shift);
++                test.Access(csr, kCSRWrite, old);
++                test.Access(kCSRMSeccfg, kCSRWrite, mseccfg);
++
++                uint32_t config =
++                    ((permissions & 8) << 4) | (permissions & 7) | mode;
++                // Change neighboring entries too, to check that rejection
++                // affects only the forbidden byte, not the whole CSR.
++                uint32_t data = (0x01010101u & ~mask) | (config << shift);
++                uint32_t proposed = data;
++                if (op == kCSRSet) {
++                  proposed = old | data;
++                } else if (op == kCSRClear) {
++                  proposed = old & ~data;
++                }
++                uint32_t expected = ExpectedConfig(old, proposed, mseccfg);
++                uint32_t previous = test.Access(csr, op, data);
++                uint32_t actual = test.Access(csr, kCSRRead);
++                if (previous != old || actual != expected) {
++                  std::cerr << "PMP write mismatch: mseccfg=0x" << std::hex
++                            << mseccfg << " csr=0x" << csr << " op=" << op
++                            << " old=0x" << old << " data=0x" << data
++                            << " previous=0x" << previous << " expected=0x"
++                            << expected << " actual=0x" << actual << std::endl;
++                  return EXIT_FAILURE;
++                }
++                ++cases;
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++  std::cout << "PMP CSR tests passed (" << cases << " cases)" << std::endl;
++  return EXIT_SUCCESS;
++}
+diff --git a/dv/cs_registers/tb/tb_pmp_cs_registers.sv b/dv/cs_registers/tb/tb_pmp_cs_registers.sv
+new file mode 100644
+index 00000000..70c85392
+--- /dev/null
++++ b/dv/cs_registers/tb/tb_pmp_cs_registers.sv
+@@ -0,0 +1,73 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++module tb_pmp_cs_registers (
++  input  logic               clk_i,
++  input  logic               rst_ni,
++  input  logic               csr_access_i,
++  input  ibex_pkg::csr_num_e  csr_addr_i,
++  input  logic [31:0]        csr_wdata_i,
++  input  ibex_pkg::csr_op_e   csr_op_i,
++  output logic [31:0]        csr_rdata_o,
++  output logic              illegal_csr_insn_o,
++  output logic              csr_shadow_err_o
++);
++
++  /* verilator lint_off PINMISSING */
++  ibex_cs_registers #(
++    .PMPEnable     (1'b1),
++    .PMPNumRegions (16),
++    .PMPGranularity(0),
++    .MHPMCounterNum(0),
++    .ShadowCSR     (1'b1)
++  ) dut (
++    .clk_i,
++    .rst_ni,
++    .csr_access_i,
++    .csr_addr_i,
++    .csr_wdata_i,
++    .csr_op_i,
++    .csr_op_en_i(csr_access_i),
++    .csr_rdata_o,
++    .illegal_csr_insn_o,
++    .csr_shadow_err_o,
++    .hart_id_i(32'b0),
++    .csr_mtvec_init_i(1'b0),
++    .boot_addr_i(32'b0),
++    .irq_software_i(1'b0),
++    .irq_timer_i(1'b0),
++    .irq_external_i(1'b0),
++    .irq_fast_i(15'b0),
++    .nmi_mode_i(1'b0),
++    .debug_mode_i(1'b0),
++    .debug_cause_i(ibex_pkg::DBG_CAUSE_NONE),
++    .debug_csr_save_i(1'b0),
++    .pc_if_i(32'b0),
++    .pc_id_i(32'b0),
++    .pc_wb_i(32'b0),
++    .csr_save_if_i(1'b0),
++    .csr_save_id_i(1'b0),
++    .csr_save_wb_i(1'b0),
++    .csr_restore_mret_i(1'b0),
++    .csr_restore_dret_i(1'b0),
++    .csr_save_cause_i(1'b0),
++    .csr_mcause_i(ibex_pkg::exc_cause_t'('0)),
++    .csr_mtval_i(32'b0),
++    .instr_ret_i(1'b0),
++    .instr_ret_compressed_i(1'b0),
++    .instr_ret_spec_i(1'b0),
++    .instr_ret_compressed_spec_i(1'b0),
++    .iside_wait_i(1'b0),
++    .jump_i(1'b0),
++    .branch_i(1'b0),
++    .branch_taken_i(1'b0),
++    .mem_load_i(1'b0),
++    .mem_store_i(1'b0),
++    .dside_wait_i(1'b0),
++    .mul_wait_i(1'b0),
++    .div_wait_i(1'b0)
++  );
++  /* verilator lint_on PINMISSING */
++
++endmodule
+diff --git a/dv/cs_registers/tb_cs_registers.core b/dv/cs_registers/tb_cs_registers.core
+index 7f109d9b..d1dddd59 100644
+--- a/dv/cs_registers/tb_cs_registers.core
++++ b/dv/cs_registers/tb_cs_registers.core
+@@ -47,6 +47,15 @@ filesets:
+       - tb/tb_cs_registers.sv
+     file_type: systemVerilogSource
+ 
++  files_pmp_test:
++    depend:
++      - lowrisc:ibex:ibex_core
++    files:
++      - tb/tb_pmp_cs_registers.sv: {file_type: systemVerilogSource}
++      - tb/pmp_cs_registers_test.cc: {file_type: cppSource}
++      - reg_driver/register_transaction.h: {file_type: user}
++      - reg_driver/csr_listing.def: {file_type: user}
++
+ # Call make to build C++ shared object (workaround until natively supported by
+ # fusesoc) see olofk/fusesoc#311
+ scripts:
+@@ -86,6 +95,18 @@ parameters:
+     description: Bit width of performance monitor event counters [32/64]
+ 
+ targets:
++  pmp:
++    default_tool: verilator
++    toplevel: tb_pmp_cs_registers
++    filesets:
++      - files_pmp_test
++    tools:
++      verilator:
++        mode: cc
++        verilator_options:
++          - '-CFLAGS "-std=c++14 -Wall"'
++          - '-Wno-fatal'
++
+   sim:
+     default_tool: verilator
+     toplevel: tb_cs_registers
+diff --git a/rtl/ibex_cs_registers.sv b/rtl/ibex_cs_registers.sv
+index d1d791ae..b55aa943 100644
+--- a/rtl/ibex_cs_registers.sv
++++ b/rtl/ibex_cs_registers.sv
+@@ -1045,6 +1045,7 @@ module ibex_cs_registers #(
+     logic                        pmp_mseccfg_err;
+     pmp_cfg_t                    pmp_cfg         [PMPNumRegions];
+     logic [PMPNumRegions-1:0]    pmp_cfg_locked;
++    logic [PMPNumRegions-1:0]    pmp_cfg_mml_reject;
+     pmp_cfg_t                    pmp_cfg_wdata   [PMPNumRegions];
+     logic [PMPAddrWidth-1:0]     pmp_addr        [PMPNumRegions];
+     logic [PMPNumRegions-1:0]    pmp_cfg_we;
+@@ -1100,7 +1101,15 @@ module ibex_cs_registers #(
+       // -------------------------
+       // Instantiate cfg registers
+       // -------------------------
+-      assign pmp_cfg_we[i] = csr_we_int & ~pmp_cfg_locked[i] &
++      // With MML set, executable M-mode-only and locked shared regions cannot
++      // be added unless RLB is set. L=1, R=W=X=1 is shared read-only and is allowed.
++      // Reject the whole entry without making the CSR access illegal.
++      assign pmp_cfg_mml_reject[i] = pmp_mseccfg_q.mml & ~pmp_mseccfg_q.rlb &
++                                    pmp_cfg_wdata[i].lock &
++                                    ((pmp_cfg_wdata[i].exec & ~pmp_cfg_wdata[i].write) |
++                                     (~pmp_cfg_wdata[i].read & pmp_cfg_wdata[i].write));
++
++      assign pmp_cfg_we[i] = csr_we_int & ~pmp_cfg_locked[i] & ~pmp_cfg_mml_reject[i] &
+                              (csr_addr == (CSR_OFF_PMP_CFG + (i[11:0] >> 2)));
+ 
+       // Select the correct WDATA (each CSR contains 4 CFG fields, each with 2 RES bits)

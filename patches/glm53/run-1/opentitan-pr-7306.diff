@@ -1,0 +1,225 @@
+diff --git a/sw/device/silicon_creator/lib/drivers/meson.build b/sw/device/silicon_creator/lib/drivers/meson.build
+index 229a0242e..8c390407e 100644
+--- a/sw/device/silicon_creator/lib/drivers/meson.build
++++ b/sw/device/silicon_creator/lib/drivers/meson.build
+@@ -169,12 +169,18 @@ mask_rom_tests += {
+ 
+ 
+ # Mask OTP uart driver
++# Sources are declared separately so that unit tests that mock OTP reads
++# via sec_mmio can compile them directly.
++sw_silicon_creator_lib_driver_otp_sources = files([
++  'otp.c',
++])
++
+ sw_silicon_creator_lib_driver_otp = declare_dependency(
+   link_with: static_library(
+     'sw_silicon_creator_lib_driver_otp',
+     sources: [
+       hw_ip_otp_ctrl_reg_h,
+-      'otp.c',
++      sw_silicon_creator_lib_driver_otp_sources,
+     ],
+     dependencies: [
+       sw_silicon_creator_lib_base_sec_mmio,
+@@ -187,7 +193,7 @@ test('sw_silicon_creator_lib_driver_otp_unittest', executable(
+     sources: [
+       'otp_unittest.cc',
+       hw_ip_otp_ctrl_reg_h,
+-      'otp.c',
++      sw_silicon_creator_lib_driver_otp_sources,
+     ],
+     dependencies: [
+       sw_vendor_gtest,
+diff --git a/sw/device/silicon_creator/lib/error.h b/sw/device/silicon_creator/lib/error.h
+index 5ca08bcae..5c9314f1f 100644
+--- a/sw/device/silicon_creator/lib/error.h
++++ b/sw/device/silicon_creator/lib/error.h
+@@ -67,6 +67,7 @@ enum module_ {
+   X(kErrorHmacInvalidArgument,        ERROR_(1, kModuleHmac, kInvalidArgument)), \
+   X(kErrorSigverifyBadEncodedMessage, ERROR_(1, kModuleSigverify, kInvalidArgument)), \
+   X(kErrorSigverifyBadExponent,       ERROR_(2, kModuleSigverify, kInvalidArgument)), \
++  X(kErrorSigverifyBadKey,            ERROR_(3, kModuleSigverify, kInvalidArgument)), \
+   X(kErrorKeymgrInternal,             ERROR_(1, kModuleKeymgr, kInternal)), \
+   X(kErrorManifestBadLength,          ERROR_(1, kModuleManifest, kInternal)), \
+   X(kErrorManifestBadEntryPoint,      ERROR_(2, kModuleManifest, kInternal)), \
+diff --git a/sw/device/silicon_creator/mask_rom/meson.build b/sw/device/silicon_creator/mask_rom/meson.build
+index b5cf75c5c..c6720fa7b 100644
+--- a/sw/device/silicon_creator/mask_rom/meson.build
++++ b/sw/device/silicon_creator/mask_rom/meson.build
+@@ -22,6 +22,8 @@ sw_silicon_creator_mask_rom_sigverify = declare_dependency(
+       'sigverify_keys.c',
+     ],
+     dependencies: [
++      sw_lib_bitfield,
++      sw_silicon_creator_lib_driver_otp,
+       sw_silicon_creator_lib_sigverify,
+     ],
+   ),
+@@ -274,9 +276,13 @@ test('sw_silicon_creator_mask_rom_sigverify_keys_unittest', executable(
+     sources: [
+       'sigverify_keys.c',
+       'sigverify_keys_unittest.cc',
++      hw_ip_otp_ctrl_reg_h,
++      sw_silicon_creator_lib_driver_otp_sources,
+     ] + sw_silicon_creator_lib_sigverify_sources_for_boot_stage_tests,
+     dependencies: [
+       sw_vendor_gtest,
++      sw_lib_bitfield,
++      sw_silicon_creator_lib_base_mock_sec_mmio,
+     ],
+     native: true,
+   ),
+diff --git a/sw/device/silicon_creator/mask_rom/sigverify_keys.c b/sw/device/silicon_creator/mask_rom/sigverify_keys.c
+index 9143c535c..329248ac0 100644
+--- a/sw/device/silicon_creator/mask_rom/sigverify_keys.c
++++ b/sw/device/silicon_creator/mask_rom/sigverify_keys.c
+@@ -6,6 +6,10 @@
+ 
+ #include <stddef.h>
+ 
++#include "sw/device/lib/base/bitfield.h"
++#include "sw/device/lib/base/hardened.h"
++#include "sw/device/lib/base/memory.h"
++#include "sw/device/silicon_creator/lib/drivers/otp.h"
+ #include "sw/device/silicon_creator/lib/sigverify.h"
+ 
+ /**
+@@ -99,15 +103,40 @@ const sigverify_rsa_key_t kSigVerifyRsaKeys[kSigVerifyNumRsaKeys] = {
+         },
+ };
+ 
++/**
++ * Number of 32-bit words of the `CREATOR_SW_CFG_KEY_IS_VALID` OTP item that
++ * store the validity entries of the built-in RSA public keys.
++ *
++ * Each validity entry is a byte-sized hardened boolean, i.e. each word stores
++ * the entries of up to four keys.
++ */
++enum {
++  kSigVerifyNumKeyValidWords =
++      (kSigVerifyNumRsaKeys + sizeof(uint32_t) - 1) / sizeof(uint32_t),
++};
++
+ rom_error_t sigverify_rsa_key_get(uint32_t key_id,
+                                   const sigverify_rsa_key_t **key) {
+-  // FIXME: Key validity check using OTP.
++  uint32_t valid_info[kSigVerifyNumKeyValidWords];
++  otp_read(kCreatorSwCfgKeyIsValidOffset, valid_info, ARRAYSIZE(valid_info));
+   for (size_t i = 0; i < kSigVerifyNumRsaKeys; ++i) {
+     const sigverify_rsa_key_t *cand_key = &kSigVerifyRsaKeys[i];
+     if (sigverify_rsa_key_id_get(&cand_key->n) == key_id) {
+-      *key = cand_key;
+-      return kErrorOk;
++      // Each entry is 8 bits, so index i needs to be split into two
++      // parts: a word offset and a byte offset.
++      uint32_t valid = bitfield_field32_read(
++          valid_info[i / sizeof(uint32_t)],
++          (bitfield_field32_t){
++              .mask = 0xff,
++              .index = (i % sizeof(uint32_t)) * sizeof(uint8_t) * 8,
++          });
++      if (valid == kHardenedByteBoolTrue) {
++        *key = cand_key;
++        return kErrorOk;
++      } else {
++        return kErrorSigverifyBadKey;
++      }
+     }
+   }
+-  return kErrorSigverifyBadEncodedMessage;
++  return kErrorSigverifyBadKey;
+ }
+diff --git a/sw/device/silicon_creator/mask_rom/sigverify_keys.h b/sw/device/silicon_creator/mask_rom/sigverify_keys.h
+index 6acf14c95..818d553ce 100644
+--- a/sw/device/silicon_creator/mask_rom/sigverify_keys.h
++++ b/sw/device/silicon_creator/mask_rom/sigverify_keys.h
+@@ -19,6 +19,16 @@ enum {
+    * Number of RSA public keys.
+    */
+   kSigVerifyNumRsaKeys = 2,
++  /**
++   * Offset of the `CREATOR_SW_CFG_KEY_IS_VALID` item in the software
++   * configuration partition of OTP.
++   *
++   * This item holds one byte-sized hardened boolean (`hardened_byte_bool_t`)
++   * validity entry per RSA public key.
++   */
++  // FIXME: Use the corresponding definition in otp_ctrl_regs.h instead of a
++  // hardcoded value.
++  kCreatorSwCfgKeyIsValidOffset = 264,
+ };
+ 
+ /**
+diff --git a/sw/device/silicon_creator/mask_rom/sigverify_keys_unittest.cc b/sw/device/silicon_creator/mask_rom/sigverify_keys_unittest.cc
+index 15d0c856a..085adbbc4 100644
+--- a/sw/device/silicon_creator/mask_rom/sigverify_keys_unittest.cc
++++ b/sw/device/silicon_creator/mask_rom/sigverify_keys_unittest.cc
+@@ -8,10 +8,15 @@
+ 
+ #include "gmock/gmock.h"
+ #include "gtest/gtest.h"
++#include "sw/device/lib/base/hardened.h"
++#include "sw/device/silicon_creator/lib/base/mock_sec_mmio.h"
+ #include "sw/device/silicon_creator/lib/drivers/mock_hmac.h"
+ #include "sw/device/silicon_creator/lib/sigverify.h"
+ #include "sw/device/silicon_creator/lib/sigverify_mod_exp.h"
+ 
++#include "hw/top_earlgrey/sw/autogen/top_earlgrey.h"
++#include "otp_ctrl_regs.h"  // Generated.
++
+ namespace sigverify_keys_unittest {
+ namespace {
+ using ::testing::DoAll;
+@@ -28,6 +33,51 @@ TEST(Keys, UniqueIds) {
+   EXPECT_EQ(ids.size(), kSigVerifyNumRsaKeys);
+ }
+ 
++class KeyTest : public mask_rom_test::MaskRomTest {
++ protected:
++  /**
++   * Sets up the `CREATOR_SW_CFG_KEY_IS_VALID` OTP item so that only the first
++   * key is valid.
++   */
++  void OnlyFirstKeyIsValid() {
++    EXPECT_SEC_READ32(mmio_,
++                      base_ + OTP_CTRL_SW_CFG_WINDOW_REG_OFFSET +
++                          kCreatorSwCfgKeyIsValidOffset,
++                      0x4b4b4ba5);
++  }
++
++  uint32_t base_ = TOP_EARLGREY_OTP_CTRL_BASE_ADDR;
++  mask_rom_test::MockSecMmio mmio_;
++};
++
++TEST_F(KeyTest, KeyIsValidInOtp) {
++  OnlyFirstKeyIsValid();
++
++  const sigverify_rsa_key_t *key = nullptr;
++  EXPECT_EQ(sigverify_rsa_key_get(
++                sigverify_rsa_key_id_get(&kSigVerifyRsaKeys[0].n), &key),
++            kErrorOk);
++  EXPECT_EQ(key, &kSigVerifyRsaKeys[0]);
++}
++
++TEST_F(KeyTest, KeyIsInvalidInOtp) {
++  OnlyFirstKeyIsValid();
++
++  const sigverify_rsa_key_t *key = nullptr;
++  EXPECT_EQ(sigverify_rsa_key_get(
++                sigverify_rsa_key_id_get(&kSigVerifyRsaKeys[1].n), &key),
++            kErrorSigverifyBadKey);
++  EXPECT_EQ(key, nullptr);
++}
++
++TEST_F(KeyTest, KeyNotFound) {
++  OnlyFirstKeyIsValid();
++
++  const sigverify_rsa_key_t *key = nullptr;
++  EXPECT_EQ(sigverify_rsa_key_get(0, &key), kErrorSigverifyBadKey);
++  EXPECT_EQ(key, nullptr);
++}
++
+ // Note: The test cases below test sigverify using mask ROM keys. They have some
+ // overlap with sigverify unit tests but this way we don't have to worry about
+ // keeping the keys used in tests in sync with mask ROM keys.

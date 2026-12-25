@@ -1,0 +1,213 @@
+diff --git a/hw/ip/spi_device/data/spi_device.hjson b/hw/ip/spi_device/data/spi_device.hjson
+index 31cb5fb3bd..3421bb968a 100644
+--- a/hw/ip/spi_device/data/spi_device.hjson
++++ b/hw/ip/spi_device/data/spi_device.hjson
+@@ -1163,6 +1163,9 @@
+               The logic assumes the following SPI input stream as payload,
+               which max size is 256B. If the command exceeds the maximum
+               payload size 256B, the logic wraps the payload and overwrites.
++
++              If the BUSY bit in the FLASH_STATUS is set when the opcode is
++              received, the command is ignored and not uploaded.
+               '''
+           } // f: upload
+           { bits: "25"
+@@ -1218,6 +1221,9 @@
+       swaccess: "rw"
+       hwaccess: "hro"
+       desc: '''Opcode for Write Enable (WREN)
++
++        WREN is ignored if the BUSY bit in the FLASH_STATUS is set when the
++        opcode is received.
+         '''
+       fields: [
+         { bits: "31"
+diff --git a/hw/ip/spi_device/doc/registers.md b/hw/ip/spi_device/doc/registers.md
+index 0d98ee3cde..a983556583 100644
+--- a/hw/ip/spi_device/doc/registers.md
++++ b/hw/ip/spi_device/doc/registers.md
+@@ -1130,6 +1130,9 @@ The logic assumes the following SPI input stream as payload,
+ which max size is 256B. If the command exceeds the maximum
+ payload size 256B, the logic wraps the payload and overwrites.
+ 
++If the BUSY bit in the FLASH_STATUS is set when the opcode is
++received, the command is ignored and not uploaded.
++
+ ### CMD_INFO . read_pipeline_mode
+ Add 2-stage pipeline to read payload.
+ 
+@@ -1251,6 +1254,9 @@ Opcode for EX4B
+ 
+ ## CMD_INFO_WREN
+ Opcode for Write Enable (WREN)
++
++WREN is ignored if the BUSY bit in the FLASH_STATUS is set when the
++opcode is received.
+ - Offset: `0xe4`
+ - Reset default: `0x0`
+ - Reset mask: `0x800000ff`
+diff --git a/hw/ip/spi_device/doc/theory_of_operation.md b/hw/ip/spi_device/doc/theory_of_operation.md
+index 33ffd31a6e..d78939a711 100644
+--- a/hw/ip/spi_device/doc/theory_of_operation.md
++++ b/hw/ip/spi_device/doc/theory_of_operation.md
+@@ -62,6 +62,8 @@ The cmdparse compares the received opcode with the *cmd_info.opcode* data struct
+ If any entry matches to the received opcode, the cmdparse hands over the matched command information entry with the index to the corresponding submodule.
+ As explained in the [previous section](#command-information-list), the command parser checks the index to activate Read Status / Read JEDEC ID/ Read Command / Address 4B modules.
+ Other than the first 11 slots and last two slots (the last two slots are not visible to SW), the cmdparse checks the *upload* field and activates the upload module if the field is set.
++If the BUSY bit of the STATUS register is set when the opcode is received, the cmdparse treats the WREN command and the commands with the *upload* field set as no-ops.
++See [Status Control](#status-control) for details.
+ 
+ SW can configure whether a submodule should process the command while in the passthrough mode by setting the [`INTERCEPT_EN`](registers.md#intercept_en) CSR.
+ 
+@@ -74,6 +76,12 @@ Except BUSY bit and WEL bit, other bits are controlled by SW.
+ BUSY bit is set by HW when it receives any commands that are uploaded to the FIFOs and their `busy` fields are 1 in the command information entry.
+ SW may clear BUSY bit when it completes the received commands (e.g Erase/ Program).
+ 
++If BUSY is already set when the opcode of a new command is received, the WREN command and the commands configured to be uploaded are treated as no-ops.
++WREN does not set the WEL bit, and the commands configured to be uploaded are neither stored into the FIFOs and the payload buffer nor set the BUSY bit again.
++Other commands, such as WRDI and Read Status, are processed as usual.
++Once SW clears the BUSY bit, these commands are processed again.
++A clear issued while CSb is de-asserted already applies to the next command, as the update reaches the SPI clock domain within the first few SPI clock cycles of the transaction.
++
+ If BUSY is set, SPI_DEVICE IP blocks the passthrough interface in Passthrough mode.
+ The blocking of the interface occurs in SPI transaction idle state (CSb == 1).
+ When SW clears the BUSY bit, it is applied to the STATUS register in the SPI clock domain when SPI clock toggles.
+@@ -83,6 +91,7 @@ Due to the CDC latency, SW may see the updated value (BUSY clear) with long dela
+ 
+ The WEL bit can get updates from both HW and SW.
+ HW updates WEL bit when it receives WREN(06h) or WRDI(04h) commands.
++HW ignores WREN while the BUSY bit is set.
+ The opcode can be configured via [`CMD_INFO_WREN`](registers.md#cmd_info_wren) and [`CMD_INFO_WRDI`](registers.md#cmd_info_wrdi).
+ Meanwhile, SW may clear the WEL bit when it completes the received commands.
+ Note that SW may only clear the WEL bit.
+@@ -241,6 +250,7 @@ If the received command meets following conditions, the HW stores the command in
+ - The command does not match to the first 11 command information entries nor EN4B/ EX4B.
+ - The command matches to any of the rest command information entries.
+ - The matched entry has the `upload` field set.
++- The *BUSY* bit in the *STATUS* register is not set when the opcode is received.
+ 
+ The upload module checks the command information entry to determine whether the address/ payload fields to be uploaded or not.
+ The `addr_mode` is used to determine the address size in the command.
+diff --git a/hw/ip/spi_device/rtl/spi_cmdparse.sv b/hw/ip/spi_device/rtl/spi_cmdparse.sv
+index 509b2cc15f..ca68c99423 100644
+--- a/hw/ip/spi_device/rtl/spi_cmdparse.sv
++++ b/hw/ip/spi_device/rtl/spi_cmdparse.sv
+@@ -30,6 +30,10 @@ module spi_cmdparse
+   // Read Status module as Index 0 is pre-assigned to Read Status.
+   input cmd_info_t [NumTotalCmdInfo-1:0] cmd_info_i,
+ 
++  // BUSY bit of the flash status in the SCK domain. While BUSY is set, WREN
++  // and the commands configured to be uploaded are ignored.
++  input sck_status_busy_i,
++
+   // control to spi_s2p
+   output io_mode_e io_mode_o,
+ 
+@@ -369,8 +373,14 @@ module spi_cmdparse
+             end
+ 
+             upload: begin
+-              st_d = StUpload;
+-              cmd_only_sel_dp = DpUpload;
++              if (sck_status_busy_i) begin
++                // Drop the command while BUSY is set. It is neither uploaded
++                // to SW nor does it set BUSY again.
++                st_d = StWait;
++              end else begin
++                st_d = StUpload;
++                cmd_only_sel_dp = DpUpload;
++              end
+             end
+ 
+             opcode_en4b, opcode_ex4b: begin
+@@ -384,7 +394,12 @@ module spi_cmdparse
+               st_d = StWrEn;
+ 
+               // opcode only commands. Need to assert DP before transition
+-              cmd_only_sel_dp = (opcode_wren) ? DpWrEn : DpWrDi ;
++              // WREN is a no-op while BUSY is set, so WEL is not set.
++              if (opcode_wren) begin
++                cmd_only_sel_dp = (sck_status_busy_i) ? DpNone : DpWrEn ;
++              end else begin
++                cmd_only_sel_dp = DpWrDi;
++              end
+             end
+ 
+             default: begin
+@@ -442,4 +457,8 @@ module spi_cmdparse
+           |-> $onehot0({opcode_readstatus, opcode_readjedec, opcode_readsfdp,
+                         opcode_readcmd}))
+ 
++  // WREN and uploads shall not be activated while BUSY is set.
++  `ASSERT(NoWrEnUploadWhileBusy_A,
++          sck_status_busy_i |-> !(cmd_only_sel_dp_o inside {DpWrEn, DpUpload}))
++
+ endmodule
+diff --git a/hw/ip/spi_device/rtl/spi_device.sv b/hw/ip/spi_device/rtl/spi_device.sv
+index e4d582fe64..2840c0c686 100644
+--- a/hw/ip/spi_device/rtl/spi_device.sv
++++ b/hw/ip/spi_device/rtl/spi_device.sv
+@@ -288,6 +288,7 @@ module spi_device
+   // Read Status input and broadcast
+   logic sck_status_busy_set;       // set by HW (upload)
+   logic csb_status_busy_broadcast; // from spid_status
++  logic sck_status_busy;           // from spid_status, to cmdparse
+ 
+   // WREN / WRDI HW signal
+   logic sck_status_wr_set;
+@@ -1114,6 +1115,8 @@ module spi_device
+ 
+     .cmd_info_i   (cmd_info),
+ 
++    .sck_status_busy_i (sck_status_busy),
++
+     .io_mode_o    (sub_iomode[IoModeCmdParse]),
+ 
+     .sel_dp_o          (cmd_dp_sel),
+@@ -1250,6 +1253,7 @@ module spi_device
+     .inclk_status_commit_i  (s2p_data_valid),
+     .cmd_sync_status_busy_o (cmd_sync_status_busy),
+     .cmd_sync_status_wel_o  (cmd_sync_status_wel),
++    .sck_status_busy_o      (sck_status_busy),
+     .csb_busy_broadcast_o   (csb_status_busy_broadcast) // SCK domain
+   );
+ 
+diff --git a/hw/ip/spi_device/rtl/spid_status.sv b/hw/ip/spi_device/rtl/spid_status.sv
+index a09cc34fb4..6ff3de0906 100644
+--- a/hw/ip/spi_device/rtl/spid_status.sv
++++ b/hw/ip/spi_device/rtl/spid_status.sv
+@@ -76,6 +76,11 @@ module spid_status
+   output logic cmd_sync_status_busy_o,
+   output logic cmd_sync_status_wel_o,
+ 
++  // Current BUSY bit in the SCK domain. It does not include the update from
++  // the command being received. cmdparse uses it to ignore WREN and the
++  // commands configured to be uploaded while BUSY is set.
++  output logic sck_status_busy_o,
++
+   // indicator of busy for blocking passthrough
+   output logic csb_busy_broadcast_o // CSB domain
+ );
+@@ -190,7 +195,8 @@ module spid_status
+   // HW-originated WEL and WIP updates bypass the flop so they are committed
+   // immediately. The changes still must be placed in the flops above, so the
+   // staged values are correct for the next update.
+-  // TODO(#21700): HW changes should not be allowed while BUSY
++  // While BUSY is set, cmdparse ignores WREN and the commands configured to be
++  // uploaded, so neither WEL nor BUSY can be set again until SW clears BUSY.
+   always_comb begin
+     sck_status_to_commit = sck_status_staged;
+     if (inclk_we_set_i) begin
+@@ -217,6 +223,12 @@ module spid_status
+   assign cmd_sync_status_busy_o = sck_status_to_commit[BitBusy];
+   assign cmd_sync_status_wel_o = sck_status_to_commit[BitWe];
+ 
++  // Use the staged value. It already reflects BUSY clears from SW that reached
++  // the SCK domain, so it is the BUSY value committed at the opcode, minus any
++  // set by the command itself. sck_status_to_commit cannot be used, as
++  // inclk_busy_set_i is derived from the cmdparse decision.
++  assign sck_status_busy_o = sck_status_staged[BitBusy];
++
+   // Staged to Committed at CSb de-assertion
+   // SW and the passthrough gate only receive the final values of
+   // a transaction.

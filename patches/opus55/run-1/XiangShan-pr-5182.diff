@@ -1,0 +1,205 @@
+diff --git a/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala b/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
+index 0564ae95a..80d38d1dc 100644
+--- a/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
++++ b/src/main/scala/xiangshan/cache/mmu/TLBStorage.scala
+@@ -189,10 +189,16 @@ class TLBFA(
+   val sfence_vpn = sfence.bits.addr(VAddrBits - 1, offLen)
+   val sfenceHit = entries.map(_.hit(sfence_vpn, sfence.bits.id, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt))
+   val sfenceHit_noasid = entries.map(_.hit(sfence_vpn, sfence.bits.id, ignoreAsid = true, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.virt))
++  // mbmc:bitmap csr
++  // When bitmap check is enabled, L2TLB refills superpage and napot page as a 4KB page (see ptwResp_to_sector_4kptwResp),
++  // so an entry may be narrower than the page it belongs to, and addr match may miss an entry that should be flushed.
++  val mbmc = io.csr.mbmc
++  val bitmap_enable = (if (HasBitmapCheck) true.B else false.B) && mbmc.BME === 1.U && mbmc.CMODE === 0.U
+   // Sfence will flush all sectors of an entry when hit
+   when (sfence_valid) {
+-    when (sfence.bits.rs1 || io.csr.priv.virt) { // virtual address *.rs1 <- (rs1===0.U)
++    when (sfence.bits.rs1 || io.csr.priv.virt || bitmap_enable) { // virtual address *.rs1 <- (rs1===0.U)
+       // Note: when virt=1, always flush all addr. See hfence.vvma comment.
++      // Note: when bitmap check is enabled, always flush all addr. See bitmap_enable comment.
+       when (sfence.bits.rs2) { // asid, but i do not want to support asid, *.rs2 <- (rs2===0.U)
+         // all addr and all asid
+         v.zipWithIndex.map{ case(a, i) => a := a && !((io.csr.priv.virt === false.B && entries(i).s2xlate === noS2xlate) ||
+diff --git a/src/test/scala/xiangshan/cache/mmu/L1TlbBitmapSfenceTest.scala b/src/test/scala/xiangshan/cache/mmu/L1TlbBitmapSfenceTest.scala
+new file mode 100644
+index 000000000..72460ad1c
+--- /dev/null
++++ b/src/test/scala/xiangshan/cache/mmu/L1TlbBitmapSfenceTest.scala
+@@ -0,0 +1,177 @@
++package xiangshan.cache.mmu
++
++import chisel3._
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import org.scalatest.matchers.should.Matchers
++import top.DefaultConfig
++import utility.{LogUtilsOptions, LogUtilsOptionsKey, PerfCounterOptions, PerfCounterOptionsKey, XSPerfLevel}
++import xiangshan.{XSCoreParamsKey, XSTileKey}
++
++/** sfence.vma on L1TLB (TLBFA) when bitmap check is enabled (mbmc.BME = 1 && mbmc.CMODE = 0).
++  *
++  * In this mode L2TLB refills superpage and napot page as a 4KB page (see ptwResp_to_sector_4kptwResp), so a
++  * superpage is cached as the single 4KB page that was requested. An sfence.vma whose address lies in the
++  * superpage but outside that 4KB page must still invalidate the entry.
++  */
++class L1TlbBitmapSfenceTest extends AnyFlatSpec with ChiselScalatestTester with Matchers {
++  behavior of "L1TLB sfence.vma with bitmap check"
++
++  private val defaultConfig = new DefaultConfig
++  implicit private val config: org.chipsalliance.cde.config.Parameters = defaultConfig.alterPartial({
++    case XSCoreParamsKey => defaultConfig(XSTileKey).head.copy(HasBitmapCheck = true)
++    case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = false, fpgaPlatform = true)
++    case PerfCounterOptionsKey => PerfCounterOptions(
++      enablePerfPrint = false, enablePerfDB = false, perfLevel = XSPerfLevel.VERBOSE, perfDBHartID = 0)
++  })
++
++  private val nWays = 4
++  private val asid = 0x5
++  private val otherAsid = 0x6
++  // 2MB superpage: vpn 0x40200 ~ 0x403ff -> ppn 0x80200 ~ 0x803ff
++  private val superVpnBase = BigInt(0x40200)
++  private val superPpnBase = BigInt(0x80200)
++  // the requested 4KB page, which is the only part of the superpage cached by L1TLB in bitmap mode
++  private val reqVpn = superVpnBase + 0x11
++  private val reqPpn = superPpnBase + 0x11
++  // same superpage, but outside the stored 4KB page (and outside its 32KB sector)
++  private val missVpn = superVpnBase + 0x123
++
++  private def pokeZero(d: Data): Unit = d match {
++    case b: Bool      => b.poke(false.B)
++    case u: UInt      => u.poke(0.U)
++    case a: Aggregate => a.getElements.foreach(pokeZero)
++    case _            =>
++  }
++
++  private def init(c: TLBFA, bme: Boolean, cmode: Boolean): Unit = {
++    pokeZero(c.io.csr)
++    pokeZero(c.io.sfence)
++    pokeZero(c.io.w)
++    c.io.r.req.foreach { req =>
++      pokeZero(req.valid)
++      pokeZero(req.bits)
++    }
++    c.io.csr.satp.mode.poke(8.U) // Sv39
++    c.io.csr.satp.asid.poke(asid.U)
++    c.io.csr.priv.dmode.poke(1.U) // S-mode
++    c.io.csr.mbmc.BME.poke(if (bme) 1.U else 0.U)
++    c.io.csr.mbmc.CMODE.poke(if (cmode) 1.U else 0.U)
++    c.clock.step()
++  }
++
++  /** Refill a noS2xlate 4KB entry with only one valid page in its sector, shaped like L2TLB output.
++    * In bitmap mode this is how a superpage is refilled (see ptwResp_to_sector_4kptwResp).
++    */
++  private def refill(c: TLBFA, way: Int, vpn: BigInt, ppn: BigInt, entryAsid: Int, global: Boolean = false): Unit = {
++    val data = c.io.w.bits.data
++    val idx = (vpn & 7).toInt
++    pokeZero(data)
++    data.s2xlate.poke(0.U) // noS2xlate
++    data.s1.entry.tag.poke((vpn >> 3).U)
++    data.s1.entry.asid.poke(entryAsid.U)
++    data.s1.entry.ppn.poke((ppn >> 3).U)
++    data.s1.entry.level.foreach(_.poke(0.U))
++    data.s1.entry.n.foreach(_.poke(0.U))
++    data.s1.entry.v.poke(true.B)
++    data.s1.entry.perm.foreach { perm =>
++      perm.d.poke(true.B)
++      perm.a.poke(true.B)
++      perm.g.poke(global.B)
++      perm.w.poke(true.B)
++      perm.r.poke(true.B)
++    }
++    data.s1.addr_low.poke(idx.U)
++    for (i <- 0 until 8) {
++      data.s1.ppn_low(i).poke((ppn & 7).U)
++      data.s1.valididx(i).poke((i == idx).B)
++      data.s1.pteidx(i).poke((i == idx).B)
++    }
++    c.io.w.bits.wayIdx.poke(way.U)
++    c.io.w.valid.poke(true.B)
++    c.clock.step()
++    c.io.w.valid.poke(false.B)
++  }
++
++  /** rs1 / rs2 are true when the register is x0, i.e. all addr / all asid */
++  private def sfence(c: TLBFA, vpn: BigInt, id: Int, rs1: Boolean, rs2: Boolean): Unit = {
++    c.io.sfence.valid.poke(true.B)
++    c.io.sfence.bits.rs1.poke(rs1.B)
++    c.io.sfence.bits.rs2.poke(rs2.B)
++    c.io.sfence.bits.addr.poke((vpn << 12).U)
++    c.io.sfence.bits.id.poke(id.U)
++    c.io.sfence.bits.flushPipe.poke(true.B)
++    c.io.sfence.bits.hv.poke(false.B)
++    c.io.sfence.bits.hg.poke(false.B)
++    c.clock.step()
++    c.io.sfence.valid.poke(false.B)
++  }
++
++  private def lookup(c: TLBFA, vpn: BigInt): (Boolean, BigInt) = {
++    c.io.r.req(0).valid.poke(true.B)
++    c.io.r.req(0).bits.vpn.poke(vpn.U)
++    c.io.r.req(0).bits.s2xlate.poke(0.U)
++    c.clock.step()
++    c.io.r.req(0).valid.poke(false.B)
++    c.io.r.resp(0).valid.expect(true.B)
++    (c.io.r.resp(0).bits.hit.peek().litToBoolean, c.io.r.resp(0).bits.ppn(0).peek().litValue)
++  }
++
++  private def dut = new TLBFA("l1tlb_bitmap_test", ports = 1, nDups = 1, nSets = 1, nWays = nWays,
++    normalPage = true, superPage = true)
++
++  it should "flush a split superpage entry when sfence addr misses its 4KB page (specific asid)" in {
++    test(dut) { c =>
++      init(c, bme = true, cmode = false)
++      refill(c, way = 0, vpn = reqVpn, ppn = reqPpn, entryAsid = asid)
++      lookup(c, reqVpn) shouldBe (true, reqPpn)
++      lookup(c, missVpn)._1 shouldBe false
++
++      sfence(c, missVpn, asid, rs1 = false, rs2 = false)
++      lookup(c, reqVpn)._1 shouldBe false
++    }
++  }
++
++  it should "flush a split superpage entry when sfence addr misses its 4KB page (all asid)" in {
++    test(dut) { c =>
++      init(c, bme = true, cmode = false)
++      refill(c, way = 1, vpn = reqVpn, ppn = reqPpn, entryAsid = asid, global = true)
++      lookup(c, reqVpn) shouldBe (true, reqPpn)
++
++      sfence(c, missVpn, 0, rs1 = false, rs2 = true)
++      lookup(c, reqVpn)._1 shouldBe false
++    }
++  }
++
++  it should "keep entries of other asids and global entries for a specific-asid sfence" in {
++    test(dut) { c =>
++      init(c, bme = true, cmode = false)
++      refill(c, way = 0, vpn = reqVpn, ppn = reqPpn, entryAsid = asid)
++      refill(c, way = 1, vpn = reqVpn + 8, ppn = reqPpn + 8, entryAsid = otherAsid)
++      refill(c, way = 2, vpn = reqVpn + 16, ppn = reqPpn + 16, entryAsid = otherAsid, global = true)
++
++      sfence(c, missVpn, asid, rs1 = false, rs2 = false)
++      lookup(c, reqVpn)._1 shouldBe false
++      lookup(c, reqVpn + 16) shouldBe (true, reqPpn + 16)
++      c.io.csr.satp.asid.poke(otherAsid.U)
++      lookup(c, reqVpn + 8) shouldBe (true, reqPpn + 8)
++    }
++  }
++
++  for ((bme, cmode) <- Seq((0, 0), (1, 1))) {
++    it should s"still match sfence addr when bitmap check is disabled (BME=$bme, CMODE=$cmode)" in {
++      test(dut) { c =>
++        init(c, bme = bme == 1, cmode = cmode == 1)
++        refill(c, way = 0, vpn = reqVpn, ppn = reqPpn, entryAsid = asid)
++
++        // addr of another page: entry is kept
++        sfence(c, missVpn, asid, rs1 = false, rs2 = false)
++        lookup(c, reqVpn) shouldBe (true, reqPpn)
++
++        // addr of this page: entry is flushed
++        sfence(c, reqVpn, asid, rs1 = false, rs2 = false)
++        lookup(c, reqVpn)._1 shouldBe false
++      }
++    }
++  }
++}

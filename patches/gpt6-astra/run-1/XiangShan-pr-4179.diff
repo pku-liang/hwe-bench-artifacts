@@ -1,0 +1,150 @@
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/InterruptFilter.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/InterruptFilter.scala
+index 729e378d7..c85701d1a 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/InterruptFilter.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/InterruptFilter.scala
+@@ -65,7 +65,10 @@ class InterruptFilter extends Module {
+   val indexSort   : Vec[UInt] = VecInit(Seq.fill(InterruptNO.interruptDefaultPrio.size)(0.U(6.W)))
+ 
+   InterruptNO.interruptDefaultPrio.zipWithIndex.foreach { case (value, index) =>
+-    mipriosSort(index)  := Mux(mtopigather(value), Cat(1.U, miprios(7 + 8 * value, 8 * value)), 0.U)
++    val miprio = miprios(7 + 8 * value, 8 * value)
++    // Platform-sourced MEI arbitrates with architectural priority 0.
++    val mPrio = if (value == InterruptNO.MEI) Mux(io.in.platform.meip, 0.U(8.W), miprio) else miprio
++    mipriosSort(index)  := Mux(mtopigather(value), Cat(1.U, mPrio), 0.U)
+     hsipriosSort(index) := Mux(hstopigather(value), Cat(1.U, hsiprios(7 + 8 * value, 8 * value)), 0.U)
+     hvipriosSort(index) := Mux(vstopigather(value), Cat(1.U, 0.U(8.W)), 0.U)
+     indexSort(index) := index.U
+@@ -498,6 +501,10 @@ class InterruptFilterIO extends Bundle {
+     val vstopei = new TopEIBundle
+     val hviprio1 = new Hviprio1Bundle
+     val hviprio2 = new Hviprio2Bundle
++    val platform = new Bundle {
++      val meip = Bool()
++      val seip = Bool()
++    }
+     val debugIntr = Bool()
+     val debugMode = Bool()
+     val dcsr = new DcsrBundle
+diff --git a/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala b/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
+index 90adf5c35..2530dc396 100644
+--- a/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
++++ b/src/main/scala/xiangshan/backend/fu/NewCSR/NewCSR.scala
+@@ -374,6 +374,8 @@ class NewCSR(implicit val p: Parameters) extends Module
+   intrMod.io.in.vstopei := vstopei.regOut
+   intrMod.io.in.hviprio1 := hviprio1.regOut
+   intrMod.io.in.hviprio2 := hviprio2.regOut
++  intrMod.io.in.platform.meip := platformIRP.MEIP
++  intrMod.io.in.platform.seip := platformIRP.SEIP
+   intrMod.io.in.miprios := Cat(miregiprios.map(_.rdata).reverse)
+   intrMod.io.in.hsiprios := Cat(siregiprios.map(_.rdata).reverse)
+   intrMod.io.in.mnstatusNMIE := mnstatus.regOut.NMIE.asBool
+diff --git a/src/test/scala/xiangshan/backend/fu/InterruptFilterTest.scala b/src/test/scala/xiangshan/backend/fu/InterruptFilterTest.scala
+new file mode 100644
+index 000000000..9815d0cdc
+--- /dev/null
++++ b/src/test/scala/xiangshan/backend/fu/InterruptFilterTest.scala
+@@ -0,0 +1,104 @@
++package xiangshan.backend.fu
++
++import chisel3._
++import chisel3.util.Valid
++import chiseltest._
++import org.scalatest.flatspec.AnyFlatSpec
++import xiangshan.backend.fu.NewCSR.{InterruptFilter, InterruptNO}
++import xiangshan.backend.fu.NewCSR.CSRDefines.PrivMode
++
++class InterruptFilterTestHarness extends Module {
++  val io = IO(new Bundle {
++    val pending = Input(UInt(64.W))
++    val enabled = Input(UInt(64.W))
++    val delegated = Input(UInt(64.W))
++    val priorities = Input(UInt(512.W))
++    val platformMeip = Input(Bool())
++    val platformSeip = Input(Bool())
++    val iid = Output(UInt(12.W))
++    val iprio = Output(UInt(8.W))
++    val interruptVec = Output(Valid(UInt(8.W)))
++  })
++
++  val filter = Module(new InterruptFilter)
++  filter.io.in := 0.U.asTypeOf(filter.io.in)
++  filter.io.in.privState.PRVM := PrivMode.M
++  filter.io.in.mstatusMIE := true.B
++  filter.io.in.mnstatusNMIE := true.B
++  filter.io.in.mip := io.pending
++  filter.io.in.mie := io.enabled
++  filter.io.in.mideleg := io.delegated
++  filter.io.in.miprios := io.priorities
++  filter.io.in.platform.meip := io.platformMeip
++  filter.io.in.platform.seip := io.platformSeip
++  io.iid := filter.io.out.mtopi.IID.asUInt
++  io.iprio := filter.io.out.mtopi.IPRIO.asUInt
++  io.interruptVec := filter.io.out.interruptVec
++}
++
++class InterruptFilterTest extends AnyFlatSpec with ChiselScalatestTester {
++  import InterruptNO._
++
++  private def pending(ids: Int*): BigInt =
++    ids.foldLeft(BigInt(0))((bits, id) => bits | (BigInt(1) << id))
++
++  private def priorities(entries: (Int, Int)*): BigInt =
++    entries.foldLeft(BigInt(0)) { case (bits, (id, priority)) =>
++      bits | (BigInt(priority) << (8 * id))
++    }
++
++  behavior of "InterruptFilter"
++
++  it should "use priority zero for platform MEI while preserving IMSIC arbitration and interrupt masks" in {
++    test(new InterruptFilterTestHarness) { dut =>
++      val machineInterrupts = pending(MEI, MSI, MTI, COI)
++      dut.io.pending.poke(machineInterrupts.U)
++      dut.io.enabled.poke(machineInterrupts.U)
++      dut.io.delegated.poke(0.U)
++      dut.io.priorities.poke(priorities(MEI -> 200, MSI -> 1, MTI -> 2, COI -> 3).U)
++      dut.io.platformMeip.poke(false.B)
++      dut.io.platformSeip.poke(false.B)
++
++      def expectTop(id: Int, priority: Int): Unit = {
++        // Settle the arbitration register and the six-cycle interrupt delay.
++        dut.clock.step(7)
++        dut.io.iid.expect(id.U)
++        dut.io.iprio.expect(priority.U)
++        dut.io.interruptVec.valid.expect((id != 0).B)
++        dut.io.interruptVec.bits.expect(id.U)
++      }
++
++      // IMSIC-only MEI keeps its programmed priority and loses to MSI.
++      expectTop(MSI, 1)
++      dut.io.platformMeip.poke(true.B)
++      expectTop(MEI, 0)
++      dut.io.platformMeip.poke(false.B)
++      expectTop(MSI, 1)
++
++      // The supervisor platform flag does not change machine arbitration.
++      dut.io.platformSeip.poke(true.B)
++      expectTop(MSI, 1)
++      dut.io.platformSeip.poke(false.B)
++
++      // A higher programmed priority still lets IMSIC-only MEI win.
++      dut.io.priorities.poke(priorities(MEI -> 1, MSI -> 2, MTI -> 3, COI -> 4).U)
++      expectTop(MEI, 1)
++      dut.io.priorities.poke(priorities(MEI -> 255, MSI -> 1, MTI -> 2, COI -> 3).U)
++      dut.io.platformMeip.poke(true.B)
++      expectTop(MEI, 0)
++
++      // The source flag must not bypass pending, enable, or delegation masks.
++      dut.io.pending.poke(pending(MSI, MTI, COI).U)
++      expectTop(MSI, 1)
++      dut.io.pending.poke(machineInterrupts.U)
++      dut.io.enabled.poke(pending(MSI, MTI, COI).U)
++      expectTop(MSI, 1)
++      dut.io.enabled.poke(machineInterrupts.U)
++      dut.io.delegated.poke(pending(MEI).U)
++      expectTop(MSI, 1)
++      dut.io.delegated.poke(0.U)
++      dut.io.pending.poke(0.U)
++      expectTop(0, 0)
++    }
++  }
++}

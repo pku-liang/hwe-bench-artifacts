@@ -1,0 +1,179 @@
+diff --git a/hw/ip/spi_device/rtl/spid_addr_4b.sv b/hw/ip/spi_device/rtl/spid_addr_4b.sv
+index b0b51ff35..f8954e755 100644
+--- a/hw/ip/spi_device/rtl/spid_addr_4b.sv
++++ b/hw/ip/spi_device/rtl/spid_addr_4b.sv
+@@ -45,14 +45,32 @@ module spid_addr_4b (
+ 
+   import spi_device_pkg::*;
+ 
+-  ////////////////
+-  // SYS -> SPI //
+-  ////////////////
+-  // The logic below converts SYS CSR output into SPI cfg_addr_4b_en value.
++  // Signals
++  //
++  // `spi_addr_4b_update_pending` tracks a command result that has not yet been
++  // committed back into `CFG.addr_4b_en`. While it is set, the SPI-domain value
++  // is the source of truth and a CSB assertion must not overwrite it with an
++  // older mirrored CSR value.
++  logic spi_addr_4b_update_pending;
++  logic spi_addr_4b_ack_sync;
++
+   logic spi_reg_cfg_addr_4b_en_sync;
++  logic sys_cfg_addr_4b_en_sync;
++  logic sys_addr_4b_update_pending_sync;
++
++  logic       sys_addr_4b_cfg_q;
++  logic [1:0] sys_addr_4b_stable_cnt;
++  logic       sys_addr_4b_ack;
++
++  logic spi_cfg_addr_4b_en_d;
++
++  /////////////////
++  // SYS -> SPI  //
++  /////////////////
++  // The logic below converts SYS CSR output into SPI cfg_addr_4b_en value.
+   prim_flop_2sync #(
+     .Width(1),
+-    .ResetValue(1'b1)
++    .ResetValue(1'b0)
+   ) u_sys2spi_sync (
+     .clk_i  (spi_clk_i                    ),
+     .rst_ni (sys_rst_ni                   ), // value to be consistent
+@@ -60,14 +78,25 @@ module spid_addr_4b (
+     .q_o    (spi_reg_cfg_addr_4b_en_sync  )
+   );
+ 
+-  ////////////////
+-  // SPI -> SYS //
+-  ////////////////
++  // Acknowledge from SYS domain that the CSR mirror has caught up with the
++  // command result.
++  prim_flop_2sync #(
++    .Width(1),
++    .ResetValue(1'b0)
++  ) u_sys2spi_ack_sync (
++    .clk_i  (spi_clk_i               ),
++    .rst_ni (sys_rst_ni              ), // value to be consistent
++    .d_i    (sys_addr_4b_ack         ),
++    .q_o    (spi_addr_4b_ack_sync    )
++  );
++
++  /////////////////
++  // SPI -> SYS  //
++  /////////////////
+   // When a transaction is completed, check if the cfg_addr_4b value changed.
+   // If changed, create an event to update cfg_addr_4b in SYS clock domain so
+   // that SW can read.
+ 
+-  logic sys_cfg_addr_4b_en_sync;
+   prim_flop_2sync #(
+     .Width (1),
+     .ResetValue (1'b 0)
+@@ -78,6 +107,16 @@ module spid_addr_4b (
+     .q_o    (sys_cfg_addr_4b_en_sync)
+   );
+ 
++  prim_flop_2sync #(
++    .Width (1),
++    .ResetValue (1'b 0)
++  ) u_spi2sys_pending_sync (
++    .clk_i (sys_clk_i),
++    .rst_ni (sys_rst_ni),
++    .d_i    (spi_addr_4b_update_pending),
++    .q_o    (sys_addr_4b_update_pending_sync)
++  );
++
+   // Compare if sys_ and  sys_cfg input are different
+   always_ff @(posedge sys_clk_i or negedge sys_rst_ni) begin
+     if (!sys_rst_ni) begin
+@@ -95,24 +134,77 @@ module spid_addr_4b (
+     end
+   end
+ 
+-  ////////////////
+-  // SPI domain //
+-  ////////////////
+-  // Generates spi_cfg_addr_4b_en to broadcast to other submodules
+-
+-  always_ff @(posedge spi_clk_i or negedge sys_rst_ni) begin
++  // Acknowledge a command result only after the synchronized SPI value has
++  // been stable for a few SYS clock cycles and matches the CSR. Requiring the
++  // value to remain stable prevents a transient value of a back-to-back
++  // command from releasing the pending flag before the final command result
++  // has reached the CSR.
++  always_ff @(posedge sys_clk_i or negedge sys_rst_ni) begin
+     if (!sys_rst_ni) begin
+-      spi_cfg_addr_4b_en_o <= 1'b 0;
+-    end else if (spi_addr_4b_set_i) begin
++      sys_addr_4b_cfg_q      <= 1'b 0;
++      sys_addr_4b_stable_cnt <= 2'd 0;
++      sys_addr_4b_ack        <= 1'b 0;
++    end else begin
++      sys_addr_4b_cfg_q <= sys_cfg_addr_4b_en_sync;
++
++      if (!sys_addr_4b_update_pending_sync
++        || (sys_cfg_addr_4b_en_sync != sys_addr_4b_cfg_q)) begin
++        // Wait for the pending flag to arrive and for the command result to
++        // settle before acknowledging it.
++        sys_addr_4b_stable_cnt <= 2'd 0;
++        sys_addr_4b_ack        <= 1'b 0;
++      end else if (sys_cfg_addr_4b_en_sync == reg2hw_cfg_addr_4b_en_q_i) begin
++        if (sys_addr_4b_stable_cnt == 2'd 2) begin
++          sys_addr_4b_ack <= 1'b 1;
++        end else begin
++          sys_addr_4b_stable_cnt <= sys_addr_4b_stable_cnt + 1'b 1;
++        end
++      end else begin
++        sys_addr_4b_stable_cnt <= 2'd 0;
++        sys_addr_4b_ack        <= 1'b 0;
++      end
++    end
++  end
++
++  /////////////////
++  // SPI domain  //
++  /////////////////
++  // Generates spi_cfg_addr_4b_en to broadcast to other submodules.
++  always_comb begin
++    spi_cfg_addr_4b_en_d = spi_cfg_addr_4b_en_o;
++
++    if (spi_addr_4b_set_i) begin
+       // This event occurs when EN4B command is received
+-      spi_cfg_addr_4b_en_o <= 1'b 1;
++      spi_cfg_addr_4b_en_d = 1'b 1;
+     end else if (spi_addr_4b_clr_i) begin
+       // EX4B command raises the clear event
+-      spi_cfg_addr_4b_en_o <= 1'b 0;
++      spi_cfg_addr_4b_en_d = 1'b 0;
+     end else if (spi_csb_asserted_pulse_i
++      && !spi_addr_4b_update_pending
+       && (spi_cfg_addr_4b_en_o != spi_reg_cfg_addr_4b_en_sync)) begin
+-      // Update
+-      spi_cfg_addr_4b_en_o <= spi_reg_cfg_addr_4b_en_sync;
++      // Apply a software update at the beginning of a transaction. Do not use
++      // the mirrored value while a command update is still in flight.
++      spi_cfg_addr_4b_en_d = spi_reg_cfg_addr_4b_en_sync;
++    end
++  end
++
++  always_ff @(posedge spi_clk_i or negedge sys_rst_ni) begin
++    if (!sys_rst_ni) begin
++      spi_cfg_addr_4b_en_o       <= 1'b 0;
++      spi_addr_4b_update_pending <= 1'b 0;
++    end else begin
++      spi_cfg_addr_4b_en_o <= spi_cfg_addr_4b_en_d;
++
++      if (spi_addr_4b_set_i || spi_addr_4b_clr_i) begin
++        spi_addr_4b_update_pending <= 1'b 1;
++      end else if (spi_addr_4b_update_pending
++        && spi_addr_4b_ack_sync
++        && (spi_reg_cfg_addr_4b_en_sync == spi_cfg_addr_4b_en_d)) begin
++        // The SYS domain confirmed that the CSR mirror matches the command
++        // result. From now on, the CSB assertion path can safely apply
++        // software updates again.
++        spi_addr_4b_update_pending <= 1'b 0;
++      end
+     end
+   end
+ 

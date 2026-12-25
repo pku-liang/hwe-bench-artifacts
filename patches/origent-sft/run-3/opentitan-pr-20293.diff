@@ -1,0 +1,115 @@
+diff --git a/hw/ip/edn/README.md b/hw/ip/edn/README.md
+index 3d75226767..931fb58e7c 100644
+--- a/hw/ip/edn/README.md
++++ b/hw/ip/edn/README.md
+@@ -68,7 +68,7 @@ This sequence fetches the initial random values needed for the system to boot.
+ Use of boot-time request mode, though simpler in operation, is only for applications which do not require FIPS-approved random values.
+ Please see the [entropy_src IP documentation](../entropy_src/README.md) for more information on trade-offs when creating CSRNG seeds before the completion of the FIPS-required health checks.
+ In boot-time request mode the generate commands continue until `EDN_ENABLE` field is cleared (set to false), the `BOOT_REQ_MODE` field is cleared, or the EDN is reset.
+-Note that when the `EDN_ENABLE` field is cleared or the `BOOT_REQ_MODE` field is cleared, an `uninstantiate` command needs to be sent by firmware to destroy the instance in csrng.
++When the `BOOT_REQ_MODE` field is cleared while the EDN remains enabled, the EDN sends an `uninstantiate` command automatically to destroy the instance in csrng.
+ Note that the EDNs and CSRNG should always be reset together to ensure proper instantiation or uninstantiation of state variables.
+ 
+ ### Security
+diff --git a/hw/ip/edn/rtl/edn_core.sv b/hw/ip/edn/rtl/edn_core.sv
+index 9c73b12093..e3958c29e7 100644
+--- a/hw/ip/edn/rtl/edn_core.sv
++++ b/hw/ip/edn/rtl/edn_core.sv
+@@ -192,6 +192,7 @@ module edn_core import edn_pkg::*;
+   logic                               cmd_rdy;
+   logic [31:0]                        boot_ins_cmd;
+   logic [31:0]                        boot_gen_cmd;
++  logic [31:0]                        boot_uninst_cmd;
+ 
+   // unused
+   logic                               unused_err_code_test_bit;
+@@ -359,8 +360,14 @@ module edn_core import edn_pkg::*;
+   assign boot_ins_cmd = reg2hw.boot_ins_cmd.q;
+   assign boot_gen_cmd = reg2hw.boot_gen_cmd.q;
+ 
++  assign boot_uninst_cmd = {boot_gen_cmd[31:24],
++                            boot_gen_cmd[23:12],
++                            boot_gen_cmd[11:8],
++                            4'b0000,
++                            1'b0,
++                            csrng_pkg::UNI};
+ 
+- // set the err code type bits
++  // set the err code type bits
+   assign hw2reg.err_code.fifo_write_err.d = 1'b1;
+   assign hw2reg.err_code.fifo_write_err.de = edn_enable_fo[FifoWrErr] && fifo_write_err_sum;
+ 
+@@ -475,7 +482,7 @@ module edn_core import edn_pkg::*;
+ 
+   assign cs_cmd_req_d =
+          (!edn_enable_fo[CsrngCmdReq]) ? '0 :
+-         boot_wr_cmd_reg ? boot_ins_cmd :
++         boot_wr_cmd_reg ? ((reg2hw.ctrl.boot_req_mode.q == '0) ? boot_uninst_cmd : boot_ins_cmd) :
+          sw_cmd_req_load ? sw_cmd_req_bus :
+          cs_cmd_req_q;
+ 
+diff --git a/hw/ip/edn/rtl/edn_main_sm.sv b/hw/ip/edn/rtl/edn_main_sm.sv
+index 6f5679ca52..dce4112deb 100644
+--- a/hw/ip/edn/rtl/edn_main_sm.sv
++++ b/hw/ip/edn/rtl/edn_main_sm.sv
+@@ -126,6 +126,22 @@ module edn_main_sm import edn_pkg::*; #(
+         state_d = BootDone;
+       end
+       BootDone: begin
++        sw_cmd_valid_o = 1'b0;
++        if (!boot_req_mode_i) begin
++          state_d = BootUninstLoad;
++        end
++      end
++      BootUninstLoad: begin
++        sw_cmd_valid_o = 1'b0;
++        boot_wr_cmd_reg_o = 1'b1;
++        state_d = BootUninstAckWait;
++      end
++      BootUninstAckWait: begin
++        sw_cmd_valid_o = 1'b0;
++        if (csrng_cmd_ack_i) begin
++          main_sm_done_pulse_o = 1'b1;
++          state_d = SWPortMode;
++        end
+       end
+       //-----------------------------------
+       AutoLoadIns: begin
+@@ -219,9 +235,10 @@ module edn_main_sm import edn_pkg::*; #(
+       main_sm_done_pulse_o   = 1'b0;
+     end else if (!edn_enable_i && state_q inside {BootLoadIns, BootLoadGen, BootInsAckWait,
+                                                   BootCaptGenCnt, BootSendGenCmd, BootGenAckWait,
+-                                                  BootPulse, BootDone, AutoLoadIns,
+-                                                  AutoFirstAckWait, AutoAckWait, AutoDispatch,
+-                                                  AutoCaptGenCnt, AutoSendGenCmd,
++                                                  BootPulse, BootDone, BootUninstLoad,
++                                                  BootUninstAckWait, AutoLoadIns,
++                                                  AutoFirstAckWait, AutoAckWait,
++                                                  AutoDispatch, AutoCaptGenCnt, AutoSendGenCmd,
+                                                   AutoCaptReseedCnt, AutoSendReseedCmd, SWPortMode
+                                                  }) begin
+       // Only go to idle if the state is legal and not Idle or Error.
+diff --git a/hw/ip/edn/rtl/edn_pkg.sv b/hw/ip/edn/rtl/edn_pkg.sv
+index 4e049918ec..3b9da33908 100644
+--- a/hw/ip/edn/rtl/edn_pkg.sv
++++ b/hw/ip/edn/rtl/edn_pkg.sv
+@@ -36,6 +36,19 @@ package edn_pkg;
+     BootGenAckWait    = 9'b101101100, // boot: wait for generate command ack
+     BootPulse         = 9'b100001010, // boot: signal a done pulse
+     BootDone          = 9'b011011111, // boot: stay in done state until reset
++    BootUninstLoad    = 9'b101000000, // boot: load the uninstantiate command
++    BootUninstSend    = 9'b000111111, // boot: send the uninstantiate command
++    BootUninstAckWait = 9'b001100110, // boot: wait for the uninstantiate ack
++    BootUninst        = 9'b100111111, // boot: load the uninstantiate command
++    BootUninstDone    = 9'b110000100, // boot: uninstantiate command acked
++    BootUninstLoadIns = 9'b101111111, // boot: load the uninstantiate command
++    BootUninstLoadGen = 9'b001000001, // boot: load the uninstantiate command
++    BootUninstCaptGenCnt = 9'b011111110, // boot: uninstantiate command loaded
++    BootUninstInsAckWait = 9'b010111111, // boot: uninstantiate command ack wait
++    BootUninstAck     = 9'b001100110, // boot: wait for the uninstantiate ack
++    BootUninstGenAckWait = 9'b001100110, // boot: wait for the uninstantiate ack
++    BootDoneUninst    = 9'b101000000, // boot: load the uninstantiate command
++    BootDoneUninstAckWait = 9'b001100110, // boot: wait for the uninstantiate ack
+     AutoLoadIns       = 9'b001110000, // auto: load the instantiate command
+     AutoFirstAckWait  = 9'b001001101, // auto: wait for first instantiate command ack
+     AutoAckWait       = 9'b101100011, // auto: wait for instantiate command ack

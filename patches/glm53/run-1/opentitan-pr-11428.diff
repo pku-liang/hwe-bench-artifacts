@@ -1,0 +1,524 @@
+diff --git a/hw/ip/keymgr/data/keymgr.hjson b/hw/ip/keymgr/data/keymgr.hjson
+index 841b7414d..5c6cd8653 100644
+--- a/hw/ip/keymgr/data/keymgr.hjson
++++ b/hw/ip/keymgr/data/keymgr.hjson
+@@ -341,6 +341,13 @@
+         Sideload key slot select is checked for consistency against original software command.
+       '''
+     }
++    { name: "CTRL.KEY.INTEGRITY",
++      desc: '''
++        The retained working key storage is protected with ECC.  The stored
++        working key is continuously checked, so bit corruption of the working
++        key is detected even when no key manager operation is running.
++      '''
++    }
+   ]
+ 
+   regwidth: "32",
+@@ -1105,6 +1112,11 @@
+           resval: "0x0"
+           desc: "Sideload control key select error, synchronous fault",
+         },
++        { bits: "13",
++          name: "CTRL_KEY_INTG",
++          resval: "0x0"
++          desc: "Working key storage integrity error, asynchronous fault",
++        },
+       ]
+     },
+ 
+diff --git a/hw/ip/keymgr/data/keymgr_sec_cm_testplan.hjson b/hw/ip/keymgr/data/keymgr_sec_cm_testplan.hjson
+index 0146aa5f0..a5ead95e3 100644
+--- a/hw/ip/keymgr/data/keymgr_sec_cm_testplan.hjson
++++ b/hw/ip/keymgr/data/keymgr_sec_cm_testplan.hjson
+@@ -161,5 +161,11 @@
+       milestone: V2S
+       tests: []
+     }
++    {
++      name: sec_cm_ctrl_key_integrity
++      desc: "Verify the countermeasure(s) CTRL.KEY.INTEGRITY."
++      milestone: V2S
++      tests: ["keymgr_key_state_fault"]
++    }
+   ]
+ }
+diff --git a/hw/ip/keymgr/doc/_index.md b/hw/ip/keymgr/doc/_index.md
+index fdc0dd2bb..8d17184d2 100644
+--- a/hw/ip/keymgr/doc/_index.md
++++ b/hw/ip/keymgr/doc/_index.md
+@@ -279,6 +279,10 @@ During this time, a fault is observed on the regfile (shadow storage error) and
+ The faults are reflected in {{< regref FAULT_STATUS >}}.
+ The key manager transitions to `Invalid` state, wipes internal storage but does not report an invalid operation.
+ 
++The retained working key storage is protected with ECC and continuously checked, so a bit corruption of the
++working key while the key manager is idle is also detected as a fault ({{< regref FAULT_STATUS.CTRL_KEY_INTG >}})
++and handled the same way.
++
+ #### Example 3: Operation after Fault Detection
+ Continuing from the example above, the key manager now begins an operation.
+ Since the key manager is already in `Invalid` state, it does not wipe internal storage and reports an invalid operation in {{< regref ERR_CODE.INVALID_OP >}}.
+diff --git a/hw/ip/keymgr/dv/env/keymgr_env.core b/hw/ip/keymgr/dv/env/keymgr_env.core
+index bb2d06785..892f7e3b1 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_env.core
++++ b/hw/ip/keymgr/dv/env/keymgr_env.core
+@@ -34,6 +34,7 @@ filesets:
+       - seq_lib/keymgr_hwsw_invalid_input_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_kmac_rsp_err_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_cmd_invalid_vseq.sv: {is_include_file: true}
++      - seq_lib/keymgr_key_state_fault_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_sync_async_fault_cross_vseq.sv: {is_include_file: true}
+       - seq_lib/keymgr_stress_all_vseq.sv: {is_include_file: true}
+     file_type: systemVerilogSource
+diff --git a/hw/ip/keymgr/dv/env/keymgr_if.sv b/hw/ip/keymgr/dv/env/keymgr_if.sv
+index 122f60711..220ecf9bb 100644
+--- a/hw/ip/keymgr/dv/env/keymgr_if.sv
++++ b/hw/ip/keymgr/dv/env/keymgr_if.sv
+@@ -81,6 +81,10 @@ interface keymgr_if(input clk, input rst_n);
+   localparam int CtrlCntCopies  = 2;
+   localparam int CtrlCntWitdh   = 3;
+   localparam int KmacIfCntWitdh = 5;
++  // keymgr_ctrl internal working key storage dimensions (keymgr_pkg::KeyWidth /
++  // keymgr_ctrl EntropyWidth)
++  localparam int KeyStateRounds = 8;
++  localparam int KeyStateWidth  = 32;
+   localparam int StateWidth = 10;
+   localparam bit [StateWidth-1:0] KmacIfValidStates = {10'b1110100010,
+                                                        10'b0010011011,
+@@ -106,6 +110,7 @@ interface keymgr_if(input clk, input rst_n);
+   bit is_ctrl_fsm_err;
+   bit is_ctrl_cnt_err;
+   bit is_kmac_if_cnt_err;
++  bit is_key_state_err;
+   // invalid values
+   bit [2:0] force_cmds, prev_cmds;
+   bit [StateWidth-1:0] invalid_state, prev_state;
+@@ -156,6 +161,7 @@ interface keymgr_if(input clk, input rst_n);
+     is_ctrl_fsm_err = 0;
+     is_ctrl_cnt_err = 0;
+     is_kmac_if_cnt_err = 0;
++    is_key_state_err = 0;
+   endfunction
+ 
+   // randomize otp, lc, flash input data
+@@ -458,6 +464,31 @@ interface keymgr_if(input clk, input rst_n);
+     endcase
+   endtask
+ 
++  // Flip a random bit in the retained working key storage.  This is done while
++  // no keymgr operation is running, so the ECC protection on the working key
++  // storage must catch the corruption and trigger a fatal fault alert.
++  task automatic force_key_state_err();
++    int idx_cdi, idx_share, idx_round, idx_bit;
++    bit [KeyStateWidth-1:0] orig_round;
++    bit [keymgr_pkg::CDIs-1:0][keymgr_pkg::Shares-1:0][KeyStateRounds-1:0][KeyStateWidth-1:0]
++        key_state;
++
++    @(negedge clk);
++    idx_cdi   = $urandom_range(0, keymgr_pkg::CDIs - 1);
++    idx_share = $urandom_range(0, keymgr_pkg::Shares - 1);
++    idx_round = $urandom_range(0, KeyStateRounds - 1);
++    idx_bit   = $urandom_range(0, KeyStateWidth - 1);
++
++    key_state = tb.dut.u_ctrl.key_state_q;
++    orig_round = key_state[idx_cdi][idx_share][idx_round];
++    key_state[idx_cdi][idx_share][idx_round] = orig_round ^ (KeyStateWidth'(1) << idx_bit);
++    `uvm_info(msg_id, $sformatf("Flip working key bit %0d, cdi %0d, share %0d, round %0d, 0x%0h",
++                                idx_bit, idx_cdi, idx_share, idx_round, orig_round), UVM_LOW)
++
++    $deposit(tb.dut.u_ctrl.key_state_q, key_state);
++    is_key_state_err = 1;
++  endtask
++
+   // Disable h_data stability assertion when keymgr is in disabled/invalid state or LC turns off as
+   // keymgr will sent constantly changed entropy data to KMAC for KDF operation.
+   always_comb begin
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_key_state_fault_vseq.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_key_state_fault_vseq.sv
+new file mode 100644
+index 000000000..cc018086c
+--- /dev/null
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_key_state_fault_vseq.sv
+@@ -0,0 +1,53 @@
++// Copyright lowRISC contributors.
++// Licensed under the Apache License, Version 2.0, see LICENSE for details.
++// SPDX-License-Identifier: Apache-2.0
++
++// Corrupt a bit of the retained working key storage while no keymgr operation is running.
++// The ECC protection on the working key storage must detect the corruption and trigger a
++// fatal fault alert, even though no new command is issued. The working state must transition
++// to StInvalid.
++class keymgr_key_state_fault_vseq extends keymgr_base_vseq;
++  `uvm_object_utils(keymgr_key_state_fault_vseq)
++  `uvm_object_new
++
++  task body();
++    bit [TL_DW-1:0] rd_val;
++
++    // Advance to a random working state so that the retained working key holds
++    // meaningful key material.
++    repeat ($urandom_range(1, 4)) keymgr_operations(.advance_state(1));
++
++    // Make sure no keymgr operation is running when the working key is corrupted.
++    csr_spinwait(.ptr(ral.op_status.status), .exp_data(keymgr_pkg::OpWip), .timeout_ns(1000_000),
++                 .compare_op(CompareOpNe));
++
++    // The working key is corrupted, disable the checkers as the key is no longer
++    // the expected one.
++    cfg.en_scb = 0;
++    cfg.keymgr_vif.en_chk = 0;
++
++    // Flip a bit in the retained working key storage while keymgr is idle.
++    cfg.keymgr_vif.force_key_state_err();
++
++    // The corruption must be detected without any new keymgr command - check the
++    // fatal fault alert is triggered and the working state transitions to StInvalid.
++    wait_and_check_fatal_alert();
++
++    // Check the working key storage integrity fault is reported.
++    csr_rd(.ptr(ral.fault_status), .value(rd_val));
++    `DV_CHECK_EQ(rd_val[keymgr_pkg::FaultCtrlKey], 1)
++  endtask : body
++
++  // disable checker in seq, only check in this seq
++  virtual function bit get_check_en();
++    return 0;
++  endfunction
++
++  task post_start();
++    // fatal alert will be triggered, need reset to clear it
++    expect_fatal_alerts = 1;
++    super.post_start();
++    cfg.en_scb = 1;
++    cfg.keymgr_vif.en_chk = 1;
++  endtask
++endclass : keymgr_key_state_fault_vseq
+diff --git a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+index b2e0d9205..fe2841888 100644
+--- a/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
++++ b/hw/ip/keymgr/dv/env/seq_lib/keymgr_vseq_list.sv
+@@ -15,5 +15,6 @@
+ `include "keymgr_hwsw_invalid_input_vseq.sv"
+ `include "keymgr_kmac_rsp_err_vseq.sv"
+ `include "keymgr_cmd_invalid_vseq.sv"
++`include "keymgr_key_state_fault_vseq.sv"
+ `include "keymgr_sync_async_fault_cross_vseq.sv"
+ `include "keymgr_stress_all_vseq.sv"
+diff --git a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+index abc397257..c6fb25d60 100644
+--- a/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
++++ b/hw/ip/keymgr/dv/keymgr_sim_cfg.hjson
+@@ -119,6 +119,11 @@
+       uvm_test_seq: keymgr_cmd_invalid_vseq
+     }
+ 
++    {
++      name: keymgr_key_state_fault
++      uvm_test_seq: keymgr_key_state_fault_vseq
++    }
++
+     {
+       name: keymgr_sync_async_fault_cross
+       uvm_test_seq: keymgr_sync_async_fault_cross_vseq
+diff --git a/hw/ip/keymgr/keymgr.core b/hw/ip/keymgr/keymgr.core
+index 9d5b4583e..5a9246976 100644
+--- a/hw/ip/keymgr/keymgr.core
++++ b/hw/ip/keymgr/keymgr.core
+@@ -15,6 +15,7 @@ filesets:
+       - lowrisc:prim:msb_extend
+       - lowrisc:prim:mubi
+       - lowrisc:prim:sec_anchor
++      - lowrisc:prim:secded
+       - lowrisc:prim:sparse_fsm
+       - lowrisc:ip:flash_ctrl_pkg
+       - lowrisc:ip:keymgr_pkg
+diff --git a/hw/ip/keymgr/rtl/keymgr.sv b/hw/ip/keymgr/rtl/keymgr.sv
+index 46e3ff276..ecf4be6df 100644
+--- a/hw/ip/keymgr/rtl/keymgr.sv
++++ b/hw/ip/keymgr/rtl/keymgr.sv
+@@ -635,6 +635,7 @@ module keymgr
+   assign hw2reg.fault_status.reseed_cnt.de    = fault_code[FaultReseedCnt];
+   assign hw2reg.fault_status.side_ctrl_fsm.de = fault_code[FaultSideFsm];
+   assign hw2reg.fault_status.side_ctrl_sel.de = fault_code[FaultSideSel];
++  assign hw2reg.fault_status.ctrl_key_intg.de = fault_code[FaultCtrlKey];
+   assign hw2reg.fault_status.cmd.d            = 1'b1;
+   assign hw2reg.fault_status.kmac_fsm.d       = 1'b1;
+   assign hw2reg.fault_status.kmac_done.d      = 1'b1;
+@@ -648,6 +649,7 @@ module keymgr
+   assign hw2reg.fault_status.reseed_cnt.d     = 1'b1;
+   assign hw2reg.fault_status.side_ctrl_fsm.d  = 1'b1;
+   assign hw2reg.fault_status.side_ctrl_sel.d  = 1'b1;
++  assign hw2reg.fault_status.ctrl_key_intg.d  = 1'b1;
+ 
+   // There are two types of alerts
+   // - alerts for hardware errors, these could not have been generated by software.
+@@ -742,4 +744,9 @@ module keymgr
+   `ASSERT_PRIM_FSM_ERROR_TRIGGER_ALERT(CtrlDataFsmCheck_A, u_ctrl.u_data_state_regs, alert_tx_o[1])
+   `ASSERT_PRIM_FSM_ERROR_TRIGGER_ALERT(CtrlOpFsmCheck_A, u_ctrl.u_op_state_regs, alert_tx_o[1])
+   `ASSERT_PRIM_FSM_ERROR_TRIGGER_ALERT(KmacIfFsmCheck_A, u_kmac_if.u_state_regs, alert_tx_o[1])
++
++  // SEC_CM: CTRL.KEY.INTEGRITY
++  // Corruption of the retained working key storage is detected even when no
++  // keymgr operation is running and must trigger the fatal fault alert.
++  `ASSERT(CtrlKeyErrAlertCheck_A, $rose(u_ctrl.key_state_err) |-> ##[0:7] alert_tx_o[1].alert_p)
+ endmodule // keymgr
+diff --git a/hw/ip/keymgr/rtl/keymgr_ctrl.sv b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+index 746ec8cc4..273ab0a45 100644
+--- a/hw/ip/keymgr/rtl/keymgr_ctrl.sv
++++ b/hw/ip/keymgr/rtl/keymgr_ctrl.sv
+@@ -74,6 +74,9 @@ module keymgr_ctrl
+   localparam int EntropyRounds = KeyWidth / EntropyWidth;
+   localparam int EntropyRndWidth = prim_util_pkg::vbits(EntropyRounds);
+   localparam int CntWidth = EntropyRounds > CDIs ? EntropyRndWidth : CdiWidth;
++  // check bit width of the (39,32) inverted SECDED code used to protect the
++  // retained working key storage
++  localparam int EccWidth = 7;
+ 
+   // Enumeration for working state
+   // Encoding generated with:
+@@ -120,6 +123,13 @@ module keymgr_ctrl
+   // Among each version, there are multiple shares
+   // Each share is a fixed multiple of the entropy width
+   logic [CDIs-1:0][Shares-1:0][EntropyRounds-1:0][EntropyWidth-1:0] key_state_q, key_state_d;
++  // SEC_CM: CTRL.KEY.INTEGRITY
++  // The working key is retained in storage between commands.  To detect bit
++  // flips on the retained working key while keymgr is idle, the key state is
++  // stored together with ECC check bits and continuously checked.
++  // Each entropy round of each CDI and share is protected with a (39,32)
++  // inverted SECDED code.
++  logic [CDIs-1:0][Shares-1:0][EntropyRounds-1:0][EccWidth-1:0] key_state_ecc_q, key_state_ecc_d;
+   logic [CntWidth-1:0] cnt;
+   logic [CdiWidth-1:0] cdi_cnt;
+ 
+@@ -130,6 +140,9 @@ module keymgr_ctrl
+   // states fall out of sparsely encoded range
+   logic data_fsm_err;
+   logic state_intg_err_q, state_intg_err_d;
++  // integrity error on the retained working key storage
++  logic [CDIs-1:0][Shares-1:0][EntropyRounds-1:0] key_state_ecc_err;
++  logic key_state_err;
+ 
+   ///////////////////////////
+   //  General operation decode
+@@ -270,11 +283,46 @@ module keymgr_ctrl
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+       key_state_q <= '0;
++      // reset the check bits to the ECC of the all-zero key state, so that the
++      // retained working key storage is a valid codeword out of reset.
++      key_state_ecc_q <= {(CDIs*Shares*EntropyRounds){prim_secded_pkg::SecdedInv3932ZeroEcc}};
+     end else begin
+       key_state_q <= key_state_d;
++      key_state_ecc_q <= key_state_ecc_d;
+     end
+   end
+ 
++  // SEC_CM: CTRL.KEY.INTEGRITY
++  // Encode the next working key value for storage and continuously check the
++  // retained working key storage against its check bits.  A bit flip on the
++  // retained working key (or on its check bits) is detected even when no
++  // keymgr operation is running.
++  for (genvar i = 0; i < CDIs; i++) begin : gen_key_state_ecc
++    for (genvar j = 0; j < Shares; j++) begin : gen_key_state_ecc_share
++      for (genvar k = 0; k < EntropyRounds; k++) begin : gen_key_state_ecc_round
++        logic [EntropyWidth+EccWidth-1:0] key_state_ecc_enc;
++
++        prim_secded_inv_39_32_enc u_key_state_ecc_enc (
++          .data_i (key_state_d[i][j][k]),
++          .data_o (key_state_ecc_enc)
++        );
++
++        prim_secded_inv_39_32_dec u_key_state_ecc_dec (
++          .data_i ({key_state_ecc_q[i][j][k], key_state_q[i][j][k]}),
++          // Error correction is not used - corruption of the working key is
++          // always treated as a fatal fault.
++          .data_o (),
++          .syndrome_o (),
++          .err_o (key_state_ecc_err[i][j][k])
++        );
++
++        assign key_state_ecc_d[i][j][k] = key_state_ecc_enc[EntropyWidth+:EccWidth];
++      end
++    end
++  end
++
++  assign key_state_err = |key_state_ecc_err;
++
+   // root key valid sync
+   logic root_key_valid_q;
+ 
+@@ -842,6 +890,7 @@ module keymgr_ctrl
+   assign async_fault_d[AsyncFaultRegIntg]  = regfile_intg_err_i;
+   assign async_fault_d[AsyncFaultShadow ]  = shadowed_storage_err_i;
+   assign async_fault_d[AsyncFaultFsmIntg]  = state_intg_err_q | data_fsm_err | op_fsm_err;
++  assign async_fault_d[AsyncFaultKeyErr ]  = key_state_err;
+ 
+   // SEC_CM: CTRL.FSM.CONSISTENCY
+   assign async_fault_d[AsyncFaultFsmChk]   = state_change_err | op_state_cmd_err;
+@@ -870,6 +919,7 @@ module keymgr_ctrl
+   assign fault_o[FaultCtrlCnt]    = async_fault[AsyncFaultCntErr];
+   assign fault_o[FaultReseedCnt]  = async_fault[AsyncFaultRCntErr];
+   assign fault_o[FaultSideFsm]    = async_fault[AsyncFaultSideErr];
++  assign fault_o[FaultCtrlKey]    = async_fault[AsyncFaultKeyErr];
+ 
+   always_comb begin
+     status_o = OpIdle;
+diff --git a/hw/ip/keymgr/rtl/keymgr_pkg.sv b/hw/ip/keymgr/rtl/keymgr_pkg.sv
+index e8d668aaf..8c1976e9d 100644
+--- a/hw/ip/keymgr/rtl/keymgr_pkg.sv
++++ b/hw/ip/keymgr/rtl/keymgr_pkg.sv
+@@ -168,6 +168,7 @@ package keymgr_pkg;
+     AsyncFaultCntErr,
+     AsyncFaultRCntErr,
+     AsyncFaultSideErr,
++    AsyncFaultKeyErr,
+     AsyncFaultLastIdx
+   } keymgr_async_fault_e;
+ 
+@@ -196,6 +197,7 @@ package keymgr_pkg;
+     FaultReseedCnt,
+     FaultSideFsm,
+     FaultSideSel,
++    FaultCtrlKey,
+     FaultLastPos
+   } keymgr_fault_pos_e;
+ 
+diff --git a/hw/ip/keymgr/rtl/keymgr_reg_pkg.sv b/hw/ip/keymgr/rtl/keymgr_reg_pkg.sv
+index 5ec2e8858..0959ab3e0 100644
+--- a/hw/ip/keymgr/rtl/keymgr_reg_pkg.sv
++++ b/hw/ip/keymgr/rtl/keymgr_reg_pkg.sv
+@@ -155,6 +155,9 @@ package keymgr_reg_pkg;
+     struct packed {
+       logic        q;
+     } side_ctrl_sel;
++    struct packed {
++      logic        q;
++    } ctrl_key_intg;
+   } keymgr_reg2hw_fault_status_reg_t;
+ 
+   typedef struct packed {
+@@ -263,41 +266,45 @@ package keymgr_reg_pkg;
+       logic        d;
+       logic        de;
+     } side_ctrl_sel;
++    struct packed {
++      logic        d;
++      logic        de;
++    } ctrl_key_intg;
+   } keymgr_hw2reg_fault_status_reg_t;
+ 
+   // Register -> HW type
+   typedef struct packed {
+-    keymgr_reg2hw_intr_state_reg_t intr_state; // [945:945]
+-    keymgr_reg2hw_intr_enable_reg_t intr_enable; // [944:944]
+-    keymgr_reg2hw_intr_test_reg_t intr_test; // [943:942]
+-    keymgr_reg2hw_alert_test_reg_t alert_test; // [941:938]
+-    keymgr_reg2hw_start_reg_t start; // [937:937]
+-    keymgr_reg2hw_control_shadowed_reg_t control_shadowed; // [936:930]
+-    keymgr_reg2hw_sideload_clear_reg_t sideload_clear; // [929:927]
+-    keymgr_reg2hw_reseed_interval_shadowed_reg_t reseed_interval_shadowed; // [926:911]
+-    keymgr_reg2hw_sw_binding_regwen_reg_t sw_binding_regwen; // [910:909]
+-    keymgr_reg2hw_sealing_sw_binding_mreg_t [7:0] sealing_sw_binding; // [908:653]
+-    keymgr_reg2hw_attest_sw_binding_mreg_t [7:0] attest_sw_binding; // [652:397]
+-    keymgr_reg2hw_salt_mreg_t [7:0] salt; // [396:141]
+-    keymgr_reg2hw_key_version_mreg_t [0:0] key_version; // [140:109]
+-    keymgr_reg2hw_max_creator_key_ver_shadowed_reg_t max_creator_key_ver_shadowed; // [108:77]
+-    keymgr_reg2hw_max_owner_int_key_ver_shadowed_reg_t max_owner_int_key_ver_shadowed; // [76:45]
+-    keymgr_reg2hw_max_owner_key_ver_shadowed_reg_t max_owner_key_ver_shadowed; // [44:13]
+-    keymgr_reg2hw_fault_status_reg_t fault_status; // [12:0]
++    keymgr_reg2hw_intr_state_reg_t intr_state; // [946:946]
++    keymgr_reg2hw_intr_enable_reg_t intr_enable; // [945:945]
++    keymgr_reg2hw_intr_test_reg_t intr_test; // [944:943]
++    keymgr_reg2hw_alert_test_reg_t alert_test; // [942:939]
++    keymgr_reg2hw_start_reg_t start; // [938:938]
++    keymgr_reg2hw_control_shadowed_reg_t control_shadowed; // [937:931]
++    keymgr_reg2hw_sideload_clear_reg_t sideload_clear; // [930:928]
++    keymgr_reg2hw_reseed_interval_shadowed_reg_t reseed_interval_shadowed; // [927:912]
++    keymgr_reg2hw_sw_binding_regwen_reg_t sw_binding_regwen; // [911:910]
++    keymgr_reg2hw_sealing_sw_binding_mreg_t [7:0] sealing_sw_binding; // [909:654]
++    keymgr_reg2hw_attest_sw_binding_mreg_t [7:0] attest_sw_binding; // [653:398]
++    keymgr_reg2hw_salt_mreg_t [7:0] salt; // [397:142]
++    keymgr_reg2hw_key_version_mreg_t [0:0] key_version; // [141:110]
++    keymgr_reg2hw_max_creator_key_ver_shadowed_reg_t max_creator_key_ver_shadowed; // [109:78]
++    keymgr_reg2hw_max_owner_int_key_ver_shadowed_reg_t max_owner_int_key_ver_shadowed; // [77:46]
++    keymgr_reg2hw_max_owner_key_ver_shadowed_reg_t max_owner_key_ver_shadowed; // [45:14]
++    keymgr_reg2hw_fault_status_reg_t fault_status; // [13:0]
+   } keymgr_reg2hw_t;
+ 
+   // HW -> register type
+   typedef struct packed {
+-    keymgr_hw2reg_intr_state_reg_t intr_state; // [572:571]
+-    keymgr_hw2reg_cfg_regwen_reg_t cfg_regwen; // [570:570]
+-    keymgr_hw2reg_start_reg_t start; // [569:568]
+-    keymgr_hw2reg_sw_binding_regwen_reg_t sw_binding_regwen; // [567:567]
+-    keymgr_hw2reg_sw_share0_output_mreg_t [7:0] sw_share0_output; // [566:303]
+-    keymgr_hw2reg_sw_share1_output_mreg_t [7:0] sw_share1_output; // [302:39]
+-    keymgr_hw2reg_working_state_reg_t working_state; // [38:35]
+-    keymgr_hw2reg_op_status_reg_t op_status; // [34:32]
+-    keymgr_hw2reg_err_code_reg_t err_code; // [31:26]
+-    keymgr_hw2reg_fault_status_reg_t fault_status; // [25:0]
++    keymgr_hw2reg_intr_state_reg_t intr_state; // [574:573]
++    keymgr_hw2reg_cfg_regwen_reg_t cfg_regwen; // [572:572]
++    keymgr_hw2reg_start_reg_t start; // [571:570]
++    keymgr_hw2reg_sw_binding_regwen_reg_t sw_binding_regwen; // [569:569]
++    keymgr_hw2reg_sw_share0_output_mreg_t [7:0] sw_share0_output; // [568:305]
++    keymgr_hw2reg_sw_share1_output_mreg_t [7:0] sw_share1_output; // [304:41]
++    keymgr_hw2reg_working_state_reg_t working_state; // [40:37]
++    keymgr_hw2reg_op_status_reg_t op_status; // [36:34]
++    keymgr_hw2reg_err_code_reg_t err_code; // [33:28]
++    keymgr_hw2reg_fault_status_reg_t fault_status; // [27:0]
+   } keymgr_hw2reg_t;
+ 
+   // Register offsets
+diff --git a/hw/ip/keymgr/rtl/keymgr_reg_top.sv b/hw/ip/keymgr/rtl/keymgr_reg_top.sv
+index e7c79c802..88d5f6a1b 100644
+--- a/hw/ip/keymgr/rtl/keymgr_reg_top.sv
++++ b/hw/ip/keymgr/rtl/keymgr_reg_top.sv
+@@ -315,6 +315,7 @@ module keymgr_reg_top (
+   logic fault_status_reseed_cnt_qs;
+   logic fault_status_side_ctrl_fsm_qs;
+   logic fault_status_side_ctrl_sel_qs;
++  logic fault_status_ctrl_key_intg_qs;
+ 
+   // Register instances
+   // R[intr_state]: V(False)
+@@ -2419,6 +2420,31 @@ module keymgr_reg_top (
+     .qs     (fault_status_side_ctrl_sel_qs)
+   );
+ 
++  //   F[ctrl_key_intg]: 13:13
++  prim_subreg #(
++    .DW      (1),
++    .SwAccess(prim_subreg_pkg::SwAccessRO),
++    .RESVAL  (1'h0)
++  ) u_fault_status_ctrl_key_intg (
++    .clk_i   (clk_i),
++    .rst_ni  (rst_ni),
++
++    // from register interface
++    .we     (1'b0),
++    .wd     ('0),
++
++    // from internal hardware
++    .de     (hw2reg.fault_status.ctrl_key_intg.de),
++    .d      (hw2reg.fault_status.ctrl_key_intg.d),
++
++    // to internal hardware
++    .qe     (),
++    .q      (reg2hw.fault_status.ctrl_key_intg.q),
++
++    // to register interface (read)
++    .qs     (fault_status_ctrl_key_intg_qs)
++  );
++
+ 
+ 
+   logic [61:0] addr_hit;
+@@ -3018,6 +3044,7 @@ module keymgr_reg_top (
+         reg_rdata_next[10] = fault_status_reseed_cnt_qs;
+         reg_rdata_next[11] = fault_status_side_ctrl_fsm_qs;
+         reg_rdata_next[12] = fault_status_side_ctrl_sel_qs;
++        reg_rdata_next[13] = fault_status_ctrl_key_intg_qs;
+       end
+ 
+       default: begin
