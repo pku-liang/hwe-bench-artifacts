@@ -6,7 +6,7 @@ This branch contains per-task results for 10 of the 11 [v1.1 leaderboard](https:
 | --- | --- |
 | [outcomes-v1.1.jsonl](outcomes-v1.1.jsonl) | 5,838 outcomes across 14 runs of 417 tasks each, with links to available patches |
 | [patches/](patches/) | 5,758 agent patches, organized by model and run |
-| [paired-367.jsonl](paired-367.jsonl) | 2,202 paired results for six historical runs on 367 tasks with unchanged problem statements |
+| [paired-367.jsonl](paired-367.jsonl) | 2,202 paired results for six models on 367 tasks with unchanged problem statements |
 
 Both JSONL files use one UTF-8 JSON object per line. The `task_id` format is `{repo}-pr-{number}`, using the repository name from the [dataset](https://huggingface.co/datasets/henryen/hwe-bench/tree/v1.1).
 
@@ -55,28 +55,28 @@ Scores refer to the original evaluation. Filtered patches have not been re-score
 
 ## Revisions
 
-See the [Hugging Face revision](https://huggingface.co/datasets/henryen/hwe-bench/commit/ef3f000af6abdb4a8b4ba6292069694f4d17f14d) or compare the full [v1.0](https://huggingface.co/datasets/henryen/hwe-bench/resolve/v1.0/hwe_bench_full.jsonl) and [v1.1](https://huggingface.co/datasets/henryen/hwe-bench/resolve/v1.1/hwe_bench_full.jsonl) files by repository and PR number. Across 208 revised tasks, 188 test scripts, 50 problem statements and one reference patch changed. Categories overlap. The [release notes](https://pku-liang.github.io/hwe-bench/v1.1.html) explain the rationale. A field change alone cannot identify the cause of an individual failure.
+Compare `hwe_bench_full.jsonl` from [v1.0](https://huggingface.co/datasets/henryen/hwe-bench/resolve/v1.0/hwe_bench_full.jsonl) and [v1.1](https://huggingface.co/datasets/henryen/hwe-bench/resolve/v1.1/hwe_bench_full.jsonl) by repository and PR number. Across 208 revised tasks, 188 test scripts, 50 problem statements and one reference patch changed. Categories overlap. See the [release notes](https://pku-liang.github.io/hwe-bench/v1.1.html) for details.
 
-## Historical comparison with fixed submissions
+## Cross-version comparison with fixed submissions
 
-`paired-367.jsonl` compares six historical agent runs on all 367 tasks whose `problem_statement` is identical across versions. We excluded the other 50 because the revisions clarified requirements that were previously ambiguous or missing. An earlier patch may never have been asked to satisfy those requirements. The two Boolean fields compare credit for the same original submission across scoring versions. The historical runs are separate from the v1.1 leaderboard and its patch paths. GPT-5.6 Sol was outside this comparison.
+`paired-367.jsonl` compares the same patches under both test versions on the 367 tasks with identical problem statements. For Claude Opus 5.5, we scored the v1.1 leaderboard patches under v1.0. For the other five models, we scored the v1.0 patches under v1.1.
 
-| Historical run | v1.0 | v1.1 | Fail to pass | Pass to fail |
+| Model | v1.0 | v1.1 | Fail to pass | Pass to fail |
 | --- | ---: | ---: | ---: | ---: |
-| Claude Opus 5.5 | 329 | 344 | 28 | 13 |
+| Claude Opus 5.5 | 345 | 363 | 18 | 0 |
 | Claude Opus 5 | 329 | 354 | 30 | 5 |
 | GPT-6.1 Sol | 332 | 356 | 27 | 3 |
 | GPT-6 Astra | 330 | 356 | 27 | 1 |
 | GPT-6 Sol | 322 | 346 | 27 | 3 |
 | GLM 5.3 | 331 | 332 | 18 | 17 |
-| Total | 1,973 | 2,088 | 157 | 42 |
+| Total | 1,989 | 2,107 | 147 | 29 |
 
 | Basis | Rows | Meaning |
 | --- | ---: | --- |
 | `unchanged` | 1,254 | Original verdict reused with unchanged tests |
-| `replay` | 939 | Original submission evaluated with the revised test setup |
-| `earlier_pass` | 6 | OpenTitan 10732 passed the earlier revised test. The final guard only skips disabling an absent assertion. No historical patch removed that assertion, so we carried forward these passes |
+| `replay` | 940 | The same patch was evaluated under the other test version |
+| `earlier_pass` | 5 | A pass on OpenTitan 10732 carried forward from the earlier test revision |
 | `empty_patch` | 2 | Empty submission retained as a failure |
 | `protocol_exclusion` | 1 | A run was disqualified for accessing reference material. Exclude this row when measuring test effects |
 
-The 939 replay rows include 155 gains and 41 losses. The other two gains come from OpenTitan 10732. One loss comes from the protocol exclusion on Rocket Chip 177. Excluding OpenTitan 10732 leaves 366 tasks per run, with 1,969 versus 2,082 credited submissions. The evaluation changes include build and timeout adjustments. A change of verdict alone does not establish which verdict was correct.
+Of the 940 replays, 146 changed from fail to pass and 28 from pass to fail. OpenTitan 10732 accounted for one additional gain and the protocol exclusion on Rocket Chip 177 for one additional loss.
